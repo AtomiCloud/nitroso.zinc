@@ -13,6 +13,7 @@ public static class UserMapper
       EmailVerified = principal.EmailVerified,
       Roles = principal.Roles,
       ExtraRoles = principal.ExtraRoles,
+      EmailNotifications = principal.EmailNotifications,
     };
 
   public static UserPrincipal ToPrincipal(this UserData data) =>
@@ -41,6 +42,7 @@ public static class UserMapper
       EmailVerified = record.EmailVerified,
       Roles = record.Roles,
       ExtraRoles = record.ExtraRoles,
+      EmailNotifications = record.EmailNotifications,
     };
 
   public static UserData Update(this UserData data, UserRecord record)
@@ -52,6 +54,8 @@ public static class UserMapper
     // ExtraRoles is deliberately NOT copied: the frontend token sync drives
     // Update with a record built from the JWT (which knows nothing about
     // admin-granted roles) — copying it here would silently wipe them
+    // EmailNotifications is likewise never copied: the token sync knows
+    // nothing about it and would reset a user's opt-out to the default
     return data;
   }
 }

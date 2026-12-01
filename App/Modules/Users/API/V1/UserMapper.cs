@@ -11,7 +11,7 @@ public static class UserMapper
   public static UserPrincipalRes ToRes(this UserPrincipal userPrincipal) =>
     new(userPrincipal.Id, userPrincipal.Record.Username, userPrincipal.Record.Email,
       userPrincipal.Record.EmailVerified, userPrincipal.Record.Roles,
-      userPrincipal.Record.ExtraRoles);
+      userPrincipal.Record.ExtraRoles, userPrincipal.Record.EmailNotifications);
 
   public static UserRes ToRes(this User user) => new(user.Principal.ToRes(), user.Wallet.ToRes());
 

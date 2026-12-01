@@ -144,6 +144,8 @@ public class MainDbContext(
     // pre-existing rows get an empty array, never NULL — ExtraRoles must
     // always be safe to union with the JWT roles
     user.Property(x => x.ExtraRoles).HasDefaultValueSql("'{}'::text[]");
+    // existing users keep receiving booking emails
+    user.Property(x => x.EmailNotifications).HasDefaultValue(true);
 
     var passenger = modelBuilder.Entity<PassengerData>();
     passenger.HasIndex(x => new { x.UserId, x.PassportNumber }).IsUnique();

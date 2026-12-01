@@ -30,6 +30,10 @@ public class UserData
   // Update mapper deliberately never touches this column)
   public string[] ExtraRoles { get; set; } = [];
 
+  // user-controlled booking-email opt-out (default ON). Like ExtraRoles it
+  // MUST survive the token sync — the record Update mapper never touches it
+  public bool EmailNotifications { get; set; } = true;
+
   // PDPA erasure audit: when the account wipe anonymized this row (null =
   // never wiped). A set stamp refuses re-wipe and blocks the token-sync
   // Update path from repopulating identity fields.

@@ -212,6 +212,32 @@ public class UserRepository(MainDbContext db, ILogger<UserRepository> logger) : 
     }
   }
 
+  public async Task<Result<UserPrincipal?>> SetEmailNotifications(string id, bool enabled)
+  {
+    try
+    {
+      logger.LogInformation("Setting booking email notifications to {Enabled} for User '{Id}'", enabled, id);
+      var data = await db.Users.Where(x => x.Id == id).FirstOrDefaultAsync();
+      // a wiped row is anonymized; treat it as not-found like the token sync
+      if (data == null || data.WipedAt != null)
+        return (UserPrincipal?)null;
+
+      // tracked entity: only this column is written
+      if (data.EmailNotifications != enabled)
+      {
+        data.EmailNotifications = enabled;
+        await db.SaveChangesAsync();
+      }
+
+      return data.ToPrincipal();
+    }
+    catch (Exception e)
+    {
+      logger.LogError(e, "Failed to set booking email notifications for User '{Id}'", id);
+      return e;
+    }
+  }
+
   public async Task<Result<UserPrincipal?>> RemoveExtraRole(string id, string role)
   {
     try

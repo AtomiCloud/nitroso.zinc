@@ -56,4 +56,10 @@ public record UserRecord
   // add/remove role flows (the data-layer Update preserves it) and never
   // used for authorization
   public string[] ExtraRoles { get; init; } = [];
+
+  // user-controlled opt-out of booking emails (default ON). Like ExtraRoles it
+  // is NOT part of the token sync: only the dedicated email-notifications
+  // flow writes it. The ticket-bought (Completed) email ignores it and is
+  // always sent — it carries the ticket.
+  public bool EmailNotifications { get; init; } = true;
 }

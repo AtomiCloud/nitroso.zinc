@@ -1,3 +1,10 @@
+## [1.75.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.74.1...v1.75.0) (2026-12-01)
+
+
+### ✨ Features ✨
+
+* **users:** let users turn off booking emails ([#78](https://github.com/AtomiCloud/nitroso.zinc/issues/78)) ([3834742](https://github.com/AtomiCloud/nitroso.zinc/commit/3834742b29c23560920b66e9b54b180f4a106f17))
+
 ## [1.74.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.74.0...v1.74.1) (2026-11-13)
 
 

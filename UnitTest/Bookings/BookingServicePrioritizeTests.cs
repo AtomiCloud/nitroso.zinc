@@ -873,6 +873,9 @@ public class BookingServicePrioritizeTests
     public Task<Result<UserPrincipal?>> RemoveExtraRole(string id, string role) =>
       throw new NotImplementedException();
 
+    public Task<Result<UserPrincipal?>> SetEmailNotifications(string id, bool enabled) =>
+      throw new NotImplementedException();
+
     public Task<Result<Unit?>> Delete(string id) => throw new NotImplementedException();
   }
 

@@ -44,6 +44,11 @@ public class UserService(IUserRepository repo) : IUserService
     return repo.RemoveExtraRole(id, role);
   }
 
+  public Task<Result<UserPrincipal?>> SetEmailNotifications(string id, bool enabled)
+  {
+    return repo.SetEmailNotifications(id, enabled);
+  }
+
   public Task<Result<Unit?>> Delete(string id)
   {
     return repo.Delete(id);

@@ -142,6 +142,13 @@ public class BookingEmailNotifierAdapter(
       return new Unit();
     }
 
+    if (!BookingEmailPolicy.ShouldSend(request.User.Record, request.Type))
+    {
+      logger.LogInformation("Skipping {NotificationType} email - user {UserId} turned booking emails off",
+        request.Type, request.User.Id);
+      return new Unit();
+    }
+
     try
     {
       var smtpClient = smtpClientFactory.Get(SmtpProviders.Transactional);

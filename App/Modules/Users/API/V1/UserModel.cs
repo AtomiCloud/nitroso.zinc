@@ -46,7 +46,11 @@ public record UserPrincipalRes(
   string? Email,
   bool? EmailVerified,
   string[]? Roles,
-  string[] ExtraRoles
+  string[] ExtraRoles,
+  // booking-email opt-out (default true); the ticket-bought email is always sent
+  bool EmailNotifications
 );
+
+public record SetEmailNotificationsReq(bool Enabled);
 
 public record UserRes(UserPrincipalRes Principal, WalletPrincipalRes Wallet);

@@ -224,6 +224,23 @@ public class UserController(
     );
   }
 
+  // the user (or an admin) turns booking emails on/off. The ticket-bought
+  // email is always sent regardless (it carries the ticket).
+  [Authorize, HttpPut("{id}/email-notifications")]
+  public async Task<ActionResult<UserPrincipalRes>> SetEmailNotifications(
+    string id,
+    [FromBody] SetEmailNotificationsReq req
+  )
+  {
+    var x = await this.GuardOrAnyAsync(id, AuthRoles.Field, AuthRoles.Admin)
+      .ThenAwait(_ => service.SetEmailNotifications(id, req.Enabled))
+      .Then(u => u?.ToRes(), Errors.MapAll);
+    return this.ReturnNullableResult(
+      x,
+      new EntityNotFound("User Not Found", typeof(UserPrincipal), id)
+    );
+  }
+
   // PDPA right-to-erasure: anonymizes the user in place (PII gone, the row
   // and its financial records — wallet, transactions, payments, withdrawals,
   // booking revenue fields — stay for the IRAS 5-year retention). 409 when

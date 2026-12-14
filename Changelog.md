@@ -1,3 +1,10 @@
+## [1.75.4](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.75.3...v1.75.4) (2026-12-14)
+
+
+### 🐛 Bug Fixes 🐛
+
+* **payments:** never echo the expected webhook signature ([dc4c979](https://github.com/AtomiCloud/nitroso.zinc/commit/dc4c979559ca19bc1eeb261fab203a5e0acefc35))
+
 ## [1.75.3](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.75.2...v1.75.3) (2026-12-13)
 
 

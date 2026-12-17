@@ -223,20 +223,35 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
 
       // out-of-order / duplicate gateway events must never regress a
       // terminal payment (see PaymentStatusGuard): acknowledge and ignore
-      if (!PaymentStatusGuard.ShouldApply(v1.Status, v1.CapturedAmount, v2.Status, v2.CapturedAmount))
+      // Decide on the row as committed, read untracked AFTER the lock: an
+      // instance already tracked by this DbContext (e.g. loaded earlier in the
+      // same scope) would hand back its stale snapshot instead.
+      var fresh = await db
+        .Payments.AsNoTracking()
+        .Where(x => x.Id == id)
+        .Select(x => new { x.Status, x.CapturedAmount })
+        .FirstAsync();
+      if (fresh.Status != v1.Status || fresh.CapturedAmount != v1.CapturedAmount)
       {
-        if (PaymentStatusGuard.IsCapturedRestatement(v1.Status, v1.CapturedAmount, v2.Status, v2.CapturedAmount))
+        // stale tracked instance: refresh it (and its Deposit ledger link,
+        // which CompleteById's exactly-once credit check relies on)
+        await db.Entry(v1).ReloadAsync();
+        await db.Entry(v1).Reference(x => x.Transaction).LoadAsync();
+      }
+      if (!PaymentStatusGuard.ShouldApply(fresh.Status, fresh.CapturedAmount, v2.Status, v2.CapturedAmount))
+      {
+        if (PaymentStatusGuard.IsCapturedRestatement(fresh.Status, fresh.CapturedAmount, v2.Status, v2.CapturedAmount))
           logger.LogWarning(
             "Payment '{Id}' was credited at captured {Captured} but the gateway now reports {IncomingCaptured}; ignored, needs manual review",
             v1.Id,
-            v1.CapturedAmount,
+            fresh.CapturedAmount,
             v2.CapturedAmount
           );
         logger.LogInformation(
           "Ignoring stale event for Payment '{Id}': stored {Status} (captured {Captured}), incoming {Incoming} (captured {IncomingCaptured})",
           v1.Id,
-          v1.Status,
-          v1.CapturedAmount,
+          fresh.Status,
+          fresh.CapturedAmount,
           v2.Status,
           v2.CapturedAmount
         );
@@ -302,20 +317,35 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
 
       // out-of-order / duplicate gateway events must never regress a
       // terminal payment (see PaymentStatusGuard): acknowledge and ignore
-      if (!PaymentStatusGuard.ShouldApply(v1.Status, v1.CapturedAmount, v2.Status, v2.CapturedAmount))
+      // Decide on the row as committed, read untracked AFTER the lock: an
+      // instance already tracked by this DbContext (e.g. loaded earlier in the
+      // same scope) would hand back its stale snapshot instead.
+      var fresh = await db
+        .Payments.AsNoTracking()
+        .Where(x => x.ExternalReference == reference)
+        .Select(x => new { x.Status, x.CapturedAmount })
+        .FirstAsync();
+      if (fresh.Status != v1.Status || fresh.CapturedAmount != v1.CapturedAmount)
       {
-        if (PaymentStatusGuard.IsCapturedRestatement(v1.Status, v1.CapturedAmount, v2.Status, v2.CapturedAmount))
+        // stale tracked instance: refresh it (and its Deposit ledger link,
+        // which CompleteById's exactly-once credit check relies on)
+        await db.Entry(v1).ReloadAsync();
+        await db.Entry(v1).Reference(x => x.Transaction).LoadAsync();
+      }
+      if (!PaymentStatusGuard.ShouldApply(fresh.Status, fresh.CapturedAmount, v2.Status, v2.CapturedAmount))
+      {
+        if (PaymentStatusGuard.IsCapturedRestatement(fresh.Status, fresh.CapturedAmount, v2.Status, v2.CapturedAmount))
           logger.LogWarning(
             "Payment '{Id}' was credited at captured {Captured} but the gateway now reports {IncomingCaptured}; ignored, needs manual review",
             v1.Id,
-            v1.CapturedAmount,
+            fresh.CapturedAmount,
             v2.CapturedAmount
           );
         logger.LogInformation(
           "Ignoring stale event for Payment '{Id}': stored {Status} (captured {Captured}), incoming {Incoming} (captured {IncomingCaptured})",
           v1.Id,
-          v1.Status,
-          v1.CapturedAmount,
+          fresh.Status,
+          fresh.CapturedAmount,
           v2.Status,
           v2.CapturedAmount
         );

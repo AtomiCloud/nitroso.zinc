@@ -288,14 +288,16 @@ public class WithdrawalServiceGuardTests
     var result = await service.CompletePayout(w.Principal.Id, "transfer-9", 1);
 
     result.IsSuccess().Should().BeTrue();
-    wallet.WithdrawCalls.Should().Be(1);
-    wallet.LastWithdrawAmount.Should().Be(Amount, "the full reserved amount is collected");
+    wallet.WithdrawCalls.Should().Be(2);
+    wallet.WithdrawAmounts.Sum().Should().Be(Amount, "the full reserved amount is collected");
     txn.Records.Should().HaveCount(2);
     txn.Records[0].Type.Should().Be(TransactionType.WithdrawComplete);
     txn.Records[0].Amount.Should().Be(Amount - Fee);
     txn.Records[1].Type.Should().Be(TransactionType.WithdrawFee);
     txn.Records[1].Amount.Should().Be(Fee);
     txn.Records[1].To.Should().Be(Accounts.WithdrawalFee.DisplayName);
+    wallet.WithdrawAmounts.Should().Equal(Amount - Fee, Fee);
+    txn.Records.Should().OnlyContain(r => r.WithdrawalId == w.Principal.Id);
     repo.StatusWrites.Should().ContainSingle(s => s.Status == WithdrawStatus.Completed);
     repo.LastCompleteWritten!.CompleterId.Should().BeNull("automation has no human completer");
   }
@@ -391,7 +393,8 @@ public class WithdrawalServiceGuardTests
     var result = await service.ForceCompletePayout(w.Principal.Id, "admin-1");
 
     result.IsSuccess().Should().BeTrue();
-    wallet.LastWithdrawAmount.Should().Be(Amount);
+    wallet.WithdrawCalls.Should().Be(2);
+    wallet.WithdrawAmounts.Sum().Should().Be(Amount);
     txn.Records.Should().HaveCount(2);
     repo.StatusWrites.Should().ContainSingle(s => s.Status == WithdrawStatus.Completed);
     repo.LastCompleteWritten!.CompleterId
@@ -444,9 +447,11 @@ public class WithdrawalServiceGuardTests
     var result = await service.CompletePayout(w.Principal.Id, "transfer-9", 1);
 
     result.IsSuccess().Should().BeTrue();
-    wallet.LastWithdrawAmount.Should().Be(Amount);
+    wallet.WithdrawAmounts.Sum().Should().Be(Amount);
     txn.Records.Should().ContainSingle(r => r.Type == TransactionType.WithdrawComplete);
     txn.Records.Should().NotContain(r => r.Type == TransactionType.WithdrawFee);
+    wallet.WithdrawCalls.Should().Be(1, "a disabled fee leaves only the net payout");
+    wallet.WithdrawAmounts.Should().Equal(Amount);
   }
 
   // ---- Webhook idempotency and attempt fencing ----
@@ -538,7 +543,8 @@ public class WithdrawalServiceGuardTests
 
     result.IsSuccess().Should().BeTrue();
     gateway.LastLookup!.Value.ConfirmationNumber.Should().Be("transfer-9");
-    wallet.WithdrawCalls.Should().Be(1);
+    wallet.WithdrawCalls.Should().Be(2);
+    wallet.WithdrawAmounts.Sum().Should().Be(Amount);
     txn.Records.Should().HaveCount(2, "settling via reconciliation books the same fee ledger");
     repo.StatusWrites.Should().ContainSingle(s => s.Status == WithdrawStatus.Completed);
   }
@@ -724,7 +730,8 @@ public class WithdrawalServiceGuardTests
     var result = await service.ForceCompletePayout(w.Principal.Id, "admin-1");
 
     result.IsSuccess().Should().BeTrue();
-    wallet.LastWithdrawAmount.Should().Be(Amount);
+    wallet.WithdrawCalls.Should().Be(2);
+    wallet.WithdrawAmounts.Sum().Should().Be(Amount);
     txn.Records.Should().HaveCount(2);
     repo.StatusWrites.Should().ContainSingle(s => s.Status == WithdrawStatus.Completed);
   }
@@ -780,7 +787,8 @@ public class WithdrawalServiceGuardTests
     );
 
     result.IsSuccess().Should().BeTrue();
-    wallet.LastWithdrawAmount.Should().Be(Amount);
+    wallet.WithdrawCalls.Should().Be(2);
+    wallet.WithdrawAmounts.Sum().Should().Be(Amount);
     txn.Records.Should().HaveCount(2);
     txn.Records[0].Amount.Should().Be(Amount - Fee);
     txn.Records[1].Amount.Should().Be(Fee);
@@ -832,7 +840,8 @@ public class WithdrawalServiceGuardTests
     result.IsSuccess().Should().BeTrue();
     gateway.LastLookup.Should().Be(($"{w.Principal.Id}-2", "transfer-9"));
     repo.StatusWrites.Should().ContainSingle(s => s.Status == WithdrawStatus.Completed);
-    wallet.LastWithdrawAmount.Should().Be(Amount);
+    wallet.WithdrawCalls.Should().Be(2);
+    wallet.WithdrawAmounts.Sum().Should().Be(Amount);
     txn.Records.Should().HaveCount(2);
     txn.Records[1].Amount.Should().Be(Fee);
     repo.LastPayoutWritten!.Attempt.Should().Be(2);
@@ -1124,7 +1133,7 @@ public class WithdrawalServiceGuardTests
     public Task<Result<IEnumerable<WithdrawalPrincipal>>> Search(WithdrawalSearch search) =>
       throw new NotImplementedException();
 
-    public Task<Result<WithdrawalPrincipal>> Create(Guid walletId, WithdrawalRecord record) =>
+    public Task<Result<WithdrawalPrincipal>> Create(Guid walletId, WithdrawalRecord record, Guid? id = null) =>
       throw new NotImplementedException();
 
     public Task<Result<Unit?>> Delete(Guid id) => throw new NotImplementedException();
@@ -1137,7 +1146,7 @@ public class WithdrawalServiceGuardTests
   {
     public int WithdrawCalls { get; private set; }
     public int CancelWithdrawCalls { get; private set; }
-    public decimal? LastWithdrawAmount { get; private set; }
+    public List<decimal> WithdrawAmounts { get; } = [];
 
     private static WalletPrincipal Wallet(Guid id) =>
       new()
@@ -1152,14 +1161,14 @@ public class WithdrawalServiceGuardTests
         },
       };
 
-    public Task<Result<WalletPrincipal?>> Withdraw(Guid id, decimal amount)
+    public Task<Result<WalletPrincipal?>> Withdraw(Guid id, decimal amount, WalletMutation? mutation = null)
     {
       WithdrawCalls++;
-      LastWithdrawAmount = amount;
+      WithdrawAmounts.Add(amount);
       return Task.FromResult((Result<WalletPrincipal?>)Wallet(id));
     }
 
-    public Task<Result<WalletPrincipal?>> CancelWithdraw(Guid id, decimal amount)
+    public Task<Result<WalletPrincipal?>> CancelWithdraw(Guid id, decimal amount, WalletMutation? mutation = null)
     {
       CancelWithdrawCalls++;
       return Task.FromResult((Result<WalletPrincipal?>)Wallet(id));
@@ -1174,19 +1183,19 @@ public class WithdrawalServiceGuardTests
     public Task<Result<Wallet?>> GetByUserId(string userId) =>
       throw new NotImplementedException();
 
-    public Task<Result<WalletPrincipal?>> PrepareWithdraw(Guid id, decimal amount) =>
+    public Task<Result<WalletPrincipal?>> PrepareWithdraw(Guid id, decimal amount, WalletMutation? mutation = null) =>
       throw new NotImplementedException();
 
-    public Task<Result<WalletPrincipal?>> Deposit(Guid id, decimal amount) =>
+    public Task<Result<WalletPrincipal?>> Deposit(Guid id, decimal amount, WalletMutation? mutation = null) =>
       throw new NotImplementedException();
 
-    public Task<Result<WalletPrincipal?>> Collect(Guid id, decimal amount) =>
+    public Task<Result<WalletPrincipal?>> Collect(Guid id, decimal amount, WalletMutation? mutation = null) =>
       throw new NotImplementedException();
 
-    public Task<Result<WalletPrincipal?>> BookStart(Guid id, decimal amount) =>
+    public Task<Result<WalletPrincipal?>> BookStart(Guid id, decimal amount, WalletMutation? mutation = null) =>
       throw new NotImplementedException();
 
-    public Task<Result<WalletPrincipal?>> BookEnd(Guid id, decimal revert, decimal collect) =>
+    public Task<Result<WalletPrincipal?>> BookEnd(Guid id, decimal revert, decimal collect, WalletMutation? mutation = null) =>
       throw new NotImplementedException();
   }
 

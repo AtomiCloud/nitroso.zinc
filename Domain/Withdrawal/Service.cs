@@ -50,6 +50,7 @@ public class WithdrawalService(
     int refundWindowDays = DefaultRefundWindowDays
   )
   {
+    var withdrawalId = Guid.NewGuid();
     return transactionManager.Start(
       () =>
         walletRepo
@@ -84,16 +85,16 @@ public class WithdrawalService(
                 );
             return (Result<WalletAggregate>)w;
           })
-          .DoAwait(DoType.MapErrors, w => walletRepo.PrepareWithdraw(w.Principal.Id, record.Amount))
-          .DoAwait(
-            DoType.MapErrors,
-            w =>
-              transactionRepository.Create(
-                w.Principal.Id,
-                generator.CreateWithdrawalRequest(record)
-              )
-          )
-          .ThenAwait(w => repo.Create(w.Principal.Id, record))
+          // Reserve under the wallet lock before inserting the withdrawal FK.
+          // Preallocating its identity avoids KEY SHARE lock-upgrade deadlocks.
+          .ThenAwait(w =>
+          {
+            var ledger = generator.CreateWithdrawalRequest(record) with { WithdrawalId = withdrawalId };
+            return walletRepo.PrepareWithdraw(w.Principal.Id, record.Amount, new WalletMutation(ledger))
+              .NullToError(w.Principal.Id.ToString())
+              .ThenAwait(_ => transactionRepository.Create(w.Principal.Id, ledger))
+              .ThenAwait(_ => repo.Create(w.Principal.Id, record, withdrawalId));
+          })
     );
   }
 
@@ -218,22 +219,10 @@ public class WithdrawalService(
         repo.Get(id, userId)
           .NullToError(id.ToString())
           .DoAwait(DoType.MapErrors, w => GuardStatus(w, WithdrawalOperations.Cancel))
-          // update wallet
+          // Restore only this withdrawal's reserved slices.
           .DoAwait(
             DoType.MapErrors,
-            w =>
-              walletRepo
-                .CancelWithdraw(w.Wallet.Id, w.Principal.Record.Amount)
-                .NullToError(w.Wallet.Id.ToString())
-          )
-          // update transaction
-          .DoAwait(
-            DoType.MapErrors,
-            w =>
-              transactionRepository.Create(
-                w.Wallet.Id,
-                generator.CancelWithdrawalRequest(w.Principal.Record)
-              )
+            w => this.RestoreReserve(w, generator.CancelWithdrawalRequest(w.Principal.Record))
           )
           .ThenAwait(_ =>
             repo.Update(
@@ -272,22 +261,10 @@ public class WithdrawalService(
                 WithdrawStatus.RequireManualIntervention
               )
           )
-          // update wallet
+          // Restore only this withdrawal's reserved slices.
           .DoAwait(
             DoType.MapErrors,
-            w =>
-              walletRepo
-                .CancelWithdraw(w.Wallet.Id, w.Principal.Record.Amount)
-                .NullToError(w.Wallet.Id.ToString())
-          )
-          // update transaction
-          .DoAwait(
-            DoType.MapErrors,
-            w =>
-              transactionRepository.Create(
-                w.Wallet.Id,
-                generator.RejectWithdrawalRequest(w.Principal.Record)
-              )
+            w => this.RestoreReserve(w, generator.RejectWithdrawalRequest(w.Principal.Record))
           )
           // reject the withdrawal request
           .ThenAwait(_ =>
@@ -1733,24 +1710,38 @@ public class WithdrawalService(
   // would contradict the fee being hidden everywhere else.
   private Task<Result<Withdrawal>> CollectReserve(Withdrawal w, decimal fee)
   {
+    var ledger = generator.CompleteWithdrawalRequest(w.Principal.Record, fee) with
+    {
+      WithdrawalId = w.Principal.Id,
+    };
     return walletRepo
-      .Withdraw(w.Wallet.Id, w.Principal.Record.Amount)
+      .Withdraw(w.Wallet.Id, ledger.Amount, new WalletMutation(ledger))
       .NullToError(w.Wallet.Id.ToString())
-      .ThenAwait(_ =>
-        transactionRepository.Create(
-          w.Wallet.Id,
-          generator.CompleteWithdrawalRequest(w.Principal.Record, fee)
-        )
-      )
+      .ThenAwait(_ => transactionRepository.Create(w.Wallet.Id, ledger))
       .ThenAwait(t =>
-        fee > 0
-          ? transactionRepository.Create(
-            w.Wallet.Id,
-            generator.WithdrawalFeeCharge(w.Principal.Record, fee)
-          )
-          : Task.FromResult((Result<TransactionPrincipal>)t)
+      {
+        if (fee <= 0)
+          return Task.FromResult((Result<TransactionPrincipal>)t);
+        var feeLedger = generator.WithdrawalFeeCharge(w.Principal.Record, fee) with
+        {
+          WithdrawalId = w.Principal.Id,
+        };
+        return walletRepo
+          .Withdraw(w.Wallet.Id, fee, new WalletMutation(feeLedger))
+          .NullToError(w.Wallet.Id.ToString())
+          .ThenAwait(_ => transactionRepository.Create(w.Wallet.Id, feeLedger));
+      }
       )
       .Then(_ => w, Errors.MapNone);
+  }
+
+  private Task<Result<TransactionPrincipal>> RestoreReserve(Withdrawal w, TransactionRecord generated)
+  {
+    var ledger = generated with { WithdrawalId = w.Principal.Id };
+    return walletRepo
+      .CancelWithdraw(w.Wallet.Id, w.Principal.Record.Amount, new WalletMutation(ledger))
+      .NullToError(w.Wallet.Id.ToString())
+      .ThenAwait(_ => transactionRepository.Create(w.Wallet.Id, ledger));
   }
 
   // Withdrawal state machine guard: the operation may only fire from the

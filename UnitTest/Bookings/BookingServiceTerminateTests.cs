@@ -420,17 +420,17 @@ public class BookingServiceTerminateTests
         },
       };
 
-    public Task<Result<WalletPrincipal?>> Deposit(Guid id, decimal amount)
+    public Task<Result<WalletPrincipal?>> Deposit(Guid id, decimal amount, WalletMutation? mutation = null)
     {
       DepositCalls++;
       LastDepositAmount = amount;
       return Task.FromResult((Result<WalletPrincipal?>)Wallet(id));
     }
 
-    public Task<Result<WalletPrincipal?>> Collect(Guid id, decimal amount) =>
+    public Task<Result<WalletPrincipal?>> Collect(Guid id, decimal amount, WalletMutation? mutation = null) =>
       throw new NotImplementedException();
 
-    public Task<Result<WalletPrincipal?>> BookEnd(Guid id, decimal revert, decimal collect) =>
+    public Task<Result<WalletPrincipal?>> BookEnd(Guid id, decimal revert, decimal collect, WalletMutation? mutation = null) =>
       throw new NotImplementedException();
 
     public Task<Result<IEnumerable<WalletPrincipal>>> Search(WalletSearch search) =>
@@ -442,16 +442,16 @@ public class BookingServiceTerminateTests
     public Task<Result<Wallet?>> GetByUserId(string userId) =>
       throw new NotImplementedException();
 
-    public Task<Result<WalletPrincipal?>> PrepareWithdraw(Guid id, decimal amount) =>
+    public Task<Result<WalletPrincipal?>> PrepareWithdraw(Guid id, decimal amount, WalletMutation? mutation = null) =>
       throw new NotImplementedException();
 
-    public Task<Result<WalletPrincipal?>> Withdraw(Guid id, decimal amount) =>
+    public Task<Result<WalletPrincipal?>> Withdraw(Guid id, decimal amount, WalletMutation? mutation = null) =>
       throw new NotImplementedException();
 
-    public Task<Result<WalletPrincipal?>> CancelWithdraw(Guid id, decimal amount) =>
+    public Task<Result<WalletPrincipal?>> CancelWithdraw(Guid id, decimal amount, WalletMutation? mutation = null) =>
       throw new NotImplementedException();
 
-    public Task<Result<WalletPrincipal?>> BookStart(Guid id, decimal amount) =>
+    public Task<Result<WalletPrincipal?>> BookStart(Guid id, decimal amount, WalletMutation? mutation = null) =>
       throw new NotImplementedException();
   }
 

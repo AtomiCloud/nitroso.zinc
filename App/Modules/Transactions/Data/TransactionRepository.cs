@@ -3,6 +3,7 @@ using App.Utility;
 using CSharp_Result;
 using Domain;
 using Domain.Transaction;
+using Domain.Wallet.Lots;
 using Microsoft.EntityFrameworkCore;
 
 namespace App.Modules.Transactions.Data;
@@ -77,6 +78,18 @@ public class TransactionRepository(MainDbContext db, ILogger<TransactionReposito
     }
   }
 
+  public async Task<Result<Guid?>> ResolvePriorityFeeCharge(Guid walletId, Guid bookingId, decimal amount)
+  {
+    var charges = await db.Transactions.AsNoTracking().Where(t => t.WalletId == walletId
+      && t.TransactionType == (short)TransactionType.PriorityFee && t.From == Accounts.Usable.DisplayName
+      && !db.Transactions.Any(r => r.ReversesTransactionId == t.Id)).ToArrayAsync();
+    var stored = decimal.Round(amount, 8, MidpointRounding.AwayFromZero);
+    var matches = charges.Where(t => t.BookingId == bookingId && t.Amount == stored).ToArray();
+    // Descriptions can change after an admin reschedules a booking. Only an
+    // authoritative booking identity is sufficient for a live exact reversal.
+    return matches.Length == 1 ? matches[0].Id : (Guid?)null;
+  }
+
   public async Task<Result<TransactionPrincipal>> Create(
     Guid walletId,
     TransactionRecord record,
@@ -90,7 +103,23 @@ public class TransactionRepository(MainDbContext db, ILogger<TransactionReposito
         record.ToJson(),
         walletId
       );
-      var data = new TransactionData { CreatedAt = DateTime.UtcNow, WalletId = walletId };
+      if (record.ReversesTransactionId == null && record.WithdrawalId != null && record.Type != TransactionType.WithdrawRequest)
+      {
+        var stagedRequests = db.Transactions.Local.Where(t => t.WalletId == walletId
+          && t.WithdrawalId == record.WithdrawalId && t.TransactionType == (short)TransactionType.WithdrawRequest)
+          .Select(t => t.Id).Take(2).ToArray();
+        Guid? request = null;
+        if (stagedRequests.Length == 1) request = stagedRequests[0];
+        else if (stagedRequests.Length == 0)
+        {
+          var requests = await db.Transactions.AsNoTracking().Where(t => t.WalletId == walletId
+              && t.WithdrawalId == record.WithdrawalId && t.TransactionType == (short)TransactionType.WithdrawRequest)
+            .Select(t => t.Id).Take(2).ToArrayAsync();
+          if (requests.Length == 1) request = requests[0];
+        }
+        record = record with { ReversesTransactionId = request };
+      }
+      var data = new TransactionData { Id = record.Id, CreatedAt = DateTime.UtcNow, WalletId = walletId };
 
       if (paymentId != null)
         data.PaymentId = paymentId;

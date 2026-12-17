@@ -407,6 +407,13 @@ public class BookingRepository(
       var r = db.Bookings.Add(data);
       await db.SaveChangesAsync();
 
+      // The booking needs its hold's ledger row to exist before it can be
+      // inserted. Link the hold back once the booking row exists, inside the
+      // caller's ambient transaction.
+      var ledger = await db.Transactions.SingleAsync(x => x.Id == transactionId);
+      ledger.BookingId = r.Entity.Id;
+      await db.SaveChangesAsync();
+
       await cdc.Add("create");
       return r.Entity.ToPrincipal();
     }

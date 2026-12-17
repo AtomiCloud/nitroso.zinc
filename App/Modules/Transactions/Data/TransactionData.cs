@@ -7,6 +7,8 @@ namespace App.Modules.Transactions.Data;
 
 public class TransactionData
 {
+  public Guid? WithdrawalId { get; set; }
+
   public Guid? BookingId { get; set; }
   public App.Modules.Bookings.Data.BookingData? Booking { get; set; }
   public Guid? ReversesTransactionId { get; set; }

@@ -103,6 +103,10 @@
           "minLength": 1,
           "pattern": "\\d+\\.\\d+\\.\\d+"
         },
+        "WalletPiecesEnabled": {
+          "type": "boolean",
+          "default": false
+        },
         "GenerateConfig": {
           "type": "boolean"
         },

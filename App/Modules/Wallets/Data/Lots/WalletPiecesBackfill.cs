@@ -65,51 +65,24 @@ public class WalletPiecesBackfill(MainDbContext db)
         reports.Add(new(id, existingStatus, expected, actual, existing.Length, 0, nullMethods, existingIssues));
         continue;
       }
-      var ledger = await db.Transactions.AsNoTracking().Where(t => t.WalletId == id).OrderBy(t => t.CreatedAt).ThenBy(t => t.Id).ToArrayAsync(ct);
-      var bookingIds = await db.Bookings.AsNoTracking().Where(b => b.Transaction.WalletId == id)
-        .Select(b => new { b.TransactionId, b.Id }).ToArrayAsync(ct);
-      var bookings = bookingIds.ToDictionary(b => b.TransactionId, b => b.Id);
-      var sources = await db.Payments.AsNoTracking().Where(p => p.WalletId == id)
-        .Select(p => new { p.Id, p.Method, p.ExternalReference }).ToArrayAsync(ct);
-      var payments = sources.ToDictionary(p => p.Id, p => PaymentSource.FromMethod(p.Method, p.ExternalReference));
-      var knownMethods = sources.Where(p => p.Method != null).Select(p => p.Id).ToHashSet();
-      var nullMethodDeposits = ledger.Count(t => (TransactionType)t.TransactionType == TransactionType.Deposit
-        && (t.PaymentId == null || !knownMethods.Contains(t.PaymentId.Value)));
-      var withdrawals = await db.Withdrawals.AsNoTracking().Where(w => w.WalletId == id)
-        .Select(w => new { w.Id, w.Amount, w.CreatedAt, w.Status, w.CompletedAt }).ToArrayAsync(ct);
-      var usedWithdrawals = new HashSet<Guid>();
-      var metadataIssues = new List<ReplayIssue>();
-      var rows = ledger.Select(t =>
-      {
-        var row = t.ToLedgerRow();
-        if (bookings.TryGetValue(t.Id, out var bookingId)) row = row with { BookingId = bookingId };
-        if (row.Type == TransactionType.WithdrawRequest)
-        {
-          var candidates = withdrawals.Where(w => !usedWithdrawals.Contains(w.Id) && w.Amount == row.Amount
-              && (w.CreatedAt - row.CreatedAt).Duration() < TimeSpan.FromDays(1))
-            .OrderBy(w => (w.CreatedAt - row.CreatedAt).Duration()).ThenBy(w => w.Id).ToArray();
-          var withdrawal = candidates.FirstOrDefault();
-          if (candidates.Length > 1 && (candidates[0].CreatedAt - row.CreatedAt).Duration() == (candidates[1].CreatedAt - row.CreatedAt).Duration())
-            metadataIssues.Add(new(row.Id, "Ambiguous withdrawal request identity; wallet skipped"));
-          if (withdrawal != null)
-          {
-            usedWithdrawals.Add(withdrawal.Id);
-            row = row with { WithdrawalId = withdrawal.Id, WithdrawalStatus = withdrawal.Status, WithdrawalCompletedAt = withdrawal.CompletedAt };
-          }
-        }
-        return row;
-      }).ToArray();
-      var replay = LedgerReplay.Replay(id, rows, payments);
-      var valid = metadataIssues.Count == 0 && replay.Succeeded && LotEngine.Matches(replay.State, expected);
-      var status = valid ? request.DryRun ? "would-apply" : "applied" : metadataIssues.Count > 0 ? "ambiguous" : "mismatch";
+      var loaded = await WalletPiecesReplay.Load(db, id, ct);
+      var (replay, ledger, bookings, nullMethodDeposits, metadataIssues) = loaded;
+      var valid = WalletPiecesReplay.CanActivate(loaded) && LotEngine.Matches(replay.State, expected);
+      var status = valid ? request.DryRun ? "would-apply" : "applied" : !WalletPiecesReplay.CanActivate(loaded) ? "ambiguous" : "mismatch";
       reports.Add(new(id, status, expected, replay.State.Balance, replay.State.Lots.Length, replay.Movements.Length, nullMethodDeposits, replay.Issues.AddRange(metadataIssues)));
       if (!valid || request.DryRun) continue;
+      // A physical wallet UPDATE is required in addition to the row lock. A
+      // RepeatableRead live request that took its snapshot before this bulk
+      // commit must get 40001, rather than replaying an invisible set of lots.
+      await db.Wallets.Where(w => w.Id == id).ExecuteUpdateAsync(
+        setters => setters.SetProperty(w => w.PiecesVersion, 1), ct);
       db.WalletLots.AddRange(replay.State.Lots.Select(l => l.ToData()));
       db.LotMovements.AddRange(replay.Movements.Select(m => m.ToData()));
       var links = replay.Links.ToDictionary(l => l.TransactionId);
       foreach (var t in ledger)
       {
         db.Attach(t);
+        if (t.WithdrawalId != null) db.Entry(t).Property(x => x.WithdrawalId).IsModified = true;
         if (bookings.TryGetValue(t.Id, out var bookingId)) t.BookingId ??= bookingId;
         if (!links.TryGetValue(t.Id, out var link)) continue;
         t.BookingId ??= link.BookingId;

@@ -10,6 +10,8 @@ public static class TransactionMapper
   public static TransactionRecord ToRecord(this TransactionData principal) =>
     new()
     {
+      Id = principal.Id,
+      WithdrawalId = principal.WithdrawalId,
       Name = principal.Name,
       Description = principal.Description,
       Type = (TransactionType)principal.TransactionType,
@@ -39,6 +41,7 @@ public static class TransactionMapper
   // Domain -> Data
   public static TransactionData Update(this TransactionData data, TransactionRecord record)
   {
+    data.WithdrawalId = record.WithdrawalId;
     data.Name = record.Name;
     data.Description = record.Description;
 

@@ -21,6 +21,8 @@ App:
   Service: zinc
   Module: api
   Version: 1.0.0
+  # Enable before the optional bulk backfill; money operations migrate wallets lazily.
+  WalletPiecesEnabled: false
   EnableSwagger: true
   DefaultCors: AllowAll
   Mode: Server

@@ -1,6 +1,7 @@
 using CSharp_Result;
 using Domain.Transaction;
 using Domain.Wallet;
+using Domain.Wallet.Lots;
 
 namespace Domain.Payment;
 
@@ -26,14 +27,15 @@ public class PaymentService(
       {
         if (fee <= 0)
           return (Result<Payment>)x;
+        var ledger = generator.DepositFeeCharge(x.Principal, fee);
         return await walletRepo
-          .Collect(x.Wallet.Id, fee)
+          .Collect(x.Wallet.Id, fee, new WalletMutation(ledger))
           .NullToError(x.Wallet.Id.ToString())
           // no paymentId here: Transactions.PaymentId is UNIQUE and the
           // Deposit ledger row already claims it — linking the fee row too
           // would violate the index and roll back every fee-charging deposit
           .ThenAwait(_ =>
-            transactionRepo.Create(x.Wallet.Id, generator.DepositFeeCharge(x.Principal, fee))
+            transactionRepo.Create(x.Wallet.Id, ledger)
           )
           .Then(_ => x, Errors.MapNone);
       });
@@ -49,11 +51,17 @@ public class PaymentService(
   {
     if (x.Transaction != null)
       return Task.FromResult((Result<Payment>)x);
+    var ledger = generator.Deposit(x.Principal);
+    var source = PaymentSource.FromMethod(x.Principal.Record.Method).Source;
     return walletRepo
-      .Deposit(x.Wallet.Id, x.Principal.Record.CapturedAmount)
+      .Deposit(
+        x.Wallet.Id,
+        x.Principal.Record.CapturedAmount,
+        new WalletMutation(ledger, source, x.Principal.Reference.Id)
+      )
       .NullToError(x.Wallet.Id.ToString())
       .ThenAwait(_ =>
-        transactionRepo.Create(x.Wallet.Id, generator.Deposit(x.Principal), x.Principal.Reference.Id)
+        transactionRepo.Create(x.Wallet.Id, ledger, x.Principal.Reference.Id)
       )
       .ThenAwait(_ => this.ChargeDepositFee(x));
   }

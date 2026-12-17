@@ -133,6 +133,7 @@ public static class DomainServices
 
     // Wallet
     s.AddScoped<WalletPiecesBackfill>();
+    s.AddScoped<WalletPiecesReader>();
     s.AddScoped<IWalletService, WalletService>().AutoTrace<IWalletService>();
 
     s.AddScoped<IWalletRepository, WalletRepository>().AutoTrace<IWalletRepository>();

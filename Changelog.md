@@ -1,3 +1,10 @@
+## [1.78.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.77.0...v1.78.0) (2026-12-17)
+
+
+### ✨ Features ✨
+
+* **withdrawals:** admin Approve pays PayNow via Airwallex transfer, with receipt ([#87](https://github.com/AtomiCloud/nitroso.zinc/issues/87)) ([5245d7b](https://github.com/AtomiCloud/nitroso.zinc/commit/5245d7b820faebe133db07cafe42001b307b3633)), closes [#84](https://github.com/AtomiCloud/nitroso.zinc/issues/84) [-#86](https://github.com/AtomiCloud/-/issues/86) [#83](https://github.com/AtomiCloud/nitroso.zinc/issues/83) [#86](https://github.com/AtomiCloud/nitroso.zinc/issues/86)
+
 ## [1.77.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.76.0...v1.77.0) (2026-12-17)
 
 

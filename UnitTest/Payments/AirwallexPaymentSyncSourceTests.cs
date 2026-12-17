@@ -4,6 +4,7 @@ using App.Modules.Payments.Airwallex;
 using CSharp_Result;
 using FluentAssertions;
 using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace UnitTest.Payments;
@@ -19,6 +20,7 @@ public class AirwallexPaymentSyncSourceTests
   {
     public List<(HttpMethod Method, string Path)> Requests { get; } = [];
     public bool Hang;
+    public string ErrorBody = "";
     public Func<string, HttpStatusCode> Status = _ => HttpStatusCode.OK;
 
     protected override async Task<HttpResponseMessage> SendAsync(
@@ -32,14 +34,21 @@ public class AirwallexPaymentSyncSourceTests
         await Task.Delay(Timeout.Infinite, ct);
       var path = request.RequestUri!.AbsolutePath;
       var body = path.Contains("payment_attempts")
-        ? """{"has_more":false,"items":[{"id":"att_1","status":"PAID","payment_method":{"type":"paynow"}}]}"""
+        ? """{"has_more":false,"items":[{"id":"att_1","status":"PAID","captured_amount":30,"payment_method":{"type":"paynow"}}]}"""
         : path.Contains("refunds")
           ? """{"has_more":false,"items":[{"id":"rf_1","amount":10,"status":"SETTLED"},{"id":"rf_2","amount":5,"status":"FAILED"}]}"""
           : """{"id":"int_1","status":"CANCELLED","captured_amount":30}""";
-      return new HttpResponseMessage(this.Status(path))
+      var status = this.Status(path);
+      var response = new HttpResponseMessage(status)
       {
-        Content = new StringContent(body, Encoding.UTF8, "application/json"),
+        Content = new StringContent(
+          status == HttpStatusCode.OK ? body : this.ErrorBody,
+          Encoding.UTF8,
+          "application/json"
+        ),
       };
+      response.Headers.Add("x-request-id", "req-abc-123");
+      return response;
     }
   }
 
@@ -51,22 +60,61 @@ public class AirwallexPaymentSyncSourceTests
 
   private sealed class StubAuthenticator : IGatewayAuthenticator
   {
-    public Task<Result<string>> GetToken() => Task.FromResult("token".ToResult());
+    // blocks the calling thread (not awaitable): a token fetch that hangs
+    public TimeSpan BlockFor = TimeSpan.Zero;
+
+    public Task<Result<string>> GetToken()
+    {
+      if (this.BlockFor > TimeSpan.Zero)
+        Thread.Sleep(this.BlockFor);
+      return Task.FromResult("token".ToResult());
+    }
+  }
+
+  private sealed class CapturingLogger<T> : ILogger<T>
+  {
+    public readonly List<string> Lines = [];
+
+    public IDisposable? BeginScope<TState>(TState state)
+      where TState : notnull => null;
+
+    public bool IsEnabled(LogLevel logLevel) => true;
+
+    public void Log<TState>(
+      LogLevel logLevel,
+      EventId eventId,
+      TState state,
+      Exception? exception,
+      Func<TState, Exception?, string> formatter
+    )
+    {
+      lock (this.Lines)
+        this.Lines.Add(formatter(state, exception) + (exception is null ? "" : " " + exception));
+    }
+  }
+
+  private sealed class FakeClock : TimeProvider
+  {
+    public DateTimeOffset Now = new(2026, 12, 1, 10, 0, 0, TimeSpan.Zero);
+
+    public override DateTimeOffset GetUtcNow() => this.Now;
   }
 
   private static AirwallexPaymentSyncSource Source(
     StubHandler handler,
     IMemoryCache? cache = null,
-    TimeSpan? timeout = null
+    TimeSpan? timeout = null,
+    ILogger<AirwallexPaymentSyncSource>? logger = null,
+    IGatewayAuthenticator? authenticator = null
   ) =>
     new(
       new AirWallexClient(
         new StubFactory(handler),
-        new StubAuthenticator(),
+        authenticator ?? new StubAuthenticator(),
         NullLogger<AirWallexClient>.Instance
       ),
       cache ?? new MemoryCache(new MemoryCacheOptions()),
-      NullLogger<AirwallexPaymentSyncSource>.Instance,
+      logger ?? NullLogger<AirwallexPaymentSyncSource>.Instance,
       timeout ?? TimeSpan.FromSeconds(2)
     );
 
@@ -81,6 +129,7 @@ public class AirwallexPaymentSyncSourceTests
     fact.Status.Should().Be("CANCELLED");
     fact.CapturedAmount.Should().Be(30m);
     fact.Attempts.Should().ContainSingle().Which.Status.Should().Be("PAID");
+    fact.Attempts[0].CapturedAmount.Should().Be(30m);
     fact.Attempts[0].PaymentMethodType.Should().Be("paynow");
     fact.Refunds.Should().HaveCount(2);
     handler.Requests.Should().OnlyContain(x => x.Method == HttpMethod.Get);
@@ -162,5 +211,111 @@ public class AirwallexPaymentSyncSourceTests
 
     r.Should().ContainKey("int_ok").WhoseValue.Verified.Should().BeTrue();
     r.Should().NotContainKey("int_bad");
+  }
+
+  [Fact]
+  public async Task The_cache_expiry_is_absolute_a_later_read_does_not_extend_it()
+  {
+    var clock = new FakeClock();
+#pragma warning disable CS0618
+    var cache = new MemoryCache(new MemoryCacheOptions { Clock = new TestSystemClock(clock) });
+#pragma warning restore CS0618
+    var handler = new StubHandler();
+    var source = Source(handler, cache);
+
+    await source.Fetch(Wallet, ["int_1"], fresh: false);
+    var afterFirst = handler.Requests.Count;
+
+    clock.Now = clock.Now.AddSeconds(40);
+    await source.Fetch(Wallet, ["int_1"], fresh: false);
+    handler.Requests.Count.Should().Be(afterFirst, "40 s old: still cached");
+
+    clock.Now = clock.Now.AddSeconds(25); // 65 s after the read; 25 s after the last cache hit
+    await source.Fetch(Wallet, ["int_1"], fresh: false);
+    handler.Requests.Count.Should().Be(afterFirst * 2, "60 s after the READ the entry is gone");
+  }
+
+#pragma warning disable CS0618
+  private sealed class TestSystemClock(FakeClock clock) : Microsoft.Extensions.Internal.ISystemClock
+  {
+    public DateTimeOffset UtcNow => clock.Now;
+  }
+#pragma warning restore CS0618
+
+  [Fact]
+  public async Task A_failed_refresh_never_leaves_a_verified_entry_behind()
+  {
+    var handler = new StubHandler();
+    var cache = new MemoryCache(new MemoryCacheOptions());
+    var source = Source(handler, cache);
+    (await source.Fetch(Wallet, ["int_1"], fresh: false))["int_1"].Verified.Should().BeTrue();
+
+    handler.Status = _ => HttpStatusCode.InternalServerError;
+    (await source.Fetch(Wallet, ["int_1"], fresh: true))["int_1"].Verified.Should().BeFalse();
+
+    // gateway still down: a plain (cache-allowed) read must not be handed the old verified entry
+    var again = await source.Fetch(Wallet, ["int_1"], fresh: false);
+    again["int_1"].Verified.Should().BeFalse();
+
+    // gateway back: verified again
+    handler.Status = _ => HttpStatusCode.OK;
+    (await source.Fetch(Wallet, ["int_1"], fresh: false))["int_1"].Verified.Should().BeTrue();
+  }
+
+  [Fact]
+  public async Task Concurrent_fetches_for_one_wallet_read_the_gateway_once()
+  {
+    var handler = new StubHandler();
+    var source = Source(handler);
+
+    var results = await Task.WhenAll(
+      Enumerable.Range(0, 6).Select(_ => source.Fetch(Wallet, ["int_1"], fresh: false))
+    );
+
+    results.Should().OnlyContain(r => r["int_1"].Verified);
+    handler.Requests.Should().HaveCount(3, "one intent + attempts + refunds read, the rest hit the cache");
+  }
+
+  [Fact]
+  public async Task A_token_fetch_that_blocks_is_cut_off_by_the_call_timeout()
+  {
+    var handler = new StubHandler();
+    var auth = new StubAuthenticator { BlockFor = TimeSpan.FromSeconds(3) };
+    var source = Source(handler, timeout: TimeSpan.FromMilliseconds(150), authenticator: auth);
+
+    var started = DateTime.UtcNow;
+    var r = await source.Fetch(Wallet, ["int_1"], fresh: true);
+
+    (DateTime.UtcNow - started).Should().BeLessThan(TimeSpan.FromSeconds(2));
+    r.Should().BeEmpty();
+    handler.Requests.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task A_cancelled_request_cancels_the_fetch()
+  {
+    var source = Source(new StubHandler());
+    using var cts = new CancellationTokenSource();
+    cts.Cancel();
+
+    var act = () => source.Fetch(Wallet, ["int_1"], fresh: true, cts.Token);
+    await act.Should().ThrowAsync<OperationCanceledException>();
+  }
+
+  [Fact]
+  public async Task Failures_log_the_status_and_request_id_but_never_the_provider_body()
+  {
+    var handler = new StubHandler
+    {
+      Status = _ => HttpStatusCode.InternalServerError,
+      ErrorBody = """{"message":"SECRET-PROVIDER-TEXT card 4242424242424242"}""",
+    };
+    var logger = new CapturingLogger<AirwallexPaymentSyncSource>();
+
+    await Source(handler, logger: logger).Fetch(Wallet, ["int_1"], fresh: true);
+
+    var logged = string.Join("\n", logger.Lines);
+    logged.Should().Contain("500").And.Contain("req-abc-123");
+    logged.Should().NotContain("SECRET-PROVIDER-TEXT").And.NotContain("4242");
   }
 }

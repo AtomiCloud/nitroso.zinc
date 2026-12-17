@@ -11,8 +11,15 @@ public record ResyncPaymentsReq
   // report only (default); false applies, and needs Confirm
   public bool DryRun { get; init; } = true;
 
-  // the confirmToken of a dry run of the same scope
+  // the confirmToken of a dry run of the same scope, cursor and pageSize
+  // (at most 30 minutes old)
   public string? Confirm { get; init; }
+
+  // scope "all" only: the nextCursor of the previous page (omit for the first)
+  public string? Cursor { get; init; }
+
+  // scope "all" only: wallets per page, 1..200
+  public int PageSize { get; init; } = 100;
 }
 
 public record ResyncRepairRes(
@@ -27,6 +34,8 @@ public record ResyncRepairRes(
   bool Verified
 );
 
+public record ResyncSkippedRes(Guid PaymentId, string IntentId, string Reason);
+
 public record ResyncPaymentsRes(
   string Scope,
   bool DryRun,
@@ -35,5 +44,8 @@ public record ResyncPaymentsRes(
   int WalletsScanned,
   int Applied,
   string ConfirmToken,
-  IReadOnlyList<ResyncRepairRes> Repairs
+  string? NextCursor,
+  int PageSize,
+  IReadOnlyList<ResyncRepairRes> Repairs,
+  IReadOnlyList<ResyncSkippedRes> Skipped
 );

@@ -14,6 +14,47 @@ public class AirWallexClient(
 {
   private HttpClient HttpClient => factory.CreateClient(HttpClients.Airwallex);
 
+  private const int LoggedBodyMax = 200;
+
+  // a provider body in a log line is cut to this many characters
+  private static string Truncate(string? body) =>
+    body is null ? string.Empty
+    : body.Length <= LoggedBodyMax ? body
+    : body[..LoggedBodyMax] + "...";
+
+  // the id Airwallex stamps on a response, for support tickets; bounded and
+  // limited to header-safe characters so it cannot smuggle anything into a log
+  private static string? RequestIdOf(HttpResponseMessage response)
+  {
+    foreach (var name in new[] { "x-request-id", "request-id", "x-correlation-id" })
+      if (
+        response.Headers.TryGetValues(name, out var values)
+        && values.FirstOrDefault() is { Length: > 0 } v
+      )
+      {
+        var id = new string(v.Take(64).Where(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.').ToArray());
+        if (id.Length > 0)
+          return id;
+      }
+    return null;
+  }
+
+  // A failed GET as an exception that names only the HTTP status and the
+  // Airwallex request id — never the response body, so whoever logs the
+  // exception message cannot leak provider text.
+  private static HttpRequestException GatewayFailure(string what, HttpResponseMessage response)
+  {
+    var requestId = RequestIdOf(response);
+    var e = new HttpRequestException(
+      $"{what} failed (HTTP {(int)response.StatusCode}"
+        + (requestId is null ? string.Empty : $", request id {requestId}")
+        + ")",
+      null,
+      response.StatusCode
+    );
+    return e;
+  }
+
   public Task<Result<AirwallexCreateIntentRes>> CreateIntent(AirwallexCreateIntentReq req)
   {
     return authenticator
@@ -340,12 +381,10 @@ public class AirWallexClient(
                   + "Status: {Status}, Response: {Body}",
                 paymentIntentId,
                 (int)response.StatusCode,
-                body
+                Truncate(body)
               );
               return (Result<AirwallexRefundRes[]>)
-                new HttpRequestException(
-                  $"Airwallex refund listing for intent '{paymentIntentId}' failed ({(int)response.StatusCode}): {body}"
-                );
+                GatewayFailure($"Airwallex refund listing for intent '{paymentIntentId}'", response);
             }
 
             var list = body.ToObj<AirwallexRefundListRes>();
@@ -400,12 +439,10 @@ public class AirWallexClient(
             logger.LogError(
               "Failed to look up Airwallex payment intent, Status: {Status}, Response: {Body}",
               (int)response.StatusCode,
-              body
+              Truncate(body)
             );
             return (Result<AirwallexPaymentIntentRes?>)
-              new HttpRequestException(
-                $"Airwallex payment intent lookup failed ({(int)response.StatusCode}): {body}"
-              );
+              GatewayFailure("Airwallex payment intent lookup", response);
           }
           return body.ToObj<AirwallexPaymentIntentRes>()
             .ToResult()
@@ -457,12 +494,10 @@ public class AirWallexClient(
                   + "Status: {Status}, Response: {Body}",
                 paymentIntentId,
                 (int)response.StatusCode,
-                body
+                Truncate(body)
               );
               return (Result<AirwallexPaymentAttemptRes[]>)
-                new HttpRequestException(
-                  $"Airwallex attempt listing for intent '{paymentIntentId}' failed ({(int)response.StatusCode}): {body}"
-                );
+                GatewayFailure($"Airwallex attempt listing for intent '{paymentIntentId}'", response);
             }
 
             var list = body.ToObj<AirwallexPaymentAttemptListRes>();

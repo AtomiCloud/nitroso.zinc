@@ -28,20 +28,24 @@ public static class ResyncMapper
       r.WalletsScanned,
       r.Applied,
       r.ConfirmToken,
-      r.Repairs.Select(x => x.ToRes()).ToArray()
+      r.NextCursor,
+      r.PageSize,
+      r.Repairs.Select(x => x.ToRes()).ToArray(),
+      r.Skipped.Select(x => new ResyncSkippedRes(x.PaymentId, x.IntentId, x.Reason)).ToArray()
     );
 
   public const string CsvHeader =
     "kind,paymentId,intentId,oldStatus,oldCaptured,newStatus,newCaptured,verified,evidence";
 
-  // RFC 4180 quoting, plus a leading quote on cells a spreadsheet would read
-  // as a formula (evidence carries gateway text)
+  // RFC 4180 quoting of EVERY cell, plus a leading apostrophe on cells a
+  // spreadsheet would read as a formula (= + - @ tab CR LF; evidence carries
+  // gateway text)
   public static string CsvCell(string v)
   {
     var s = v;
-    if (s.Length > 0 && s[0] is '=' or '+' or '-' or '@' or '\t' or '\r')
+    if (s.Length > 0 && s[0] is '=' or '+' or '-' or '@' or '\t' or '\r' or '\n')
       s = "'" + s;
-    return s.IndexOfAny([',', '"', '\n', '\r']) >= 0 ? "\"" + s.Replace("\"", "\"\"") + "\"" : s;
+    return "\"" + s.Replace("\"", "\"\"") + "\"";
   }
 
   public static string ToCsv(this ResyncPaymentsRes r)
@@ -54,13 +58,13 @@ public static class ResyncMapper
           string.Join(
             ",",
             CsvCell(x.Kind),
-            x.PaymentId.ToString(),
+            CsvCell(x.PaymentId.ToString()),
             CsvCell(x.IntentId),
             CsvCell(x.OldStatus),
-            x.OldCaptured.ToString("0.00######", inv),
+            CsvCell(x.OldCaptured.ToString("0.00######", inv)),
             CsvCell(x.NewStatus),
-            x.NewCaptured.ToString("0.00######", inv),
-            x.Verified ? "true" : "false",
+            CsvCell(x.NewCaptured.ToString("0.00######", inv)),
+            CsvCell(x.Verified ? "true" : "false"),
             CsvCell(x.Evidence)
           )
         )

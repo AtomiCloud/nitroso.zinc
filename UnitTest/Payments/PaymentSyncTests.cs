@@ -14,7 +14,7 @@ public class PaymentSyncTests
     string status = "REQUIRES_PAYMENT_METHOD",
     decimal amount = 30m,
     decimal captured = 0m,
-    bool deposit = true
+    decimal? deposit = 30m
   ) =>
     new()
     {
@@ -23,14 +23,15 @@ public class PaymentSyncTests
       Status = status,
       Amount = amount,
       CapturedAmount = captured,
-      HasDepositRow = deposit,
+      DepositAmount = deposit,
     };
 
+  // attempts: (status, method, captured_amount)
   private static GatewayIntentFact Fact(
     string intent,
     string intentStatus,
     decimal captured,
-    params (string Status, string? Method)[] attempts
+    params (string Status, string? Method, decimal Captured)[] attempts
   ) =>
     new()
     {
@@ -38,7 +39,12 @@ public class PaymentSyncTests
       Status = intentStatus,
       CapturedAmount = captured,
       Attempts = attempts
-        .Select(a => new GatewayAttemptFact { Status = a.Status, PaymentMethodType = a.Method })
+        .Select(a => new GatewayAttemptFact
+        {
+          Status = a.Status,
+          PaymentMethodType = a.Method,
+          CapturedAmount = a.Captured,
+        })
         .ToArray(),
     };
 
@@ -57,7 +63,7 @@ public class PaymentSyncTests
   )
   {
     var row = Row("int_a", stored);
-    var plan = Plan(row, Fact("int_a", intentStatus, 30m, (attempt, method)));
+    var plan = Plan(row, Fact("int_a", intentStatus, 30m, (attempt, method, 30m)));
 
     var repair = plan.Repairs.Should().ContainSingle().Subject;
     repair.Kind.Should().Be(PaymentRepairKind.RestoreSucceeded);
@@ -76,30 +82,71 @@ public class PaymentSyncTests
     var row = Row("int_c", "REQUIRES_CUSTOMER_ACTION");
     var plan = Plan(
       row,
-      Fact("int_c", "CANCELLED", 30m, ("CANCELLED", "card"), ("PAID", "card"))
+      Fact("int_c", "CANCELLED", 0m, ("CANCELLED", "card", 0m), ("PAID", "card", 30m))
     );
 
     plan.Repairs.Should().ContainSingle().Which.NewStatus.Should().Be("SUCCEEDED");
   }
 
   [Fact]
-  public void Captured_comes_from_the_gateway_not_the_stored_amount()
+  public void The_paid_attempts_captured_amount_is_authoritative_over_the_intents()
   {
-    var row = Row("int_d", amount: 50m);
-    var plan = Plan(row, Fact("int_d", "SUCCEEDED", 47.5m));
+    var row = Row("int_d", amount: 50m, deposit: 47.5m);
+    var plan = Plan(row, Fact("int_d", "SUCCEEDED", 50m, ("PAID", "card", 47.5m)));
 
     plan.Repairs.Should().ContainSingle().Which.NewCaptured.Should().Be(47.5m);
   }
 
   [Fact]
-  public void Missing_captured_figure_falls_back_to_the_intent_amount_and_says_so()
+  public void Without_an_attempt_figure_the_intents_captured_amount_is_used()
   {
-    var row = Row("int_e", amount: 30m);
-    var plan = Plan(row, Fact("int_e", "REQUIRES_PAYMENT_METHOD", 0m, ("PAID", "paynow")));
+    var row = Row("int_d2", amount: 50m, deposit: 47.5m);
+    var plan = Plan(row, Fact("int_d2", "SUCCEEDED", 47.5m));
 
     var repair = plan.Repairs.Should().ContainSingle().Subject;
-    repair.NewCaptured.Should().Be(30m);
-    repair.Evidence.Should().Contain("captured-from-intent-amount");
+    repair.Kind.Should().Be(PaymentRepairKind.RestoreSucceeded);
+    repair.NewCaptured.Should().Be(47.5m);
+  }
+
+  [Fact]
+  public void An_unstated_captured_amount_is_never_guessed_from_the_stored_intent_amount()
+  {
+    // the gateway shows the money in but states no captured figure anywhere:
+    // the stored Amount (30) equals the Deposit (30), and still nothing is applied
+    var row = Row("int_e", amount: 30m, deposit: 30m);
+    var plan = Plan(row, Fact("int_e", "REQUIRES_PAYMENT_METHOD", 0m, ("PAID", "paynow", 0m)));
+
+    var repair = plan.Repairs.Should().ContainSingle().Subject;
+    repair.Kind.Should().Be(PaymentRepairKind.AmountMismatch);
+    repair.KindName.Should().Be("amount-mismatch");
+    repair.IsApplicable.Should().BeFalse();
+    repair.Evidence.Should().Contain("captured=unknown");
+    plan.RefundRoomByIntent.Should().BeEmpty();
+    plan.UnknownRoomIntents.Should().Equal("int_e");
+  }
+
+  [Fact]
+  public void A_gateway_amount_that_differs_from_the_deposit_is_report_only()
+  {
+    var row = Row("int_e2", amount: 30m, deposit: 30m);
+    var plan = Plan(row, Fact("int_e2", "SUCCEEDED", 40m, ("PAID", "card", 40m)));
+
+    var repair = plan.Repairs.Should().ContainSingle().Subject;
+    repair.Kind.Should().Be(PaymentRepairKind.AmountMismatch);
+    repair.IsApplicable.Should().BeFalse();
+    repair.Evidence.Should().Contain("captured=40.00").And.Contain("deposit=30.00");
+  }
+
+  [Fact]
+  public void Two_paid_attempts_are_ambiguous_and_never_restored()
+  {
+    var row = Row("int_e3", deposit: 30m);
+    var plan = Plan(
+      row,
+      Fact("int_e3", "SUCCEEDED", 30m, ("PAID", "card", 30m), ("SETTLED", "card", 30m))
+    );
+
+    plan.Repairs.Should().ContainSingle().Which.Kind.Should().Be(PaymentRepairKind.AmountMismatch);
   }
 
   [Fact]
@@ -114,8 +161,8 @@ public class PaymentSyncTests
   [Fact]
   public void Money_without_a_deposit_row_is_a_missed_credit_and_never_applicable()
   {
-    var row = Row("int_g", deposit: false);
-    var plan = Plan(row, Fact("int_g", "SUCCEEDED", 30m, ("PAID", "card")));
+    var row = Row("int_g", deposit: null);
+    var plan = Plan(row, Fact("int_g", "SUCCEEDED", 30m, ("PAID", "card", 30m)));
 
     var repair = plan.Repairs.Should().ContainSingle().Subject;
     repair.Kind.Should().Be(PaymentRepairKind.MissedCredit);
@@ -127,7 +174,7 @@ public class PaymentSyncTests
   public void An_already_correct_row_needs_no_repair()
   {
     var row = Row("int_h", "SUCCEEDED", captured: 30m);
-    var plan = Plan(row, Fact("int_h", "SUCCEEDED", 30m, ("SETTLED", "card")));
+    var plan = Plan(row, Fact("int_h", "SUCCEEDED", 30m, ("SETTLED", "card", 30m)));
 
     plan.Repairs.Should().BeEmpty();
   }
@@ -145,20 +192,27 @@ public class PaymentSyncTests
   [Fact]
   public void A_payment_that_never_took_money_is_left_alone()
   {
-    var row = Row("int_j", "REQUIRES_PAYMENT_METHOD", deposit: false);
+    var row = Row("int_j", "REQUIRES_PAYMENT_METHOD", deposit: null);
     var plan = Plan(
       row,
-      Fact("int_j", "REQUIRES_PAYMENT_METHOD", 0m, ("FAILED", "card"), ("CANCELLED", "card"))
+      Fact(
+        "int_j",
+        "REQUIRES_PAYMENT_METHOD",
+        0m,
+        ("FAILED", "card", 0m),
+        ("CANCELLED", "card", 0m)
+      )
     );
 
     plan.Repairs.Should().BeEmpty();
+    plan.UnknownRoomIntents.Should().BeEmpty();
   }
 
   [Fact]
   public void A_deposit_row_without_gateway_evidence_is_not_restored()
   {
     var row = Row("int_k");
-    var plan = Plan(row, Fact("int_k", "REQUIRES_PAYMENT_METHOD", 0m, ("FAILED", "card")));
+    var plan = Plan(row, Fact("int_k", "REQUIRES_PAYMENT_METHOD", 0m, ("FAILED", "card", 0m)));
 
     plan.Repairs.Should().BeEmpty();
   }
@@ -213,24 +267,35 @@ public class PaymentSyncTests
   }
 
   [Fact]
-  public void Refund_room_of_a_restorable_row_uses_the_restored_captured_amount()
+  public void Refund_room_uses_only_the_gateways_captured_figure()
   {
-    var row = Row("int_o");
-    var fact = Fact("int_o", "REQUIRES_PAYMENT_METHOD", 0m, ("PAID", "card")) with
+    // stored captured is 100 but the gateway states 25: the room is read from 25
+    var row = Row("int_o", "SUCCEEDED", captured: 100m);
+    var fact = Fact("int_o", "SUCCEEDED", 25m, ("PAID", "card", 25m)) with
     {
       Refunds = [new GatewayRefundFact { Amount = 5m, Status = "SETTLED" }],
     };
     PaymentSync.Plan([row], new Dictionary<string, GatewayIntentFact> { ["int_o"] = fact })
       .RefundRoomByIntent["int_o"]
       .Should()
-      .Be(25m);
+      .Be(20m);
+  }
+
+  [Fact]
+  public void Refund_room_is_unknown_when_a_credited_row_has_no_stated_captured_figure()
+  {
+    var row = Row("int_o2", "SUCCEEDED", captured: 30m);
+    var plan = Plan(row, Fact("int_o2", "SUCCEEDED", 0m));
+
+    plan.RefundRoomByIntent.Should().NotContainKey("int_o2");
+    plan.UnknownRoomIntents.Should().Equal("int_o2");
   }
 
   [Fact]
   public void Planning_the_repaired_state_again_yields_nothing()
   {
     var row = Row("int_p");
-    var fact = Fact("int_p", "REQUIRES_PAYMENT_METHOD", 0m, ("PAID", "card"));
+    var fact = Fact("int_p", "REQUIRES_PAYMENT_METHOD", 0m, ("PAID", "card", 30m));
     var first = Plan(row, fact).Repairs.Single();
 
     var repaired = row with { Status = first.NewStatus, CapturedAmount = first.NewCaptured };
@@ -238,23 +303,81 @@ public class PaymentSyncTests
   }
 
   [Fact]
-  public void The_confirm_token_covers_scope_and_applicable_repairs_only()
+  public void The_plan_hash_covers_applicable_repairs_only()
   {
     var a = Plan(Row("int_q"), Fact("int_q", "SUCCEEDED", 30m)).Repairs;
-    var again = a.ToArray();
 
-    var token = PaymentSync.ConfirmToken("all", a);
-    token.Should().HaveLength(32);
-    PaymentSync.ConfirmToken("ALL ", again).Should().Be(token, "scope is normalised");
-    PaymentSync.ConfirmToken("user-1", a).Should().NotBe(token);
+    var hash = PaymentSync.PlanHash(a);
+    hash.Should().HaveLength(32);
+    PaymentSync.PlanHash(a.ToArray()).Should().Be(hash);
 
     var changed = a.Select(r => r with { NewCaptured = r.NewCaptured + 1m });
-    PaymentSync.ConfirmToken("all", changed).Should().NotBe(token);
+    PaymentSync.PlanHash(changed).Should().NotBe(hash);
 
-    var missed = Plan(Row("int_r", deposit: false), Fact("int_r", "SUCCEEDED", 30m)).Repairs;
+    var missed = Plan(Row("int_r", deposit: null), Fact("int_r", "SUCCEEDED", 30m)).Repairs;
     PaymentSync
-      .ConfirmToken("all", a.Concat(missed))
+      .PlanHash(a.Concat(missed))
       .Should()
-      .Be(token, "report-only rows are never written, so they are not part of the token");
+      .Be(hash, "report-only rows are never written, so they are not part of the hash");
+  }
+}
+
+public class ResyncTokenTests
+{
+  private static readonly DateTimeOffset Now = new(2026, 12, 1, 10, 0, 0, TimeSpan.Zero);
+
+  [Fact]
+  public void A_token_round_trips_scope_cursor_page_size_and_plan_hash()
+  {
+    var cursor = ResyncCursor.Encode(Guid.NewGuid());
+    var token = ResyncToken.Issue(Now, "all", cursor, 50, "abc123");
+
+    ResyncToken.TryParse(token, out var data).Should().BeTrue();
+    data.IssuedAt.Should().Be(Now);
+    data.Scope.Should().Be("all");
+    data.Cursor.Should().Be(cursor);
+    data.PageSize.Should().Be(50);
+    data.PlanHash.Should().Be("abc123");
+  }
+
+  [Fact]
+  public void A_scope_containing_the_separator_still_round_trips()
+  {
+    var token = ResyncToken.Issue(Now, "auth|user|1", null, 0, "h");
+
+    ResyncToken.TryParse(token, out var data).Should().BeTrue();
+    data.Scope.Should().Be("auth|user|1");
+    data.Cursor.Should().BeEmpty();
+  }
+
+  [Theory]
+  [InlineData(null)]
+  [InlineData("")]
+  [InlineData("not a token")]
+  [InlineData("bm9wZQ")] // base64url("nope")
+  public void Garbage_does_not_parse(string? token)
+  {
+    ResyncToken.TryParse(token, out _).Should().BeFalse();
+  }
+
+  [Fact]
+  public void A_token_is_fresh_for_30_minutes_only()
+  {
+    var token = ResyncToken.Issue(Now, "all", null, 100, "h");
+    ResyncToken.TryParse(token, out var data);
+
+    ResyncToken.IsFresh(data, Now.AddMinutes(30)).Should().BeTrue();
+    ResyncToken.IsFresh(data, Now.AddMinutes(31)).Should().BeFalse();
+    ResyncToken.IsFresh(data, Now.AddMinutes(-10)).Should().BeFalse("it cannot come from the future");
+  }
+
+  [Fact]
+  public void A_cursor_round_trips_and_rejects_garbage()
+  {
+    var id = Guid.NewGuid();
+    ResyncCursor.TryDecode(ResyncCursor.Encode(id), out var back).Should().BeTrue();
+    back.Should().Be(id);
+    ResyncCursor.TryDecode("xyz", out _).Should().BeFalse();
+    ResyncCursor.TryDecode("", out _).Should().BeFalse();
   }
 }

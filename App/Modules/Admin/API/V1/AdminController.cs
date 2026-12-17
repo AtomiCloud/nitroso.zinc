@@ -65,10 +65,17 @@ public class AdminController(
   // Reconcile stored payments against Airwallex (GET only) and repair the
   // rows an out-of-order webhook regressed. dryRun (the default) returns the
   // diff plus a confirmToken; applying needs dryRun=false AND that token,
-  // which must match a fresh dry run of the same scope — a stale diff can
-  // never be applied. Only restore-succeeded repairs are ever written;
-  // missed credits are reported, never auto-credited. JSON by default, CSV
-  // with Accept: text/csv or ?format=csv (token in X-Confirm-Token).
+  // issued for the same scope / cursor / pageSize at most 30 minutes ago and
+  // matching a FRESH plan of that page — a stale diff can never be applied.
+  // The token is integrity + freshness, not authentication (this endpoint is
+  // admin-only). Scope "all" is paged by wallet: pass the response's nextCursor
+  // back as cursor (pageSize 1..200, default 100); a user id scope is one page.
+  // Only restore-succeeded repairs are ever written, and only when the gateway's
+  // captured amount equals the Deposit ledger row; missed credits and amount
+  // mismatches are reported, never auto-credited. The row is re-checked under
+  // a lock at write time; a row that moved is reported in skipped. JSON by
+  // default, CSV with Accept: text/csv or ?format=csv (token in
+  // X-Confirm-Token, next page in X-Next-Cursor).
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("payments/resync")]
   public async Task<ActionResult<ResyncPaymentsRes>> ResyncPayments(
     [FromBody] ResyncPaymentsReq req,
@@ -79,7 +86,14 @@ public class AdminController(
   {
     var x = await validator
       .ValidateAsyncResult(req, "Invalid ResyncPaymentsReq")
-      .ThenAwait(q => syncService.Resync(q.Scope, q.DryRun, q.Confirm))
+      .ThenAwait(q => syncService.Resync(
+          q.Scope,
+          q.DryRun,
+          q.Confirm,
+          q.Cursor,
+          q.PageSize,
+          this.HttpContext.RequestAborted
+        ))
       .Then(r => r.ToRes(), Errors.MapNone);
 
     var wantsCsv =
@@ -91,6 +105,8 @@ public class AdminController(
     if (wantsCsv && json.Result is OkObjectResult { Value: ResyncPaymentsRes res })
     {
       this.Response.Headers["X-Confirm-Token"] = res.ConfirmToken;
+      if (res.NextCursor is not null)
+        this.Response.Headers["X-Next-Cursor"] = res.NextCursor;
       return this.Content(res.ToCsv(), "text/csv");
     }
     return json;

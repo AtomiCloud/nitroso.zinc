@@ -1,4 +1,5 @@
 using App.Utility;
+using Domain.Payment;
 using FluentValidation;
 
 namespace App.Modules.Admin.API.V1;
@@ -22,6 +23,11 @@ public class ResyncPaymentsReqValidator : AbstractValidator<ResyncPaymentsReq>
       .NotEmpty()
       .When(x => !x.DryRun)
       .WithMessage("Confirm is required when dryRun is false");
-    this.RuleFor(x => x.Confirm).MaximumLength(128);
+    this.RuleFor(x => x.Confirm).MaximumLength(1024);
+    this.RuleFor(x => x.PageSize).InclusiveBetween(1, 200);
+    this.RuleFor(x => x.Cursor)
+      .MaximumLength(64)
+      .Must(c => string.IsNullOrEmpty(c) || ResyncCursor.TryDecode(c, out _))
+      .WithMessage("Cursor is not a valid page cursor");
   }
 }

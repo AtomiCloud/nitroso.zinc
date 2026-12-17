@@ -18,9 +18,12 @@ public record StoredPaymentFact
 
   public required decimal CapturedAmount { get; init; }
 
-  // true when a Deposit ledger row is linked to this payment: the wallet was
-  // credited for it (Transactions.PaymentId is UNIQUE, so at most once)
-  public required bool HasDepositRow { get; init; }
+  // the Amount of the linked Deposit ledger row (Transactions.PaymentId is
+  // UNIQUE, so at most one); null when none exists: the wallet was never
+  // credited for this payment
+  public decimal? DepositAmount { get; init; }
+
+  public bool HasDepositRow => this.DepositAmount is not null;
 }
 
 public record GatewayAttemptFact
@@ -29,6 +32,9 @@ public record GatewayAttemptFact
 
   // payment_method.type, e.g. card / paynow / googlepay; null when unknown
   public string? PaymentMethodType { get; init; }
+
+  // the attempt's own captured_amount
+  public decimal CapturedAmount { get; init; }
 }
 
 public record GatewayRefundFact
@@ -58,13 +64,19 @@ public record GatewayIntentFact
 
 public enum PaymentRepairKind
 {
-  // the wallet was credited, the gateway says the money arrived, but the
-  // stored row was regressed: put it back to SUCCEEDED + captured. Applied.
+  // the wallet was credited, the gateway says the money arrived at exactly the
+  // amount of the Deposit ledger row, but the stored row was regressed: put it
+  // back to SUCCEEDED + captured. Applied.
   RestoreSucceeded,
 
   // the gateway says the money arrived but no Deposit row exists: the wallet
   // was never credited. REPORT ONLY — never applied, never auto-credited.
   MissedCredit,
+
+  // the gateway says the money arrived and a Deposit row exists, but the
+  // gateway's captured amount is unknown or differs from the Deposit amount.
+  // REPORT ONLY — a manual-review matter.
+  AmountMismatch,
 }
 
 public record PaymentRepair
@@ -94,6 +106,7 @@ public record PaymentRepair
     {
       PaymentRepairKind.RestoreSucceeded => "restore-succeeded",
       PaymentRepairKind.MissedCredit => "missed-credit",
+      PaymentRepairKind.AmountMismatch => "amount-mismatch",
       _ => this.Kind.ToString(),
     };
 
@@ -105,8 +118,12 @@ public record PaymentSyncPlan
 {
   public required IReadOnlyList<PaymentRepair> Repairs { get; init; }
 
-  // intent id -> captured minus every non-FAILED refund, floored at 0
+  // intent id -> authoritative captured minus every non-FAILED refund, floored at 0
   public required IReadOnlyDictionary<string, decimal> RefundRoomByIntent { get; init; }
+
+  // intents that hold (or may hold) money but whose captured amount the
+  // gateway did not state unambiguously: their refund room is unknown
+  public required IReadOnlyList<string> UnknownRoomIntents { get; init; }
 }
 
 // Pure reconciliation of stored payments against the gateway's facts.
@@ -114,6 +131,11 @@ public record PaymentSyncPlan
 // A payment "really succeeded" when its intent is SUCCEEDED, or any attempt
 // reached PAID / SETTLED / CAPTURE_REQUESTED — an intent can read CANCELLED
 // (or REQUIRES_*) afterwards while the attempt already took the money.
+//
+// The captured amount is the PAID attempt's captured_amount, else the
+// intent's captured_amount; it is NEVER guessed from the stored intent
+// Amount. A row is only restored when that figure equals the Deposit ledger
+// row the wallet was actually credited with.
 //
 // Repairs only ever move a row TOWARDS the guard-approved state, so running
 // the plan again after applying it yields nothing (idempotent).
@@ -129,6 +151,25 @@ public static class PaymentSync
   public static bool GatewayShowsMoneyArrived(GatewayIntentFact fact) =>
     string.Equals(fact.Status, PaymentStatusGuard.Succeeded, StringComparison.OrdinalIgnoreCase)
     || fact.Attempts.Any(a => AttemptTookMoney(a.Status));
+
+  // The captured amount the gateway states, or null when it does not (or
+  // states it ambiguously):
+  //   1. the one attempt that took money and reports a captured_amount
+  //      (two such attempts = a double capture: ambiguous, null)
+  //   2. else the intent's own captured_amount when positive
+  //   3. else unknown — never the stored intent Amount
+  public static decimal? AuthoritativeCaptured(GatewayIntentFact fact)
+  {
+    var paid = fact
+      .Attempts.Where(a => AttemptTookMoney(a.Status) && a.CapturedAmount > 0m)
+      .Select(a => a.CapturedAmount)
+      .ToArray();
+    if (paid.Length == 1)
+      return paid[0];
+    if (paid.Length > 1)
+      return null;
+    return fact.CapturedAmount > 0m ? fact.CapturedAmount : null;
+  }
 
   // what is still refundable on an intent: captured minus every refund that
   // is not FAILED (in flight and settled both hold the money)
@@ -147,6 +188,7 @@ public static class PaymentSync
   {
     var repairs = new List<PaymentRepair>();
     var room = new SortedDictionary<string, decimal>(StringComparer.Ordinal);
+    var unknown = new SortedSet<string>(StringComparer.Ordinal);
 
     foreach (var row in stored.OrderBy(x => x.IntentId, StringComparer.Ordinal).ThenBy(x => x.PaymentId))
     {
@@ -154,19 +196,10 @@ public static class PaymentSync
         continue;
 
       var arrived = GatewayShowsMoneyArrived(fact);
-      var captured = Math.Max(fact.CapturedAmount, 0m);
-      var capturedFromAmount = false;
-      if (arrived && captured == 0m)
-      {
-        // the gateway reports no captured figure but shows the money in
-        // (prod has no partial captures): the intent amount is what arrived
-        captured = row.Amount;
-        capturedFromAmount = true;
-      }
+      var captured = AuthoritativeCaptured(fact);
 
       if (arrived)
       {
-        var target = Math.Max(captured, row.CapturedAmount);
         if (row.HasDepositRow)
         {
           // the guard decides: a SUCCEEDED row is frozen (status and captured
@@ -178,83 +211,95 @@ public static class PaymentSync
             PaymentStatusGuard.Succeeded,
             StringComparison.OrdinalIgnoreCase
           );
-          if (
-            !alreadySucceeded
-            && PaymentStatusGuard.ShouldApply(
-              row.Status,
-              row.CapturedAmount,
-              PaymentStatusGuard.Succeeded,
-              target
+          if (!alreadySucceeded)
+          {
+            var matches = captured is not null && captured.Value == row.DepositAmount;
+            if (
+              matches
+              && PaymentStatusGuard.ShouldApply(
+                row.Status,
+                row.CapturedAmount,
+                PaymentStatusGuard.Succeeded,
+                captured!.Value
+              )
             )
-          )
-            repairs.Add(
-              new PaymentRepair
-              {
-                Kind = PaymentRepairKind.RestoreSucceeded,
-                PaymentId = row.PaymentId,
-                IntentId = row.IntentId,
-                OldStatus = row.Status,
-                OldCaptured = row.CapturedAmount,
-                NewStatus = PaymentStatusGuard.Succeeded,
-                NewCaptured = target,
-                Evidence = Describe(fact, capturedFromAmount),
-                Verified = fact.Verified,
-              }
-            );
+              repairs.Add(
+                Repair(PaymentRepairKind.RestoreSucceeded, row, fact, captured, captured.Value)
+              );
+            else if (!matches)
+              repairs.Add(
+                Repair(PaymentRepairKind.AmountMismatch, row, fact, captured, row.CapturedAmount)
+              );
+          }
         }
         else
         {
           repairs.Add(
-            new PaymentRepair
-            {
-              Kind = PaymentRepairKind.MissedCredit,
-              PaymentId = row.PaymentId,
-              IntentId = row.IntentId,
-              OldStatus = row.Status,
-              OldCaptured = row.CapturedAmount,
-              NewStatus = row.Status,
-              NewCaptured = row.CapturedAmount,
-              Evidence = Describe(fact, capturedFromAmount),
-              Verified = fact.Verified,
-            }
+            Repair(PaymentRepairKind.MissedCredit, row, fact, captured, row.CapturedAmount)
           );
         }
       }
 
-      // refund room is read against what the gateway holds; a row that is
-      // about to be restored is judged at its restored captured amount
-      var effectiveCaptured = arrived ? Math.Max(captured, row.CapturedAmount) : fact.CapturedAmount;
-      if (effectiveCaptured > 0m)
-        room[row.IntentId] = RefundRoom(effectiveCaptured, fact.Refunds);
+      // refund room reads only what the gateway states as captured
+      if (captured is not null)
+        room[row.IntentId] = RefundRoom(captured.Value, fact.Refunds);
+      else if (arrived || row.CapturedAmount > 0m)
+        unknown.Add(row.IntentId);
     }
 
-    return new PaymentSyncPlan { Repairs = repairs, RefundRoomByIntent = room };
+    return new PaymentSyncPlan
+    {
+      Repairs = repairs,
+      RefundRoomByIntent = room,
+      UnknownRoomIntents = unknown.ToArray(),
+    };
   }
 
-  private static string Describe(GatewayIntentFact fact, bool capturedFromAmount)
+  private static PaymentRepair Repair(
+    PaymentRepairKind kind,
+    StoredPaymentFact row,
+    GatewayIntentFact fact,
+    decimal? captured,
+    decimal newCaptured
+  ) =>
+    new()
+    {
+      Kind = kind,
+      PaymentId = row.PaymentId,
+      IntentId = row.IntentId,
+      OldStatus = row.Status,
+      OldCaptured = row.CapturedAmount,
+      NewStatus = kind == PaymentRepairKind.RestoreSucceeded ? PaymentStatusGuard.Succeeded : row.Status,
+      NewCaptured = newCaptured,
+      Evidence = Describe(fact, captured, row.DepositAmount),
+      Verified = fact.Verified,
+    };
+
+  private static string Describe(GatewayIntentFact fact, decimal? captured, decimal? deposit)
   {
+    static string Money(decimal v) => v.ToString("0.00######", CultureInfo.InvariantCulture);
+
     var attempts = fact.Attempts.Count == 0
       ? "none"
       : string.Join(
         ",",
         fact.Attempts.Select(a =>
-          a.PaymentMethodType is null ? a.Status : $"{a.Status}({a.PaymentMethodType})"
+          $"{a.Status}({(a.PaymentMethodType is null ? string.Empty : a.PaymentMethodType + ":")}{Money(a.CapturedAmount)})"
         )
       );
-    var captured = fact.CapturedAmount.ToString("0.00######", CultureInfo.InvariantCulture);
-    var note = capturedFromAmount ? " captured-from-intent-amount" : string.Empty;
     var verified = fact.Verified ? string.Empty : " last-known-unverified";
-    return $"intent={fact.Status} captured={captured} attempts={attempts}{note}{verified}";
+    return $"intent={fact.Status} intent-captured={Money(fact.CapturedAmount)} "
+      + $"captured={(captured is null ? "unknown" : Money(captured.Value))} "
+      + $"deposit={(deposit is null ? "none" : Money(deposit.Value))} attempts={attempts}{verified}";
   }
 
-  // The token an apply must echo: a hash of exactly the writes a dry run
-  // would make (verified restore-succeeded repairs) plus the scope. Any
-  // change in the data — a new regression, a different captured figure, a
-  // row already fixed — changes it, so a stale diff can never be applied.
-  public static string ConfirmToken(string scope, IEnumerable<PaymentRepair> repairs)
+  // A hash of exactly the writes a dry run would make (verified
+  // restore-succeeded repairs). Any change in the data — a new regression, a
+  // different captured figure, a row already fixed — changes it, so a stale
+  // diff can never be applied.
+  public static string PlanHash(IEnumerable<PaymentRepair> repairs)
   {
     var sb = new StringBuilder();
-    sb.Append(scope.Trim().ToLowerInvariant()).Append('\n');
     foreach (var r in repairs.Where(x => x.IsApplicable).OrderBy(x => x.PaymentId))
       sb.Append(r.PaymentId)
         .Append('|')

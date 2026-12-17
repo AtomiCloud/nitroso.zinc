@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using CSharp_Result;
 using Domain.Payment;
 using Microsoft.Extensions.Caching.Memory;
@@ -7,12 +8,20 @@ namespace App.Modules.Payments.Airwallex;
 // IPaymentSyncSource over the Airwallex API, GET only: the intent, its payment
 // attempts and its refunds (by payment_intent_id).
 //
-//   - every call has a 5 s timeout; gateway calls are gated to 4 at a time
-//     process-wide
-//   - a wallet's facts are cached for 60 s (fresh=true bypasses the read)
-//   - never throws: when an intent cannot be read (timeout, error, unknown
-//     intent) the LAST KNOWN facts come back flagged Verified=false, or the
-//     intent is omitted when nothing was ever read for it
+//   - every gateway call (token fetch included) runs under a 5 s timeout, and
+//     inside a process-wide gate of 4 concurrent calls
+//   - an intent's facts are cached for 60 s ABSOLUTE (never extended by later
+//     reads); fresh=true bypasses the cache. Only a Verified read is ever
+//     served from it
+//   - one fetch per wallet at a time, so concurrent callers for the same
+//     wallet cannot interleave their cache updates
+//   - never throws (cancellation aside): when an intent cannot be read
+//     (timeout, error, unknown intent) the LAST KNOWN facts come back flagged
+//     Verified=false (and are stored that way, so a failed refresh can never
+//     leave a Verified=true entry behind), or the intent is omitted when
+//     nothing was ever read for it
+//   - logs carry the HTTP status and Airwallex request id only, never a
+//     provider response body
 public class AirwallexPaymentSyncSource(
   AirWallexClient client,
   IMemoryCache cache,
@@ -25,12 +34,16 @@ public class AirwallexPaymentSyncSource(
   private static readonly TimeSpan LastKnownFor = TimeSpan.FromHours(24);
 
   private static readonly SemaphoreSlim Gate = new(4);
+  private static readonly ConcurrentDictionary<Guid, SemaphoreSlim> WalletLocks = new();
 
   private TimeSpan Timeout => callTimeout ?? DefaultCallTimeout;
 
-  private static string FreshKey(Guid walletId) => $"payment-sync:fresh:{walletId}";
+  private static string FreshKey(string intentId) => $"payment-sync:fresh:{intentId}";
 
-  private static string LastKey(Guid walletId) => $"payment-sync:last:{walletId}";
+  private static string LastKey(string intentId) => $"payment-sync:last:{intentId}";
+
+  private static MemoryCacheEntryOptions Absolute(TimeSpan ttl) =>
+    new() { AbsoluteExpirationRelativeToNow = ttl };
 
   public async Task<IReadOnlyDictionary<string, GatewayIntentFact>> Fetch(
     Guid walletId,
@@ -39,40 +52,53 @@ public class AirwallexPaymentSyncSource(
     CancellationToken ct = default
   )
   {
-    var recent = cache.Get<Dictionary<string, GatewayIntentFact>>(FreshKey(walletId)) ?? [];
-    var last = cache.Get<Dictionary<string, GatewayIntentFact>>(LastKey(walletId)) ?? [];
-
-    var result = new Dictionary<string, GatewayIntentFact>(StringComparer.Ordinal);
-    var toRead = new List<string>();
-    foreach (var id in intentIds.Distinct(StringComparer.Ordinal))
-      if (!fresh && recent.TryGetValue(id, out var cached))
-        result[id] = cached;
-      else
-        toRead.Add(id);
-
-    var reads = await Task.WhenAll(toRead.Select(id => this.Read(id, ct)));
-    var newRecent = new Dictionary<string, GatewayIntentFact>(recent, StringComparer.Ordinal);
-    var newLast = new Dictionary<string, GatewayIntentFact>(last, StringComparer.Ordinal);
-    for (var i = 0; i < toRead.Count; i++)
+    var walletLock = WalletLocks.GetOrAdd(walletId, _ => new SemaphoreSlim(1, 1));
+    await walletLock.WaitAsync(ct);
+    try
     {
-      var id = toRead[i];
-      var read = reads[i];
-      if (read is not null)
-      {
-        result[id] = read;
-        newRecent[id] = read;
-        newLast[id] = read;
-      }
-      else if (last.TryGetValue(id, out var known))
-      {
-        // never claim a stale read is verified
-        result[id] = known with { Verified = false };
-      }
-    }
+      var result = new Dictionary<string, GatewayIntentFact>(StringComparer.Ordinal);
+      var toRead = new List<string>();
+      foreach (var id in intentIds.Distinct(StringComparer.Ordinal))
+        if (
+          !fresh
+          && cache.TryGetValue(FreshKey(id), out GatewayIntentFact? cached)
+          && cached is { Verified: true }
+        )
+          result[id] = cached;
+        else
+          toRead.Add(id);
 
-    cache.Set(FreshKey(walletId), newRecent, FreshFor);
-    cache.Set(LastKey(walletId), newLast, LastKnownFor);
-    return result;
+      var reads = await Task.WhenAll(toRead.Select(id => this.Read(id, ct)));
+      for (var i = 0; i < toRead.Count; i++)
+      {
+        var id = toRead[i];
+        var read = reads[i];
+        if (read is not null)
+        {
+          result[id] = read;
+          cache.Set(FreshKey(id), read, Absolute(FreshFor));
+          cache.Set(LastKey(id), read, Absolute(LastKnownFor));
+        }
+        else
+        {
+          // the refresh failed: nothing verified may remain cached
+          cache.Remove(FreshKey(id));
+          if (cache.TryGetValue(LastKey(id), out GatewayIntentFact? known) && known is not null)
+          {
+            // never claim a stale read is verified, and store it as such
+            var unverified = known with { Verified = false };
+            result[id] = unverified;
+            cache.Set(LastKey(id), unverified, Absolute(LastKnownFor));
+          }
+        }
+      }
+
+      return result;
+    }
+    finally
+    {
+      walletLock.Release();
+    }
   }
 
   // null = could not be read (timeout / error / unknown intent)
@@ -81,16 +107,21 @@ public class AirwallexPaymentSyncSource(
     await Gate.WaitAsync(ct);
     try
     {
-      var intent = await this.Call(t => client.GetPaymentIntent(intentId, t), ct);
+      var intent = await this.Call(intentId, t => client.GetPaymentIntent(intentId, t), ct);
       if (intent is null)
         return null;
       var attempts = await this.Call(
+        intentId,
         t => client.ListPaymentAttemptsByPaymentIntent(intentId, t),
         ct
       );
       if (attempts is null)
         return null;
-      var refunds = await this.Call(t => client.ListRefundsByPaymentIntent(intentId, t), ct);
+      var refunds = await this.Call(
+        intentId,
+        t => client.ListRefundsByPaymentIntent(intentId, t),
+        ct
+      );
       if (refunds is null)
         return null;
 
@@ -104,6 +135,7 @@ public class AirwallexPaymentSyncSource(
           {
             Status = a.Status ?? string.Empty,
             PaymentMethodType = a.PaymentMethod?.Type,
+            CapturedAmount = a.CapturedAmount,
           })
           .ToArray(),
         Refunds = refunds
@@ -114,7 +146,12 @@ public class AirwallexPaymentSyncSource(
     }
     catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
     {
-      logger.LogWarning(e, "Payment sync could not read intent '{IntentId}'", intentId);
+      // type only: an exception message may quote provider text
+      logger.LogWarning(
+        "Payment sync could not read intent '{IntentId}': {ErrorType}",
+        intentId,
+        e.GetType().Name
+      );
       return null;
     }
     finally
@@ -123,19 +160,31 @@ public class AirwallexPaymentSyncSource(
     }
   }
 
-  // one gateway call under the per-call timeout; null on timeout / failure
-  private async Task<T?> Call<T>(Func<CancellationToken, Task<Result<T>>> call, CancellationToken ct)
+  // One gateway call under the per-call timeout; null on timeout / failure.
+  // The whole call — the authenticator's token fetch included, which is not
+  // cancellable and may block before its first await — runs on the pool and
+  // is awaited with the timeout, so a stuck token fetch cannot hold the gate.
+  private async Task<T?> Call<T>(
+    string intentId,
+    Func<CancellationToken, Task<Result<T>>> call,
+    CancellationToken ct
+  )
     where T : class
   {
     using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
     cts.CancelAfter(this.Timeout);
     try
     {
-      // WaitAsync is the backstop for the token fetch, which is not cancellable
-      var r = await call(cts.Token).WaitAsync(this.Timeout, ct);
+      var r = await Task.Run(() => call(cts.Token), cts.Token).WaitAsync(this.Timeout, ct);
       if (!r.IsSuccess())
       {
-        logger.LogWarning("Payment sync gateway call failed: {Error}", r.FailureOrDefault()?.Message);
+        // GatewayFailure messages carry only the HTTP status and request id
+        var failure = r.FailureOrDefault();
+        logger.LogWarning(
+          "Payment sync gateway call for intent '{IntentId}' failed: {Error}",
+          intentId,
+          failure is HttpRequestException h ? h.Message : failure?.GetType().Name
+        );
         return null;
       }
       return r.Get();
@@ -144,7 +193,11 @@ public class AirwallexPaymentSyncSource(
     {
       if (ct.IsCancellationRequested)
         throw;
-      logger.LogWarning("Payment sync gateway call timed out after {Timeout}", this.Timeout);
+      logger.LogWarning(
+        "Payment sync gateway call for intent '{IntentId}' timed out after {Timeout}",
+        intentId,
+        this.Timeout
+      );
       return null;
     }
   }

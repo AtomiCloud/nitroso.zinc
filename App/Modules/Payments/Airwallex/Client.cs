@@ -1,4 +1,5 @@
 using System.Net.Http.Headers;
+using System.Text.Json;
 using App.StartUp.Registry;
 using App.Utility;
 using CSharp_Result;
@@ -93,6 +94,37 @@ public class AirWallexClient(
       });
   }
 
+  public static bool IsDefinitiveTransferRejection(global::System.Net.HttpStatusCode status, string body)
+  {
+    if (status != global::System.Net.HttpStatusCode.BadRequest) return false;
+    try
+    {
+      using var json = JsonDocument.Parse(body);
+      return json.RootElement.TryGetProperty("code", out var code)
+        && code.GetString() is "validation_failed" or "validation_error" or "field_required" or "invalid_argument";
+    }
+    catch (Exception ex) when (ex is JsonException or InvalidOperationException) { return false; }
+  }
+
+  public static bool TryReadDuplicateTransfer(HttpResponseMessage response, string body,
+    string requestId, out string? transferId)
+  {
+    transferId = null;
+    if (response.StatusCode != global::System.Net.HttpStatusCode.BadRequest) return false;
+    try
+    {
+      using var json = JsonDocument.Parse(body);
+      var root = json.RootElement;
+      if (!root.TryGetProperty("code", out var code) || code.GetString() is not ("duplicate_request_id" or "request_id_duplicate")) return false;
+      if (!root.TryGetProperty("details", out var details) && !root.TryGetProperty("params", out details)) return false;
+      if (details.TryGetProperty("request_id", out var echoed) && echoed.GetString() != requestId) return false;
+      if (!details.TryGetProperty("id", out var id) || !Guid.TryParse(id.GetString(), out var parsed)) return false;
+      transferId = parsed.ToString();
+      return true;
+    }
+    catch (Exception ex) when (ex is JsonException or InvalidOperationException) { return false; }
+  }
+
   public Task<Result<AirwallexTransferRes>> CreateTransfer(AirwallexCreateTransferReq req)
   {
     return authenticator
@@ -120,10 +152,17 @@ public class AirWallexClient(
             (int)response.StatusCode,
             body
           );
+          // A duplicate proves the original transfer exists; recover its id.
+          // https://www.airwallex.com/docs/payouts/errors/transfer-error-codes
+          if (TryReadDuplicateTransfer(response, body, req.RequestId, out var existingId))
+            return new AirwallexTransferRes { Id = existingId!, RequestId = req.RequestId, Status = "" }.ToResult();
+          if (body.Contains("duplicate_request_id", StringComparison.OrdinalIgnoreCase)
+              || body.Contains("request_id_duplicate", StringComparison.OrdinalIgnoreCase))
+            return (Result<AirwallexTransferRes>)new HttpRequestException("An Airwallex transfer already exists for this request; reconcile to recover it.");
           // a definitive validation rejection proves no transfer was created;
           // 408/429 give no such proof and stay ambiguous, like 5xx/network
           var status = (int)response.StatusCode;
-          if (status is >= 400 and < 500 and not 408 and not 429)
+          if (IsDefinitiveTransferRejection(response.StatusCode, body))
             return (Result<AirwallexTransferRes>)
               new PayoutRejectedException($"Airwallex rejected the transfer ({status}): {body}");
           return (Result<AirwallexTransferRes>)
@@ -680,10 +719,13 @@ public class AirWallexClient(
     return this.LookupTransfer($"api/v1/transfers/{transferId}", isList: false);
   }
 
+  // page=0 removes the default 30-day listing window. A false NotFound
+  // for an old transfer must never authorize a second payout.
+  // https://www.airwallex.com/docs/api/payouts/transfers/create (list transfers)
   public Task<Result<AirwallexTransferRes?>> GetTransferByRequestId(string requestId)
   {
     return this.LookupTransfer(
-      $"api/v1/transfers?request_id={Uri.EscapeDataString(requestId)}",
+      $"api/v1/transfers?request_id={Uri.EscapeDataString(requestId)}&page=0&page_size=1",
       isList: true
     );
   }

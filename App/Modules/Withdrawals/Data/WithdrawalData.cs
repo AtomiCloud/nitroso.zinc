@@ -27,6 +27,22 @@ public class WithdrawalData
   [MaxLength(64)]
   public string PayNowNumber { get; set; } = string.Empty;
 
+  [MaxLength(140)]
+  public string? PayeeName { get; set; }
+  [MaxLength(256)]
+  public string? PayoutReceipt { get; set; }
+  public DateTime? PayoutEmailClaimedAt { get; set; }
+  [MaxLength(64)]
+  public string? GatewayStatus { get; set; }
+  public DateTime? GatewayCheckedAt { get; set; }
+  [MaxLength(4096)]
+  public string? PayoutLastError { get; set; }
+  [MaxLength(140)]
+  public string? PayoutReference { get; set; }
+  [MaxLength(1000)]
+  public string? PayoutRemarks { get; set; }
+  public DateTime? PayoutRequestedAt { get; set; }
+
   // Complete
   public DateTime? CompletedAt { get; set; }
 
@@ -42,6 +58,8 @@ public class WithdrawalData
 
   [Precision(16, 8)]
   public decimal? Fee { get; set; }
+
+  public bool PostSettlementFailure { get; set; }
 
   public int PayoutAttempt { get; set; }
 

@@ -66,6 +66,8 @@ public record Withdrawal
 
 public record WithdrawalPrincipal
 {
+  public string? PayoutReceipt { get; init; }
+  public DateTime? PayoutEmailClaimedAt { get; init; }
   public required Guid Id { get; init; }
 
   public required DateTime CreatedAt { get; init; }
@@ -101,6 +103,13 @@ public record WithdrawalComplete
 // ConfirmationNumber is the gateway transfer id proving the payout exists.
 public record WithdrawalPayout
 {
+  public bool PostSettlementFailure { get; init; }
+  public string? GatewayStatus { get; init; }
+  public DateTime? GatewayCheckedAt { get; init; }
+  public string? LastError { get; init; }
+  public string? Reference { get; init; }
+  public string? Remarks { get; init; }
+  public DateTime? RequestedAt { get; init; }
   public required string? ConfirmationNumber { get; init; }
 
   // Fee snapshotted at approval so the ledger always matches the transfer
@@ -119,6 +128,7 @@ public record WithdrawalPayout
 
 public record WithdrawalRecord
 {
+  public string? PayeeName { get; init; }
   public required decimal Amount { get; init; }
 
   public required WithdrawalMethod Method { get; init; }

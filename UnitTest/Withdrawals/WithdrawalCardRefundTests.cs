@@ -21,6 +21,17 @@ public class WithdrawalCardRefundTests
 
   private static readonly Guid WalletId = Guid.NewGuid();
 
+  [Fact]
+  public async Task Parked_card_refund_cannot_bypass_requeue_safety_by_redriving()
+  {
+    var w = WithdrawalWith(WithdrawStatus.RequireManualIntervention, WithdrawalMethod.CardRefund,
+      new WithdrawalPayout { ConfirmationNumber = null, Fee = Fee, Attempt = 1 });
+    var h = Make(w);
+    (await h.Service.Approve(w.Principal.Id)).IsFailure().Should().BeTrue();
+    h.Gateway.Requests.Should().BeEmpty();
+    h.Repo.StatusWrites.Should().BeEmpty();
+  }
+
   // ---- harness ----
 
   private sealed class Harness
@@ -95,6 +106,7 @@ public class WithdrawalCardRefundTests
           Amount = Amount,
           Method = method,
           PayNowNumber = method == WithdrawalMethod.PayNow ? "91234567" : null,
+          PayeeName = "Jane Tan",
         },
         Complete = null,
         Payout = payout,
@@ -276,6 +288,7 @@ public class WithdrawalCardRefundTests
         Amount = Amount,
         Method = WithdrawalMethod.PayNow,
         PayNowNumber = "91234567",
+        PayeeName = "Jane Tan",
       }
     );
 

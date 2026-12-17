@@ -15,6 +15,11 @@ public class WithdrawalStorage(IFileRepository file) : IWithdrawalStorage
     return file.Save(BlockStorages.Main, "withdrawal", Guid.NewGuid().ToString(), stream, true);
   }
 
+  public Task<Result<string>> SavePayoutReceipt(string transferId, Stream stream) =>
+    file.Save(BlockStorages.Main, "withdrawal/payout", transferId, stream, true);
+
+  public Task<Result<byte[]>> ReadPayoutReceipt(string key) => file.ReadContent(BlockStorages.Main, key);
+
   public Task<Result<string>> Get(string key)
   {
     return this.Get(key, TimeSpan.FromHours(1));

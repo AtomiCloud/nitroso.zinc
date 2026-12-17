@@ -33,16 +33,20 @@ public class NativeSmtpClient(
       message.IsBodyHtml = email.IsHtml;
 
       message.To.Add(email.To);
-      
-      logger.LogInformation("Sending email via {Mailbox} to {To} with subject '{Subject}' and config {@Config}", this.Mailbox, email.To, email.Subject, config.ToJson());
+      if (email.MessageId != null) message.Headers.Add("Message-ID", email.MessageId);
+      foreach (var attachment in email.Attachments)
+        message.Attachments.Add(new Attachment(new MemoryStream(attachment.Content, writable: false),
+          attachment.FileName, attachment.ContentType));
+
+      logger.LogInformation("Sending email via {Mailbox} to {To} with subject '{Subject}'", this.Mailbox, email.To, email.Subject);
       await client.SendMailAsync(message, cancellationToken);
       logger.LogInformation("Email sent successfully via {Mailbox} to {To}", this.Mailbox, email.To);
-      
+
       return new Unit();
     }
     catch (Exception ex)
     {
-      logger.LogError(ex, "Failed to send email via {Mailbox} to {To} with subject '{Subject}' and config {@Config}", this.Mailbox, email.To, email.Subject, config.ToJson());
+      logger.LogError(ex, "Failed to send email via {Mailbox} to {To} with subject '{Subject}'", this.Mailbox, email.To, email.Subject);
       throw;
     }
   }

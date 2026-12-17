@@ -207,6 +207,7 @@ Recovery:
 # counts toward the refundable pool
 Withdrawal:
   RefundWindowDays: 180
+  SenderBusinessName: BunnyBooker
 
 Smtp:
   TRANSACTIONAL:

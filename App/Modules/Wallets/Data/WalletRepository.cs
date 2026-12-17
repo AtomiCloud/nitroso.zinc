@@ -166,6 +166,7 @@ public class WalletRepository(MainDbContext db, ILogger<WalletRepository> logger
         return wallet?.ToPrincipal();
       var state = await BeforeMoney(wallet);
 
+      await db.Entry(wallet).ReloadAsync();
       if (wallet.WithdrawReserve < amount)
         return new InsufficientBalance(
           "Insufficient balance to withdraw",
@@ -203,6 +204,7 @@ public class WalletRepository(MainDbContext db, ILogger<WalletRepository> logger
         return wallet?.ToPrincipal();
       var state = await BeforeMoney(wallet);
 
+      await db.Entry(wallet).ReloadAsync();
       if (wallet.WithdrawReserve < amount)
         return new InsufficientBalance(
           "Insufficient balance in withdraw reserve to perform this action",

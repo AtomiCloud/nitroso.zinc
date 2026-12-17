@@ -7,6 +7,8 @@ namespace App.Modules.Withdrawals.API.V1;
 
 public static class WithdrawalMapper
 {
+  // Payout diagnostics are hidden by default. Only callers that explicitly
+  // establish admin/owner visibility may include provider rejection details.
   // Domain -> RES
   public static string ToRes(this WithdrawStatus status) =>
     status switch
@@ -60,22 +62,29 @@ public static class WithdrawalMapper
       fragment.GatewayCheckedAt
     );
 
-  public static WithdrawalPayoutRes ToRes(this WithdrawalPayout payout) =>
-    new(payout.ConfirmationNumber, payout.Fee, payout.ReconcileAttempts);
+  public static WithdrawalPayoutRes ToRes(this WithdrawalPayout payout, bool includePayoutDiagnostics = false) =>
+    new(payout.ConfirmationNumber, payout.Fee, payout.ReconcileAttempts,
+      payout.Attempt, payout.ConfirmationNumber, payout.GatewayStatus,
+      payout.GatewayCheckedAt, includePayoutDiagnostics ? payout.LastError : null, payout.Reference, payout.Remarks, payout.PostSettlementFailure,
+      !payout.PostSettlementFailure && (payout.GatewayStatus?.ToUpperInvariant() is "FAILED" or "CANCELLED" or "REJECTED" or "RETURNED"));
 
-  public static WithdrawalPrincipalRes ToRes(this WithdrawalPrincipal w) =>
+  public static WithdrawalPrincipalRes ToRes(this WithdrawalPrincipal w, bool includePayoutDiagnostics = false) =>
     new(
       w.Id,
       w.CreatedAt,
       w.Status.ToRes(),
       w.Record.ToRes(),
       w.Complete?.ToRes(),
-      w.Payout?.ToRes()
+      w.Payout?.ToRes(includePayoutDiagnostics),
+      w.Record.PayeeName,
+      w.PayoutReceipt == null || w.Payout?.PostSettlementFailure == true
+        || w.Payout?.GatewayStatus is "FAILED" or "CANCELLED" or "REJECTED" or "RETURNED"
+        ? null : new PayoutReceiptRes(w.PayoutReceipt, null)
     );
 
-  public static WithdrawalRes ToRes(this Withdrawal w) =>
+  public static WithdrawalRes ToRes(this Withdrawal w, bool includePayoutDiagnostics = false) =>
     new(
-      w.Principal.ToRes(),
+      w.Principal.ToRes(includePayoutDiagnostics),
       w.User.ToRes(),
       w.Completer?.ToRes(),
       w.Wallet.ToRes(),

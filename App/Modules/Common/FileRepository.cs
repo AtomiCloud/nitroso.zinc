@@ -14,6 +14,7 @@ public interface IFileRepository
   Task<Result<string>> Save(string store, string dir, string name, string content, bool appendExt);
   Task<Result<string>> Save(string store, string dir, string name, Stream content, bool appendExt);
   Task<Result<string>> Link(string store, string key);
+  Task<Result<byte[]>> ReadContent(string store, string key) => throw new NotSupportedException();
   Task<Result<string>> SignedLink(string store, string key, int seconds);
 
   // true when the object behind the key exists in the store, false when it is
@@ -123,6 +124,19 @@ public class FileRepository(IBlockStorageFactory factory, ContentInspector inspe
     }
 
     return a.ObjectName;
+  }
+
+  public async Task<Result<byte[]>> ReadContent(string store, string key)
+  {
+    try
+    {
+      using var output = new MemoryStream();
+      var s = this.Store(store);
+      await s.ReadClient.GetObjectAsync(new GetObjectArgs().WithBucket(s.Bucket).WithObject(key)
+        .WithCallbackStream(input => input.CopyTo(output)));
+      return output.ToArray();
+    }
+    catch (Exception ex) { return ex; }
   }
 
   public Task<Result<string>> Link(string store, string key)

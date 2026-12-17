@@ -1189,6 +1189,13 @@ namespace App.Migrations
                         .HasPrecision(16, 8)
                         .HasColumnType("numeric(16,8)");
 
+                    b.Property<DateTime?>("GatewayCheckedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("GatewayStatus")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
                     b.Property<byte>("Method")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("smallint")
@@ -1204,8 +1211,37 @@ namespace App.Migrations
                         .HasMaxLength(64)
                         .HasColumnType("character varying(64)");
 
+                    b.Property<string>("PayeeName")
+                        .HasMaxLength(140)
+                        .HasColumnType("character varying(140)");
+
                     b.Property<int>("PayoutAttempt")
                         .HasColumnType("integer");
+
+                    b.Property<DateTime?>("PayoutEmailClaimedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("PayoutLastError")
+                        .HasMaxLength(4096)
+                        .HasColumnType("character varying(4096)");
+
+                    b.Property<string>("PayoutReceipt")
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<string>("PayoutReference")
+                        .HasMaxLength(140)
+                        .HasColumnType("character varying(140)");
+
+                    b.Property<string>("PayoutRemarks")
+                        .HasMaxLength(1000)
+                        .HasColumnType("character varying(1000)");
+
+                    b.Property<DateTime?>("PayoutRequestedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<bool>("PostSettlementFailure")
+                        .HasColumnType("boolean");
 
                     b.Property<string>("Receipt")
                         .HasMaxLength(64)

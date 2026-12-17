@@ -17,7 +17,9 @@ public class WithdrawalService(
   IPayoutGateway payoutGateway,
   IWithdrawalRefundRepository refundRepo,
   IRefundGateway refundGateway,
-  IWithdrawalSettingsRepository settingsRepo
+  IWithdrawalSettingsRepository settingsRepo,
+  IWithdrawalSettlementEffects? settlementEffects = null,
+  IWithdrawalPayoutLock? payoutLock = null
 ) : IWithdrawalService
 {
   private const int DefaultRefundWindowDays = IWithdrawalService.DefaultRefundWindowDays;
@@ -245,9 +247,18 @@ public class WithdrawalService(
 
   // only admin. Also allowed from RequireManualIntervention: the admin has
   // verified at the gateway that no money left, so refunding is safe.
-  public Task<Result<WithdrawalPrincipal>> Reject(Guid id, string completerId, string note)
+  public async Task<Result<WithdrawalPrincipal>> Reject(Guid id, string completerId, string note)
   {
-    return transactionManager.Start(
+    var read = await repo.Get(id, null).NullToError(id.ToString());
+    if (read.IsFailure()) return read.FailureOrDefault();
+    var current = read.SuccessOrDefault();
+    if (current.Principal.Record.Method == WithdrawalMethod.PayNow && current.Principal.Payout != null
+        && current.Principal.Status.Status == WithdrawStatus.RequireManualIntervention)
+    {
+      var proof = await this.GuardPayNowManualComplete(current, WithdrawalOperations.Reject);
+      if (proof.IsFailure()) return proof.FailureOrDefault();
+    }
+    return await transactionManager.Start(
       () =>
         repo.Get(id, null)
           .NullToError(id.ToString())
@@ -261,6 +272,9 @@ public class WithdrawalService(
                 WithdrawStatus.RequireManualIntervention
               )
           )
+          .DoAwait(DoType.MapErrors, w => Task.FromResult<Result<int>>(
+            w.Principal.Payout?.Attempt == current.Principal.Payout?.Attempt ? 0
+              : new InvalidWithdrawalOperationException("The payout changed; reload and retry.", w.Principal.Status.Status, WithdrawalOperations.Reject)))
           // Restore only this withdrawal's reserved slices.
           .DoAwait(
             DoType.MapErrors,
@@ -337,6 +351,9 @@ public class WithdrawalService(
                 WithdrawStatus.RequireManualIntervention
               )
           )
+          .DoAwait(DoType.MapErrors, w => Task.FromResult<Result<int>>(
+            w.Principal.Payout?.Attempt == current.Principal.Payout?.Attempt ? 0
+              : new InvalidWithdrawalOperationException("The payout changed; reload and retry.", w.Principal.Status.Status, WithdrawalOperations.Complete)))
           .DoAwait(DoType.MapErrors, w => this.ReleaseVettedFragments(w, release))
           .ThenAwait(async w =>
           {
@@ -375,12 +392,12 @@ public class WithdrawalService(
                       CompletedAt = DateTime.UtcNow,
                       CompleterId = completerId,
                     },
-                    new WithdrawalPayout
+                    (w.Principal.Payout ?? new WithdrawalPayout
                     {
-                      ConfirmationNumber = w.Principal.Payout?.ConfirmationNumber,
+                      ConfirmationNumber = null,
                       Fee = fee,
-                      Attempt = w.Principal.Payout?.Attempt ?? 0,
-                    }
+                      Attempt = 0,
+                    }) with { Fee = fee }
                   )
                   .NullToError(id.ToString())
               ));
@@ -390,7 +407,8 @@ public class WithdrawalService(
 
   public async Task<Result<WithdrawalPrincipal>> Approve(
     Guid id,
-    int refundWindowDays = DefaultRefundWindowDays
+    int refundWindowDays = DefaultRefundWindowDays,
+    string? payeeName = null
   )
   {
     // Phase 1 (claim): Pending -> Processing with a fresh attempt number, in
@@ -409,8 +427,10 @@ public class WithdrawalService(
           {
             var status = w.Principal.Status.Status;
             var redrive =
-              status == WithdrawStatus.Processing
-              && w.Principal.Payout is { ConfirmationNumber: null };
+              (status == WithdrawStatus.Processing
+                || (status == WithdrawStatus.RequireManualIntervention && w.Principal.Record.Method == WithdrawalMethod.PayNow))
+              && w.Principal.Payout is { ConfirmationNumber: null, PostSettlementFailure: false } p
+              && p.GatewayStatus is not ("FAILED" or "CANCELLED" or "REJECTED" or "RETURNED");
             if (status != WithdrawStatus.Pending && !redrive)
             {
               var r = new InvalidWithdrawalOperationException(
@@ -420,8 +440,30 @@ public class WithdrawalService(
               );
               return Task.FromResult((Result<(Withdrawal, WithdrawalPayout, bool)>)r);
             }
+            if (w.Principal.Payout?.PostSettlementFailure == true)
+              return Task.FromResult((Result<(Withdrawal, WithdrawalPayout, bool)>)new InvalidWithdrawalOperationException(
+                "This payout failed after settlement and requires manual finance reconciliation.", status, WithdrawalOperations.Approve));
+            if (w.Principal.Record.Method == WithdrawalMethod.PayNow)
+            {
+              var name = payeeName?.Trim().Normalize() ?? w.Principal.Record.PayeeName;
+              if (string.IsNullOrWhiteSpace(name))
+                return Task.FromResult((Result<(Withdrawal, WithdrawalPayout, bool)>)new PayeeNameException(true));
+              if (!PayNowTransferFields.ValidPayeeName(name))
+                return Task.FromResult((Result<(Withdrawal, WithdrawalPayout, bool)>)new PayeeNameException(false));
+              // The complete request must remain unchanged on a re-drive.
+              if (redrive && name != w.Principal.Record.PayeeName)
+                return Task.FromResult((Result<(Withdrawal, WithdrawalPayout, bool)>)new InvalidWithdrawalOperationException(
+                  "The payee name cannot change while a transfer may be in flight.", status, WithdrawalOperations.Approve));
+              // Airwallex only deduplicates request ids for seven days. Never
+              // re-send beyond that window: reconcile or resolve manually.
+              // https://www.airwallex.com/docs/api/payouts/transfers/create
+              if (redrive && DateTime.UtcNow - (w.Principal.Payout!.RequestedAt ?? w.Principal.CreatedAt) >= TimeSpan.FromDays(6))
+                return Task.FromResult((Result<(Withdrawal, WithdrawalPayout, bool)>)new InvalidWithdrawalOperationException(
+                  "This attempt is too old to safely resend. Reconcile the transfer or resolve it manually.", status, WithdrawalOperations.Approve));
+              w = w with { Principal = w.Principal with { Record = w.Principal.Record with { PayeeName = name } } };
+            }
             var payoutR = redrive
-              ? Task.FromResult((Result<WithdrawalPayout>)w.Principal.Payout!)
+              ? Task.FromResult((Result<WithdrawalPayout>)(w.Principal.Payout! with { ReconcileAttempts = 0 }))
               : feeCalculator
                 .Compute(FeeType.Withdrawal, w.Principal.Record.Amount)
                 .ThenAwait(fee =>
@@ -441,6 +483,9 @@ public class WithdrawalService(
                     new WithdrawalPayout
                     {
                       ConfirmationNumber = null,
+                      Reference = PayNowTransferFields.Build(id, w.Principal.Record.Amount, fee).Reference,
+                      Remarks = PayNowTransferFields.Build(id, w.Principal.Record.Amount, fee).Remarks,
+                      RequestedAt = DateTime.UtcNow,
                       Fee = fee,
                       Attempt = (w.Principal.Payout?.Attempt ?? 0) + 1,
                     }
@@ -450,7 +495,7 @@ public class WithdrawalService(
               repo.Update(
                   null,
                   id,
-                  null,
+                  w.Principal.Record,
                   new WithdrawalStatus { Status = WithdrawStatus.Processing },
                   null,
                   payout
@@ -477,6 +522,9 @@ public class WithdrawalService(
     var created = await payoutGateway.CreatePayout(
       new PayoutRequest
       {
+        PayeeName = withdrawal.Principal.Record.PayeeName!,
+        Reference = claimed.Reference!,
+        Remarks = claimed.Remarks!,
         RequestId = $"{id}-{claimed.Attempt}",
         Amount = withdrawal.Principal.Record.Amount - claimed.Fee,
         PayNowNumber = withdrawal.Principal.Record.PayNowNumber
@@ -496,24 +544,26 @@ public class WithdrawalService(
       // may just be the gateway deduplicating the original request id) — so
       // the withdrawal stays Processing and is re-driven later with the SAME
       // request id, or resolved by the original transfer's webhook.
+      await this.RecordPayoutProgress(id, claimed.Attempt, null,
+        !redrive && failure is PayoutRejectedException ? "REJECTED" : null,
+        "Airwallex could not confirm this payout. " + failure.Message);
       if (!redrive && failure is PayoutRejectedException)
       {
         var release = await transactionManager.Start(
-          () =>
-            repo.Update(
-                null,
-                id,
-                null,
-                new WithdrawalStatus { Status = WithdrawStatus.Pending },
-                null,
-                null
-              )
-              .NullToError(id.ToString())
+          () => repo.Get(id, null).NullToError(id.ToString()).ThenAwait(current =>
+          {
+            if (current.Principal.Status.Status != WithdrawStatus.Processing
+                || current.Principal.Payout?.Attempt != claimed.Attempt
+                || current.Principal.Payout.ConfirmationNumber != null)
+              return Task.FromResult((Result<WithdrawalPrincipal>)current.Principal);
+            return repo.Update(null, id, null, new WithdrawalStatus { Status = WithdrawStatus.Pending }, null)
+              .NullToError(id.ToString());
+          })
         );
         if (release.IsFailure())
           return release.FailureOrDefault();
       }
-      return failure;
+      return failure is PayoutRejectedException ? failure : new PayoutUnconfirmedException(failure);
     }
 
     // Phase 3: persist the confirmation number — conditionally. The claim may
@@ -525,7 +575,7 @@ public class WithdrawalService(
     // lost (e.g. the pod dies), the webhook normally resolves the withdrawal
     // via the request id; should the webhook ALSO be lost permanently, the
     // admin force-complete endpoint is the escape hatch (ForceCompletePayout).
-    return await transactionManager.Start(
+    var persisted = await transactionManager.Start(
       () =>
         repo.Get(id, null)
           .NullToError(id.ToString())
@@ -548,11 +598,21 @@ public class WithdrawalService(
                 payout with
                 {
                   ConfirmationNumber = created.SuccessOrDefault().Id,
+                  GatewayStatus = created.SuccessOrDefault().GatewayStatus,
+                  GatewayCheckedAt = DateTime.UtcNow,
+                  LastError = created.SuccessOrDefault().LastError,
                 }
               )
               .NullToError(id.ToString());
           })
     );
+    if (persisted.IsFailure()) return persisted.FailureOrDefault();
+    var raw = created.SuccessOrDefault().GatewayStatus?.ToUpperInvariant();
+    if (raw is "PAID" or "SETTLED")
+      return await this.CompletePayout(id, created.SuccessOrDefault().Id, claimed.Attempt);
+    if (raw is "FAILED" or "CANCELLED" or "REJECTED" or "RETURNED")
+      return await this.FailPayout(id, $"Airwallex reports {raw}: {created.SuccessOrDefault().LastError}. Requeue to retry or mark paid with a receipt.", claimed.Attempt);
+    return persisted;
   }
 
   // Card-refund phase 2: plan the net amount into refund fragments against
@@ -986,14 +1046,14 @@ public class WithdrawalService(
     );
   }
 
-  public Task<Result<WithdrawalPrincipal>> CompletePayout(
+  public async Task<Result<WithdrawalPrincipal>> CompletePayout(
     Guid id,
     string confirmationNumber,
     int? attempt,
     string? completerId = null
   )
   {
-    return transactionManager.Start(
+    var result = await transactionManager.Start(
       () =>
         repo.Get(id, null)
           .NullToError(id.ToString())
@@ -1001,6 +1061,13 @@ public class WithdrawalService(
           {
             var payout = w.Principal.Payout;
             var status = w.Principal.Status.Status;
+            if (payout?.PostSettlementFailure == true
+                || payout?.GatewayStatus is "FAILED" or "CANCELLED" or "REJECTED" or "RETURNED"
+                || w.Principal.Complete?.Receipt != null
+                || (attempt == null && payout?.ConfirmationNumber != confirmationNumber)
+                || w.Principal.Record.Method != WithdrawalMethod.PayNow
+                || (payout?.ConfirmationNumber != null && payout.ConfirmationNumber != confirmationNumber))
+              return Stale("The settled transfer does not match this withdrawal's PayNow attempt.");
 
             // idempotent redelivery: this exact transfer already completed
             // the withdrawal, acknowledge without moving money again
@@ -1008,13 +1075,17 @@ public class WithdrawalService(
               status == WithdrawStatus.Completed
               && payout?.ConfirmationNumber == confirmationNumber
             )
-              return Task.FromResult((Result<WithdrawalPrincipal>)w.Principal);
+              return repo.Update(null, id, null, null, null, payout! with {
+                GatewayStatus = payout!.GatewayStatus is "PAID" or "SETTLED" ? payout.GatewayStatus : "PAID",
+                GatewayCheckedAt = DateTime.UtcNow,
+                LastError = null,
+              }).NullToError(id.ToString());
 
-            // the webhook may only settle Processing; an admin force-complete
-            // (completerId set) may also settle a parked withdrawal
+            // A verified settlement also resolves a parked attempt: a late
+            // webhook can arrive after reconciliation required manual review.
             var allowed =
               status == WithdrawStatus.Processing
-              || (completerId != null && status == WithdrawStatus.RequireManualIntervention);
+              || status == WithdrawStatus.RequireManualIntervention;
             if (!allowed)
               return Stale(
                 $"settled event for transfer '{confirmationNumber}' but withdrawal '{id}' is '{status}'"
@@ -1057,12 +1128,22 @@ public class WithdrawalService(
                     payout with
                     {
                       ConfirmationNumber = confirmationNumber,
+                      GatewayStatus = payout.GatewayStatus is "PAID" or "SETTLED" ? payout.GatewayStatus : "PAID",
+                      GatewayCheckedAt = DateTime.UtcNow,
+                      LastError = null,
                     }
                   )
                   .NullToError(id.ToString())
               );
           })
     );
+    if (result.IsSuccess() && settlementEffects != null)
+    {
+      await settlementEffects.TryDeliver(id);
+      var refreshed = await repo.Get(id, null);
+      if (refreshed.IsSuccess() && refreshed.SuccessOrDefault() is { } fresh) return fresh.Principal;
+    }
+    return result;
   }
 
   // Admin escape hatch for a confirmed Processing (or parked) withdrawal
@@ -1089,7 +1170,16 @@ public class WithdrawalService(
                 WithdrawalOperations.CompletePayout
               )
           );
-        return this.CompletePayout(id, payout.ConfirmationNumber, payout.Attempt, completerId);
+        if (payout.PostSettlementFailure)
+          return Task.FromResult<Result<WithdrawalPrincipal>>(new InvalidWithdrawalOperationException(
+            "This payout failed after settlement and requires manual finance reconciliation.", status, WithdrawalOperations.CompletePayout));
+        return payoutGateway.GetPayoutStatus($"{id}-{payout.Attempt}", payout.ConfirmationNumber)
+          .ThenAwait(gateway => gateway.Outcome == PayoutOutcome.Settled
+            && gateway.ConfirmationNumber == payout.ConfirmationNumber
+            ? this.CompletePayout(id, payout.ConfirmationNumber, payout.Attempt, completerId)
+            : Task.FromResult<Result<WithdrawalPrincipal>>(new InvalidWithdrawalOperationException(
+              "Force completion requires Airwallex to confirm this exact transfer is paid. Use manual completion with a receipt for a payment made by hand.",
+              status, WithdrawalOperations.CompletePayout)));
       });
   }
 
@@ -1127,7 +1217,9 @@ public class WithdrawalService(
       return read.FailureOrDefault();
     var w = read.SuccessOrDefault();
     var payout = w.Principal.Payout;
-    if (w.Principal.Status.Status != WithdrawStatus.Processing || payout == null)
+    if ((w.Principal.Status.Status != WithdrawStatus.Processing
+          && !(w.Principal.Status.Status is WithdrawStatus.Completed or WithdrawStatus.RequireManualIntervention && w.Principal.Record.Method == WithdrawalMethod.PayNow))
+        || payout == null)
       return new InvalidWithdrawalOperationException(
         "Reconcile requires a 'Processing' withdrawal with payout bookkeeping",
         w.Principal.Status.Status,
@@ -1161,6 +1253,9 @@ public class WithdrawalService(
       if (lookup.IsSuccess())
       {
         var gateway = lookup.SuccessOrDefault();
+        var observed = await this.RecordPayoutProgress(id, payout.Attempt, gateway.ConfirmationNumber,
+          gateway.GatewayStatus, gateway.Outcome == PayoutOutcome.Failed ? $"Airwallex reports the transfer failed: {gateway.LastError}. Requeue to retry or mark paid with a receipt." : null);
+        if (observed.IsFailure()) return observed.FailureOrDefault();
         switch (gateway.Outcome)
         {
           case PayoutOutcome.Settled:
@@ -1168,11 +1263,16 @@ public class WithdrawalService(
           case PayoutOutcome.Failed:
             return await this.FailPayout(
               id,
-              "reconciliation: gateway reports the transfer terminally failed",
+              $"Airwallex transfer {gateway.GatewayStatus}: {gateway.LastError}. Requeue to retry or mark paid with a receipt.",
               payout.Attempt
             );
         }
+        if (gateway.Outcome == PayoutOutcome.InFlight && gateway.ConfirmationNumber != null
+            && new[] { "IN_APPROVAL", "SCHEDULED", "PROCESSING", "SENT" }.Contains(gateway.GatewayStatus?.ToUpperInvariant()))
+          return observed;
       }
+      else
+        await this.RecordPayoutProgress(id, payout.Attempt, null, null, "Could not refresh Airwallex transfer status. Try reconcile again.");
     }
 
     // Inconclusive: count the sweep; at the cap, park for a human. The write
@@ -1349,6 +1449,11 @@ public class WithdrawalService(
         return guard.FailureOrDefault();
       release = guard.SuccessOrDefault();
     }
+    else
+    {
+      var guard = await this.GuardPayNowManualComplete(current, WithdrawalOperations.Requeue);
+      if (guard.IsFailure()) return guard.FailureOrDefault();
+    }
 
     return await transactionManager.Start(
       () =>
@@ -1363,6 +1468,10 @@ public class WithdrawalService(
                 WithdrawStatus.RequireManualIntervention
               )
           )
+          .DoAwait(DoType.MapErrors, w => Task.FromResult<Result<int>>(
+            w.Principal.Payout?.Attempt == current.Principal.Payout?.Attempt ? 0
+              : new InvalidWithdrawalOperationException("The payout attempt changed; reload and retry.",
+                w.Principal.Status.Status, WithdrawalOperations.Requeue)))
           .DoAwait(
             DoType.MapErrors,
             async _ =>
@@ -1558,9 +1667,9 @@ public class WithdrawalService(
   // current attempt's transfer must be provably not moving money. Settled
   // means it already paid — that is Force complete, not a second payout by
   // hand; in flight means it still may. Refused too when the gateway cannot
-  // be asked. NotFound / Failed are dead, so the admin's own payout is the
-  // only one.
-  private async Task<Result<int>> GuardPayNowManualComplete(Withdrawal w)
+  // be asked. Only an authoritative Failed result proves retirement; NotFound
+  // may mean a previously submitted create is still being accepted.
+  private async Task<Result<int>> GuardPayNowManualComplete(Withdrawal w, string operation = WithdrawalOperations.Complete)
   {
     var payout = w.Principal.Payout;
     if (payout == null)
@@ -1573,17 +1682,19 @@ public class WithdrawalService(
       return new InvalidWithdrawalOperationException(
         "Could not read this withdrawal's PayNow transfer from Airwallex, so zinc cannot prove it is not moving money — try again later",
         w.Principal.Status.Status,
-        WithdrawalOperations.Complete
+        operation
       );
     var outcome = lookup.SuccessOrDefault().Outcome;
-    if (outcome is PayoutOutcome.Failed or PayoutOutcome.NotFound)
+    if (outcome == PayoutOutcome.Failed)
       return 0;
     return new InvalidWithdrawalOperationException(
-      outcome == PayoutOutcome.Settled
+      outcome == PayoutOutcome.NotFound
+        ? "Airwallex has not found this submitted attempt yet; a delayed create may still succeed. Keep the attempt and reconcile again; do not requeue or pay by hand."
+      : outcome == PayoutOutcome.Settled
         ? "Airwallex reports this withdrawal's PayNow transfer as settled — the user was already paid; use Force complete instead"
         : "This withdrawal's PayNow transfer is still in flight at Airwallex — completing by hand could pay the user twice; wait for it to settle or fail",
       w.Principal.Status.Status,
-      WithdrawalOperations.Complete
+      operation
     );
   }
 
@@ -1635,13 +1746,41 @@ public class WithdrawalService(
     return open.Count;
   }
 
-  public Task<Result<WithdrawalPrincipal>> FailPayout(Guid id, string reason, int? attempt)
+  public async Task<Result<WithdrawalPrincipal>> RecordPayoutProgress(
+    Guid id, int? attempt, string? transferId, string? gatewayStatus, string? lastError = null)
   {
-    // Status-only: the reserve was never collected, so returning to Pending
-    // makes the withdrawal eligible for another approve attempt (which mints
-    // a fresh gateway request id — safe, because the gateway reported this
-    // attempt's transfer as terminally failed)
-    return transactionManager.Start(
+    await using var held = payoutLock != null && gatewayStatus is "FAILED" or "CANCELLED" or "REJECTED" or "RETURNED"
+      ? await payoutLock.Lock(id) : null;
+    return await transactionManager.Start(() => repo.Get(id, null).NullToError(id.ToString()).ThenAwait(w =>
+    {
+      var p = w.Principal.Payout;
+      if (w.Principal.Record.Method != WithdrawalMethod.PayNow || p == null
+          || (attempt != null && p.Attempt != attempt)
+          || (attempt == null && (transferId == null || p.ConfirmationNumber != transferId))
+          || (p.ConfirmationNumber != null && transferId != null && p.ConfirmationNumber != transferId)
+          || (p.PostSettlementFailure && gatewayStatus is not ("FAILED" or "CANCELLED" or "REJECTED" or "RETURNED"))
+          || w.Principal.Complete?.Receipt != null
+          || (w.Principal.Status.Status == WithdrawStatus.Completed && gatewayStatus is not ("FAILED" or "CANCELLED" or "REJECTED" or "RETURNED"))
+          || w.Principal.Status.Status is WithdrawStatus.Rejected or WithdrawStatus.Cancel
+          || (p.GatewayStatus is "FAILED" or "CANCELLED" or "REJECTED" or "RETURNED"
+              && gatewayStatus is not ("FAILED" or "CANCELLED" or "REJECTED" or "RETURNED")))
+        return Task.FromResult((Result<WithdrawalPrincipal>)w.Principal);
+      return repo.Update(null, id, null, null, null, p with
+      {
+        ConfirmationNumber = transferId ?? p.ConfirmationNumber,
+        GatewayStatus = gatewayStatus ?? p.GatewayStatus,
+        GatewayCheckedAt = DateTime.UtcNow,
+        LastError = p.PostSettlementFailure ? p.LastError : lastError is { Length: > 4096 } ? lastError[..4096] : lastError,
+      }).NullToError(id.ToString());
+    }));
+  }
+
+  public async Task<Result<WithdrawalPrincipal>> FailPayout(Guid id, string reason, int? attempt)
+  {
+    // Park without collecting or releasing reserve. The admin can explicitly
+    // requeue a provably dead transfer, or complete a verified manual payment.
+    await using var held = payoutLock == null ? null : await payoutLock.Lock(id);
+    return await transactionManager.Start(
       () =>
         repo.Get(id, null)
           .NullToError(id.ToString())
@@ -1650,12 +1789,13 @@ public class WithdrawalService(
             var status = w.Principal.Status.Status;
             var payout = w.Principal.Payout;
 
-            // idempotent redelivery: an earlier failure event already
-            // returned it to Pending
-            if (status == WithdrawStatus.Pending)
+            if (w.Principal.Complete?.Receipt != null)
+              return Stale("A historical failed transfer cannot undo a verified manual payment.");
+            // Idempotent failure redelivery cannot reopen a decided attempt.
+            if (status is WithdrawStatus.Pending or WithdrawStatus.RequireManualIntervention)
               return Task.FromResult((Result<WithdrawalPrincipal>)w.Principal);
 
-            if (status != WithdrawStatus.Processing)
+            if (status is not (WithdrawStatus.Processing or WithdrawStatus.Completed))
               return Stale($"failure event for withdrawal '{id}' in '{status}': {reason}");
 
             // a failure event for a superseded attempt must not release the
@@ -1665,17 +1805,22 @@ public class WithdrawalService(
                 $"failure event for attempt {attempt} of withdrawal '{id}', current attempt is {payout.Attempt}"
               );
 
-            // the confirmation number belongs to the transfer that just
-            // failed; clear it so later flows can never present a dead
-            // transfer as proof of payment (attempt and fee are kept — the
-            // attempt counter guarantees request-id uniqueness)
+            // Retain transfer id and failure diagnostics as evidence for the
+            // admin. Completion requires its own explicit settlement proof.
             return repo.Update(
                 null,
                 id,
                 null,
-                new WithdrawalStatus { Status = WithdrawStatus.Pending },
+                new WithdrawalStatus { Status = WithdrawStatus.RequireManualIntervention },
                 null,
-                payout == null ? null : payout with { ConfirmationNumber = null }
+                payout == null ? null : payout with
+                {
+                  PostSettlementFailure = status == WithdrawStatus.Completed,
+                  GatewayStatus = payout.GatewayStatus is "FAILED" or "CANCELLED" or "REJECTED" or "RETURNED" ? payout.GatewayStatus : "FAILED",
+                  LastError = status == WithdrawStatus.Completed
+                    ? "POST-SETTLEMENT FAILURE: " + reason + " Funds and ledger require manual finance reconciliation. Automated retry and completion are blocked."
+                    : reason,
+                }
               )
               .NullToError(id.ToString());
           })
@@ -1753,6 +1898,10 @@ public class WithdrawalService(
     params WithdrawStatus[] allowed
   )
   {
+    if (w.Principal.Payout?.PostSettlementFailure == true)
+      return Task.FromResult<Result<int>>(new InvalidWithdrawalOperationException(
+        "Airwallex reported a failure after settlement. Funds and ledger need manual finance reconciliation; payout actions are blocked to prevent paying twice.",
+        w.Principal.Status.Status, operation));
     if (allowed.Length == 0)
       allowed = [WithdrawStatus.Pending];
     if (allowed.Contains(w.Principal.Status.Status))

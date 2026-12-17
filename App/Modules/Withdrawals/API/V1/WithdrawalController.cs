@@ -21,6 +21,7 @@ namespace App.Modules.Withdrawals.API.V1;
 [ApiController]
 [Consumes(MediaTypeNames.Application.Json)]
 [Route("api/v{version:apiVersion}/[controller]")]
+[Route("api/v{version:apiVersion}/withdrawals")]
 public class WithdrawalController(
   IWithdrawalService service,
   CreateWithdrawalReqValidator createWithdrawalReqValidator,
@@ -37,6 +38,9 @@ public class WithdrawalController(
 ) : AtomiControllerBase(h)
 {
   private int RefundWindowDays => withdrawalOptions.Value.RefundWindowDays;
+  private bool CanSeePayoutDiagnostics => h.FieldToScope(this.User, AuthRoles.Field)
+    .Any(role => role.Equals(AuthRoles.Admin, StringComparison.OrdinalIgnoreCase)
+      || role.Equals(AuthRoles.Owner, StringComparison.OrdinalIgnoreCase));
 
   // DEPRECATED: kept only so already-deployed frontends keep working during
   // rollout — use GET Fee/{type} instead, which also carries the flat
@@ -60,7 +64,7 @@ public class WithdrawalController(
         searchWithdrawalQueryValidator.ValidateAsyncResult(query, "Invalid SearchWithdrawalQuery")
       )
       .ThenAwait(q => service.Search(q.ToDomain()))
-      .Then(x => x.Select(u => u.ToRes()), Errors.MapNone)
+      .Then(x => x.Select(u => u.ToRes(this.CanSeePayoutDiagnostics)), Errors.MapNone)
       .ThenAwait(x => enrich.Enrich(x));
 
     return this.ReturnResult(x);
@@ -210,7 +214,7 @@ public class WithdrawalController(
   {
     var wallet = await this.GuardOrAllAsync(userId, AuthRoles.Field, AuthRoles.Admin)
       .ThenAwait(_ => service.Get(id, userId))
-      .Then(x => x?.ToRes(), Errors.MapNone)
+      .Then(x => x?.ToRes(this.CanSeePayoutDiagnostics), Errors.MapNone)
       .ThenAwait(x => Utility.Utils.ToNullableTaskResultOr(x, r => enrich.Enrich(r)));
 
     return this.ReturnNullableResult(
@@ -230,7 +234,7 @@ public class WithdrawalController(
         createWithdrawalReqValidator.ValidateAsyncResult(req, "Invalid CreateWithdrawalReq")
       )
       .ThenAwait(r => service.Create(userId, r.ToDomain(), this.RefundWindowDays))
-      .Then(x => x.ToRes(), Errors.MapNone)
+      .Then(x => x.ToRes(this.CanSeePayoutDiagnostics), Errors.MapNone)
       .ThenAwait(x => enrich.Enrich(x));
 
     return this.ReturnResult(withdrawal);
@@ -248,7 +252,7 @@ public class WithdrawalController(
         cancelWithdrawalReqValidator
           .ValidateAsyncResult(req, "Invalid CancelWithdrawalReq")
           .ThenAwait(r => service.Cancel(id, userId, r.Note))
-          .Then(x => x.ToRes(), Errors.MapNone)
+          .Then(x => x.ToRes(this.CanSeePayoutDiagnostics), Errors.MapNone)
       )
       .ThenAwait(enrich.Enrich);
 
@@ -265,7 +269,7 @@ public class WithdrawalController(
     var withdrawal = await rejectWithdrawalReqValidator
       .ValidateAsyncResult(req, "Invalid RejectWithdrawalReq")
       .ThenAwait(x => service.Reject(id, userId!, req.Note))
-      .Then(x => x.ToRes(), Errors.MapNone)
+      .Then(x => x.ToRes(this.CanSeePayoutDiagnostics), Errors.MapNone)
       .ThenAwait(enrich.Enrich);
 
     return this.ReturnResult(withdrawal);
@@ -279,11 +283,13 @@ public class WithdrawalController(
   // safe (the tin nightly sweep is being disabled by config; approve then
   // happens on an admin click and behaves identically).
   [Authorize(Policy = AuthPolicies.AdminOrTin), HttpPost("{id:guid}/approve")]
-  public async Task<ActionResult<WithdrawalPrincipalRes>> Approve(Guid id)
+  public async Task<ActionResult<WithdrawalPrincipalRes>> Approve(
+    Guid id,
+    [FromBody(EmptyBodyBehavior = Microsoft.AspNetCore.Mvc.ModelBinding.EmptyBodyBehavior.Allow)] ApproveWithdrawalReq? req = null)
   {
     var x = await service
-      .Approve(id, this.RefundWindowDays)
-      .Then(w => w.ToRes(), Errors.MapNone)
+      .Approve(id, this.RefundWindowDays, req?.PayeeName)
+      .Then(w => w.ToRes(this.CanSeePayoutDiagnostics), Errors.MapNone)
       .ThenAwait(enrich.Enrich);
     return this.ReturnResult(x);
   }
@@ -335,7 +341,7 @@ public class WithdrawalController(
     var userId = this.Sub();
     var x = await service
       .ForceCompletePayout(id, userId!)
-      .Then(w => w.ToRes(), Errors.MapNone)
+      .Then(w => w.ToRes(this.CanSeePayoutDiagnostics), Errors.MapNone)
       .ThenAwait(enrich.Enrich);
     return this.ReturnResult(x);
   }
@@ -347,7 +353,18 @@ public class WithdrawalController(
   {
     var x = await service
       .Reconcile(id)
-      .Then(w => w.ToRes(), Errors.MapNone)
+      .Then(w => w.ToRes(this.CanSeePayoutDiagnostics), Errors.MapNone)
+      .ThenAwait(enrich.Enrich);
+    return this.ReturnResult(x);
+  }
+
+  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/payout-receipt")]
+  public async Task<ActionResult<WithdrawalPrincipalRes>> PayoutReceipt(Guid id,
+    [FromServices] App.Modules.Withdrawals.Data.WithdrawalSettlementEffects effects)
+  {
+    var x = await effects.Regenerate(id)
+      .ThenAwait(_ => service.Get(id, null).NullToError(id.ToString()))
+      .Then(w => w.Principal.ToRes(this.CanSeePayoutDiagnostics), Errors.MapNone)
       .ThenAwait(enrich.Enrich);
     return this.ReturnResult(x);
   }
@@ -359,7 +376,7 @@ public class WithdrawalController(
   {
     var x = await service
       .Requeue(id)
-      .Then(w => w.ToRes(), Errors.MapNone)
+      .Then(w => w.ToRes(this.CanSeePayoutDiagnostics), Errors.MapNone)
       .ThenAwait(enrich.Enrich);
     return this.ReturnResult(x);
   }
@@ -375,7 +392,7 @@ public class WithdrawalController(
     await file.CopyToAsync(stream);
     var x = await service
       .Complete(id, userId!, "", stream)
-      .Then(x => x.ToRes(), Errors.MapNone)
+      .Then(x => x.ToRes(this.CanSeePayoutDiagnostics), Errors.MapNone)
       .ThenAwait(enrich.Enrich);
     return this.ReturnResult(x);
   }

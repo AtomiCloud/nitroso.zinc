@@ -31,7 +31,8 @@ public class WithdrawalServiceGuardTests
     FakeWalletRepository Wallet,
     FakeTransactionRepository Txn,
     FakePayoutGateway Gateway
-  ) Make(Withdrawal? withdrawal, GatewayMode mode = GatewayMode.Succeeds)
+  ) Make(Withdrawal? withdrawal, GatewayMode mode = GatewayMode.Succeeds,
+    PayNowMode payNowMode = PayNowMode.Enabled, IWithdrawalSettlementEffects? effects = null)
   {
     var repo = new FakeWithdrawalRepository(withdrawal);
     var wallet = new FakeWalletRepository();
@@ -55,10 +56,10 @@ public class WithdrawalServiceGuardTests
         new WithdrawalSettingsRecord
         {
           CardRefundEnabled = true,
-          PayNowMode = PayNowMode.Enabled,
+          PayNowMode = payNowMode,
           SweepEnabled = false,
         }
-      )
+      ), effects
     );
     return (service, repo, wallet, txn, gateway);
   }
@@ -81,6 +82,7 @@ public class WithdrawalServiceGuardTests
           Amount = Amount,
           Method = WithdrawalMethod.PayNow,
           PayNowNumber = "91234567",
+          PayeeName = "Jane Tan",
         },
         Complete = null,
         Payout = payout,
@@ -103,6 +105,119 @@ public class WithdrawalServiceGuardTests
       },
       Completer = null,
     };
+  }
+
+  [Fact]
+  public async Task Approve_requires_a_payee_name_before_claiming_or_sending()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    w = w with { Principal = w.Principal with { Record = w.Principal.Record with { PayeeName = null } } };
+    var (service, repo, _, _, gateway) = Make(w);
+    var result = await service.Approve(w.Principal.Id);
+    result.FailureOrDefault().Should().BeOfType<PayeeNameException>()
+      .Which.Code.Should().Be("payee_name_required");
+    gateway.Requests.Should().BeEmpty();
+    repo.StatusWrites.Should().BeEmpty();
+  }
+
+  [Theory]
+  [InlineData("")]
+  [InlineData("J")]
+  [InlineData("Jane123")]
+  [InlineData("Jane\nTan")]
+  [InlineData("<script>")]
+  public async Task Approve_validates_provided_names_without_sending(string name)
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    var (service, repo, _, _, gateway) = Make(w);
+    var result = await service.Approve(w.Principal.Id, payeeName: name);
+    result.IsFailure().Should().BeTrue();
+    gateway.Requests.Should().BeEmpty();
+    repo.StatusWrites.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task Approve_stores_trimmed_name_and_snapshots_full_reference_and_remarks()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    var (service, repo, _, _, gateway) = Make(w);
+    (await service.Approve(w.Principal.Id, payeeName: "  Jane Ann Tan  ")).IsSuccess().Should().BeTrue();
+    var stored = (await repo.Get(w.Principal.Id, null)).SuccessOrDefault()!;
+    stored.Principal.Record.PayeeName.Should().Be("Jane Ann Tan");
+    gateway.Requests.Single().PayeeName.Should().Be("Jane Ann Tan");
+    gateway.Requests.Single().Reference.Should().Contain(w.Principal.Id.ToString());
+    repo.LastPayoutWritten!.Remarks.Should().Be(gateway.Requests.Single().Remarks);
+  }
+
+  [Fact]
+  public async Task FallbackOnly_still_allows_approval_of_existing_paynow_withdrawals()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    var (service, _, _, _, gateway) = Make(w, payNowMode: PayNowMode.FallbackOnly);
+    (await service.Approve(w.Principal.Id)).IsSuccess().Should().BeTrue();
+    gateway.Requests.Should().ContainSingle();
+  }
+
+  [Fact]
+  public async Task Double_approve_with_confirmed_transfer_sends_once()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    var (service, _, _, _, gateway) = Make(w);
+    (await service.Approve(w.Principal.Id)).IsSuccess().Should().BeTrue();
+    (await service.Approve(w.Principal.Id)).IsFailure().Should().BeTrue();
+    gateway.Requests.Should().ContainSingle();
+  }
+
+  [Fact]
+  public async Task Redrive_does_not_change_name_or_reuse_expired_idempotency_window()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Processing,
+      new WithdrawalPayout { ConfirmationNumber = null, Attempt = 1, Fee = Fee, RequestedAt = DateTime.UtcNow.AddDays(-8) });
+    var (service, _, _, _, gateway) = Make(w);
+    (await service.Approve(w.Principal.Id)).IsFailure().Should().BeTrue();
+    (await service.Approve(w.Principal.Id, payeeName: "Another Person")).IsFailure().Should().BeTrue();
+    gateway.Requests.Should().BeEmpty();
+  }
+
+  [Theory]
+  [InlineData("IN_APPROVAL")]
+  [InlineData("SCHEDULED")]
+  [InlineData("PROCESSING")]
+  [InlineData("SENT")]
+  public async Task Reconcile_confirmed_inflight_keeps_processing_and_exposes_raw_status(string status)
+  {
+    var w = WithdrawalWith(WithdrawStatus.Processing,
+      new WithdrawalPayout { ConfirmationNumber = "transfer-9", Attempt = 1, Fee = Fee });
+    var (service, repo, wallet, _, gateway) = Make(w);
+    gateway.LookupResult = new PayoutStatus { ConfirmationNumber = "transfer-9", Outcome = PayoutOutcome.InFlight, GatewayStatus = status };
+    var result = await service.Reconcile(w.Principal.Id);
+    result.IsSuccess().Should().BeTrue();
+    repo.LastPayoutWritten!.GatewayStatus.Should().Be(status);
+    repo.LastPayoutWritten.GatewayCheckedAt.Should().NotBeNull();
+    repo.LastPayoutWritten.ReconcileAttempts.Should().Be(0);
+    wallet.WithdrawCalls.Should().Be(0);
+  }
+
+  [Fact]
+  public async Task Parked_unknown_attempt_can_be_redriven_with_the_same_request_id()
+  {
+    var w = WithdrawalWith(WithdrawStatus.RequireManualIntervention,
+      new WithdrawalPayout { ConfirmationNumber = null, Attempt = 2, Fee = Fee, RequestedAt = DateTime.UtcNow.AddDays(-2) });
+    var (service, _, _, _, gateway) = Make(w);
+    (await service.Approve(w.Principal.Id)).IsSuccess().Should().BeTrue();
+    gateway.Requests.Single().RequestId.Should().Be($"{w.Principal.Id}-2");
+  }
+
+  [Fact]
+  public async Task A_paid_replay_repairs_legacy_gateway_status_without_collecting_again()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Completed,
+      new WithdrawalPayout { ConfirmationNumber = "transfer-9", Attempt = 1, Fee = Fee });
+    var (service, repo, wallet, txn, _) = Make(w);
+    (await service.CompletePayout(w.Principal.Id, "transfer-9", 1)).IsSuccess().Should().BeTrue();
+    repo.LastPayoutWritten!.GatewayStatus.Should().Be("PAID");
+    wallet.WithdrawCalls.Should().Be(0);
+    txn.Records.Should().BeEmpty();
   }
 
   // ---- Approve ----
@@ -329,7 +444,7 @@ public class WithdrawalServiceGuardTests
   // ---- FailPayout (webhook failure) ----
 
   [Fact]
-  public async Task FailPayout_processing_returns_to_pending_without_money()
+  public async Task FailPayout_processing_parks_for_manual_resolution_without_money()
   {
     var w = WithdrawalWith(
       WithdrawStatus.Processing,
@@ -340,32 +455,37 @@ public class WithdrawalServiceGuardTests
     var result = await service.FailPayout(w.Principal.Id, "transfer failed", 1);
 
     result.IsSuccess().Should().BeTrue();
-    repo.StatusWrites.Should().ContainSingle(s => s.Status == WithdrawStatus.Pending);
+    repo.StatusWrites.Should().ContainSingle(s => s.Status == WithdrawStatus.RequireManualIntervention);
     wallet.WithdrawCalls.Should().Be(0);
     wallet.CancelWithdrawCalls.Should().Be(0, "the reserve was never collected, nothing to refund");
     txn.Records.Should().BeEmpty();
   }
 
   [Fact]
-  public async Task FailPayout_from_completed_is_rejected()
+  public async Task Failure_after_paid_requires_manual_finance_reconciliation_and_cannot_pay_again()
   {
-    var w = WithdrawalWith(
-      WithdrawStatus.Completed,
-      new WithdrawalPayout { ConfirmationNumber = "transfer-9", Fee = Fee, Attempt = 1 }
-    );
-    var (service, repo, _, _, _) = Make(w);
-
-    var result = await service.FailPayout(w.Principal.Id, "late failure event", 1);
-
-    result.IsSuccess().Should().BeFalse("a settled withdrawal must never be reopened");
-    repo.StatusWrites.Should().BeEmpty();
+    var w = WithdrawalWith(WithdrawStatus.Completed,
+      new WithdrawalPayout { ConfirmationNumber = "transfer-9", Fee = Fee, Attempt = 1, GatewayStatus = "PAID" });
+    var (service, repo, wallet, txn, gateway) = Make(w);
+    var result = await service.FailPayout(w.Principal.Id, "Account closed", 1);
+    result.IsSuccess().Should().BeTrue();
+    repo.LastPayoutWritten!.PostSettlementFailure.Should().BeTrue();
+    repo.LastPayoutWritten.LastError.Should().Contain("POST-SETTLEMENT FAILURE");
+    repo.StatusWrites.Should().ContainSingle(x => x.Status == WithdrawStatus.RequireManualIntervention);
+    (await service.CompletePayout(w.Principal.Id, "transfer-9", 1)).IsFailure().Should().BeTrue("older PAID replay cannot erase a bank return");
+    (await service.Requeue(w.Principal.Id)).IsFailure().Should().BeTrue();
+    (await service.ForceCompletePayout(w.Principal.Id, "admin")).IsFailure().Should().BeTrue();
+    (await service.Approve(w.Principal.Id)).IsFailure().Should().BeTrue();
+    wallet.WithdrawCalls.Should().Be(0);
+    txn.Records.Should().BeEmpty();
+    gateway.Requests.Should().BeEmpty();
   }
 
   [Fact]
-  public async Task FailPayout_clears_the_dead_transfers_confirmation_number()
+  public async Task FailPayout_preserves_failed_transfer_for_admin_diagnostics()
   {
-    // a failed transfer's id must never survive as "proof of payment" for a
-    // later manual completion
+    // Preserve the failed transfer id for diagnosis; raw status and the
+    // last error clearly distinguish it from proof of payment.
     var w = WithdrawalWith(
       WithdrawStatus.Processing,
       new WithdrawalPayout { ConfirmationNumber = "transfer-dead", Fee = Fee, Attempt = 1 }
@@ -375,8 +495,40 @@ public class WithdrawalServiceGuardTests
     var result = await service.FailPayout(w.Principal.Id, "transfer failed", 1);
 
     result.IsSuccess().Should().BeTrue();
-    repo.LastPayoutWritten!.ConfirmationNumber.Should().BeNull();
+    repo.LastPayoutWritten!.ConfirmationNumber.Should().Be("transfer-dead");
+    repo.LastPayoutWritten.LastError.Should().Be("transfer failed");
     repo.LastPayoutWritten.Attempt.Should().Be(1, "the attempt counter must survive for uniqueness");
+  }
+
+  [Theory]
+  [InlineData(PayoutOutcome.Failed)]
+  [InlineData(PayoutOutcome.InFlight)]
+  [InlineData(PayoutOutcome.NotFound)]
+  public async Task ForceComplete_requires_gateway_proof_of_payment(PayoutOutcome outcome)
+  {
+    var w = WithdrawalWith(WithdrawStatus.RequireManualIntervention,
+      new WithdrawalPayout { ConfirmationNumber = "transfer-dead", Attempt = 1, Fee = Fee });
+    var (service, _, wallet, txn, gateway) = Make(w);
+    gateway.LookupResult = new PayoutStatus { Outcome = outcome, ConfirmationNumber = "transfer-dead" };
+    (await service.ForceCompletePayout(w.Principal.Id, "admin")).IsFailure().Should().BeTrue();
+    wallet.WithdrawCalls.Should().Be(0);
+    txn.Records.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task A_historical_transfer_failure_does_not_undo_a_manual_payment()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Completed,
+      new WithdrawalPayout { ConfirmationNumber = "transfer-9", Fee = Fee, Attempt = 1 });
+    w = w with { Principal = w.Principal with { Complete = new() {
+      Receipt = "admin-receipt.pdf", Note = "Paid manually", CompleterId = "admin", CompletedAt = DateTime.UtcNow,
+    } } };
+    var (service, repo, wallet, txn, _) = Make(w);
+    await service.RecordPayoutProgress(w.Principal.Id, 1, "transfer-9", "FAILED", "historical failure");
+    (await service.FailPayout(w.Principal.Id, "historical failure", 1)).IsFailure().Should().BeTrue();
+    repo.StatusWrites.Should().BeEmpty();
+    wallet.WithdrawCalls.Should().Be(0);
+    txn.Records.Should().BeEmpty();
   }
 
   // ---- ForceCompletePayout (admin escape hatch) ----
@@ -388,7 +540,8 @@ public class WithdrawalServiceGuardTests
       WithdrawStatus.Processing,
       new WithdrawalPayout { ConfirmationNumber = "transfer-9", Fee = Fee, Attempt = 1 }
     );
-    var (service, repo, wallet, txn, _) = Make(w);
+    var (service, repo, wallet, txn, gateway) = Make(w);
+    gateway.LookupResult = new PayoutStatus { Outcome = PayoutOutcome.Settled, ConfirmationNumber = "transfer-9" };
 
     var result = await service.ForceCompletePayout(w.Principal.Id, "admin-1");
 
@@ -550,7 +703,7 @@ public class WithdrawalServiceGuardTests
   }
 
   [Fact]
-  public async Task Reconcile_failed_transfer_returns_to_pending_without_money()
+  public async Task Reconcile_failed_transfer_parks_for_resolution_without_money()
   {
     var w = WithdrawalWith(
       WithdrawStatus.Processing,
@@ -566,8 +719,8 @@ public class WithdrawalServiceGuardTests
     var result = await service.Reconcile(w.Principal.Id);
 
     result.IsSuccess().Should().BeTrue();
-    repo.StatusWrites.Should().ContainSingle(s => s.Status == WithdrawStatus.Pending);
-    repo.LastPayoutWritten!.ConfirmationNumber.Should().BeNull("the dead transfer is cleared");
+    repo.StatusWrites.Should().ContainSingle(s => s.Status == WithdrawStatus.RequireManualIntervention);
+    repo.LastPayoutWritten!.ConfirmationNumber.Should().Be("transfer-9", "retain failure evidence for the admin");
     wallet.WithdrawCalls.Should().Be(0);
     txn.Records.Should().BeEmpty();
   }
@@ -642,8 +795,6 @@ public class WithdrawalServiceGuardTests
 
   [Theory]
   [InlineData(WithdrawStatus.Pending)]
-  [InlineData(WithdrawStatus.Completed)]
-  [InlineData(WithdrawStatus.RequireManualIntervention)]
   public async Task Reconcile_from_disallowed_status_is_rejected(WithdrawStatus status)
   {
     var w = WithdrawalWith(
@@ -657,6 +808,49 @@ public class WithdrawalServiceGuardTests
     result.IsSuccess().Should().BeFalse();
     result.FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>();
     gateway.LastLookup.Should().BeNull("no gateway call for a non-Processing withdrawal");
+  }
+
+  [Theory]
+  [InlineData(PayoutOutcome.InFlight)]
+  [InlineData(PayoutOutcome.Settled)]
+  public async Task Requeue_refuses_live_or_settled_paynow_transfers(PayoutOutcome outcome)
+  {
+    var w = WithdrawalWith(WithdrawStatus.RequireManualIntervention,
+      new WithdrawalPayout { ConfirmationNumber = "transfer-9", Attempt = 1, Fee = Fee });
+    var (service, repo, _, _, gateway) = Make(w);
+    gateway.LookupResult = new PayoutStatus { Outcome = outcome, ConfirmationNumber = "transfer-9" };
+    (await service.Requeue(w.Principal.Id)).IsFailure().Should().BeTrue();
+    repo.StatusWrites.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task Definitive_failed_event_dominates_an_older_paid_event()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Processing,
+      new WithdrawalPayout { ConfirmationNumber = "transfer-9", Fee = Fee, Attempt = 1 });
+    var (service, repo, wallet, txn, _) = Make(w);
+    await service.RecordPayoutProgress(w.Principal.Id, 1, "transfer-9", "FAILED", "Bank rejected transfer");
+    await service.FailPayout(w.Principal.Id, "Bank rejected transfer", 1);
+    await service.RecordPayoutProgress(w.Principal.Id, 1, "transfer-9", "PAID");
+    (await service.CompletePayout(w.Principal.Id, "transfer-9", 1)).IsFailure().Should().BeTrue();
+    repo.LastPayoutWritten!.GatewayStatus.Should().Be("FAILED");
+    wallet.WithdrawCalls.Should().Be(0);
+    txn.Records.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task Not_found_does_not_retire_a_possibly_pending_create()
+  {
+    var w = WithdrawalWith(WithdrawStatus.RequireManualIntervention, ParkedPayout());
+    var (service, repo, wallet, txn, gateway) = Make(w);
+    gateway.LookupResult = new PayoutStatus { Outcome = PayoutOutcome.NotFound, ConfirmationNumber = null };
+    (await service.Requeue(w.Principal.Id)).IsFailure().Should().BeTrue();
+    (await service.Complete(w.Principal.Id, "admin", "manual", new MemoryStream([1]))).IsFailure().Should().BeTrue();
+    (await service.Reject(w.Principal.Id, "admin", "reject")).IsFailure().Should().BeTrue();
+    repo.StatusWrites.Should().BeEmpty();
+    wallet.WithdrawCalls.Should().Be(0);
+    wallet.CancelWithdrawCalls.Should().Be(0);
+    txn.Records.Should().BeEmpty();
   }
 
   // ---- RequireManualIntervention resolutions ----
@@ -674,7 +868,8 @@ public class WithdrawalServiceGuardTests
         ReconcileAttempts = 8,
       }
     );
-    var (service, repo, wallet, _, _) = Make(w);
+    var (service, repo, wallet, _, gateway) = Make(w);
+    gateway.LookupResult = new PayoutStatus { Outcome = PayoutOutcome.Failed, ConfirmationNumber = "transfer-9" };
 
     var result = await service.Requeue(w.Principal.Id);
 
@@ -708,7 +903,8 @@ public class WithdrawalServiceGuardTests
       WithdrawStatus.RequireManualIntervention,
       new WithdrawalPayout { ConfirmationNumber = null, Fee = Fee, Attempt = 1 }
     );
-    var (service, repo, wallet, txn, _) = Make(w);
+    var (service, repo, wallet, txn, gateway) = Make(w);
+    gateway.LookupResult = new PayoutStatus { Outcome = PayoutOutcome.Failed, ConfirmationNumber = "transfer-9" };
 
     var result = await service.Reject(w.Principal.Id, "admin-1", "gateway shows no transfer");
 
@@ -725,7 +921,8 @@ public class WithdrawalServiceGuardTests
       WithdrawStatus.RequireManualIntervention,
       new WithdrawalPayout { ConfirmationNumber = "transfer-9", Fee = Fee, Attempt = 1 }
     );
-    var (service, repo, wallet, txn, _) = Make(w);
+    var (service, repo, wallet, txn, gateway) = Make(w);
+    gateway.LookupResult = new PayoutStatus { Outcome = PayoutOutcome.Settled, ConfirmationNumber = "transfer-9" };
 
     var result = await service.ForceCompletePayout(w.Principal.Id, "admin-1");
 
@@ -826,7 +1023,6 @@ public class WithdrawalServiceGuardTests
 
   [Theory]
   [InlineData(PayoutOutcome.Failed)]
-  [InlineData(PayoutOutcome.NotFound)]
   public async Task Manual_complete_from_rmi_with_a_dead_transfer_collects_the_recorded_fee(
     PayoutOutcome outcome
   )
@@ -848,6 +1044,7 @@ public class WithdrawalServiceGuardTests
   }
 
   [Theory]
+  [InlineData(PayoutOutcome.NotFound)]
   [InlineData(PayoutOutcome.Settled)]
   [InlineData(PayoutOutcome.InFlight)]
   public async Task Manual_complete_from_rmi_with_a_live_transfer_is_refused(
@@ -1052,6 +1249,7 @@ public class WithdrawalServiceGuardTests
 
   private sealed class FakeWithdrawalRepository(Withdrawal? withdrawal) : IWithdrawalRepository
   {
+    private WithdrawalRecord? currentRecord;
     private WithdrawStatus? current;
     private WithdrawalPayout? currentPayout = withdrawal?.Principal.Payout;
     private bool payoutTouched;
@@ -1087,6 +1285,7 @@ public class WithdrawalServiceGuardTests
       {
         Principal = withdrawal.Principal with
         {
+          Record = currentRecord ?? withdrawal.Principal.Record,
           Status = status,
           Payout = payoutTouched ? currentPayout : withdrawal.Principal.Payout,
         },
@@ -1103,6 +1302,7 @@ public class WithdrawalServiceGuardTests
       WithdrawalPayout? payout = null
     )
     {
+      if (record != null) currentRecord = record;
       if (status != null)
       {
         StatusWrites.Add(status);

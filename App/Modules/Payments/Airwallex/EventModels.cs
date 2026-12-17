@@ -29,14 +29,20 @@ public record AirwallexEvent
   public string SourceId { get; set; } = string.Empty;
 }
 
-public record AirwallexEventData
+public record AirwallexEventData : AirwallexEventDataObject
 {
   [JsonPropertyName("object")]
-  public AirwallexEventDataObject Object { get; set; } = new();
+  public AirwallexEventDataObject? Object { get; set; }
+
+  // Current transfers use flat data; legacy events use data.object.
+  [JsonIgnore] public AirwallexEventDataObject Payload => Object ?? this;
 }
 
 public record AirwallexEventDataObject
 {
+  [JsonPropertyName("failure_details")] public AirwallexTransferFailureDetails? FailureDetails { get; set; }
+  [JsonPropertyName("failure_reason")] public string? FailureReason { get; set; }
+  [JsonIgnore] public string? FailureDescription => FailureDetails?.Description ?? FailureReason;
   [JsonPropertyName("amount")]
   public decimal Amount { get; set; }
 

@@ -33,6 +33,8 @@ public record ExportWithdrawalQuery(
 // PayNowNumber is required for PayNow and must be null/absent for CardRefund.
 public record CreateWithdrawalReq(decimal Amount, string? PayNowNumber, string? Method);
 
+public record ApproveWithdrawalReq(string? PayeeName);
+
 public record CancelWithdrawalReq(string Note);
 
 public record RejectWithdrawalReq(string Note);
@@ -44,7 +46,12 @@ public record WithdrawalCompleteRes(DateTime CompletedAt, string Note, string? R
 
 public record WithdrawalRecordRes(decimal Amount, string? PayNowNumber, string Method);
 
-public record WithdrawalPayoutRes(string? ConfirmationNumber, decimal Fee, int ReconcileAttempts);
+public record WithdrawalPayoutRes(
+  string? ConfirmationNumber, decimal Fee, int ReconcileAttempts,
+  int Attempt = 0, string? TransferId = null, string? GatewayStatus = null,
+  DateTime? GatewayCheckedAt = null, string? LastError = null,
+  string? Reference = null, string? Remarks = null, bool PostSettlementFailure = false, bool DefinitivelyFailed = false);
+public record PayoutReceiptRes(string Key, string? Url);
 
 // Card-refund evidence: one row per refund created against a funding payment
 // intent, so the user can see exactly where each slice of the money went
@@ -74,7 +81,9 @@ public record WithdrawalPrincipalRes(
   WithdrawalStatusRes Status,
   WithdrawalRecordRes Record,
   WithdrawalCompleteRes? Complete,
-  WithdrawalPayoutRes? Payout
+  WithdrawalPayoutRes? Payout,
+  string? PayeeName = null,
+  PayoutReceiptRes? PayoutReceipt = null
 );
 
 // DEPRECATED: rollout-compat shape for GET Withdrawal/fee — use the Fee

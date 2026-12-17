@@ -56,8 +56,18 @@ public record AirwallexCreateIntentRes
   public string BaseCurrency { get; set; } = null!;
 }
 
+public record AirwallexTransferFailureDetails
+{
+  [JsonPropertyName("code")] public string? Code { get; set; }
+  [JsonPropertyName("message")] public string? Message { get; set; }
+  public string? Description => string.Join(": ", new[] { Code, Message }.Where(x => !string.IsNullOrWhiteSpace(x))) is { Length: > 0 } text ? text : null;
+}
+
 public record AirwallexTransferRes
 {
+  [JsonPropertyName("failure_details")] public AirwallexTransferFailureDetails? FailureDetails { get; set; }
+  [JsonPropertyName("failure_reason")] public string? FailureReason { get; set; }
+  [JsonIgnore] public string? FailureDescription => FailureDetails?.Description ?? FailureReason;
   [JsonPropertyName("id")]
   public string Id { get; set; } = null!;
 

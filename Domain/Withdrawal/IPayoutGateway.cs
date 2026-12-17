@@ -4,6 +4,9 @@ namespace Domain.Withdrawal;
 
 public record PayoutRequest
 {
+  public string PayeeName { get; init; } = "";
+  public string Reference { get; init; } = "";
+  public string Remarks { get; init; } = "";
   // Unique per attempt; the gateway deduplicates on this, so a retried attempt
   // can never create a second payout for the same request id
   public required string RequestId { get; init; }
@@ -18,6 +21,8 @@ public record PayoutRequest
 // doubles as the withdrawal's confirmation number
 public record PayoutConfirmation
 {
+  public string? LastError { get; init; }
+  public string? GatewayStatus { get; init; }
   public required string Id { get; init; }
 }
 
@@ -36,6 +41,8 @@ public enum PayoutOutcome
 // Point-in-time gateway view of a payout, used by the reconciliation sweep
 public record PayoutStatus
 {
+  public string? LastError { get; init; }
+  public string? GatewayStatus { get; init; }
   public required PayoutOutcome Outcome { get; init; }
 
   // present whenever the gateway knows the transfer

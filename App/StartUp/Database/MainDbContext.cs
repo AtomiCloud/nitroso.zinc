@@ -10,6 +10,7 @@ using App.Modules.Timings.Data;
 using App.Modules.Transactions.Data;
 using App.Modules.Users.Data;
 using App.Modules.Wallets.Data;
+using App.Modules.Wallets.Data.Lots;
 using App.Modules.Withdrawals.Data;
 using App.StartUp.Options;
 using App.StartUp.Services;
@@ -51,6 +52,8 @@ public class MainDbContext(
   public DbSet<CostPolicyData> CostPolicies { get; set; }
 
   public DbSet<WalletData> Wallets { get; set; }
+  public DbSet<WalletLotData> WalletLots { get; set; }
+  public DbSet<LotMovementData> LotMovements { get; set; }
 
   public DbSet<WithdrawalData> Withdrawals { get; set; }
 
@@ -139,6 +142,21 @@ public class MainDbContext(
 
   protected override void OnModelCreating(ModelBuilder modelBuilder)
   {
+    var lot = modelBuilder.Entity<WalletLotData>();
+    lot.HasIndex(x => x.WalletId);
+    lot.HasOne(x => x.Wallet).WithMany().HasForeignKey(x => x.WalletId).OnDelete(DeleteBehavior.Cascade);
+    lot.HasOne(x => x.Payment).WithMany().HasForeignKey(x => x.PaymentId).OnDelete(DeleteBehavior.SetNull);
+    lot.ToTable(t => t.HasCheckConstraint("CK_WalletLots_NonNegative", "\"Original\" >= 0 AND \"Usable\" >= 0 AND \"BookingReserve\" >= 0 AND \"WithdrawReserve\" >= 0"));
+    var movement = modelBuilder.Entity<LotMovementData>();
+    movement.HasIndex(x => x.LotId);
+    movement.HasIndex(x => x.TransactionId);
+    movement.HasOne(x => x.Lot).WithMany().HasForeignKey(x => x.LotId).OnDelete(DeleteBehavior.Cascade);
+    movement.HasOne(x => x.Transaction).WithMany().HasForeignKey(x => x.TransactionId).OnDelete(DeleteBehavior.Cascade);
+    movement.ToTable(t => t.HasCheckConstraint("CK_LotMovements_Positive", "\"Amount\" > 0"));
+    var transaction = modelBuilder.Entity<TransactionData>();
+    transaction.HasOne(x => x.Booking).WithMany().HasForeignKey(x => x.BookingId).OnDelete(DeleteBehavior.SetNull);
+    transaction.HasOne(x => x.ReversesTransaction).WithMany().HasForeignKey(x => x.ReversesTransactionId).OnDelete(DeleteBehavior.SetNull);
+
     var user = modelBuilder.Entity<UserData>();
     user.HasIndex(x => x.Username).IsUnique();
     // pre-existing rows get an empty array, never NULL — ExtraRoles must

@@ -16,6 +16,8 @@ public static class TransactionMapper
       Amount = principal.Amount,
       From = principal.From,
       To = principal.To,
+      BookingId = principal.BookingId,
+      ReversesTransactionId = principal.ReversesTransactionId,
     };
 
   public static TransactionPrincipal ToPrincipal(this TransactionData data) =>
@@ -45,6 +47,8 @@ public static class TransactionMapper
 
     data.To = record.To;
     data.From = record.From;
+    data.BookingId = record.BookingId;
+    data.ReversesTransactionId = record.ReversesTransactionId;
     return data;
   }
 }

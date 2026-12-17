@@ -7,6 +7,11 @@ namespace App.Modules.Transactions.Data;
 
 public class TransactionData
 {
+  public Guid? BookingId { get; set; }
+  public App.Modules.Bookings.Data.BookingData? Booking { get; set; }
+  public Guid? ReversesTransactionId { get; set; }
+  public TransactionData? ReversesTransaction { get; set; }
+
   public Guid Id { get; set; }
 
   public DateTime CreatedAt { get; set; }

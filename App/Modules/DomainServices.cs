@@ -15,6 +15,7 @@ using App.Modules.Timings.Data;
 using App.Modules.Transactions.Data;
 using App.Modules.Users.Data;
 using App.Modules.Wallets.Data;
+using App.Modules.Wallets.Data.Lots;
 using App.Modules.Withdrawals;
 using App.Modules.Withdrawals.API.V1;
 using App.Modules.Withdrawals.Data;
@@ -131,6 +132,7 @@ public static class DomainServices
     s.AddScoped<ITransactionGenerator, TransactionGenerator>().AutoTrace<ITransactionGenerator>();
 
     // Wallet
+    s.AddScoped<WalletPiecesBackfill>();
     s.AddScoped<IWalletService, WalletService>().AutoTrace<IWalletService>();
 
     s.AddScoped<IWalletRepository, WalletRepository>().AutoTrace<IWalletRepository>();

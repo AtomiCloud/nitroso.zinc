@@ -164,9 +164,11 @@ public class WalletRepository(MainDbContext db, ILogger<WalletRepository> logger
       var wallet = await LoadForMoney(id);
       if (wallet is null)
         return wallet?.ToPrincipal();
+      // Refresh a possibly stale tracked row BEFORE the pieces upgrade: a
+      // reload after it would discard PiecesVersion/PiecesBroken in memory.
+      await db.Entry(wallet).ReloadAsync();
       var state = await BeforeMoney(wallet);
 
-      await db.Entry(wallet).ReloadAsync();
       if (wallet.WithdrawReserve < amount)
         return new InsufficientBalance(
           "Insufficient balance to withdraw",
@@ -202,9 +204,11 @@ public class WalletRepository(MainDbContext db, ILogger<WalletRepository> logger
       var wallet = await LoadForMoney(id);
       if (wallet is null)
         return wallet?.ToPrincipal();
+      // Refresh a possibly stale tracked row BEFORE the pieces upgrade: a
+      // reload after it would discard PiecesVersion/PiecesBroken in memory.
+      await db.Entry(wallet).ReloadAsync();
       var state = await BeforeMoney(wallet);
 
-      await db.Entry(wallet).ReloadAsync();
       if (wallet.WithdrawReserve < amount)
         return new InsufficientBalance(
           "Insufficient balance in withdraw reserve to perform this action",

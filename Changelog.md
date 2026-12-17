@@ -1,3 +1,10 @@
+## [1.75.5](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.75.4...v1.75.5) (2026-12-17)
+
+
+### 🐛 Bug Fixes 🐛
+
+* **payments:** never regress a captured payment on out-of-order webhooks ([#83](https://github.com/AtomiCloud/nitroso.zinc/issues/83)) ([5905815](https://github.com/AtomiCloud/nitroso.zinc/commit/5905815a0eb2b0e252aa703d0a77227970ec15ff))
+
 ## [1.75.4](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.75.3...v1.75.4) (2026-12-14)
 
 

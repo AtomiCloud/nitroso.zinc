@@ -1,3 +1,10 @@
+## [1.77.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.76.0...v1.77.0) (2026-12-17)
+
+
+### ✨ Features ✨
+
+* keep wallet pieces aligned with live money operations ([#86](https://github.com/AtomiCloud/nitroso.zinc/issues/86)) ([e0dd495](https://github.com/AtomiCloud/nitroso.zinc/commit/e0dd495f9a876e3c41c25d1bd59b59ce810c5ec5)), closes [#84](https://github.com/AtomiCloud/nitroso.zinc/issues/84)
+
 ## [1.76.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.75.5...v1.76.0) (2026-12-17)
 
 

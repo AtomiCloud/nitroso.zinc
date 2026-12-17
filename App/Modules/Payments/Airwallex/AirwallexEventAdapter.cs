@@ -26,10 +26,11 @@ public class AirwallexEventAdapter
       CapturedAmount = evt.Data.Object.CapturedAmount,
       Currency = evt.Data.Object.Currency,
       LastUpdated = DateTime.UtcNow,
-      Status = evt.Data.Object.Status,
+      // canonical uppercase: refund-pool and routing queries compare exactly
+      Status = evt.Data.Object.Status.ToUpperInvariant(),
       AdditionalData = JsonDocument.Parse("{}"),
     };
-    var complete = evt.Data.Object.Status == "SUCCEEDED";
+    var complete = record.Status == PaymentStatusGuard.Succeeded;
     return (id, record, complete);
   }
 

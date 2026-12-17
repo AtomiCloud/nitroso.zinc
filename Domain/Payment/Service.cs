@@ -39,6 +39,25 @@ public class PaymentService(
       });
   }
 
+  // Credits the wallet for a captured payment exactly once. The Deposit
+  // ledger row is linked to the payment (Transactions.PaymentId is UNIQUE),
+  // so a payment that already carries one was credited before: a re-delivered
+  // or out-of-order SUCCEEDED event is acknowledged without touching the
+  // wallet, instead of failing on the unique index and making the gateway
+  // retry the webhook forever.
+  private Task<Result<Payment>> CreditOnce(Payment x)
+  {
+    if (x.Transaction != null)
+      return Task.FromResult((Result<Payment>)x);
+    return walletRepo
+      .Deposit(x.Wallet.Id, x.Principal.Record.CapturedAmount)
+      .NullToError(x.Wallet.Id.ToString())
+      .ThenAwait(_ =>
+        transactionRepo.Create(x.Wallet.Id, generator.Deposit(x.Principal), x.Principal.Reference.Id)
+      )
+      .ThenAwait(_ => this.ChargeDepositFee(x));
+  }
+
   public Task<Result<IEnumerable<PaymentPrincipal>>> Search(PaymentSearch search)
   {
     return repo.Search(search);
@@ -73,14 +92,17 @@ public class PaymentService(
       );
   }
 
+  // Status-only updates run in the RepeatableRead transaction too, so the
+  // repository's row lock + PaymentStatusGuard decide atomically against
+  // any concurrent completion of the same payment.
   public Task<Result<Payment?>> UpdateById(Guid id, PaymentRecord record)
   {
-    return repo.UpdateById(id, record);
+    return transactionManager.Start(() => repo.UpdateById(id, record));
   }
 
   public Task<Result<Payment?>> UpdateByRef(string reference, PaymentRecord record)
   {
-    return repo.UpdateByRef(reference, record);
+    return transactionManager.Start(() => repo.UpdateByRef(reference, record));
   }
 
   public Task<Result<Payment>> CompleteById(Guid id, PaymentRecord record)
@@ -91,26 +113,7 @@ public class PaymentService(
         // update payment
         .UpdateById(id, record)
           .NullToError(id.ToString())
-          // update wallet
-          .DoAwait(
-            DoType.MapErrors,
-            w =>
-              walletRepo
-                .Deposit(w.Wallet.Id, w.Principal.Record.CapturedAmount)
-                .NullToError(w.Wallet.Id.ToString())
-          )
-          // update transaction
-          .DoAwait(
-            DoType.MapErrors,
-            x =>
-              transactionRepo.Create(
-                x.Wallet.Id,
-                generator.Deposit(x.Principal),
-                x.Principal.Reference.Id
-              )
-          )
-          // collect the deposit fee, when one is configured
-          .DoAwait(DoType.MapErrors, x => this.ChargeDepositFee(x))
+          .ThenAwait(this.CreditOnce)
     );
   }
 
@@ -122,26 +125,7 @@ public class PaymentService(
         // update payment
         .UpdateByRef(reference, record)
           .NullToError(reference)
-          // update wallet
-          .DoAwait(
-            DoType.MapErrors,
-            w =>
-              walletRepo
-                .Deposit(w.Wallet.Id, w.Principal.Record.CapturedAmount)
-                .NullToError(w.Wallet.Id.ToString())
-          )
-          // update transaction
-          .DoAwait(
-            DoType.MapErrors,
-            x =>
-              transactionRepo.Create(
-                x.Wallet.Id,
-                generator.Deposit(x.Principal),
-                x.Principal.Reference.Id
-              )
-          )
-          // collect the deposit fee, when one is configured
-          .DoAwait(DoType.MapErrors, x => this.ChargeDepositFee(x))
+          .ThenAwait(this.CreditOnce)
     );
   }
 

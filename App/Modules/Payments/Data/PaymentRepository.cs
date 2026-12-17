@@ -202,6 +202,16 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
     {
       logger.LogInformation("Updating Payment '{Id} (ID)' with: {@Record}", id, v2.ToJson());
 
+      // Lock the row before the guard reads it. Callers run this inside the
+      // RepeatableRead transaction manager, so a concurrent writer either
+      // finished before our snapshot (the guard sees its result) or makes
+      // this transaction fail with a serialization error (the webhook is
+      // retried and the guard then sees the committed state). A stale event
+      // can never write over a SUCCEEDED committed meanwhile.
+      await db.Database.ExecuteSqlInterpolatedAsync(
+        $"SELECT 1 FROM \"Payments\" WHERE \"Id\" = {id} FOR UPDATE"
+      );
+
       var v1 = await db
         .Payments.Where(x => x.Id == id)
         .Include(x => x.Transaction)
@@ -210,6 +220,43 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
 
       if (v1 == null)
         return (Payment?)null;
+
+      // out-of-order / duplicate gateway events must never regress a
+      // terminal payment (see PaymentStatusGuard): acknowledge and ignore
+      // Decide on the row as committed, read untracked AFTER the lock: an
+      // instance already tracked by this DbContext (e.g. loaded earlier in the
+      // same scope) would hand back its stale snapshot instead.
+      var fresh = await db
+        .Payments.AsNoTracking()
+        .Where(x => x.Id == id)
+        .Select(x => new { x.Status, x.CapturedAmount })
+        .FirstAsync();
+      if (fresh.Status != v1.Status || fresh.CapturedAmount != v1.CapturedAmount)
+      {
+        // stale tracked instance: refresh it (and its Deposit ledger link,
+        // which CompleteById's exactly-once credit check relies on)
+        await db.Entry(v1).ReloadAsync();
+        await db.Entry(v1).Reference(x => x.Transaction).LoadAsync();
+      }
+      if (!PaymentStatusGuard.ShouldApply(fresh.Status, fresh.CapturedAmount, v2.Status, v2.CapturedAmount))
+      {
+        if (PaymentStatusGuard.IsCapturedRestatement(fresh.Status, fresh.CapturedAmount, v2.Status, v2.CapturedAmount))
+          logger.LogWarning(
+            "Payment '{Id}' was credited at captured {Captured} but the gateway now reports {IncomingCaptured}; ignored, needs manual review",
+            v1.Id,
+            fresh.CapturedAmount,
+            v2.CapturedAmount
+          );
+        logger.LogInformation(
+          "Ignoring stale event for Payment '{Id}': stored {Status} (captured {Captured}), incoming {Incoming} (captured {IncomingCaptured})",
+          v1.Id,
+          fresh.Status,
+          fresh.CapturedAmount,
+          v2.Status,
+          v2.CapturedAmount
+        );
+        return v1.ToDomain();
+      }
 
       v1 = v1.UpdateData(v2);
       v1.Statuses.Statuses.Add(
@@ -255,6 +302,10 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
         v2.ToJson()
       );
 
+      await db.Database.ExecuteSqlInterpolatedAsync(
+        $"SELECT 1 FROM \"Payments\" WHERE \"ExternalReference\" = {reference} FOR UPDATE"
+      );
+
       var v1 = await db
         .Payments.Where(x => x.ExternalReference == reference)
         .Include(x => x.Transaction)
@@ -263,6 +314,43 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
 
       if (v1 == null)
         return (Payment?)null;
+
+      // out-of-order / duplicate gateway events must never regress a
+      // terminal payment (see PaymentStatusGuard): acknowledge and ignore
+      // Decide on the row as committed, read untracked AFTER the lock: an
+      // instance already tracked by this DbContext (e.g. loaded earlier in the
+      // same scope) would hand back its stale snapshot instead.
+      var fresh = await db
+        .Payments.AsNoTracking()
+        .Where(x => x.ExternalReference == reference)
+        .Select(x => new { x.Status, x.CapturedAmount })
+        .FirstAsync();
+      if (fresh.Status != v1.Status || fresh.CapturedAmount != v1.CapturedAmount)
+      {
+        // stale tracked instance: refresh it (and its Deposit ledger link,
+        // which CompleteById's exactly-once credit check relies on)
+        await db.Entry(v1).ReloadAsync();
+        await db.Entry(v1).Reference(x => x.Transaction).LoadAsync();
+      }
+      if (!PaymentStatusGuard.ShouldApply(fresh.Status, fresh.CapturedAmount, v2.Status, v2.CapturedAmount))
+      {
+        if (PaymentStatusGuard.IsCapturedRestatement(fresh.Status, fresh.CapturedAmount, v2.Status, v2.CapturedAmount))
+          logger.LogWarning(
+            "Payment '{Id}' was credited at captured {Captured} but the gateway now reports {IncomingCaptured}; ignored, needs manual review",
+            v1.Id,
+            fresh.CapturedAmount,
+            v2.CapturedAmount
+          );
+        logger.LogInformation(
+          "Ignoring stale event for Payment '{Id}': stored {Status} (captured {Captured}), incoming {Incoming} (captured {IncomingCaptured})",
+          v1.Id,
+          fresh.Status,
+          fresh.CapturedAmount,
+          v2.Status,
+          v2.CapturedAmount
+        );
+        return v1.ToDomain();
+      }
 
       v1 = v1.UpdateData(v2);
       v1.Statuses.Statuses.Add(

@@ -1,3 +1,11 @@
+## [1.76.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.75.5...v1.76.0) (2026-12-17)
+
+
+### ✨ Features ✨
+
+* add wallet pieces engine schema and ledger backfill ([#85](https://github.com/AtomiCloud/nitroso.zinc/issues/85)) ([3a1d36e](https://github.com/AtomiCloud/nitroso.zinc/commit/3a1d36e30c0622ad113e214e1c0d274cf69229c3))
+* **payments:** Airwallex payment sync + admin resync of regressed payments ([#84](https://github.com/AtomiCloud/nitroso.zinc/issues/84)) ([a146575](https://github.com/AtomiCloud/nitroso.zinc/commit/a1465759bc0596107d4b325281ea64280c7f312c))
+
 ## [1.75.5](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.75.4...v1.75.5) (2026-12-17)
 
 

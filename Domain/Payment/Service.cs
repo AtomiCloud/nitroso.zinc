@@ -92,14 +92,17 @@ public class PaymentService(
       );
   }
 
+  // Status-only updates run in the RepeatableRead transaction too, so the
+  // repository's row lock + PaymentStatusGuard decide atomically against
+  // any concurrent completion of the same payment.
   public Task<Result<Payment?>> UpdateById(Guid id, PaymentRecord record)
   {
-    return repo.UpdateById(id, record);
+    return transactionManager.Start(() => repo.UpdateById(id, record));
   }
 
   public Task<Result<Payment?>> UpdateByRef(string reference, PaymentRecord record)
   {
-    return repo.UpdateByRef(reference, record);
+    return transactionManager.Start(() => repo.UpdateByRef(reference, record));
   }
 
   public Task<Result<Payment>> CompleteById(Guid id, PaymentRecord record)

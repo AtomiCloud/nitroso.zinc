@@ -202,6 +202,16 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
     {
       logger.LogInformation("Updating Payment '{Id} (ID)' with: {@Record}", id, v2.ToJson());
 
+      // Lock the row before the guard reads it. Callers run this inside the
+      // RepeatableRead transaction manager, so a concurrent writer either
+      // finished before our snapshot (the guard sees its result) or makes
+      // this transaction fail with a serialization error (the webhook is
+      // retried and the guard then sees the committed state). A stale event
+      // can never write over a SUCCEEDED committed meanwhile.
+      await db.Database.ExecuteSqlInterpolatedAsync(
+        $"SELECT 1 FROM \"Payments\" WHERE \"Id\" = {id} FOR UPDATE"
+      );
+
       var v1 = await db
         .Payments.Where(x => x.Id == id)
         .Include(x => x.Transaction)
@@ -215,6 +225,13 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
       // terminal payment (see PaymentStatusGuard): acknowledge and ignore
       if (!PaymentStatusGuard.ShouldApply(v1.Status, v1.CapturedAmount, v2.Status, v2.CapturedAmount))
       {
+        if (PaymentStatusGuard.IsCapturedRestatement(v1.Status, v1.CapturedAmount, v2.Status, v2.CapturedAmount))
+          logger.LogWarning(
+            "Payment '{Id}' was credited at captured {Captured} but the gateway now reports {IncomingCaptured}; ignored, needs manual review",
+            v1.Id,
+            v1.CapturedAmount,
+            v2.CapturedAmount
+          );
         logger.LogInformation(
           "Ignoring stale event for Payment '{Id}': stored {Status} (captured {Captured}), incoming {Incoming} (captured {IncomingCaptured})",
           v1.Id,
@@ -270,6 +287,10 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
         v2.ToJson()
       );
 
+      await db.Database.ExecuteSqlInterpolatedAsync(
+        $"SELECT 1 FROM \"Payments\" WHERE \"ExternalReference\" = {reference} FOR UPDATE"
+      );
+
       var v1 = await db
         .Payments.Where(x => x.ExternalReference == reference)
         .Include(x => x.Transaction)
@@ -283,6 +304,13 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
       // terminal payment (see PaymentStatusGuard): acknowledge and ignore
       if (!PaymentStatusGuard.ShouldApply(v1.Status, v1.CapturedAmount, v2.Status, v2.CapturedAmount))
       {
+        if (PaymentStatusGuard.IsCapturedRestatement(v1.Status, v1.CapturedAmount, v2.Status, v2.CapturedAmount))
+          logger.LogWarning(
+            "Payment '{Id}' was credited at captured {Captured} but the gateway now reports {IncomingCaptured}; ignored, needs manual review",
+            v1.Id,
+            v1.CapturedAmount,
+            v2.CapturedAmount
+          );
         logger.LogInformation(
           "Ignoring stale event for Payment '{Id}': stored {Status} (captured {Captured}), incoming {Incoming} (captured {IncomingCaptured})",
           v1.Id,

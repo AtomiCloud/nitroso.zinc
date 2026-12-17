@@ -63,6 +63,16 @@ public class PaymentStatusGuardTests
     Replay(("SUCCEEDED", 20m), ("SUCCEEDED", 0m)).Should().Be(("SUCCEEDED", 20m));
   }
 
+  // the wallet was credited at the first captured amount; a different
+  // restated amount must not silently change the refundable funding
+  [Fact]
+  public void Succeeded_with_higher_captured_is_ignored_and_flagged()
+  {
+    Replay(("SUCCEEDED", 20m), ("SUCCEEDED", 40m)).Should().Be(("SUCCEEDED", 20m));
+    PaymentStatusGuard.IsCapturedRestatement("SUCCEEDED", 20m, "SUCCEEDED", 40m).Should().BeTrue();
+    PaymentStatusGuard.IsCapturedRestatement("SUCCEEDED", 20m, "SUCCEEDED", 20m).Should().BeFalse();
+  }
+
   [Fact]
   public void Duplicate_succeeded_restating_amount_is_applied()
   {

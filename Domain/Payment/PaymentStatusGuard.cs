@@ -9,8 +9,10 @@ namespace Domain.Payment;
 // wallet kept the deposit — the payment then vanished from every
 // "captured" query (refundable pool, analytics). Terminal states are sticky:
 //
-//   - SUCCEEDED never moves to another status, and its captured amount never
-//     goes down (a later SUCCEEDED may only restate or raise it).
+//   - SUCCEEDED never moves to another status, and its captured amount is
+//     frozen: the wallet was credited at that amount, so a later SUCCEEDED
+//     may only restate it exactly (a different amount is ignored and
+//     surfaced for manual review, see IsCapturedRestatement).
 //   - CANCELLED only yields to SUCCEEDED (money that arrived always wins).
 //   - Any non-terminal status may move anywhere (3DS retries bounce between
 //     REQUIRES_PAYMENT_METHOD and REQUIRES_CUSTOMER_ACTION legitimately).
@@ -42,11 +44,24 @@ public static class PaymentStatusGuard
     );
 
     if (currentSucceeded)
-      return incomingSucceeded && incomingCaptured >= currentCaptured;
+      return incomingSucceeded && incomingCaptured == currentCaptured;
 
     if (string.Equals(currentStatus, Cancelled, StringComparison.OrdinalIgnoreCase))
       return incomingSucceeded;
 
     return true;
   }
+
+  // A SUCCEEDED event for an already-SUCCEEDED payment whose captured amount
+  // differs: ignored by ShouldApply, but worth a warning — the wallet credit
+  // and the gateway disagree.
+  public static bool IsCapturedRestatement(
+    string currentStatus,
+    decimal currentCaptured,
+    string incomingStatus,
+    decimal incomingCaptured
+  ) =>
+    string.Equals(currentStatus, Succeeded, StringComparison.OrdinalIgnoreCase)
+    && string.Equals(incomingStatus, Succeeded, StringComparison.OrdinalIgnoreCase)
+    && incomingCaptured != currentCaptured;
 }

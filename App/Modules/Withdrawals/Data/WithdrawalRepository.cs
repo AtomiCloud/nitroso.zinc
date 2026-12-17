@@ -141,7 +141,7 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
     }
   }
 
-  public async Task<Result<WithdrawalPrincipal>> Create(Guid walletId, WithdrawalRecord record)
+  public async Task<Result<WithdrawalPrincipal>> Create(Guid walletId, WithdrawalRecord record, Guid? id = null)
   {
     try
     {
@@ -152,6 +152,7 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
       );
       var data = new WithdrawalData
       {
+        Id = id ?? Guid.NewGuid(),
         CreatedAt = DateTime.UtcNow,
 
         // record

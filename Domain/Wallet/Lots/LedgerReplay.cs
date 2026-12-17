@@ -88,6 +88,9 @@ public static class LedgerReplay
     }
     foreach (var row in rows)
     {
+      // PostgreSQL stores eight decimal places. Historical positive requests
+      // below that precision can be zero rows with no movement to replay.
+      if (row.Amount == 0) continue;
       Result<LotChange> change;
       var key = KeyOf(row.Description);
       authoritative = true;

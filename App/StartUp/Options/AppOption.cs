@@ -6,6 +6,8 @@ public class AppOption
 {
   public const string Key = "App";
 
+  public bool WalletPiecesEnabled { get; set; } = false;
+
   [Required, MinLength(2)]
   public string Landscape { get; set; } = string.Empty;
 

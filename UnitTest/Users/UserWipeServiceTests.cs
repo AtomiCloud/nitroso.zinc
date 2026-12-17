@@ -403,7 +403,7 @@ public class UserWipeServiceTests
     public Task<Result<Withdrawal?>> Get(Guid id, string? userId) =>
       throw new NotImplementedException();
 
-    public Task<Result<WithdrawalPrincipal>> Create(Guid walletId, WithdrawalRecord record) =>
+    public Task<Result<WithdrawalPrincipal>> Create(Guid walletId, WithdrawalRecord record, Guid? id = null) =>
       throw new NotImplementedException();
 
     public Task<Result<WithdrawalPrincipal?>> Update(

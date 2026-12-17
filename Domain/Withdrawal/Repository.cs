@@ -8,7 +8,7 @@ public interface IWithdrawalRepository
 
   Task<Result<Withdrawal?>> Get(Guid id, string? userId);
 
-  Task<Result<WithdrawalPrincipal>> Create(Guid walletId, WithdrawalRecord record);
+  Task<Result<WithdrawalPrincipal>> Create(Guid walletId, WithdrawalRecord record, Guid? id = null);
 
   Task<Result<WithdrawalPrincipal?>> Update(
     string? userId,

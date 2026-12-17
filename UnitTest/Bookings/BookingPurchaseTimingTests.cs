@@ -258,7 +258,7 @@ public class BookingPurchaseTimingTests
       return Task.FromResult((Result<Wallet?>)this.Wallet(userId));
     }
 
-    public Task<Result<WalletPrincipal?>> BookStart(Guid id, decimal amount)
+    public Task<Result<WalletPrincipal?>> BookStart(Guid id, decimal amount, WalletMutation? mutation = null)
     {
       this.BookStartCalls++;
       throw new InvalidOperationException("BookStart must not run after the cutoff");
@@ -269,22 +269,22 @@ public class BookingPurchaseTimingTests
 
     public Task<Result<Wallet?>> Get(Guid id, string? userId) => throw new NotSupportedException();
 
-    public Task<Result<WalletPrincipal?>> PrepareWithdraw(Guid id, decimal amount) =>
+    public Task<Result<WalletPrincipal?>> PrepareWithdraw(Guid id, decimal amount, WalletMutation? mutation = null) =>
       throw new NotSupportedException();
 
-    public Task<Result<WalletPrincipal?>> Withdraw(Guid id, decimal amount) =>
+    public Task<Result<WalletPrincipal?>> Withdraw(Guid id, decimal amount, WalletMutation? mutation = null) =>
       throw new NotSupportedException();
 
-    public Task<Result<WalletPrincipal?>> CancelWithdraw(Guid id, decimal amount) =>
+    public Task<Result<WalletPrincipal?>> CancelWithdraw(Guid id, decimal amount, WalletMutation? mutation = null) =>
       throw new NotSupportedException();
 
-    public Task<Result<WalletPrincipal?>> Deposit(Guid id, decimal amount) =>
+    public Task<Result<WalletPrincipal?>> Deposit(Guid id, decimal amount, WalletMutation? mutation = null) =>
       throw new NotSupportedException();
 
-    public Task<Result<WalletPrincipal?>> Collect(Guid id, decimal amount) =>
+    public Task<Result<WalletPrincipal?>> Collect(Guid id, decimal amount, WalletMutation? mutation = null) =>
       throw new NotSupportedException();
 
-    public Task<Result<WalletPrincipal?>> BookEnd(Guid id, decimal revert, decimal collect) =>
+    public Task<Result<WalletPrincipal?>> BookEnd(Guid id, decimal revert, decimal collect, WalletMutation? mutation = null) =>
       throw new NotSupportedException();
   }
 

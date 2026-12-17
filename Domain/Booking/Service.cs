@@ -93,11 +93,14 @@ public class BookingService(
                 .Validate(record, this.Clock.GetUtcNow())
                 .Then(_ => w, Errors.MapNone)
             )
-            .ThenAwait(x => walletRepo.BookStart(x.Principal.Id, cost))
-            .NullToError(userId)
-            .ThenAwait(w =>
-              transactionRepo.Create(w.Id, transactionGenerator.CreateBooking(cost, record))
-            )
+            .ThenAwait(x =>
+            {
+              var ledger = transactionGenerator.CreateBooking(cost, record);
+              return walletRepo
+                .BookStart(x.Principal.Id, cost, new WalletMutation(ledger))
+                .NullToError(userId)
+                .ThenAwait(w => transactionRepo.Create(w.Id, ledger));
+            })
             .ThenAwait(x => repo.Create(userId, x.Id, record, breakdown))
       )
       .DoAwait(DoType.Ignore, _ => cdcRepository.Add("create"));
@@ -595,19 +598,12 @@ public class BookingService(
                   return Task.FromResult((Result<int>)r);
                 }
               )
-              // move the money
-              .DoAwait(
-                DoType.MapErrors,
-                b =>
-                  walletRepo
-                    .BookEnd(b.Wallet.Id, 0, b.Transaction.Record.Amount)
-                    .NullToError(b.Wallet.Id.ToString())
-              )
-              // Create transaction from original transaction and booking
+              // Settle and record the same ledger identity in this transaction.
               .ThenAwait(b =>
-                transactionRepo.Create(
-                  b.Wallet.Id,
-                  transactionGenerator.CompleteBooking(b.Transaction.Record, b.Principal.Record)
+                this.SettleBooking(
+                  b,
+                  transactionGenerator.CompleteBooking(b.Transaction.Record, b.Principal.Record),
+                  collect: true
                 )
               )
               // Update booking
@@ -904,22 +900,14 @@ public class BookingService(
                 return Task.FromResult((Result<int>)r);
               }
             )
-            // move the money
+            // Restore this booking’s reserved slices and record the same ledger.
             .DoAwait(
               DoType.MapErrors,
-              b =>
-                walletRepo
-                  .BookEnd(b.Wallet.Id, b.Transaction.Record.Amount, 0)
-                  .NullToError(b.Wallet.Id.ToString())
-            )
-            // Create transaction
-            .DoAwait(
-              DoType.MapErrors,
-              b =>
-                transactionRepo.Create(
-                  b.Wallet.Id,
-                  transactionGenerator.CancelBooking(b.Transaction.Record, b.Principal.Record)
-                )
+              b => this.SettleBooking(
+                b,
+                transactionGenerator.CancelBooking(b.Transaction.Record, b.Principal.Record),
+                collect: false
+              )
             )
             // return the priority fee: the user backed out before delivery,
             // so the paid-for queue jump was never consumed
@@ -1001,22 +989,14 @@ public class BookingService(
                 return Task.FromResult((Result<int>)r);
               }
             )
-            // move the money
+            // Restore this booking’s reserved slices and record the same ledger.
             .DoAwait(
               DoType.MapErrors,
-              b =>
-                walletRepo
-                  .BookEnd(b.Wallet.Id, b.Transaction.Record.Amount, 0)
-                  .NullToError(b.Wallet.Id.ToString())
-            )
-            // Create transaction
-            .DoAwait(
-              DoType.MapErrors,
-              b =>
-                transactionRepo.Create(
-                  b.Wallet.Id,
-                  transactionGenerator.DuplicateBooking(b.Transaction.Record, b.Principal.Record)
-                )
+              b => this.SettleBooking(
+                b,
+                transactionGenerator.DuplicateBooking(b.Transaction.Record, b.Principal.Record),
+                collect: false
+              )
             )
             // return the priority fee: no ticket was delivered by us, so the
             // paid-for queue jump was never consumed — same policy as Refund
@@ -1112,18 +1092,19 @@ public class BookingService(
             .DoAwait(
               DoType.MapErrors,
               t =>
-                walletRepo
-                  .Deposit(t.Booking.Wallet.Id, t.Refund)
+              {
+                var ledger = transactionGenerator.TerminateBooking(
+                  t.Booking.Principal.Record, t.Refund, t.Fee
+                ) with
+                {
+                  BookingId = t.Booking.Principal.Id,
+                  ReversesTransactionId = t.Booking.Transaction.Id,
+                };
+                return walletRepo
+                  .Deposit(t.Booking.Wallet.Id, t.Refund, new WalletMutation(ledger))
                   .NullToError(t.Booking.Wallet.Id.ToString())
-            )
-            // Create transaction
-            .DoAwait(
-              DoType.MapErrors,
-              t =>
-                transactionRepo.Create(
-                  t.Booking.Wallet.Id,
-                  transactionGenerator.TerminateBooking(t.Booking.Principal.Record, t.Refund, t.Fee)
-                )
+                  .ThenAwait(_ => transactionRepo.Create(t.Booking.Wallet.Id, ledger));
+              }
             )
             // update the booking
             .ThenAwait(x =>
@@ -1184,22 +1165,14 @@ public class BookingService(
                 return Task.FromResult((Result<int>)r);
               }
             )
-            // move the money back to user
+            // Restore this booking’s reserved slices and record the same ledger.
             .DoAwait(
               DoType.MapErrors,
-              b =>
-                walletRepo
-                  .BookEnd(b.Wallet.Id, b.Transaction.Record.Amount, 0)
-                  .NullToError(b.Wallet.Id.ToString())
-            )
-            // Create transaction
-            .DoAwait(
-              DoType.MapErrors,
-              b =>
-                transactionRepo.Create(
-                  b.Wallet.Id,
-                  transactionGenerator.RefundBooking(b.Transaction.Record, b.Principal.Record)
-                )
+              b => this.SettleBooking(
+                b,
+                transactionGenerator.RefundBooking(b.Transaction.Record, b.Principal.Record),
+                collect: false
+              )
             )
             // return the priority fee: zinc failed to secure the ticket, so
             // the paid-for queue jump delivered nothing
@@ -1254,6 +1227,38 @@ public class BookingService(
     return repo.Count(dateNow, timeNow, query.Date, query.Direction);
   }
 
+  // Every settlement carries the original hold and actual booking identity.
+  private Task<Result<TransactionPrincipal>> SettleBooking(
+    Booking b,
+    TransactionRecord generated,
+    bool collect
+  )
+  {
+    var ledger = generated with
+    {
+      BookingId = b.Principal.Id,
+      ReversesTransactionId = b.Transaction.Id,
+    };
+    var amount = b.Transaction.Record.Amount;
+    return walletRepo
+      .BookEnd(b.Wallet.Id, collect ? 0 : amount, collect ? amount : 0, new WalletMutation(ledger))
+      .NullToError(b.Wallet.Id.ToString())
+      .ThenAwait(_ => transactionRepo.Create(b.Wallet.Id, ledger));
+  }
+
+  private Task<Result<int>> ChargePriorityFee(Booking b, decimal fee)
+  {
+    var ledger = transactionGenerator.PriorityFeeCharge(fee, b.Principal.Record) with
+    {
+      BookingId = b.Principal.Id,
+    };
+    return walletRepo
+      .Collect(b.Wallet.Id, fee, new WalletMutation(ledger))
+      .NullToError(b.Wallet.Id.ToString())
+      .ThenAwait(_ => transactionRepo.Create(b.Wallet.Id, ledger))
+      .Then(_ => 0, Errors.MapNone);
+  }
+
   // Returns the priority-fee snapshot to Usable with a ledger row. Runs inside
   // the caller's Refund/Cancel transaction, right after the booking-amount
   // refund, so fee and amount always move together. Terminated/Completed keep
@@ -1263,16 +1268,17 @@ public class BookingService(
     if (!b.Principal.Priority || b.Principal.PriorityFee is not > 0)
       return Task.FromResult((Result<int>)0);
     var fee = b.Principal.PriorityFee.Value;
-    return walletRepo
-      .Deposit(b.Wallet.Id, fee)
-      .NullToError(b.Wallet.Id.ToString())
-      .ThenAwait(_ =>
-        transactionRepo.Create(
-          b.Wallet.Id,
-          transactionGenerator.RefundPriorityFee(fee, b.Principal.Record)
-        )
-      )
-      .Then(_ => 0, Errors.MapNone);
+    var generated = transactionGenerator.RefundPriorityFee(fee, b.Principal.Record);
+    // Resolve once: both the piece restore and the ledger use the same charge.
+    return transactionRepo.ResolvePriorityFeeCharge(b.Wallet.Id, b.Principal.Id, fee)
+      .ThenAwait(charge =>
+      {
+        var ledger = generated with { BookingId = b.Principal.Id, ReversesTransactionId = charge };
+        return walletRepo.Deposit(b.Wallet.Id, fee, new WalletMutation(ledger))
+          .NullToError(b.Wallet.Id.ToString())
+          .ThenAwait(_ => transactionRepo.Create(b.Wallet.Id, ledger))
+          .Then(_ => 0, Errors.MapNone);
+      });
   }
 
   // Eligibility against the unified policy chain: the first rule whose
@@ -1538,16 +1544,7 @@ public class BookingService(
               DoType.MapErrors,
               t =>
                 t.e.Fee > 0
-                  ? walletRepo
-                    .Collect(t.b.Wallet.Id, t.e.Fee.Value)
-                    .NullToError(t.b.Wallet.Id.ToString())
-                    .ThenAwait(_ =>
-                      transactionRepo.Create(
-                        t.b.Wallet.Id,
-                        transactionGenerator.PriorityFeeCharge(t.e.Fee.Value, t.b.Principal.Record)
-                      )
-                    )
-                    .Then(_ => 0, Errors.MapNone)
+                  ? this.ChargePriorityFee(t.b, t.e.Fee.Value)
                   : Task.FromResult((Result<int>)0)
             )
             // flag the booking + snapshot the charged fee for the refund

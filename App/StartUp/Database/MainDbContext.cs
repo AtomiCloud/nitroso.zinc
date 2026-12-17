@@ -154,6 +154,7 @@ public class MainDbContext(
     movement.HasOne(x => x.Transaction).WithMany().HasForeignKey(x => x.TransactionId).OnDelete(DeleteBehavior.Cascade);
     movement.ToTable(t => t.HasCheckConstraint("CK_LotMovements_Positive", "\"Amount\" > 0"));
     var transaction = modelBuilder.Entity<TransactionData>();
+    transaction.HasIndex(x => x.WithdrawalId);
     transaction.HasOne(x => x.Booking).WithMany().HasForeignKey(x => x.BookingId).OnDelete(DeleteBehavior.SetNull);
     transaction.HasOne(x => x.ReversesTransaction).WithMany().HasForeignKey(x => x.ReversesTransactionId).OnDelete(DeleteBehavior.SetNull);
 

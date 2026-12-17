@@ -375,7 +375,7 @@ public class WithdrawalSettingsPolicyTests
 
   private sealed class FakeWithdrawalRepository : IWithdrawalRepository
   {
-    public Task<Result<WithdrawalPrincipal>> Create(Guid walletId, WithdrawalRecord record) =>
+    public Task<Result<WithdrawalPrincipal>> Create(Guid walletId, WithdrawalRecord record, Guid? id = null) =>
       Task.FromResult<Result<WithdrawalPrincipal>>(
         new WithdrawalPrincipal
         {
@@ -439,7 +439,7 @@ public class WithdrawalSettingsPolicyTests
         }
       );
 
-    public Task<Result<WalletPrincipal?>> PrepareWithdraw(Guid id, decimal amount)
+    public Task<Result<WalletPrincipal?>> PrepareWithdraw(Guid id, decimal amount, WalletMutation? mutation = null)
     {
       PrepareWithdrawCalls++;
       return Task.FromResult<Result<WalletPrincipal?>>(Wallet());
@@ -451,22 +451,22 @@ public class WithdrawalSettingsPolicyTests
     public Task<Result<Wallet?>> Get(Guid id, string? userId) =>
       throw new NotImplementedException();
 
-    public Task<Result<WalletPrincipal?>> Deposit(Guid id, decimal amount) =>
+    public Task<Result<WalletPrincipal?>> Deposit(Guid id, decimal amount, WalletMutation? mutation = null) =>
       throw new NotImplementedException();
 
-    public Task<Result<WalletPrincipal?>> Collect(Guid id, decimal amount) =>
+    public Task<Result<WalletPrincipal?>> Collect(Guid id, decimal amount, WalletMutation? mutation = null) =>
       throw new NotImplementedException();
 
-    public Task<Result<WalletPrincipal?>> Withdraw(Guid id, decimal amount) =>
+    public Task<Result<WalletPrincipal?>> Withdraw(Guid id, decimal amount, WalletMutation? mutation = null) =>
       throw new NotImplementedException();
 
-    public Task<Result<WalletPrincipal?>> CancelWithdraw(Guid id, decimal amount) =>
+    public Task<Result<WalletPrincipal?>> CancelWithdraw(Guid id, decimal amount, WalletMutation? mutation = null) =>
       throw new NotImplementedException();
 
-    public Task<Result<WalletPrincipal?>> BookStart(Guid id, decimal amount) =>
+    public Task<Result<WalletPrincipal?>> BookStart(Guid id, decimal amount, WalletMutation? mutation = null) =>
       throw new NotImplementedException();
 
-    public Task<Result<WalletPrincipal?>> BookEnd(Guid id, decimal revert, decimal collect) =>
+    public Task<Result<WalletPrincipal?>> BookEnd(Guid id, decimal revert, decimal collect, WalletMutation? mutation = null) =>
       throw new NotImplementedException();
   }
 

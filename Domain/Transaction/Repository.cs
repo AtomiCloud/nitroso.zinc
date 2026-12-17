@@ -14,5 +14,9 @@ public interface ITransactionRepository
     Guid? paymentId = null
   );
 
+  // Null means the legacy charge cannot be identified without guessing.
+  Task<Result<Guid?>> ResolvePriorityFeeCharge(Guid walletId, Guid bookingId, decimal amount) =>
+    Task.FromResult((Result<Guid?>)(Guid?)null);
+
   Task<Result<Unit?>> Delete(Guid id);
 }

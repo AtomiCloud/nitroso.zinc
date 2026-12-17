@@ -441,8 +441,8 @@ public class WithdrawalCardRefundTests
     );
 
     second.IsSuccess().Should().BeTrue();
-    h.Wallet.WithdrawCalls.Should().Be(1);
-    h.Wallet.LastWithdrawAmount.Should().Be(Amount, "the full reserved amount is collected");
+    h.Wallet.WithdrawCalls.Should().Be(2);
+    h.Wallet.WithdrawAmounts.Sum().Should().Be(Amount, "the full reserved amount is collected");
     h.Txn.Records.Should().HaveCount(2, "settlement books the same 2 ledger rows as PayNow");
     var settleRows = h.Txn.Records;
     settleRows[0].Type.Should().Be(TransactionType.WithdrawComplete);
@@ -450,6 +450,8 @@ public class WithdrawalCardRefundTests
     settleRows[1].Type.Should().Be(TransactionType.WithdrawFee);
     settleRows[1].Amount.Should().Be(Fee);
     settleRows[1].To.Should().Be(Accounts.WithdrawalFee.DisplayName);
+    h.Wallet.WithdrawAmounts.Should().Equal(Net, Fee);
+    settleRows.Should().OnlyContain(r => r.WithdrawalId == id);
     h.Repo.StatusWrites.Should().ContainSingle(s => s.Status == WithdrawStatus.Completed);
     h.Refunds.Fragments.Should().OnlyContain(f => f.Status == RefundFragmentStatus.Settled);
     h.Refunds.Fragments.Should().OnlyContain(f => f.SettledAt != null);
@@ -462,12 +464,14 @@ public class WithdrawalCardRefundTests
     var id = w.Principal.Id;
     (await h.Service.SettleRefundFragment(id, $"{id}-1-0", "rf_0", 1)).IsSuccess().Should().BeTrue();
     (await h.Service.SettleRefundFragment(id, $"{id}-1-1", "rf_1", 1)).IsSuccess().Should().BeTrue();
-    h.Wallet.WithdrawCalls.Should().Be(1);
+    h.Wallet.WithdrawCalls.Should().Be(2);
+    h.Wallet.WithdrawAmounts.Sum().Should().Be(Amount);
 
     var redelivered = await h.Service.SettleRefundFragment(id, $"{id}-1-1", "rf_1", 1);
 
     redelivered.IsSuccess().Should().BeTrue("gateways redeliver webhooks at least once");
-    h.Wallet.WithdrawCalls.Should().Be(1, "the reserve is collected exactly once");
+    h.Wallet.WithdrawCalls.Should().Be(2, "redelivery must not collect either payout or fee again");
+    h.Wallet.WithdrawAmounts.Sum().Should().Be(Amount);
     h.Txn.Records.Should().HaveCount(2);
   }
 
@@ -1025,8 +1029,8 @@ public class WithdrawalCardRefundTests
     result.IsSuccess().Should().BeTrue();
     h.Repo.StatusWrites.Should().Contain(s => s.Status == WithdrawStatus.Completed);
     h.Refunds.Fragments.Should().OnlyContain(f => f.Status == RefundFragmentStatus.Failed);
-    h.Wallet.WithdrawCalls.Should().Be(1);
-    h.Wallet.LastWithdrawAmount.Should().Be(Amount);
+    h.Wallet.WithdrawCalls.Should().Be(2);
+    h.Wallet.WithdrawAmounts.Sum().Should().Be(Amount);
     h.Txn.Records.Should().HaveCount(2);
     h.Txn.Records[0].Amount.Should().Be(Amount - fee);
     h.Txn.Records[1].Amount.Should().Be(fee, "the payout's recorded fee is collected");
@@ -1239,7 +1243,8 @@ public class WithdrawalCardRefundTests
 
     h.Refunds.Fragments.Should().OnlyContain(f => f.Status == RefundFragmentStatus.Settled);
     h.Repo.StatusWrites.Should().ContainSingle(s => s.Status == WithdrawStatus.Completed);
-    h.Wallet.WithdrawCalls.Should().Be(1);
+    h.Wallet.WithdrawCalls.Should().Be(2);
+    h.Wallet.WithdrawAmounts.Sum().Should().Be(Amount);
   }
 
   [Theory]
@@ -1766,7 +1771,7 @@ public class WithdrawalCardRefundTests
     public Task<Result<IEnumerable<WithdrawalPrincipal>>> Search(WithdrawalSearch search) =>
       throw new NotImplementedException();
 
-    public Task<Result<WithdrawalPrincipal>> Create(Guid walletId, WithdrawalRecord record) =>
+    public Task<Result<WithdrawalPrincipal>> Create(Guid walletId, WithdrawalRecord record, Guid? id = null) =>
       Task.FromResult(
         (Result<WithdrawalPrincipal>)(
           withdrawal!.Principal with
@@ -1805,7 +1810,7 @@ public class WithdrawalCardRefundTests
     public int WithdrawCalls { get; private set; }
     public int CancelWithdrawCalls { get; private set; }
     public int PrepareWithdrawCalls { get; private set; }
-    public decimal? LastWithdrawAmount { get; private set; }
+    public List<decimal> WithdrawAmounts { get; } = [];
 
     private static WalletPrincipal Wallet(Guid id) =>
       new()
@@ -1834,20 +1839,20 @@ public class WithdrawalCardRefundTests
           }
       );
 
-    public Task<Result<WalletPrincipal?>> Withdraw(Guid id, decimal amount)
+    public Task<Result<WalletPrincipal?>> Withdraw(Guid id, decimal amount, WalletMutation? mutation = null)
     {
       WithdrawCalls++;
-      LastWithdrawAmount = amount;
+      WithdrawAmounts.Add(amount);
       return Task.FromResult((Result<WalletPrincipal?>)Wallet(id));
     }
 
-    public Task<Result<WalletPrincipal?>> CancelWithdraw(Guid id, decimal amount)
+    public Task<Result<WalletPrincipal?>> CancelWithdraw(Guid id, decimal amount, WalletMutation? mutation = null)
     {
       CancelWithdrawCalls++;
       return Task.FromResult((Result<WalletPrincipal?>)Wallet(id));
     }
 
-    public Task<Result<WalletPrincipal?>> PrepareWithdraw(Guid id, decimal amount)
+    public Task<Result<WalletPrincipal?>> PrepareWithdraw(Guid id, decimal amount, WalletMutation? mutation = null)
     {
       PrepareWithdrawCalls++;
       return Task.FromResult((Result<WalletPrincipal?>)Wallet(id));
@@ -1859,16 +1864,16 @@ public class WithdrawalCardRefundTests
     public Task<Result<Wallet?>> Get(Guid id, string? userId) =>
       throw new NotImplementedException();
 
-    public Task<Result<WalletPrincipal?>> Deposit(Guid id, decimal amount) =>
+    public Task<Result<WalletPrincipal?>> Deposit(Guid id, decimal amount, WalletMutation? mutation = null) =>
       throw new NotImplementedException();
 
-    public Task<Result<WalletPrincipal?>> Collect(Guid id, decimal amount) =>
+    public Task<Result<WalletPrincipal?>> Collect(Guid id, decimal amount, WalletMutation? mutation = null) =>
       throw new NotImplementedException();
 
-    public Task<Result<WalletPrincipal?>> BookStart(Guid id, decimal amount) =>
+    public Task<Result<WalletPrincipal?>> BookStart(Guid id, decimal amount, WalletMutation? mutation = null) =>
       throw new NotImplementedException();
 
-    public Task<Result<WalletPrincipal?>> BookEnd(Guid id, decimal revert, decimal collect) =>
+    public Task<Result<WalletPrincipal?>> BookEnd(Guid id, decimal revert, decimal collect, WalletMutation? mutation = null) =>
       throw new NotImplementedException();
   }
 

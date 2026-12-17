@@ -113,6 +113,10 @@ public record TransactionPrincipal
 
 public record TransactionRecord
 {
+  // Allocated before the wallet mutation; shared by its ledger and lot movements.
+  public Guid Id { get; init; } = Guid.NewGuid();
+  public Guid? WithdrawalId { get; init; }
+
   public Guid? BookingId { get; init; }
   public Guid? ReversesTransactionId { get; init; }
 

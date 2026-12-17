@@ -23,5 +23,5 @@ public static class LotMapper
   };
   public static LedgerRow ToLedgerRow(this TransactionData data) => new(data.Id,
     (TransactionType)data.TransactionType, data.Amount, data.From, data.To, data.Description,
-    data.PaymentId, data.CreatedAt, data.BookingId, data.ReversesTransactionId);
+    data.PaymentId, data.CreatedAt, data.BookingId, data.ReversesTransactionId, data.WithdrawalId);
 }

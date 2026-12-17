@@ -947,6 +947,9 @@ namespace App.Migrations
                     b.Property<Guid>("WalletId")
                         .HasColumnType("uuid");
 
+                    b.Property<Guid?>("WithdrawalId")
+                        .HasColumnType("uuid");
+
                     b.HasKey("Id");
 
                     b.HasIndex("BookingId");
@@ -957,6 +960,8 @@ namespace App.Migrations
                     b.HasIndex("ReversesTransactionId");
 
                     b.HasIndex("WalletId");
+
+                    b.HasIndex("WithdrawalId");
 
                     b.ToTable("Transactions");
                 });
@@ -1097,6 +1102,12 @@ namespace App.Migrations
                     b.Property<decimal>("BookingReserve")
                         .HasPrecision(16, 8)
                         .HasColumnType("numeric(16,8)");
+
+                    b.Property<bool>("PiecesBroken")
+                        .HasColumnType("boolean");
+
+                    b.Property<int>("PiecesVersion")
+                        .HasColumnType("integer");
 
                     b.Property<decimal>("Usable")
                         .HasPrecision(16, 8)

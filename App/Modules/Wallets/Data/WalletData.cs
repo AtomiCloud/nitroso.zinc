@@ -6,6 +6,11 @@ namespace App.Modules.Wallets.Data;
 
 public class WalletData
 {
+  // Zero denotes pieces created by Z3 before live identity validation.
+  public int PiecesVersion { get; set; }
+
+  public bool PiecesBroken { get; set; }
+
   public Guid Id { get; set; }
 
   [Precision(16, 8)]

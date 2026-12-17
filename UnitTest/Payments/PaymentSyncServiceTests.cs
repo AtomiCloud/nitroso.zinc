@@ -165,13 +165,13 @@ public class PaymentSyncServiceTests
 
     public Task<Result<IEnumerable<WalletPrincipal>>> Search(WalletSearch s) => throw new NotSupportedException();
     public Task<Result<Wallet?>> Get(Guid id, string? userId) => throw new NotSupportedException();
-    public Task<Result<WalletPrincipal?>> PrepareWithdraw(Guid id, decimal a) => throw new NotSupportedException();
-    public Task<Result<WalletPrincipal?>> Withdraw(Guid id, decimal a) => throw new NotSupportedException();
-    public Task<Result<WalletPrincipal?>> CancelWithdraw(Guid id, decimal a) => throw new NotSupportedException();
-    public Task<Result<WalletPrincipal?>> Deposit(Guid id, decimal a) => throw new NotSupportedException();
-    public Task<Result<WalletPrincipal?>> Collect(Guid id, decimal a) => throw new NotSupportedException();
-    public Task<Result<WalletPrincipal?>> BookStart(Guid id, decimal a) => throw new NotSupportedException();
-    public Task<Result<WalletPrincipal?>> BookEnd(Guid id, decimal r, decimal c) => throw new NotSupportedException();
+    public Task<Result<WalletPrincipal?>> PrepareWithdraw(Guid id, decimal a, WalletMutation? m = null) => throw new NotSupportedException();
+    public Task<Result<WalletPrincipal?>> Withdraw(Guid id, decimal a, WalletMutation? m = null) => throw new NotSupportedException();
+    public Task<Result<WalletPrincipal?>> CancelWithdraw(Guid id, decimal a, WalletMutation? m = null) => throw new NotSupportedException();
+    public Task<Result<WalletPrincipal?>> Deposit(Guid id, decimal a, WalletMutation? m = null) => throw new NotSupportedException();
+    public Task<Result<WalletPrincipal?>> Collect(Guid id, decimal a, WalletMutation? m = null) => throw new NotSupportedException();
+    public Task<Result<WalletPrincipal?>> BookStart(Guid id, decimal a, WalletMutation? m = null) => throw new NotSupportedException();
+    public Task<Result<WalletPrincipal?>> BookEnd(Guid id, decimal r, decimal c, WalletMutation? m = null) => throw new NotSupportedException();
   }
 
 

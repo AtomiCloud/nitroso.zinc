@@ -1,6 +1,7 @@
 using System.Transactions;
 using App.Modules.Payments.Data;
 using App.Modules.Transactions.Data;
+using CSharp_Result;
 using Domain.Payment;
 using Domain.Transaction;
 using FluentAssertions;
@@ -371,6 +372,33 @@ public class PaymentSyncRepositoryTests
       scope.Dispose();
 
       (await apply).Restored.Should().BeFalse();
+      (await Read(o, id)).Status.Should().Be(Regressed);
+    });
+  }
+
+  [PaymentRacePostgresFact]
+  public async Task Running_inside_an_ambient_transaction_is_refused()
+  {
+    await PaymentRepositoryRaceTests.WithDatabase(async o =>
+    {
+      var id = await PaymentRepositoryRaceTests.SeedPending(o);
+      await SeedTransaction(o, id, TransactionType.Deposit, 40m);
+
+      Result<PaymentRestoreResult> r;
+      using (
+        var outer = new TransactionScope(
+          TransactionScopeOption.RequiresNew,
+          new TransactionOptions { IsolationLevel = IsolationLevel.RepeatableRead },
+          TransactionScopeAsyncFlowOption.Enabled
+        )
+      )
+      {
+        await using var c = PaymentRepositoryRaceTests.Ctx(o);
+        r = await new PaymentRepository(c, NullLogger<PaymentRepository>.Instance)
+          .RestoreSucceeded(id, Regressed, 0m, 40m);
+      }
+
+      r.IsSuccess().Should().BeFalse();
       (await Read(o, id)).Status.Should().Be(Regressed);
     });
   }

@@ -214,6 +214,13 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
       if (!PaymentSync.IsRegressed(expectedStatus, expectedCaptured) || newCaptured <= 0m)
         return PaymentRestoreResult.Skip("not a regressed REQUIRES_* row");
 
+      // the write owns its transaction: an ambient one (possibly enlisting this
+      // context's connection already) is refused rather than joined or nested
+      if (global::System.Transactions.Transaction.Current is not null)
+        return new InvalidOperationException(
+          "RestoreSucceeded must not run inside an ambient transaction"
+        );
+
       using var scope = new global::System.Transactions.TransactionScope(
         global::System.Transactions.TransactionScopeOption.RequiresNew,
         new global::System.Transactions.TransactionOptions

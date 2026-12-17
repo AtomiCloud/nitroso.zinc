@@ -357,4 +357,17 @@ public class AirwallexPaymentSyncSourceTests
     logged.Should().Contain("400").And.Contain("req-abc-123");
     logged.Should().NotContain("SECRET-ATTEMPT-BODY");
   }
+
+  [Fact]
+  public async Task A_refund_list_that_says_has_more_but_is_empty_is_incomplete_not_all()
+  {
+    var handler = new StubHandler
+    {
+      Body = path => path.Contains("refunds") ? """{"has_more":true,"items":[]}""" : null,
+    };
+
+    var r = await Source(handler).Fetch(Wallet, ["int_1"], fresh: true);
+
+    r.Should().BeEmpty("incomplete refunds would overstate the refund room");
+  }
 }

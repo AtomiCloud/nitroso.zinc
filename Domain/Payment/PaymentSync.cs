@@ -160,20 +160,18 @@ public static class PaymentSync
 
   // The captured amount the gateway states, or null when it does not (or
   // states it ambiguously):
-  //   1. the one attempt that took money and reports a captured_amount
-  //      (two such attempts = a double capture: ambiguous, null)
-  //   2. else the intent's own captured_amount when positive
-  //   3. else unknown — never the stored intent Amount
+  //   1. two or more attempts that took money (whatever amount they state) =
+  //      a double capture: ambiguous, null
+  //   2. the one attempt that took money, when it reports a captured_amount
+  //   3. else the intent's own captured_amount when positive
+  //   4. else unknown — never the stored intent Amount
   public static decimal? AuthoritativeCaptured(GatewayIntentFact fact)
   {
-    var paid = fact
-      .Attempts.Where(a => AttemptTookMoney(a.Status) && a.CapturedAmount > 0m)
-      .Select(a => a.CapturedAmount)
-      .ToArray();
-    if (paid.Length == 1)
-      return paid[0];
+    var paid = fact.Attempts.Where(a => AttemptTookMoney(a.Status)).ToArray();
     if (paid.Length > 1)
       return null;
+    if (paid.Length == 1 && paid[0].CapturedAmount > 0m)
+      return paid[0].CapturedAmount;
     return fact.CapturedAmount > 0m ? fact.CapturedAmount : null;
   }
 

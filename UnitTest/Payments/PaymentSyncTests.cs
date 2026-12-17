@@ -150,6 +150,18 @@ public class PaymentSyncTests
   }
 
   [Fact]
+  public void A_second_money_taking_attempt_is_ambiguous_even_when_it_states_no_amount()
+  {
+    var row = Row("int_e4", deposit: 30m);
+    var plan = Plan(
+      row,
+      Fact("int_e4", "SUCCEEDED", 50m, ("PAID", "card", 30m), ("SETTLED", "card", 0m))
+    );
+
+    plan.Repairs.Should().ContainSingle().Which.Kind.Should().Be(PaymentRepairKind.AmountMismatch);
+  }
+
+  [Fact]
   public void Only_the_incident_shape_is_repaired_other_states_are_report_only()
   {
     // CANCELLED, or a partial captured figure, is outside the regressed REQUIRES_* + 0 cohort

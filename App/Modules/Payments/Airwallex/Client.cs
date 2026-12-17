@@ -389,8 +389,14 @@ public class AirWallexClient(
 
             var list = body.ToObj<AirwallexRefundListRes>();
             items.AddRange(list.Items ?? []);
-            if (!list.HasMore || list.Items is not { Length: > 0 })
+            if (!list.HasMore)
               return (Result<AirwallexRefundRes[]>)items.ToArray();
+            // has_more with an empty page: the listing is incomplete, never "all"
+            if (list.Items is not { Length: > 0 })
+              return (Result<AirwallexRefundRes[]>)
+                new HttpRequestException(
+                  $"Airwallex refund listing for intent '{paymentIntentId}' was incomplete (has_more with an empty page)"
+                );
             page++;
           }
         }

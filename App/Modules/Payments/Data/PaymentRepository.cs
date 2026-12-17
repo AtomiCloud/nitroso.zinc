@@ -211,6 +211,21 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
       if (v1 == null)
         return (Payment?)null;
 
+      // out-of-order / duplicate gateway events must never regress a
+      // terminal payment (see PaymentStatusGuard): acknowledge and ignore
+      if (!PaymentStatusGuard.ShouldApply(v1.Status, v1.CapturedAmount, v2.Status, v2.CapturedAmount))
+      {
+        logger.LogInformation(
+          "Ignoring stale event for Payment '{Id}': stored {Status} (captured {Captured}), incoming {Incoming} (captured {IncomingCaptured})",
+          v1.Id,
+          v1.Status,
+          v1.CapturedAmount,
+          v2.Status,
+          v2.CapturedAmount
+        );
+        return v1.ToDomain();
+      }
+
       v1 = v1.UpdateData(v2);
       v1.Statuses.Statuses.Add(
         new PaymentStatusEntryData { Status = v2.Status, Updated = v2.LastUpdated }
@@ -263,6 +278,21 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
 
       if (v1 == null)
         return (Payment?)null;
+
+      // out-of-order / duplicate gateway events must never regress a
+      // terminal payment (see PaymentStatusGuard): acknowledge and ignore
+      if (!PaymentStatusGuard.ShouldApply(v1.Status, v1.CapturedAmount, v2.Status, v2.CapturedAmount))
+      {
+        logger.LogInformation(
+          "Ignoring stale event for Payment '{Id}': stored {Status} (captured {Captured}), incoming {Incoming} (captured {IncomingCaptured})",
+          v1.Id,
+          v1.Status,
+          v1.CapturedAmount,
+          v2.Status,
+          v2.CapturedAmount
+        );
+        return v1.ToDomain();
+      }
 
       v1 = v1.UpdateData(v2);
       v1.Statuses.Statuses.Add(

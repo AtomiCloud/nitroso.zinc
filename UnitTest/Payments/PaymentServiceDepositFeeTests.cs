@@ -20,12 +20,12 @@ public class PaymentServiceDepositFeeTests
     PaymentService Service,
     RecordingWalletRepository Wallet,
     RecordingTransactionRepository Txn
-  ) Make(decimal percentage, decimal flat)
+  ) Make(decimal percentage, decimal flat, bool alreadyCredited = false)
   {
     var wallet = new RecordingWalletRepository();
     var txn = new RecordingTransactionRepository();
     var service = new PaymentService(
-      new FakePaymentRepository(),
+      new FakePaymentRepository(alreadyCredited),
       new UnusedPaymentGateway(),
       wallet,
       txn,
@@ -70,6 +70,23 @@ public class PaymentServiceDepositFeeTests
     txn.PaymentIds[1].Should().BeNull();
   }
 
+  // A re-delivered / out-of-order SUCCEEDED for a payment whose Deposit
+  // ledger row already exists must NOT credit the wallet again (nor attempt
+  // the ledger insert that the UNIQUE PaymentId index would reject).
+  [Fact]
+  public async Task Already_credited_payment_is_not_credited_again()
+  {
+    var (service, wallet, txn) = Make(percentage: 2m, flat: 0.50m, alreadyCredited: true);
+    var byId = await service.CompleteById(Guid.NewGuid(), Record());
+    var byRef = await service.CompleteByRef("ext-ref", Record());
+    byId.IsSuccess().Should().BeTrue();
+    byRef.IsSuccess().Should().BeTrue();
+
+    wallet.Deposited.Should().BeNull();
+    wallet.Collected.Should().BeNull();
+    txn.Created.Should().BeEmpty();
+  }
+
   // ---- fixtures ----
 
   private static PaymentRecord Record() =>
@@ -83,12 +100,32 @@ public class PaymentServiceDepositFeeTests
       AdditionalData = JsonDocument.Parse("{}"),
     };
 
-  private static Payment PaymentWith(PaymentRecord record)
+  private static Payment PaymentWith(PaymentRecord record, bool alreadyCredited = false)
   {
     var walletId = Guid.NewGuid();
     return new Payment
     {
-      Transaction = null,
+      Transaction = alreadyCredited
+        ? new TransactionPrincipal
+        {
+          Id = Guid.NewGuid(),
+          CreatedAt = DateTime.UtcNow,
+          Record = new TransactionGenerator().Deposit(
+            new PaymentPrincipal
+            {
+              Reference = new PaymentReference
+              {
+                Id = Guid.NewGuid(),
+                ExternalReference = "ext-ref",
+                Gateway = "Airwallex",
+              },
+              Record = record,
+              CreatedAt = DateTime.UtcNow,
+              Statuses = [],
+            }
+          ),
+        }
+        : null,
       Principal = new PaymentPrincipal
       {
         Reference = new PaymentReference
@@ -117,7 +154,7 @@ public class PaymentServiceDepositFeeTests
 
   // ---- fakes ----
 
-  private sealed class FakePaymentRepository : IPaymentRepository
+  private sealed class FakePaymentRepository(bool alreadyCredited = false) : IPaymentRepository
   {
     public Task<Result<IEnumerable<CapturedPayment>>> ListCaptured(CapturedPaymentsQuery query) =>
       throw new NotSupportedException();
@@ -136,10 +173,10 @@ public class PaymentServiceDepositFeeTests
     ) => throw new NotSupportedException();
 
     public Task<Result<Payment?>> UpdateById(Guid id, PaymentRecord record) =>
-      Task.FromResult<Result<Payment?>>(PaymentWith(record));
+      Task.FromResult<Result<Payment?>>(PaymentWith(record, alreadyCredited));
 
     public Task<Result<Payment?>> UpdateByRef(string reference, PaymentRecord record) =>
-      Task.FromResult<Result<Payment?>>(PaymentWith(record));
+      Task.FromResult<Result<Payment?>>(PaymentWith(record, alreadyCredited));
 
     public Task<Result<Unit?>> DeleteById(Guid id) => throw new NotSupportedException();
 

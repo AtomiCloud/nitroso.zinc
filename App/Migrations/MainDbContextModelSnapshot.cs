@@ -795,6 +795,18 @@ namespace App.Migrations
                         .HasPrecision(16, 8)
                         .HasColumnType("numeric(16,8)");
 
+                    b.Property<string>("CardBrand")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<string>("CardFingerprint")
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<string>("CardLast4")
+                        .HasMaxLength(4)
+                        .HasColumnType("character varying(4)");
+
                     b.Property<DateTime>("CreatedAt")
                         .HasColumnType("timestamp with time zone");
 
@@ -815,6 +827,10 @@ namespace App.Migrations
 
                     b.Property<DateTime>("LastUpdated")
                         .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Method")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
 
                     b.Property<string>("Status")
                         .IsRequired()
@@ -893,6 +909,9 @@ namespace App.Migrations
                         .HasPrecision(16, 8)
                         .HasColumnType("numeric(16,8)");
 
+                    b.Property<Guid?>("BookingId")
+                        .HasColumnType("uuid");
+
                     b.Property<DateTime>("CreatedAt")
                         .HasColumnType("timestamp with time zone");
 
@@ -914,6 +933,9 @@ namespace App.Migrations
                     b.Property<Guid?>("PaymentId")
                         .HasColumnType("uuid");
 
+                    b.Property<Guid?>("ReversesTransactionId")
+                        .HasColumnType("uuid");
+
                     b.Property<string>("To")
                         .IsRequired()
                         .HasMaxLength(128)
@@ -927,8 +949,12 @@ namespace App.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("BookingId");
+
                     b.HasIndex("PaymentId")
                         .IsUnique();
+
+                    b.HasIndex("ReversesTransactionId");
 
                     b.HasIndex("WalletId");
 
@@ -980,6 +1006,86 @@ namespace App.Migrations
                         .IsUnique();
 
                     b.ToTable("Users");
+                });
+
+            modelBuilder.Entity("App.Modules.Wallets.Data.Lots.LotMovementData", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<decimal>("Amount")
+                        .HasPrecision(16, 8)
+                        .HasColumnType("numeric(16,8)");
+
+                    b.Property<short?>("FromContainer")
+                        .HasColumnType("smallint");
+
+                    b.Property<Guid>("LotId")
+                        .HasColumnType("uuid");
+
+                    b.Property<short?>("ToContainer")
+                        .HasColumnType("smallint");
+
+                    b.Property<Guid>("TransactionId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("LotId");
+
+                    b.HasIndex("TransactionId");
+
+                    b.ToTable("LotMovements", t =>
+                        {
+                            t.HasCheckConstraint("CK_LotMovements_Positive", "\"Amount\" > 0");
+                        });
+                });
+
+            modelBuilder.Entity("App.Modules.Wallets.Data.Lots.WalletLotData", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<decimal>("BookingReserve")
+                        .HasPrecision(16, 8)
+                        .HasColumnType("numeric(16,8)");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<decimal>("Original")
+                        .HasPrecision(16, 8)
+                        .HasColumnType("numeric(16,8)");
+
+                    b.Property<Guid?>("PaymentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<short>("Source")
+                        .HasColumnType("smallint");
+
+                    b.Property<decimal>("Usable")
+                        .HasPrecision(16, 8)
+                        .HasColumnType("numeric(16,8)");
+
+                    b.Property<Guid>("WalletId")
+                        .HasColumnType("uuid");
+
+                    b.Property<decimal>("WithdrawReserve")
+                        .HasPrecision(16, 8)
+                        .HasColumnType("numeric(16,8)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("PaymentId");
+
+                    b.HasIndex("WalletId");
+
+                    b.ToTable("WalletLots", t =>
+                        {
+                            t.HasCheckConstraint("CK_WalletLots_NonNegative", "\"Original\" >= 0 AND \"Usable\" >= 0 AND \"BookingReserve\" >= 0 AND \"WithdrawReserve\" >= 0");
+                        });
                 });
 
             modelBuilder.Entity("App.Modules.Wallets.Data.WalletData", b =>
@@ -1607,9 +1713,60 @@ namespace App.Migrations
 
             modelBuilder.Entity("App.Modules.Transactions.Data.TransactionData", b =>
                 {
+                    b.HasOne("App.Modules.Bookings.Data.BookingData", "Booking")
+                        .WithMany()
+                        .HasForeignKey("BookingId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
                     b.HasOne("App.Modules.Payments.Data.PaymentData", "Payment")
                         .WithOne("Transaction")
                         .HasForeignKey("App.Modules.Transactions.Data.TransactionData", "PaymentId");
+
+                    b.HasOne("App.Modules.Transactions.Data.TransactionData", "ReversesTransaction")
+                        .WithMany()
+                        .HasForeignKey("ReversesTransactionId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
+                    b.HasOne("App.Modules.Wallets.Data.WalletData", "Wallet")
+                        .WithMany()
+                        .HasForeignKey("WalletId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Booking");
+
+                    b.Navigation("Payment");
+
+                    b.Navigation("ReversesTransaction");
+
+                    b.Navigation("Wallet");
+                });
+
+            modelBuilder.Entity("App.Modules.Wallets.Data.Lots.LotMovementData", b =>
+                {
+                    b.HasOne("App.Modules.Wallets.Data.Lots.WalletLotData", "Lot")
+                        .WithMany()
+                        .HasForeignKey("LotId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("App.Modules.Transactions.Data.TransactionData", "Transaction")
+                        .WithMany()
+                        .HasForeignKey("TransactionId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Lot");
+
+                    b.Navigation("Transaction");
+                });
+
+            modelBuilder.Entity("App.Modules.Wallets.Data.Lots.WalletLotData", b =>
+                {
+                    b.HasOne("App.Modules.Payments.Data.PaymentData", "Payment")
+                        .WithMany()
+                        .HasForeignKey("PaymentId")
+                        .OnDelete(DeleteBehavior.SetNull);
 
                     b.HasOne("App.Modules.Wallets.Data.WalletData", "Wallet")
                         .WithMany()

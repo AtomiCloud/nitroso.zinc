@@ -113,6 +113,9 @@ public record TransactionPrincipal
 
 public record TransactionRecord
 {
+  public Guid? BookingId { get; init; }
+  public Guid? ReversesTransactionId { get; init; }
+
   public required string Name { get; init; }
   public required string Description { get; init; }
   public required TransactionType Type { get; init; }

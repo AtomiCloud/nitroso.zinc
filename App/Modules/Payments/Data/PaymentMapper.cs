@@ -16,6 +16,10 @@ public static class PaymentMapper
       LastUpdated = data.LastUpdated,
       Status = data.Status,
       AdditionalData = data.AdditionalData,
+      Method = data.Method,
+      CardFingerprint = data.CardFingerprint,
+      CardBrand = data.CardBrand,
+      CardLast4 = data.CardLast4,
     };
 
   public static PaymentReference ToReference(this PaymentData data) =>
@@ -67,6 +71,11 @@ public static class PaymentMapper
     data.LastUpdated = record.LastUpdated;
     data.Status = record.Status;
     data.AdditionalData = record.AdditionalData;
+    // Events that omit attempt details must preserve previously synced metadata.
+    data.Method = record.Method ?? data.Method;
+    data.CardFingerprint = record.CardFingerprint ?? data.CardFingerprint;
+    data.CardBrand = record.CardBrand ?? data.CardBrand;
+    data.CardLast4 = record.CardLast4 ?? data.CardLast4;
 
     return data;
   }

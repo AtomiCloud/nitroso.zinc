@@ -87,6 +87,11 @@ public record PaymentPrincipal
 
 public record PaymentRecord
 {
+  public string? Method { get; init; }
+  public string? CardFingerprint { get; init; }
+  public string? CardBrand { get; init; }
+  public string? CardLast4 { get; init; }
+
   public required decimal Amount { get; init; }
   public required decimal CapturedAmount { get; init; }
 

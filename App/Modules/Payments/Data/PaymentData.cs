@@ -20,6 +20,15 @@ public class PaymentStatusData
 
 public class PaymentData
 {
+  [MaxLength(32)]
+  public string? Method { get; set; }
+  [MaxLength(256)]
+  public string? CardFingerprint { get; set; }
+  [MaxLength(32)]
+  public string? CardBrand { get; set; }
+  [MaxLength(4)]
+  public string? CardLast4 { get; set; }
+
   public Guid Id { get; set; }
 
   // reference

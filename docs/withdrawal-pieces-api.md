@@ -1,0 +1,293 @@
+# Withdrawal by pieces — API contract (Z5 / Z6 / Z7 / A1)
+
+Status: **contract v1** — the source of truth for the zinc implementation
+(Z5 quote, Z6 mixed-leg withdrawals, Z7 emails) and the argon screens (A1).
+Change it only by PR, and bump the version line.
+
+All money is SGD, decimals with at most 2 places in requests and responses
+(pieces keep up to 8 places internally; responses round half-even to 2).
+All timestamps are UTC ISO-8601. JSON is camelCase, as elsewhere in zinc.
+
+## Concepts
+
+- **Piece** (`WalletLot`): one deposit's money, tagged by source:
+  `Card`, `PayNow`, `AdminCredit`, `Promo`, `Unknown`. Spending is FIFO; booking
+  refunds restore the same pieces. See Domain/Wallet/Lots.
+- **Rail**: where a piece's money goes on withdrawal.
+  - `Card` — refunded to the card that paid it (Airwallex refund on that
+    payment intent). Statement shows "AIRWALLEX".
+  - `PayNow` — paid by Airwallex transfer to the user's PayNow mobile number.
+  - `None` — not withdrawable.
+- A piece's **available** money (its `Usable` container) splits into
+  `cardAmount` (card rail) + `payNowAmount` (PayNow rail) + `blockedAmount`
+  (not withdrawable). Exactly one of the reasons below explains each non-card part.
+
+### Rail rules (server-side, per piece)
+
+| Piece source  | Rail                                                                                                                                                                                                                                                                    |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Card`        | Card for `min(available, refundRoom)`; the rest PayNow (`no_refund_room`). Whole piece PayNow if `age >= CardRefundMaxAgeDays - CardRefundSafetyDays` (`too_old`, defaults 180 − 3) or a card leg on this intent has definitively failed before (`card_refund_failed`). |
+| `PayNow`      | PayNow (`paynow_deposit`)                                                                                                                                                                                                                                               |
+| `AdminCredit` | PayNow (`admin_credit`)                                                                                                                                                                                                                                                 |
+| `Unknown`     | PayNow (`unknown_source`)                                                                                                                                                                                                                                               |
+| `Promo`       | None (`promo`) — never withdrawable                                                                                                                                                                                                                                     |
+
+`refundRoom` = intent captured amount − refunds already on that intent
+(Airwallex's own refund list + active zinc fragments), as today's
+`RefundPool`, but per intent, never pooled.
+
+If withdrawal settings `PayNowMode = Disabled`, every PayNow-rail part becomes
+blocked with reason `paynow_disabled`. `FallbackOnly` has no meaning in this
+flow and behaves as `Enabled`. `CardRefundEnabled = false` moves card parts to
+PayNow with reason `card_refund_disabled`.
+
+### Fee
+
+`fee = FeeCalculator.Compute(FeeType.Withdrawal, totalGross)` (unchanged:
+flat + %, half-even to cents, capped). It is allocated:
+
+1. off the PayNow leg first;
+2. the remainder off card legs, **newest piece first** (by piece `createdAt`
+   desc, then `lotId`);
+3. a leg whose net becomes 0 gets `absorbedByFee: true` and is never executed.
+
+### Sync and `verified`
+
+Pieces, quote, create and approve run the **per-user Airwallex sync**
+(the Z2 `AirwallexPaymentSyncSource`, GET only) to refresh payment status and
+refund room. Result cached 60 s per user. If Airwallex fails or times out
+(`SyncTimeoutSeconds`, default 5), the last-known data is used and
+`verified = false`. Unverified quotes may be created; **Approve refuses** until
+a fresh sync verifies every leg (admin can press Re-sync).
+
+---
+
+## Customer endpoints
+
+All require the signed-in user; admins may pass `userId` to act for a user.
+
+### `GET /api/v1/Withdrawal/pieces?userId=`
+
+```jsonc
+{
+  "syncedAt": "2026-12-18T03:12:44Z",
+  "verified": true,
+  "feeSpec": { "percentage": 2.5, "flatAmount": 0, "cap": null },
+  "totals": { "available": 61.0, "card": 30.0, "payNow": 26.0, "blocked": 5.0 },
+  "pieces": [
+    {
+      "id": "8c0a…", // lotId
+      "source": "Card", // Card | PayNow | AdminCredit | Promo | Unknown
+      "createdAt": "2026-10-01T09:30:00Z",
+      "original": 50.0, // deposited amount
+      "available": 30.0, // Usable now
+      "cardAmount": 30.0,
+      "payNowAmount": 0,
+      "blockedAmount": 0,
+      "payNowReason": null, // see reasons below; set when payNowAmount > 0
+      "blockedReason": null, // promo | paynow_disabled ; set when blockedAmount > 0
+      "card": { "brand": "visa", "last4": "4242" }, // null unless source Card
+      "cardRailUntil": "2027-03-27T09:30:00Z", // after this the card part turns PayNow; null if n/a
+      "verified": true,
+    },
+  ],
+}
+```
+
+`payNowReason`: `paynow_deposit | admin_credit | unknown_source | too_old |
+no_refund_room | card_refund_failed | card_refund_disabled`.
+
+Pieces with `available = 0` are omitted. Order: `createdAt` ascending.
+
+### `POST /api/v1/Withdrawal/quote`
+
+Request:
+
+```jsonc
+{
+  "userId": null,
+  "picks": [
+    { "lotId": "8c0a…", "amount": 20.0 },
+    { "lotId": "1f3e…", "amount": 26.0 },
+  ],
+}
+```
+
+Within one pick the card part is used first, then the PayNow part.
+
+Response `200`:
+
+```jsonc
+{
+  "quoteHash": "b64url-sha256…",
+  "expiresAt": "2026-12-18T03:22:44Z", // 10 minutes
+  "syncedAt": "2026-12-18T03:12:44Z",
+  "verified": true,
+  "feeSpec": { "percentage": 2.5, "flatAmount": 0, "cap": null },
+  "cardLegs": [
+    {
+      "lotId": "8c0a…",
+      "card": { "brand": "visa", "last4": "4242" },
+      "pieceCreatedAt": "2026-10-01T09:30:00Z",
+      "gross": 20.0,
+      "fee": 0,
+      "net": 20.0,
+      "absorbedByFee": false,
+      "verified": true,
+    },
+  ],
+  "payNowLeg": {
+    // null when no PayNow part
+    "gross": 26.0,
+    "fee": 1.15,
+    "net": 24.85,
+    "absorbedByFee": false,
+    "parts": [{ "lotId": "1f3e…", "amount": 26.0, "reason": "paynow_deposit" }],
+  },
+  "totalGross": 46.0,
+  "totalFee": 1.15,
+  "totalNet": 44.85,
+  "needsPayNowDetails": true, // true iff payNowLeg exists and is not absorbedByFee
+}
+```
+
+### `POST /api/v1/Withdrawal` (new shape)
+
+```jsonc
+{ "picks": [ … same as quote … ], "quoteHash": "…", "payNowFullName": "TAN AH KOW", "payNowPhone": "+65 9123 4567" }
+```
+
+- Re-syncs and re-quotes; if the hash differs → `409 quote_changed` with the
+  fresh quote in `quote`.
+- `payNowFullName` (2–140 chars after trim, the legal name registered on
+  PayNow) and `payNowPhone` are **required iff** `needsPayNowDetails`.
+  Phone accepts `+6591234567`, `91234567`, `+65 9123 4567`, `+65-91234567`;
+  must be an SG mobile (`[89]\d{7}`); stored as `+65-91234567` (the only form
+  Airwallex accepts).
+- Moves exactly the picked slices to WithdrawReserve in one DB transaction.
+- `201` → `WithdrawalRes` (below).
+
+The legacy body `{ amount, payNowNumber, method }` keeps working while
+`WalletPiecesEnabled = false`; when it is `true` the legacy body returns
+`400 withdrawal_flow_upgraded`.
+
+### `PUT /api/v1/Withdrawal/{id}/paynow-details`
+
+`{ "payNowFullName": "…", "payNowPhone": "…" }` — allowed while the withdrawal
+is `Pending`, or `RequireManualIntervention` with reason
+`paynow_details_required` (a card leg switched to PayNow and no details exist).
+Returns `WithdrawalRes`.
+
+### Cancel
+
+Unchanged (`POST /api/v1/Withdrawal/{id}/cancel`, Pending only). The reserved
+slices return to the **same pieces**.
+
+---
+
+## Admin endpoints
+
+### `POST /api/v1/Withdrawal/{id}/approve`
+
+Body `{ "payeeName": null }` (optional override of `payNowFullName`, as today).
+Runs a fresh sync, then:
+
+- refuses `409 sync_unverified` if any non-absorbed leg is unverified;
+- each card leg → exactly one refund fragment on that leg's payment intent
+  (request id `{withdrawalId}-card-{legId}-{attempt}`);
+- the PayNow leg → the existing PayNow transfer rail from #87 (request id
+  `{withdrawalId}-paynow-{attempt}`, reason `business_expenses`, the reference format already used by #87,
+  with the PayNow leg amounts), receipt PDF on PAID. The existing
+  withdrawal-completed email from #87 is extended by Z7.
+
+Idempotent: a re-click while anything is in flight changes nothing.
+
+### `POST /api/v1/Withdrawal/{id}/sync`
+
+Re-syncs now (bypasses the 60 s cache). Returns `WithdrawalRes`.
+
+### `POST /api/v1/Withdrawal/{id}/legs/{legId}/switch-to-paynow`
+
+Only for a card leg whose refund **definitively** failed. Moves its money to
+the PayNow leg (creating it if needed). If the withdrawal has no PayNow
+details → withdrawal goes `RequireManualIntervention` with reason
+`paynow_details_required` and the customer is emailed to add them.
+
+### `POST /api/v1/Withdrawal/{id}/legs/{legId}/mark-paid`
+
+Multipart with a receipt file (as today's manual complete). Only for a leg that
+definitively failed (card) or a PayNow leg whose transfer definitively failed;
+the admin paid by hand.
+
+### Existing admin tools (unchanged routes)
+
+- `GET /api/v1/admin/wallets/{walletId}/pieces` — per-user piece ledger with
+  movements.
+- `POST /api/v1/admin/wallet-pieces/backfill`, `/verify`.
+
+---
+
+## `WithdrawalRes` additions
+
+```jsonc
+{
+  "principal": { …existing…,
+    "flow": "Pieces",                    // Legacy | Pieces
+    "quoteHash": "…",
+    "syncedAt": "…", "verified": true,
+    "syncDiff": [ { "lotId": "…", "field": "refundRoom", "before": 30.0, "after": 25.0 } ],   // admin only, else null
+    "payNowFullName": "TAN AH KOW",
+    "payNowPhone": "+65-91234567",       // own withdrawal: full; in emails: masked +65-****4567
+    "manualReason": null                 // paynow_details_required | payout_unknown | … when RequireManualIntervention
+  },
+  "legs": [
+    {
+      "id": "…",
+      "rail": "Card",                    // Card | PayNow
+      "status": "Pending",               // Pending | Processing | Completed | Failed | SwitchedToPayNow | Cancelled | Skipped
+      "absorbedByFee": false,
+      "gross": 20.00, "fee": 0, "net": 20.00,
+      "verified": true,
+      "card": { "brand": "visa", "last4": "4242" },   // card legs only
+      "slices": [ { "lotId": "…", "amount": 20.00, "source": "Card", "pieceCreatedAt": "…" } ],
+      "refund": { …WithdrawalRefundRes… },             // card legs once created, else null
+      "payout": { …WithdrawalPayoutRes… },             // PayNow leg once created, else null (lastError admin-only)
+      "definitivelyFailed": false,
+      "completedAt": null
+    }
+  ],
+  …existing fields (user, wallet, refunds)…
+}
+```
+
+Legacy withdrawals keep `flow: "Legacy"` and `legs: []`.
+
+## Problem codes (HTTP 4xx `code`)
+
+| code                       | status | when                                                  |
+| -------------------------- | ------ | ----------------------------------------------------- |
+| `piece_not_found`          | 404    | a pick's lotId is not this user's piece               |
+| `piece_not_withdrawable`   | 400    | the pick hits a blocked part (promo, paynow_disabled) |
+| `amount_invalid`           | 400    | ≤ 0, more than 2 dp, or duplicate lotId in picks      |
+| `amount_exceeds_available` | 400    | pick > piece available (detail names the lotId)       |
+| `quote_changed`            | 409    | create: hash mismatch or expired; body has `quote`    |
+| `paynow_details_required`  | 400    | PayNow part present but name/phone missing            |
+| `paynow_phone_invalid`     | 400    | phone not an SG mobile                                |
+| `payee_name_invalid`       | 400    | name length/characters                                |
+| `withdrawal_flow_upgraded` | 400    | legacy create body while pieces are on                |
+| `sync_unverified`          | 409    | approve while a leg is unverified                     |
+| `leg_not_failed`           | 409    | switch/mark-paid on a leg not definitively failed     |
+
+## Emails (Z7)
+
+- **withdrawal-completed**: one line per completed card leg
+  ("Visa •••• 4242 — SGD 20.00 — shows on your statement as AIRWALLEX; if this
+  card was cancelled, the bank still credits the account it belonged to"), the
+  PayNow line ("PayNow to TAN AH KOW, +65-\*\*\*\*4567 — SGD 24.85"), fee, total;
+  PayNow receipt PDF attached. Sent once when every non-absorbed leg is final.
+- **withdrawal-paynow-details-required**: a card refund could not go through;
+  add PayNow details in the app.
+- **withdrawal-cancelled-upgrade** (one-off, cut-over): "we've upgraded
+  withdrawals; your request was cancelled and the money is back in your
+  wallet; please request again — you can now choose where each part goes".
+- Respect the user's email opt-out like the existing templates.

@@ -171,14 +171,23 @@ public class PaymentSyncService(
     Guid walletId,
     IReadOnlyList<SyncPaymentRow> rows,
     bool fresh,
-    CancellationToken ct
+    CancellationToken ct,
+    bool repairOnly = false
   )
   {
+    // a resync repairs only rows that are not SUCCEEDED yet, so only those
+    // intents are read from the gateway; refund room (wallet sync) needs all
+    var scoped = repairOnly
+      ? rows.Where(x => !string.Equals(x.Payment.Record.Status, PaymentStatusGuard.Succeeded, StringComparison.OrdinalIgnoreCase)).ToArray()
+      : rows;
+    rows = scoped;
     var intentIds = rows
       .Select(x => x.Payment.Reference.ExternalReference)
       .Distinct(StringComparer.Ordinal)
       .ToArray();
-    var facts = await source.Fetch(walletId, intentIds, fresh, ct);
+    var facts = intentIds.Length == 0
+      ? new Dictionary<string, GatewayIntentFact>()
+      : await source.Fetch(walletId, intentIds, fresh, ct);
     var plan = PaymentSync.Plan(
       rows.Select(x => new StoredPaymentFact
       {
@@ -193,7 +202,7 @@ public class PaymentSyncService(
     );
     var verified =
       intentIds.All(id => facts.TryGetValue(id, out var f) && f.Verified)
-      && plan.UnknownRoomIntents.Count == 0;
+      && (repairOnly || plan.UnknownRoomIntents.Count == 0);
     return new WalletWork(walletId, rows, plan, verified);
   }
 
@@ -368,7 +377,7 @@ public class PaymentSyncService(
         await gate.WaitAsync(ct);
         try
         {
-          return await this.Plan(w.WalletId, w.Rows, fresh, ct);
+          return await this.Plan(w.WalletId, w.Rows, fresh, ct, repairOnly: true);
         }
         finally
         {
@@ -413,7 +422,12 @@ public class PaymentSyncService(
           + "Run a dry run again and echo its confirm token."
       );
 
-    // 3. writes, one wallet at a time
+    // 3. writes, one wallet at a time. Freshness is enforced again here: a slow
+    //    fresh plan must not carry a token past its 30 minutes into the writes
+    if (!ResyncToken.IsFresh(presented!, this.Clock.GetUtcNow()))
+      return Mismatch(
+        $"Confirm token expired while the page was being planned (older than {(int)ResyncToken.MaxAge.TotalMinutes} minutes): run a dry run again."
+      );
     var applied = 0;
     var skipped = new List<SkippedRepair>();
     foreach (var work in works)

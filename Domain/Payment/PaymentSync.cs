@@ -77,6 +77,11 @@ public enum PaymentRepairKind
   // gateway's captured amount is unknown or differs from the Deposit amount.
   // REPORT ONLY — a manual-review matter.
   AmountMismatch,
+
+  // the gateway says the money arrived and the amounts agree, but the stored
+  // row is not a regressed REQUIRES_* row with captured 0 (e.g. CANCELLED, or
+  // a partial captured figure). REPORT ONLY — outside what the resync repairs.
+  UnexpectedState,
 }
 
 public record PaymentRepair
@@ -107,6 +112,7 @@ public record PaymentRepair
       PaymentRepairKind.RestoreSucceeded => "restore-succeeded",
       PaymentRepairKind.MissedCredit => "missed-credit",
       PaymentRepairKind.AmountMismatch => "amount-mismatch",
+      PaymentRepairKind.UnexpectedState => "unexpected-state",
       _ => this.Kind.ToString(),
     };
 
@@ -171,6 +177,11 @@ public static class PaymentSync
     return fact.CapturedAmount > 0m ? fact.CapturedAmount : null;
   }
 
+  // The only rows the resync repairs: the incident shape, an out-of-order
+  // webhook regressing a credited payment to REQUIRES_* with captured 0.
+  public static bool IsRegressed(string status, decimal captured) =>
+    status.StartsWith("REQUIRES_", StringComparison.OrdinalIgnoreCase) && captured == 0m;
+
   // what is still refundable on an intent: captured minus every refund that
   // is not FAILED (in flight and settled both hold the money)
   public static decimal RefundRoom(decimal captured, IEnumerable<GatewayRefundFact> refunds)
@@ -214,8 +225,12 @@ public static class PaymentSync
           if (!alreadySucceeded)
           {
             var matches = captured is not null && captured.Value == row.DepositAmount;
-            if (
-              matches
+            if (!matches)
+              repairs.Add(
+                Repair(PaymentRepairKind.AmountMismatch, row, fact, captured, row.CapturedAmount)
+              );
+            else if (
+              IsRegressed(row.Status, row.CapturedAmount)
               && PaymentStatusGuard.ShouldApply(
                 row.Status,
                 row.CapturedAmount,
@@ -226,9 +241,9 @@ public static class PaymentSync
               repairs.Add(
                 Repair(PaymentRepairKind.RestoreSucceeded, row, fact, captured, captured.Value)
               );
-            else if (!matches)
+            else
               repairs.Add(
-                Repair(PaymentRepairKind.AmountMismatch, row, fact, captured, row.CapturedAmount)
+                Repair(PaymentRepairKind.UnexpectedState, row, fact, captured, row.CapturedAmount)
               );
           }
         }
@@ -243,7 +258,7 @@ public static class PaymentSync
       // refund room reads only what the gateway states as captured
       if (captured is not null)
         room[row.IntentId] = RefundRoom(captured.Value, fact.Refunds);
-      else if (arrived || row.CapturedAmount > 0m)
+      else if (arrived || row.HasDepositRow || row.CapturedAmount > 0m)
         unknown.Add(row.IntentId);
     }
 

@@ -188,13 +188,19 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
     }
   }
 
-  // The sync's only write. One RepeatableRead transaction (joins an ambient
-  // one of the same level): lock the row, read it UNTRACKED after the lock,
-  // and write only when it is still exactly what the plan saw AND the wallet
-  // really was credited at newCaptured (a linked Deposit ledger row with that
-  // Amount). A concurrent writer either committed before our snapshot (the
-  // checks see its result) or makes this transaction fail with a
+  // The sync's only write. Its own RepeatableRead transaction (RequiresNew: an
+  // ambient caller transaction is never joined, so a skip can never doom it):
+  // lock the payment row AND its Deposit ledger row, read both UNTRACKED after
+  // the locks, and write only when
+  //   - the planned row is a regressed REQUIRES_* row with captured 0 (the
+  //     incident shape; nothing else is ever repaired), and it still is, and
+  //   - the wallet really was credited at newCaptured (a linked
+  //     TransactionType.Deposit ledger row with that Amount).
+  // A concurrent writer or ledger delete either committed before our snapshot
+  // (the checks see its result) or makes this transaction fail with a
   // serialization error, which is reported as "changed since plan".
+  // Any entity this context already tracks is dropped first, so a stale copy
+  // (scalars or the JSON status history) can never be written back.
   public async Task<Result<PaymentRestoreResult>> RestoreSucceeded(
     Guid paymentId,
     string expectedStatus,
@@ -205,8 +211,11 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
   {
     try
     {
+      if (!PaymentSync.IsRegressed(expectedStatus, expectedCaptured) || newCaptured <= 0m)
+        return PaymentRestoreResult.Skip("not a regressed REQUIRES_* row");
+
       using var scope = new global::System.Transactions.TransactionScope(
-        global::System.Transactions.TransactionScopeOption.Required,
+        global::System.Transactions.TransactionScopeOption.RequiresNew,
         new global::System.Transactions.TransactionOptions
         {
           IsolationLevel = global::System.Transactions.IsolationLevel.RepeatableRead,
@@ -218,11 +227,21 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
         $"SELECT 1 FROM \"Payments\" WHERE \"Id\" = {paymentId} FOR UPDATE",
         ct
       );
+      // the ledger row too: a concurrent delete of it must not slip past the
+      // snapshot (it blocks here, then fails serialization or is seen as gone)
+      await db.Database.ExecuteSqlInterpolatedAsync(
+        $"SELECT 1 FROM \"Transactions\" WHERE \"PaymentId\" = {paymentId} FOR UPDATE",
+        ct
+      );
 
       var current = await db
         .Payments.AsNoTracking()
         .Where(x => x.Id == paymentId)
-        .Select(x => new { x.Status, x.CapturedAmount })
+        .FirstOrDefaultAsync(ct);
+      var deposit = await db
+        .Transactions.AsNoTracking()
+        .Where(x => x.PaymentId == paymentId)
+        .Select(x => new { x.TransactionType, x.Amount })
         .FirstOrDefaultAsync(ct);
       if (
         current is null
@@ -234,34 +253,23 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
           PaymentStatusGuard.Succeeded,
           newCaptured
         )
-      )
-      {
-        logger.LogInformation("Resync skipped Payment '{Id}': row changed since plan", paymentId);
-        return PaymentRestoreResult.Skip();
-      }
-
-      var deposit = await db
-        .Transactions.AsNoTracking()
-        .Where(x => x.PaymentId == paymentId)
-        .Select(x => new { x.TransactionType, x.Amount })
-        .FirstOrDefaultAsync(ct);
-      if (
-        deposit is null
+        || deposit is null
         || deposit.TransactionType != (short)global::Domain.Transaction.TransactionType.Deposit
         || deposit.Amount != newCaptured
       )
       {
         logger.LogInformation(
-          "Resync skipped Payment '{Id}': no Deposit ledger row of {Captured}",
-          paymentId,
-          newCaptured
+          "Resync skipped Payment '{Id}': row or Deposit ledger changed since plan",
+          paymentId
         );
+        scope.Complete(); // nothing was written
         return PaymentRestoreResult.Skip();
       }
 
-      // a context that already tracks this row must not hand back a stale copy
+      // drop whatever this context tracks for the payment (stale scalars or
+      // JSON history), then write onto the row just read under the lock
+      db.ChangeTracker.Clear();
       var row = await db.Payments.Where(x => x.Id == paymentId).FirstAsync(ct);
-      await db.Entry(row).ReloadAsync(ct);
       var now = DateTime.UtcNow;
       row.Status = PaymentStatusGuard.Succeeded;
       row.CapturedAmount = newCaptured;

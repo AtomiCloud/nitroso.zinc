@@ -286,4 +286,92 @@ public class PaymentSyncRepositoryTests
     );
     await c.SaveChangesAsync();
   }
+
+  [PaymentRacePostgresFact]
+  public async Task Only_a_regressed_REQUIRES_row_with_captured_zero_is_ever_restored()
+  {
+    await PaymentRepositoryRaceTests.WithDatabase(async o =>
+    {
+      var id = await PaymentRepositoryRaceTests.SeedPending(o);
+      await SeedTransaction(o, id, TransactionType.Deposit, 40m);
+      await using (var c = PaymentRepositoryRaceTests.Ctx(o))
+      {
+        var row = await c.Payments.SingleAsync(x => x.Id == id);
+        row.Status = "CANCELLED";
+        await c.SaveChangesAsync();
+      }
+
+      var cancelled = await Restore(o, id, "CANCELLED", 0m, 40m);
+      var partial = await Restore(o, id, Regressed, 10m, 40m);
+
+      cancelled.Restored.Should().BeFalse("CANCELLED is outside the incident cohort");
+      partial.Restored.Should().BeFalse("a non-zero captured is outside the incident cohort");
+      (await Read(o, id)).Status.Should().Be("CANCELLED");
+    });
+  }
+
+  [PaymentRacePostgresFact]
+  public async Task A_stale_tracked_context_never_writes_back_an_old_status_history()
+  {
+    await PaymentRepositoryRaceTests.WithDatabase(async o =>
+    {
+      var id = await PaymentRepositoryRaceTests.SeedPending(o);
+      await SeedTransaction(o, id, TransactionType.Deposit, 40m);
+
+      await using var stale = PaymentRepositoryRaceTests.Ctx(o);
+      var tracked = await stale.Payments.SingleAsync(x => x.Id == id);
+      tracked.Statuses.Statuses.Should().BeEmpty();
+
+      // a repeat REQUIRES_* webhook appends history elsewhere (same status, captured 0)
+      await using (var other = PaymentRepositoryRaceTests.Ctx(o))
+      {
+        var row = await other.Payments.SingleAsync(x => x.Id == id);
+        row.Statuses.Statuses.Add(new PaymentStatusEntryData { Status = Regressed, Updated = DateTime.UtcNow });
+        other.Payments.Update(row);
+        await other.SaveChangesAsync();
+      }
+
+      var r = await new PaymentRepository(stale, NullLogger<PaymentRepository>.Instance)
+        .RestoreSucceeded(id, Regressed, 0m, 40m);
+
+      r.Get().Restored.Should().BeTrue();
+      var after = await Read(o, id);
+      after.Status.Should().Be("SUCCEEDED");
+      after.Statuses.Statuses.Select(s => s.Status).Should().Equal(Regressed, "SUCCEEDED (resync)");
+    });
+  }
+
+  [PaymentRacePostgresFact]
+  public async Task A_Deposit_row_deleted_while_the_apply_waits_makes_it_skip()
+  {
+    await PaymentRepositoryRaceTests.WithDatabase(async o =>
+    {
+      var id = await PaymentRepositoryRaceTests.SeedPending(o);
+      await SeedTransaction(o, id, TransactionType.Deposit, 40m);
+
+      // an admin deletes the ledger row; the delete has not committed yet
+      await using var deleter = PaymentRepositoryRaceTests.Ctx(o);
+      var scope = new TransactionScope(
+        TransactionScopeOption.RequiresNew,
+        new TransactionOptions { IsolationLevel = IsolationLevel.RepeatableRead },
+        TransactionScopeAsyncFlowOption.Enabled
+      );
+      var tx = await deleter.Transactions.SingleAsync(x => x.PaymentId == id);
+      deleter.Transactions.Remove(tx);
+      await deleter.SaveChangesAsync();
+
+      var apply = Task.Run(async () =>
+      {
+        using var own = new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled);
+        return await Restore(o, id, Regressed, 0m, 40m);
+      });
+      await Task.Delay(500);
+      apply.IsCompleted.Should().BeFalse("the apply must wait on the Deposit row lock");
+      scope.Complete();
+      scope.Dispose();
+
+      (await apply).Restored.Should().BeFalse();
+      (await Read(o, id)).Status.Should().Be(Regressed);
+    });
+  }
 }

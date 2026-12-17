@@ -68,7 +68,17 @@ public class AirwallexPaymentSyncSource(
         else
           toRead.Add(id);
 
-      var reads = await Task.WhenAll(toRead.Select(id => this.Read(id, ct)));
+      var reads = await Task.WhenAll(
+        toRead.Select(async id =>
+        {
+          var read = await this.Read(id, ct);
+          // evict the moment a refresh fails, so a sibling that is cancelled
+          // or throws cannot leave a Verified=true entry behind
+          if (read is null)
+            cache.Remove(FreshKey(id));
+          return read;
+        })
+      );
       for (var i = 0; i < toRead.Count; i++)
       {
         var id = toRead[i];
@@ -104,7 +114,6 @@ public class AirwallexPaymentSyncSource(
   // null = could not be read (timeout / error / unknown intent)
   private async Task<GatewayIntentFact?> Read(string intentId, CancellationToken ct)
   {
-    await Gate.WaitAsync(ct);
     try
     {
       var intent = await this.Call(intentId, t => client.GetPaymentIntent(intentId, t), ct);
@@ -154,16 +163,14 @@ public class AirwallexPaymentSyncSource(
       );
       return null;
     }
-    finally
-    {
-      Gate.Release();
-    }
   }
 
   // One gateway call under the per-call timeout; null on timeout / failure.
   // The whole call — the authenticator's token fetch included, which is not
   // cancellable and may block before its first await — runs on the pool and
-  // is awaited with the timeout, so a stuck token fetch cannot hold the gate.
+  // is awaited with the timeout. The gate slot is held until the call REALLY
+  // ends (not merely until we stop waiting for it), so stalled calls can never
+  // pile up beyond the gate's size.
   private async Task<T?> Call<T>(
     string intentId,
     Func<CancellationToken, Task<Result<T>>> call,
@@ -171,11 +178,33 @@ public class AirwallexPaymentSyncSource(
   )
     where T : class
   {
-    using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-    cts.CancelAfter(this.Timeout);
+    await Gate.WaitAsync(ct);
+    var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+    Task<Result<T>> work;
     try
     {
-      var r = await Task.Run(() => call(cts.Token), cts.Token).WaitAsync(this.Timeout, ct);
+      cts.CancelAfter(this.Timeout);
+      work = Task.Run(() => call(cts.Token), cts.Token);
+    }
+    catch
+    {
+      cts.Dispose();
+      Gate.Release();
+      throw;
+    }
+    _ = work.ContinueWith(
+      t =>
+      {
+        _ = t.Exception; // observed: a call abandoned by the timeout may still fault
+        cts.Dispose();
+        Gate.Release();
+      },
+      TaskScheduler.Default
+    );
+
+    try
+    {
+      var r = await work.WaitAsync(this.Timeout, ct);
       if (!r.IsSuccess())
       {
         // GatewayFailure messages carry only the HTTP status and request id

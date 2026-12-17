@@ -489,12 +489,13 @@ public class AirWallexClient(
             var body = await response.Content.ReadAsStringAsync(ct);
             if (!response.IsSuccessStatusCode)
             {
+              // new code path: status + request id only, never the provider body
               logger.LogError(
                 "Failed to list Airwallex attempts of intent '{IntentId}', "
-                  + "Status: {Status}, Response: {Body}",
+                  + "Status: {Status}, RequestId: {RequestId}",
                 paymentIntentId,
                 (int)response.StatusCode,
-                Truncate(body)
+                RequestIdOf(response)
               );
               return (Result<AirwallexPaymentAttemptRes[]>)
                 GatewayFailure($"Airwallex attempt listing for intent '{paymentIntentId}'", response);
@@ -502,8 +503,14 @@ public class AirWallexClient(
 
             var list = body.ToObj<AirwallexPaymentAttemptListRes>();
             items.AddRange(list.Items ?? []);
-            if (!list.HasMore || list.Items is not { Length: > 0 })
+            if (!list.HasMore)
               return (Result<AirwallexPaymentAttemptRes[]>)items.ToArray();
+            // has_more with an empty page: the listing is incomplete, never "all"
+            if (list.Items is not { Length: > 0 })
+              return (Result<AirwallexPaymentAttemptRes[]>)
+                new HttpRequestException(
+                  $"Airwallex attempt listing for intent '{paymentIntentId}' was incomplete (has_more with an empty page)"
+                );
             page++;
           }
         }

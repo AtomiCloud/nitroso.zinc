@@ -21,6 +21,7 @@ public class AirwallexPaymentSyncSourceTests
     public List<(HttpMethod Method, string Path)> Requests { get; } = [];
     public bool Hang;
     public string ErrorBody = "";
+    public Func<string, string?>? Body;
     public Func<string, HttpStatusCode> Status = _ => HttpStatusCode.OK;
 
     protected override async Task<HttpResponseMessage> SendAsync(
@@ -38,6 +39,7 @@ public class AirwallexPaymentSyncSourceTests
         : path.Contains("refunds")
           ? """{"has_more":false,"items":[{"id":"rf_1","amount":10,"status":"SETTLED"},{"id":"rf_2","amount":5,"status":"FAILED"}]}"""
           : """{"id":"int_1","status":"CANCELLED","captured_amount":30}""";
+      body = this.Body?.Invoke(path) ?? body;
       var status = this.Status(path);
       var response = new HttpResponseMessage(status)
       {
@@ -317,5 +319,42 @@ public class AirwallexPaymentSyncSourceTests
     var logged = string.Join("\n", logger.Lines);
     logged.Should().Contain("500").And.Contain("req-abc-123");
     logged.Should().NotContain("SECRET-PROVIDER-TEXT").And.NotContain("4242");
+  }
+
+  [Fact]
+  public async Task An_attempt_list_that_says_has_more_but_is_empty_is_incomplete_not_all()
+  {
+    var handler = new StubHandler
+    {
+      Body = path =>
+        path.Contains("payment_attempts") ? """{"has_more":true,"items":[]}""" : null,
+    };
+
+    var r = await Source(handler).Fetch(Wallet, ["int_1"], fresh: true);
+
+    r.Should().BeEmpty("an incomplete attempt list must never count as a verified read");
+  }
+
+  [Fact]
+  public async Task A_failed_attempt_listing_logs_status_and_request_id_not_the_body()
+  {
+    var handler = new StubHandler
+    {
+      Status = path => path.Contains("payment_attempts") ? HttpStatusCode.BadRequest : HttpStatusCode.OK,
+      ErrorBody = """{"message":"SECRET-ATTEMPT-BODY"}""",
+    };
+    var clientLogger = new CapturingLogger<AirWallexClient>();
+    var source = new AirwallexPaymentSyncSource(
+      new AirWallexClient(new StubFactory(handler), new StubAuthenticator(), clientLogger),
+      new MemoryCache(new MemoryCacheOptions()),
+      NullLogger<AirwallexPaymentSyncSource>.Instance,
+      TimeSpan.FromSeconds(2)
+    );
+
+    await source.Fetch(Wallet, ["int_1"], fresh: true);
+
+    var logged = string.Join("\n", clientLogger.Lines);
+    logged.Should().Contain("400").And.Contain("req-abc-123");
+    logged.Should().NotContain("SECRET-ATTEMPT-BODY");
   }
 }

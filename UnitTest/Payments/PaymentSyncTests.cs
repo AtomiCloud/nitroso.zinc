@@ -77,7 +77,7 @@ public class PaymentSyncTests
   }
 
   [Fact]
-  public void Cancelled_intent_with_a_paid_attempt_is_restored()
+  public void A_cancelled_gateway_intent_with_a_paid_attempt_restores_a_requires_row()
   {
     var row = Row("int_c", "REQUIRES_CUSTOMER_ACTION");
     var plan = Plan(
@@ -150,12 +150,18 @@ public class PaymentSyncTests
   }
 
   [Fact]
-  public void A_regressed_cancelled_row_yields_to_the_money()
+  public void Only_the_incident_shape_is_repaired_other_states_are_report_only()
   {
-    var row = Row("int_f", "CANCELLED");
-    var plan = Plan(row, Fact("int_f", "SUCCEEDED", 30m));
+    // CANCELLED, or a partial captured figure, is outside the regressed REQUIRES_* + 0 cohort
+    foreach (var (status, captured) in new[] { ("CANCELLED", 0m), ("REQUIRES_PAYMENT_METHOD", 10m), ("PENDING", 0m) })
+    {
+      var plan = Plan(Row("int_f", status, captured: captured), Fact("int_f", "SUCCEEDED", 30m));
 
-    plan.Repairs.Should().ContainSingle().Which.Kind.Should().Be(PaymentRepairKind.RestoreSucceeded);
+      var repair = plan.Repairs.Should().ContainSingle().Subject;
+      repair.Kind.Should().Be(PaymentRepairKind.UnexpectedState, status);
+      repair.KindName.Should().Be("unexpected-state");
+      repair.IsApplicable.Should().BeFalse();
+    }
   }
 
   [Fact]
@@ -289,6 +295,16 @@ public class PaymentSyncTests
 
     plan.RefundRoomByIntent.Should().NotContainKey("int_o2");
     plan.UnknownRoomIntents.Should().Equal("int_o2");
+  }
+
+  [Fact]
+  public void A_credited_row_with_no_stated_captured_figure_has_an_unknown_refund_room()
+  {
+    var row = Row("int_o3", "REQUIRES_PAYMENT_METHOD", captured: 0m, deposit: 30m);
+    var plan = Plan(row, Fact("int_o3", "REQUIRES_PAYMENT_METHOD", 0m));
+
+    plan.Repairs.Should().BeEmpty();
+    plan.UnknownRoomIntents.Should().Equal("int_o3");
   }
 
   [Fact]

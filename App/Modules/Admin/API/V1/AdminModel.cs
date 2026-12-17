@@ -31,7 +31,9 @@ public record ResyncRepairRes(
   string NewStatus,
   decimal NewCaptured,
   string Evidence,
-  bool Verified
+  bool Verified,
+  // planned | applied | skipped: <reason> | report-only
+  string Disposition
 );
 
 public record ResyncSkippedRes(Guid PaymentId, string IntentId, string Reason);

@@ -124,6 +124,7 @@ public class PaymentSyncServiceTests
     public int Calls;
     public bool? LastFresh;
     public CancellationToken LastToken;
+    public Action<bool>? OnFetch;
 
     public Task<IReadOnlyDictionary<string, GatewayIntentFact>> Fetch(
       Guid walletId,
@@ -135,6 +136,7 @@ public class PaymentSyncServiceTests
       this.Calls++;
       this.LastFresh = fresh;
       this.LastToken = ct;
+      this.OnFetch?.Invoke(fresh);
       IReadOnlyDictionary<string, GatewayIntentFact> r = this.Facts
         .Where(x => intentIds.Contains(x.Key))
         .ToDictionary(x => x.Key, x => x.Value);
@@ -590,5 +592,56 @@ public class PaymentSyncServiceTests
     var (service, _, _, _) = Make();
     var r = await service.Resync("nobody", true, null);
     r.FailureOrDefault().Should().BeOfType<NotFoundException>();
+  }
+
+  [Fact]
+  public async Task A_resync_reads_the_gateway_only_for_rows_that_are_not_succeeded_yet()
+  {
+    var (service, store, source, _) = Make();
+    store.Add(WalletA, "int_ok", "SUCCEEDED", 30m, deposit: 30m);
+    store.Add(WalletB, "int_1", "REQUIRES_PAYMENT_METHOD", 0m, deposit: 30m);
+    source.Facts["int_ok"] = Paid("int_ok");
+    source.Facts["int_1"] = Paid("int_1");
+
+    var r = (await service.Resync("all", true, null)).Get();
+
+    source.Calls.Should().Be(1, "the wallet holding only SUCCEEDED rows is not read");
+    r.WalletsScanned.Should().Be(2);
+    r.Repairs.Should().ContainSingle().Which.IntentId.Should().Be("int_1");
+  }
+
+  [Fact]
+  public async Task A_token_that_expires_while_the_page_is_being_planned_is_not_applied()
+  {
+    var (service, store, source, clock) = Make();
+    store.Add(WalletA, "int_1", "REQUIRES_PAYMENT_METHOD", 0m, deposit: 30m);
+    source.Facts["int_1"] = Paid("int_1");
+    var token = (await service.Resync("all", true, null)).Get().ConfirmToken;
+
+    clock.Now = clock.Now.AddMinutes(29);
+    source.OnFetch = fresh =>
+    {
+      if (fresh)
+        clock.Now = clock.Now.AddMinutes(2); // a slow fresh plan: 31 min in total
+    };
+    var r = await service.Resync("all", false, token);
+
+    r.FailureOrDefault().Should().BeOfType<ResyncConfirmMismatchException>();
+    store.Restores.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task Non_incident_rows_are_reported_never_written()
+  {
+    var (service, store, source, _) = Make();
+    var cancelled = store.Add(WalletA, "int_1", "CANCELLED", 0m, deposit: 30m);
+    source.Facts["int_1"] = Paid("int_1");
+
+    var dry = (await service.Resync("all", true, null)).Get();
+    dry.Repairs.Should().ContainSingle().Which.Kind.Should().Be(PaymentRepairKind.UnexpectedState);
+    (await service.Resync("all", false, dry.ConfirmToken)).Get().Applied.Should().Be(0);
+
+    store.Restores.Should().BeEmpty();
+    store.Record(cancelled).Status.Should().Be("CANCELLED");
   }
 }

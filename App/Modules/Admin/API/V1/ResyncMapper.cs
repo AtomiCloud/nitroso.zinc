@@ -6,7 +6,11 @@ namespace App.Modules.Admin.API.V1;
 
 public static class ResyncMapper
 {
-  public static ResyncRepairRes ToRes(this PaymentRepair r) =>
+  public static ResyncRepairRes ToRes(
+    this PaymentRepair r,
+    bool dryRun,
+    IReadOnlyDictionary<Guid, string> skipped
+  ) =>
     new(
       r.KindName,
       r.PaymentId,
@@ -16,11 +20,17 @@ public static class ResyncMapper
       r.NewStatus,
       r.NewCaptured,
       r.Evidence,
-      r.Verified
+      r.Verified,
+      !r.IsApplicable ? "report-only"
+        : dryRun ? "planned"
+        : skipped.TryGetValue(r.PaymentId, out var why) ? $"skipped: {why}"
+        : "applied"
     );
 
-  public static ResyncPaymentsRes ToRes(this ResyncReport r) =>
-    new(
+  public static ResyncPaymentsRes ToRes(this ResyncReport r)
+  {
+    var skipped = r.Skipped.ToDictionary(s => s.PaymentId, s => s.Reason);
+    return new(
       r.Scope,
       r.DryRun,
       r.SyncedAt,
@@ -30,12 +40,26 @@ public static class ResyncMapper
       r.ConfirmToken,
       r.NextCursor,
       r.PageSize,
-      r.Repairs.Select(x => x.ToRes()).ToArray(),
+      r.Repairs.Select(x => x.ToRes(r.DryRun, skipped)).ToArray(),
       r.Skipped.Select(x => new ResyncSkippedRes(x.PaymentId, x.IntentId, x.Reason)).ToArray()
     );
+  }
 
-  public const string CsvHeader =
-    "kind,paymentId,intentId,oldStatus,oldCaptured,newStatus,newCaptured,verified,evidence";
+  public static readonly string[] CsvColumns =
+  [
+    "kind",
+    "paymentId",
+    "intentId",
+    "oldStatus",
+    "oldCaptured",
+    "newStatus",
+    "newCaptured",
+    "verified",
+    "evidence",
+    "disposition",
+  ];
+
+  public static string CsvHeader => string.Join(",", CsvColumns.Select(CsvCell));
 
   // RFC 4180 quoting of EVERY cell, plus a leading apostrophe on cells a
   // spreadsheet would read as a formula (= + - @ tab CR LF; evidence carries
@@ -65,7 +89,8 @@ public static class ResyncMapper
             CsvCell(x.NewStatus),
             CsvCell(x.NewCaptured.ToString("0.00######", inv)),
             CsvCell(x.Verified ? "true" : "false"),
-            CsvCell(x.Evidence)
+            CsvCell(x.Evidence),
+            CsvCell(x.Disposition)
           )
         )
         .Append("\r\n");

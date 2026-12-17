@@ -10,7 +10,8 @@ using Microsoft.EntityFrameworkCore;
 namespace App.Modules.Payments.Data;
 
 public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logger)
-  : IPaymentRepository
+  : IPaymentRepository,
+    IPaymentSyncRepository
 {
   public async Task<Result<IEnumerable<PaymentPrincipal>>> Search(PaymentSearch search)
   {
@@ -113,6 +114,199 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
       logger.LogError(e, "Failed listing captured Payments with '{@Query}'", query.ToJson());
       return e;
     }
+  }
+
+  // Every payment of one wallet with the Amount of its Deposit ledger row
+  // (Transactions.PaymentId links it): the input of the payment sync.
+  // UNTRACKED, so the plan is a snapshot no earlier tracked state can colour;
+  // only a TransactionType.Deposit link counts as "the wallet was credited".
+  public async Task<Result<IEnumerable<SyncPaymentRow>>> ListForSync(
+    Guid walletId,
+    CancellationToken ct = default
+  )
+  {
+    try
+    {
+      var deposit = (short)global::Domain.Transaction.TransactionType.Deposit;
+      var rows = await db
+        .Payments.AsNoTracking()
+        .Where(x => x.WalletId == walletId)
+        .OrderBy(x => x.CreatedAt)
+        .ThenBy(x => x.Id)
+        .Select(x => new
+        {
+          Data = x,
+          DepositAmount = x.Transaction != null && x.Transaction.TransactionType == deposit
+            ? (decimal?)x.Transaction.Amount
+            : null,
+        })
+        .ToArrayAsync(ct);
+      return rows
+        .Select(x => new SyncPaymentRow
+        {
+          Payment = x.Data.ToPrincipal(),
+          DepositAmount = x.DepositAmount,
+        })
+        .ToArray()
+        .AsEnumerable()
+        .ToResult();
+    }
+    catch (Exception e) when (e is not OperationCanceledException)
+    {
+      logger.LogError(e, "Failed listing Payments of wallet '{WalletId}' for sync", walletId);
+      return e;
+    }
+  }
+
+  public async Task<Result<IReadOnlyList<Guid>>> WalletIdsWithPayments(
+    Guid? after,
+    int take,
+    CancellationToken ct = default
+  )
+  {
+    try
+    {
+      // raw SQL: uuid ordering must be Postgres's own, for the cursor to be a
+      // stable "strictly after" (a client-side Guid comparison orders differently)
+      var ids = after is null
+        ? await db
+          .Database.SqlQuery<Guid>(
+            $"SELECT DISTINCT \"WalletId\" AS \"Value\" FROM \"Payments\" ORDER BY 1 LIMIT {take}"
+          )
+          .ToArrayAsync(ct)
+        : await db
+          .Database.SqlQuery<Guid>(
+            $"SELECT DISTINCT \"WalletId\" AS \"Value\" FROM \"Payments\" WHERE \"WalletId\" > {after.Value} ORDER BY 1 LIMIT {take}"
+          )
+          .ToArrayAsync(ct);
+      return ((IReadOnlyList<Guid>)ids).ToResult();
+    }
+    catch (Exception e) when (e is not OperationCanceledException)
+    {
+      logger.LogError(e, "Failed listing wallets with Payments");
+      return e;
+    }
+  }
+
+  // The sync's only write. Its own RepeatableRead transaction (RequiresNew: an
+  // ambient caller transaction is never joined, so a skip can never doom it):
+  // lock the payment row AND its Deposit ledger row, read both UNTRACKED after
+  // the locks, and write only when
+  //   - the planned row is a regressed REQUIRES_* row with captured 0 (the
+  //     incident shape; nothing else is ever repaired), and it still is, and
+  //   - the wallet really was credited at newCaptured (a linked
+  //     TransactionType.Deposit ledger row with that Amount).
+  // A concurrent writer or ledger delete either committed before our snapshot
+  // (the checks see its result) or makes this transaction fail with a
+  // serialization error, which is reported as "changed since plan".
+  // Any entity this context already tracks is dropped first, so a stale copy
+  // (scalars or the JSON status history) can never be written back.
+  public async Task<Result<PaymentRestoreResult>> RestoreSucceeded(
+    Guid paymentId,
+    string expectedStatus,
+    decimal expectedCaptured,
+    decimal newCaptured,
+    CancellationToken ct = default
+  )
+  {
+    try
+    {
+      if (!PaymentSync.IsRegressed(expectedStatus, expectedCaptured) || newCaptured <= 0m)
+        return PaymentRestoreResult.Skip("not a regressed REQUIRES_* row");
+
+      // the write owns its transaction: an ambient one (possibly enlisting this
+      // context's connection already) is refused rather than joined or nested
+      if (global::System.Transactions.Transaction.Current is not null)
+        return new InvalidOperationException(
+          "RestoreSucceeded must not run inside an ambient transaction"
+        );
+
+      using var scope = new global::System.Transactions.TransactionScope(
+        global::System.Transactions.TransactionScopeOption.RequiresNew,
+        new global::System.Transactions.TransactionOptions
+        {
+          IsolationLevel = global::System.Transactions.IsolationLevel.RepeatableRead,
+        },
+        global::System.Transactions.TransactionScopeAsyncFlowOption.Enabled
+      );
+
+      await db.Database.ExecuteSqlInterpolatedAsync(
+        $"SELECT 1 FROM \"Payments\" WHERE \"Id\" = {paymentId} FOR UPDATE",
+        ct
+      );
+      // the ledger row too: a concurrent delete of it must not slip past the
+      // snapshot (it blocks here, then fails serialization or is seen as gone)
+      await db.Database.ExecuteSqlInterpolatedAsync(
+        $"SELECT 1 FROM \"Transactions\" WHERE \"PaymentId\" = {paymentId} FOR UPDATE",
+        ct
+      );
+
+      var current = await db
+        .Payments.AsNoTracking()
+        .Where(x => x.Id == paymentId)
+        .FirstOrDefaultAsync(ct);
+      var deposit = await db
+        .Transactions.AsNoTracking()
+        .Where(x => x.PaymentId == paymentId)
+        .Select(x => new { x.TransactionType, x.Amount })
+        .FirstOrDefaultAsync(ct);
+      if (
+        current is null
+        || !string.Equals(current.Status, expectedStatus, StringComparison.Ordinal)
+        || current.CapturedAmount != expectedCaptured
+        || !PaymentStatusGuard.ShouldApply(
+          current.Status,
+          current.CapturedAmount,
+          PaymentStatusGuard.Succeeded,
+          newCaptured
+        )
+        || deposit is null
+        || deposit.TransactionType != (short)global::Domain.Transaction.TransactionType.Deposit
+        || deposit.Amount != newCaptured
+      )
+      {
+        logger.LogInformation(
+          "Resync skipped Payment '{Id}': row or Deposit ledger changed since plan",
+          paymentId
+        );
+        scope.Complete(); // nothing was written
+        return PaymentRestoreResult.Skip();
+      }
+
+      // drop whatever this context tracks for the payment (stale scalars or
+      // JSON history), then write onto the row just read under the lock
+      db.ChangeTracker.Clear();
+      var row = await db.Payments.Where(x => x.Id == paymentId).FirstAsync(ct);
+      var now = DateTime.UtcNow;
+      row.Status = PaymentStatusGuard.Succeeded;
+      row.CapturedAmount = newCaptured;
+      row.LastUpdated = now;
+      row.Statuses.Statuses.Add(
+        new PaymentStatusEntryData { Status = $"{PaymentStatusGuard.Succeeded} (resync)", Updated = now }
+      );
+      db.Payments.Update(row);
+      await db.SaveChangesAsync(ct);
+      scope.Complete();
+      return PaymentRestoreResult.Done();
+    }
+    catch (Exception e) when (IsSerializationFailure(e))
+    {
+      logger.LogInformation("Resync skipped Payment '{Id}': concurrent writer (serialization)", paymentId);
+      return PaymentRestoreResult.Skip();
+    }
+    catch (Exception e) when (e is not OperationCanceledException)
+    {
+      logger.LogError(e, "Failed to restore Payment '{Id}'", paymentId);
+      return e;
+    }
+  }
+
+  private static bool IsSerializationFailure(Exception? e)
+  {
+    for (; e is not null; e = e.InnerException)
+      if (e is Npgsql.PostgresException { SqlState: Npgsql.PostgresErrorCodes.SerializationFailure })
+        return true;
+    return false;
   }
 
   public async Task<Result<Payment?>> GetById(Guid id)

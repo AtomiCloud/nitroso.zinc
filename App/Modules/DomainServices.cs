@@ -204,6 +204,11 @@ public static class DomainServices
 
     s.AddScoped<IPaymentRepository, PaymentRepository>().AutoTrace<IPaymentRepository>();
 
+    // Airwallex payment sync (regressed-payment repair + refund room), GET only
+    s.AddScoped<IPaymentSyncRepository, PaymentRepository>();
+    s.AddScoped<IPaymentSyncSource, AirwallexPaymentSyncSource>();
+    s.AddScoped<IPaymentSyncService, PaymentSyncService>().AutoTrace<IPaymentSyncService>();
+
     s.AddScoped<IEncryptor, Encryptor>().AutoTrace<IEncryptor>();
 
     // airwallex

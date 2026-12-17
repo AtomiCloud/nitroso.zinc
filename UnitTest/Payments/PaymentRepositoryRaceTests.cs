@@ -115,7 +115,7 @@ public class PaymentRepositoryRaceTests
     row.CapturedAmount.Should().Be(captured);
   }
 
-  private static async Task<Guid> SeedPending(LocalOptions o)
+  internal static async Task<Guid> SeedPending(LocalOptions o)
   {
     await using var c = Ctx(o);
     var user = $"race-{Guid.NewGuid():N}";
@@ -144,12 +144,12 @@ public class PaymentRepositoryRaceTests
     return id;
   }
 
-  private static MainDbContext Ctx(LocalOptions o) => new(o, NullLoggerFactory.Instance);
+  internal static MainDbContext Ctx(LocalOptions o) => new(o, NullLoggerFactory.Instance);
 
   private static PaymentRepository Repo(MainDbContext c) =>
     new(c, NullLogger<PaymentRepository>.Instance);
 
-  private static async Task WithDatabase(Func<LocalOptions, Task> body)
+  internal static async Task WithDatabase(Func<LocalOptions, Task> body)
   {
     var bin = Environment.GetEnvironmentVariable("ZINC_TEST_POSTGRES_BIN")!;
     var root = Path.Combine(Path.GetTempPath(), $"zinc-payrace-{Guid.NewGuid():N}");
@@ -191,7 +191,7 @@ public class PaymentRepositoryRaceTests
     process.ExitCode.Should().Be(0, await output + await error);
   }
 
-  private sealed class LocalOptions(string socket) : IOptionsMonitor<Dictionary<string, DatabaseOption>>
+  internal sealed class LocalOptions(string socket) : IOptionsMonitor<Dictionary<string, DatabaseOption>>
   {
     public Dictionary<string, DatabaseOption> CurrentValue { get; } =
       new()

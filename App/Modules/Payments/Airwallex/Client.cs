@@ -14,6 +14,47 @@ public class AirWallexClient(
 {
   private HttpClient HttpClient => factory.CreateClient(HttpClients.Airwallex);
 
+  private const int LoggedBodyMax = 200;
+
+  // a provider body in a log line is cut to this many characters
+  private static string Truncate(string? body) =>
+    body is null ? string.Empty
+    : body.Length <= LoggedBodyMax ? body
+    : body[..LoggedBodyMax] + "...";
+
+  // the id Airwallex stamps on a response, for support tickets; bounded and
+  // limited to header-safe characters so it cannot smuggle anything into a log
+  private static string? RequestIdOf(HttpResponseMessage response)
+  {
+    foreach (var name in new[] { "x-request-id", "request-id", "x-correlation-id" })
+      if (
+        response.Headers.TryGetValues(name, out var values)
+        && values.FirstOrDefault() is { Length: > 0 } v
+      )
+      {
+        var id = new string(v.Take(64).Where(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.').ToArray());
+        if (id.Length > 0)
+          return id;
+      }
+    return null;
+  }
+
+  // A failed GET as an exception that names only the HTTP status and the
+  // Airwallex request id — never the response body, so whoever logs the
+  // exception message cannot leak provider text.
+  private static HttpRequestException GatewayFailure(string what, HttpResponseMessage response)
+  {
+    var requestId = RequestIdOf(response);
+    var e = new HttpRequestException(
+      $"{what} failed (HTTP {(int)response.StatusCode}"
+        + (requestId is null ? string.Empty : $", request id {requestId}")
+        + ")",
+      null,
+      response.StatusCode
+    );
+    return e;
+  }
+
   public Task<Result<AirwallexCreateIntentRes>> CreateIntent(AirwallexCreateIntentReq req)
   {
     return authenticator
@@ -302,7 +343,10 @@ public class AirWallexClient(
   // this: refunds issued by hand on the dashboard (before the CardRefund rail
   // existed) live only here, never in zinc's fragment table. Same retention
   // limit as the window listing above.
-  public Task<Result<AirwallexRefundRes[]>> ListRefundsByPaymentIntent(string paymentIntentId)
+  public Task<Result<AirwallexRefundRes[]>> ListRefundsByPaymentIntent(
+    string paymentIntentId,
+    CancellationToken ct = default
+  )
   {
     return authenticator
       .GetToken()
@@ -324,8 +368,8 @@ public class AirWallexClient(
               ),
               Headers = { Authorization = new AuthenticationHeaderValue("Bearer", token) },
             };
-            using var response = await this.HttpClient.SendAsync(request);
-            var body = await response.Content.ReadAsStringAsync();
+            using var response = await this.HttpClient.SendAsync(request, ct);
+            var body = await response.Content.ReadAsStringAsync(ct);
             // no special case for 404: the list endpoint answers an empty
             // items array when nothing matches, so a 404 is an unexpected
             // answer and the pool must fail rather than read it as "nothing
@@ -337,18 +381,22 @@ public class AirWallexClient(
                   + "Status: {Status}, Response: {Body}",
                 paymentIntentId,
                 (int)response.StatusCode,
-                body
+                Truncate(body)
               );
               return (Result<AirwallexRefundRes[]>)
-                new HttpRequestException(
-                  $"Airwallex refund listing for intent '{paymentIntentId}' failed ({(int)response.StatusCode}): {body}"
-                );
+                GatewayFailure($"Airwallex refund listing for intent '{paymentIntentId}'", response);
             }
 
             var list = body.ToObj<AirwallexRefundListRes>();
             items.AddRange(list.Items ?? []);
-            if (!list.HasMore || list.Items is not { Length: > 0 })
+            if (!list.HasMore)
               return (Result<AirwallexRefundRes[]>)items.ToArray();
+            // has_more with an empty page: the listing is incomplete, never "all"
+            if (list.Items is not { Length: > 0 })
+              return (Result<AirwallexRefundRes[]>)
+                new HttpRequestException(
+                  $"Airwallex refund listing for intent '{paymentIntentId}' was incomplete (has_more with an empty page)"
+                );
             page++;
           }
         }
@@ -368,7 +416,10 @@ public class AirWallexClient(
   // transactions by the payment ATTEMPT id, so fee capture resolves the
   // intent's latest_payment_attempt through this. Returns null (not an
   // error) when the gateway definitively has no such intent.
-  public Task<Result<AirwallexPaymentIntentRes?>> GetPaymentIntent(string intentId)
+  public Task<Result<AirwallexPaymentIntentRes?>> GetPaymentIntent(
+    string intentId,
+    CancellationToken ct = default
+  )
   {
     return authenticator
       .GetToken()
@@ -385,8 +436,8 @@ public class AirWallexClient(
         };
         try
         {
-          using var response = await this.HttpClient.SendAsync(request);
-          var body = await response.Content.ReadAsStringAsync();
+          using var response = await this.HttpClient.SendAsync(request, ct);
+          var body = await response.Content.ReadAsStringAsync(ct);
           if ((int)response.StatusCode == 404)
             return (Result<AirwallexPaymentIntentRes?>)(AirwallexPaymentIntentRes?)null;
           if (!response.IsSuccessStatusCode)
@@ -394,12 +445,10 @@ public class AirWallexClient(
             logger.LogError(
               "Failed to look up Airwallex payment intent, Status: {Status}, Response: {Body}",
               (int)response.StatusCode,
-              body
+              Truncate(body)
             );
             return (Result<AirwallexPaymentIntentRes?>)
-              new HttpRequestException(
-                $"Airwallex payment intent lookup failed ({(int)response.StatusCode}): {body}"
-              );
+              GatewayFailure("Airwallex payment intent lookup", response);
           }
           return body.ToObj<AirwallexPaymentIntentRes>()
             .ToResult()
@@ -409,6 +458,76 @@ public class AirWallexClient(
         {
           logger.LogError(e, "Failed to look up Airwallex payment intent (transport error)");
           return (Result<AirwallexPaymentIntentRes?>)e;
+        }
+      });
+  }
+
+  // Every payment attempt of ONE intent (GET only), following page_num until
+  // has_more is false. An intent's own status can read CANCELLED or
+  // REQUIRES_* even though an attempt was PAID, so the sync reads attempts as
+  // the stronger evidence of money arriving.
+  public Task<Result<AirwallexPaymentAttemptRes[]>> ListPaymentAttemptsByPaymentIntent(
+    string paymentIntentId,
+    CancellationToken ct = default
+  )
+  {
+    return authenticator
+      .GetToken()
+      .ThenAwait(async token =>
+      {
+        try
+        {
+          var intent = Uri.EscapeDataString(paymentIntentId);
+          var items = new List<AirwallexPaymentAttemptRes>();
+          var page = 0;
+          while (true)
+          {
+            var request = new HttpRequestMessage
+            {
+              Method = HttpMethod.Get,
+              RequestUri = new Uri(
+                $"api/v1/pa/payment_attempts?payment_intent_id={intent}&page_num={page}&page_size=100",
+                UriKind.Relative
+              ),
+              Headers = { Authorization = new AuthenticationHeaderValue("Bearer", token) },
+            };
+            using var response = await this.HttpClient.SendAsync(request, ct);
+            var body = await response.Content.ReadAsStringAsync(ct);
+            if (!response.IsSuccessStatusCode)
+            {
+              // new code path: status + request id only, never the provider body
+              logger.LogError(
+                "Failed to list Airwallex attempts of intent '{IntentId}', "
+                  + "Status: {Status}, RequestId: {RequestId}",
+                paymentIntentId,
+                (int)response.StatusCode,
+                RequestIdOf(response)
+              );
+              return (Result<AirwallexPaymentAttemptRes[]>)
+                GatewayFailure($"Airwallex attempt listing for intent '{paymentIntentId}'", response);
+            }
+
+            var list = body.ToObj<AirwallexPaymentAttemptListRes>();
+            items.AddRange(list.Items ?? []);
+            if (!list.HasMore)
+              return (Result<AirwallexPaymentAttemptRes[]>)items.ToArray();
+            // has_more with an empty page: the listing is incomplete, never "all"
+            if (list.Items is not { Length: > 0 })
+              return (Result<AirwallexPaymentAttemptRes[]>)
+                new HttpRequestException(
+                  $"Airwallex attempt listing for intent '{paymentIntentId}' was incomplete (has_more with an empty page)"
+                );
+            page++;
+          }
+        }
+        catch (Exception e)
+        {
+          logger.LogError(
+            e,
+            "Failed to list Airwallex attempts of intent '{IntentId}' (transport error)",
+            paymentIntentId
+          );
+          return (Result<AirwallexPaymentAttemptRes[]>)e;
         }
       });
   }

@@ -19,15 +19,15 @@ public class AirwallexEventAdapter
 
   public (Guid, PaymentRecord, bool) ProcessEvent(AirwallexEvent evt)
   {
-    var id = Guid.Parse(evt.Data.Object.RequestId);
+    var id = Guid.Parse(evt.Data.Payload.RequestId);
     var record = new PaymentRecord
     {
-      Amount = evt.Data.Object.Amount,
-      CapturedAmount = evt.Data.Object.CapturedAmount,
-      Currency = evt.Data.Object.Currency,
+      Amount = evt.Data.Payload.Amount,
+      CapturedAmount = evt.Data.Payload.CapturedAmount,
+      Currency = evt.Data.Payload.Currency,
       LastUpdated = DateTime.UtcNow,
       // canonical uppercase: refund-pool and routing queries compare exactly
-      Status = evt.Data.Object.Status.ToUpperInvariant(),
+      Status = (evt.Data.Payload.Status ?? "").ToUpperInvariant(),
       AdditionalData = JsonDocument.Parse("{}"),
     };
     var complete = record.Status == PaymentStatusGuard.Succeeded;
@@ -37,7 +37,8 @@ public class AirwallexEventAdapter
   // True for payout (transfer.*) events, which resolve a Withdrawal instead
   // of a Payment
   public static bool IsTransferEvent(AirwallexEvent evt) =>
-    evt.Name.StartsWith("transfer", StringComparison.OrdinalIgnoreCase);
+    evt.Name.StartsWith("transfer.", StringComparison.OrdinalIgnoreCase)
+    || evt.Name.StartsWith("payout.transfer.", StringComparison.OrdinalIgnoreCase);
 
   // True for refund.* events (refund.received/accepted/settled/failed),
   // which resolve a card-refund Withdrawal fragment
@@ -58,7 +59,7 @@ public class AirwallexEventAdapter
     string? AcquirerReferenceNumber
   ) ProcessRefundEvent(AirwallexEvent evt)
   {
-    var requestId = evt.Data.Object.RequestId;
+    var requestId = evt.Data.Payload.RequestId ?? "";
     Guid? withdrawalId = null;
     int? attempt = null;
     var parts = requestId.Split('-');
@@ -70,7 +71,7 @@ public class AirwallexEventAdapter
         attempt = n;
     }
 
-    var status = evt.Data.Object.Status.ToUpperInvariant();
+    var status = evt.Data.Payload.Status?.ToUpperInvariant() ?? "";
     var outcome = AirwallexRefundStatuses.Settled.Contains(status) ? TransferOutcome.Settled
       : AirwallexRefundStatuses.Failed.Contains(status) ? TransferOutcome.Failed
       : TransferOutcome.InFlight;
@@ -78,19 +79,19 @@ public class AirwallexEventAdapter
     // normalize an empty string to null: "absent" and "blank" both mean the
     // network has not issued a reference yet, and only null leaves a
     // previously-captured value untouched downstream
-    var arn = string.IsNullOrWhiteSpace(evt.Data.Object.AcquirerReferenceNumber)
+    var arn = string.IsNullOrWhiteSpace(evt.Data.Payload.AcquirerReferenceNumber)
       ? null
-      : evt.Data.Object.AcquirerReferenceNumber;
+      : evt.Data.Payload.AcquirerReferenceNumber;
 
-    return (withdrawalId, requestId, evt.Data.Object.Id, attempt, outcome, arn);
+    return (withdrawalId, requestId, evt.Data.Payload.Id, attempt, outcome, arn);
   }
 
   // Transfer request ids are "{withdrawalId}-{attempt}"; the number after the
   // last dash is the attempt counter, everything before it the withdrawal id.
   // WithdrawalId is null for ids not minted by us (e.g. a transfer created by
   // hand in the Airwallex dashboard) — such events must be acknowledged and
-  // ignored, never crash the webhook into a redelivery loop. Attempt is null
-  // for a bare-guid id — the service then skips the attempt fence.
+  // ignored. Only canonical positive-attempt IDs were ever minted by this rail;
+  // bare UUIDs and malformed suffixes must never bind an unconfirmed attempt.
   public (
     Guid? WithdrawalId,
     string TransferId,
@@ -98,26 +99,23 @@ public class AirwallexEventAdapter
     TransferOutcome Outcome
   ) ProcessTransferEvent(AirwallexEvent evt)
   {
-    var requestId = evt.Data.Object.RequestId;
+    var requestId = evt.Data.Payload.RequestId ?? "";
     var cut = requestId.LastIndexOf('-');
     Guid? withdrawalId = null;
     int? attempt = null;
-    if (Guid.TryParse(requestId, out var bare))
-    {
-      withdrawalId = bare;
-    }
-    else if (cut > 0 && Guid.TryParse(requestId[..cut], out var prefixed))
+    if (cut > 0 && Guid.TryParseExact(requestId[..cut], "D", out var prefixed)
+        && int.TryParse(requestId[(cut + 1)..], out var n) && n > 0
+        && requestId == $"{prefixed:D}-{n}")
     {
       withdrawalId = prefixed;
-      if (int.TryParse(requestId[(cut + 1)..], out var n))
-        attempt = n;
+      attempt = n;
     }
 
-    var status = evt.Data.Object.Status.ToUpperInvariant();
+    var status = evt.Data.Payload.Status?.ToUpperInvariant() ?? "";
     var outcome = SettledStatuses.Contains(status) ? TransferOutcome.Settled
       : FailedStatuses.Contains(status) ? TransferOutcome.Failed
       : TransferOutcome.InFlight;
 
-    return (withdrawalId, evt.Data.Object.Id, attempt, outcome);
+    return (withdrawalId, evt.Data.Payload.Id, attempt, outcome);
   }
 }

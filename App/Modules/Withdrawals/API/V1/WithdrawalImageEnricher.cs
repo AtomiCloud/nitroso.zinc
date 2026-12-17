@@ -18,6 +18,12 @@ public class WithdrawalImageEnricher(IWithdrawalStorage storage) : IWithdrawalIm
 {
   public async Task<Result<WithdrawalPrincipalRes>> Enrich(WithdrawalPrincipalRes booking)
   {
+    if (booking.PayoutReceipt is { } receipt)
+    {
+      var signed = await storage.Get(receipt.Key);
+      if (signed.IsFailure()) return signed.FailureOrDefault();
+      booking = booking with { PayoutReceipt = receipt with { Url = signed.SuccessOrDefault() } };
+    }
     if (booking.Complete?.Receipt == null)
       return booking;
 

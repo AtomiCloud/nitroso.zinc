@@ -145,6 +145,13 @@ public static class DomainServices
     s.AddScoped<IAdminService, AdminService>().AutoTrace<IAdminService>();
 
     // Withdrawal
+    s.AddScoped<WithdrawalPayoutDeliveryRepository>();
+    s.AddScoped<IWithdrawalPayoutDeliveryRepository>(sp => sp.GetRequiredService<WithdrawalPayoutDeliveryRepository>());
+    s.AddScoped<IWithdrawalPayoutLock>(sp => sp.GetRequiredService<WithdrawalPayoutDeliveryRepository>());
+    s.AddSingleton<IPayNowPayoutReceipt, PayNowPayoutReceipt>();
+    s.AddScoped<WithdrawalCompletedEmail>();
+    s.AddScoped<WithdrawalSettlementEffects>();
+    s.AddScoped<IWithdrawalSettlementEffects>(sp => sp.GetRequiredService<WithdrawalSettlementEffects>());
     s.AddScoped<IWithdrawalService, WithdrawalService>().AutoTrace<IWithdrawalService>();
 
     s.AddScoped<WithdrawalRepository>();

@@ -11,6 +11,7 @@ public static class WithdrawalMapper
     new()
     {
       Amount = data.Amount,
+      PayeeName = data.PayeeName,
       Method = (WithdrawalMethod)data.Method,
       // card refunds carry no PayNow id; the column stores empty string
       PayNowNumber = string.IsNullOrEmpty(data.PayNowNumber) ? null : data.PayNowNumber,
@@ -41,7 +42,14 @@ public static class WithdrawalMapper
       ConfirmationNumber = data.ConfirmationNumber,
       Fee = data.Fee.Value,
       Attempt = data.PayoutAttempt,
+      PostSettlementFailure = data.PostSettlementFailure,
       ReconcileAttempts = data.ReconcileAttempts,
+      GatewayStatus = data.GatewayStatus,
+      GatewayCheckedAt = data.GatewayCheckedAt,
+      LastError = data.PayoutLastError,
+      Reference = data.PayoutReference,
+      Remarks = data.PayoutRemarks,
+      RequestedAt = data.PayoutRequestedAt,
     };
   }
 
@@ -49,6 +57,8 @@ public static class WithdrawalMapper
     new()
     {
       Id = data.Id,
+      PayoutReceipt = data.PayoutReceipt,
+      PayoutEmailClaimedAt = data.PayoutEmailClaimedAt,
       Record = data.ToRecord(),
       Complete = data.ToComplete(),
       Status = data.ToStatus(),
@@ -73,6 +83,7 @@ public static class WithdrawalMapper
   public static WithdrawalData Update(this WithdrawalData data, WithdrawalRecord record)
   {
     data.Amount = record.Amount;
+    data.PayeeName = record.PayeeName;
     data.Method = (byte)record.Method;
     data.PayNowNumber = record.PayNowNumber ?? string.Empty;
     return data;
@@ -137,7 +148,14 @@ public static class WithdrawalMapper
     data.ConfirmationNumber = record.ConfirmationNumber;
     data.Fee = record.Fee;
     data.PayoutAttempt = record.Attempt;
+    data.PostSettlementFailure = record.PostSettlementFailure;
     data.ReconcileAttempts = record.ReconcileAttempts;
+    data.GatewayStatus = record.GatewayStatus;
+    data.GatewayCheckedAt = record.GatewayCheckedAt;
+    data.PayoutLastError = record.LastError;
+    data.PayoutReference = record.Reference;
+    data.PayoutRemarks = record.Remarks;
+    data.PayoutRequestedAt = record.RequestedAt;
     return data;
   }
 }

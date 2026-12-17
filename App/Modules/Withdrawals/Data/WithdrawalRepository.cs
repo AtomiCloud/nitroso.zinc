@@ -18,7 +18,7 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
     try
     {
       logger.LogInformation("Searching for Withdrawal with '{@Search}'", search.ToJson());
-      var query = db.Withdrawals.AsQueryable();
+      var query = db.Withdrawals.AsNoTracking();
       if (!string.IsNullOrWhiteSpace(search.UserId))
         query = query.Include(x => x.Wallet);
       query = this.Filter(query, search);
@@ -121,7 +121,7 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
     {
       logger.LogInformation("Get for withdrawal with {id} by optional user {userId}", id, userId);
       var wallet = await db
-        .Withdrawals.Include(x => x.Wallet)
+        .Withdrawals.AsNoTracking().Include(x => x.Wallet)
         .ThenInclude(x => x.User)
         .Include(x => x.Completer)
         .Include(x => x.Refunds)
@@ -223,6 +223,8 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
       if (v1 == null)
         return (WithdrawalPrincipal?)null;
 
+      // Refresh tracked state across gateway I/O and transaction boundaries.
+      await db.Entry(v1).ReloadAsync();
       if (record is not null)
         v1 = v1.Update(record);
       if (status is not null)

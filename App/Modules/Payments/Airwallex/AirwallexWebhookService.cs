@@ -83,11 +83,28 @@ public class AirwallexWebhookService(
       logger.LogWarning(
         "Ignoring Airwallex transfer event '{Name}' with foreign request id '{RequestId}' (transfer '{TransferId}')",
         evt.Name,
-        evt.Data.Object.RequestId,
+        evt.Data.Payload.RequestId,
         transferId
       );
       return new Unit();
     }
+
+    var progress = await withdrawalService.RecordPayoutProgress(withdrawalId.Value, attempt,
+      transferId, evt.Data.Payload.Status,
+      outcome == TransferOutcome.Failed ? $"Airwallex transfer {transferId}: {evt.Data.Payload.Status}: {evt.Data.Payload.FailureDescription}. Retry with requeue or mark paid with a receipt." : null);
+    if (progress.IsFailure())
+    {
+      if (outcome is TransferOutcome.Settled or TransferOutcome.Failed)
+        return progress.FailureOrDefault();
+      logger.LogWarning(progress.FailureOrDefault(),
+        "Could not record display-only transfer progress for {WithdrawalId}; acknowledging in-flight event", withdrawalId);
+      return new Unit();
+    }
+    var observed = progress.SuccessOrDefault();
+    if (observed.Record.Method != Domain.Withdrawal.WithdrawalMethod.PayNow
+        || (attempt != null && observed.Payout?.Attempt != attempt)
+        || (observed.Payout?.ConfirmationNumber != null && observed.Payout.ConfirmationNumber != transferId))
+      return new Unit();
 
     var result = await (
       outcome switch
@@ -98,7 +115,7 @@ public class AirwallexWebhookService(
         TransferOutcome.Failed => withdrawalService
           .FailPayout(
             withdrawalId.Value,
-            $"Airwallex transfer '{transferId}' ended as '{evt.Name}'",
+            $"Airwallex transfer '{transferId}' ended as '{evt.Data.Payload.Status}': {evt.Data.Payload.FailureDescription}. Requeue to retry or mark paid with a receipt.",
             attempt
           )
           .Then(_ => new Unit(), Errors.MapNone),
@@ -224,7 +241,7 @@ public class AirwallexWebhookService(
   // the event name's last segment ("refund.accepted" -> "ACCEPTED")
   private static string RefundEventStatus(AirwallexEvent evt)
   {
-    var status = evt.Data.Object.Status;
+    var status = evt.Data.Payload.Status;
     if (!string.IsNullOrWhiteSpace(status))
       return status.ToUpperInvariant();
     var dot = evt.Name.LastIndexOf('.');

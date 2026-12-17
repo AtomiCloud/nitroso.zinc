@@ -54,8 +54,12 @@ public interface IWithdrawalService
   // distinguishable error before any refund is created.
   Task<Result<WithdrawalPrincipal>> Approve(
     Guid id,
-    int refundWindowDays = DefaultRefundWindowDays
+    int refundWindowDays = DefaultRefundWindowDays,
+    string? payeeName = null
   );
+
+  Task<Result<WithdrawalPrincipal>> RecordPayoutProgress(Guid id, int? attempt, string? transferId,
+    string? gatewayStatus, string? lastError = null) => throw new NotImplementedException();
 
   // Gateway webhook: a refund fragment settled. Records the evidence
   // idempotently, and when ALL fragments of the current attempt are settled,

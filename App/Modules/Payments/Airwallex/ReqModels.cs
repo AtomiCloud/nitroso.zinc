@@ -40,6 +40,9 @@ public record AirwallexCreateTransferReq
   [JsonPropertyName("reason")]
   public string Reason { get; set; } = null!;
 
+  [JsonPropertyName("remarks")]
+  public string Remarks { get; set; } = null!;
+
   [JsonPropertyName("reference")]
   public string Reference { get; set; } = null!;
 
@@ -75,6 +78,10 @@ public record AirwallexTransferBeneficiary
 
 public record AirwallexTransferBankDetails
 {
+  [JsonPropertyName("local_clearing_system")]
+  public string LocalClearingSystem { get; set; } = "FAST";
+  [JsonPropertyName("account_name")]
+  public string AccountName { get; set; } = null!;
   [JsonPropertyName("account_currency")]
   public string AccountCurrency { get; set; } = null!;
 

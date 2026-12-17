@@ -164,6 +164,9 @@ public class WalletRepository(MainDbContext db, ILogger<WalletRepository> logger
       var wallet = await LoadForMoney(id);
       if (wallet is null)
         return wallet?.ToPrincipal();
+      // Refresh a possibly stale tracked row BEFORE the pieces upgrade: a
+      // reload after it would discard PiecesVersion/PiecesBroken in memory.
+      await db.Entry(wallet).ReloadAsync();
       var state = await BeforeMoney(wallet);
 
       if (wallet.WithdrawReserve < amount)
@@ -201,6 +204,9 @@ public class WalletRepository(MainDbContext db, ILogger<WalletRepository> logger
       var wallet = await LoadForMoney(id);
       if (wallet is null)
         return wallet?.ToPrincipal();
+      // Refresh a possibly stale tracked row BEFORE the pieces upgrade: a
+      // reload after it would discard PiecesVersion/PiecesBroken in memory.
+      await db.Entry(wallet).ReloadAsync();
       var state = await BeforeMoney(wallet);
 
       if (wallet.WithdrawReserve < amount)

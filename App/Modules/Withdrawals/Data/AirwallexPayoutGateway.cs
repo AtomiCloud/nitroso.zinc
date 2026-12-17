@@ -10,55 +10,67 @@ public class AirwallexPayoutGateway(AirWallexClient client) : IPayoutGateway
 
   public Task<Result<PayoutConfirmation>> CreatePayout(PayoutRequest request)
   {
-    var req = new AirwallexCreateTransferReq
-    {
-      RequestId = request.RequestId,
-      SourceCurrency = Currency,
-      TransferCurrency = Currency,
-      TransferAmount = request.Amount,
-      TransferMethod = "LOCAL",
-      Reason = "personal_funds_transfer",
-      Reference = "BunnyBooker Withdrawal",
-      Beneficiary = new AirwallexTransferBeneficiary
-      {
-        EntityType = "PERSONAL",
-        BankDetails = new AirwallexTransferBankDetails
-        {
-          AccountCurrency = Currency,
-          BankCountryCode = "SG",
-          AccountRoutingType1 = "paynow_id",
-          AccountRoutingValue1 = ToPayNowId(request.PayNowNumber),
-        },
-      },
-    };
-    return client
-      .CreateTransfer(req)
-      .Then(res => new PayoutConfirmation { Id = res.Id }, Errors.MapNone);
+    var req = BuildRequest(request);
+    return client.CreateTransfer(req).Then(res => new PayoutConfirmation { Id = res.Id, LastError = res.FailureDescription, GatewayStatus = string.IsNullOrWhiteSpace(res.Status) ? null : res.Status }, Errors.MapNone);
   }
 
-  public Task<Result<PayoutStatus>> GetPayoutStatus(string requestId, string? confirmationNumber)
+  public static AirwallexCreateTransferReq BuildRequest(PayoutRequest request) => new()
   {
-    var lookup =
-      confirmationNumber != null
-        ? client.GetTransfer(confirmationNumber)
-        : client.GetTransferByRequestId(requestId);
-    return lookup.Then(
-      transfer =>
+    RequestId = request.RequestId,
+    SourceCurrency = Currency,
+    TransferCurrency = Currency,
+    TransferAmount = request.Amount,
+    TransferMethod = "LOCAL",
+    Reason = PayNowTransferFields.Reason,
+    Reference = request.Reference,
+    Remarks = request.Remarks,
+    Beneficiary = new AirwallexTransferBeneficiary
+    {
+      EntityType = "PERSONAL",
+      BankDetails = new AirwallexTransferBankDetails
       {
-        if (transfer == null)
-          return new PayoutStatus { Outcome = PayoutOutcome.NotFound, ConfirmationNumber = null };
-        var status = transfer.Status.ToUpperInvariant();
-        var outcome = AirwallexTransferStatuses.Settled.Contains(status) ? PayoutOutcome.Settled
-          : AirwallexTransferStatuses.Failed.Contains(status) ? PayoutOutcome.Failed
-          : PayoutOutcome.InFlight;
-        return new PayoutStatus { Outcome = outcome, ConfirmationNumber = transfer.Id };
+        // SG FAST requires account_name and a supported PayNow routing
+        // type: phone_number, formatted +65-XXXXXXXX (not paynow_id).
+        // https://www.airwallex.com/docs/payouts/payout-network/bank-accounts/singapore
+        AccountName = request.PayeeName,
+        LocalClearingSystem = "FAST",
+        AccountCurrency = Currency,
+        BankCountryCode = "SG",
+        AccountRoutingType1 = "phone_number",
+        AccountRoutingValue1 = ToPayNowId(request.PayNowNumber),
       },
-      Errors.MapNone
-    );
+    },
+  };
+
+  public async Task<Result<PayoutStatus>> GetPayoutStatus(string requestId, string? confirmationNumber)
+  {
+    var lookup = await (confirmationNumber != null
+      ? client.GetTransfer(confirmationNumber) : client.GetTransferByRequestId(requestId));
+    if (lookup.IsFailure()) return lookup.FailureOrDefault();
+    return MapStatus(lookup.SuccessOrDefault(), requestId, confirmationNumber);
+  }
+
+  public static Result<PayoutStatus> MapStatus(AirwallexTransferRes? transfer, string requestId, string? confirmationNumber)
+  {
+    if (transfer == null) return new PayoutStatus { Outcome = PayoutOutcome.NotFound, ConfirmationNumber = null };
+    if (transfer.RequestId != requestId || (confirmationNumber != null && transfer.Id != confirmationNumber))
+      return new InvalidOperationException("Airwallex returned a transfer that does not match this payout attempt; resolve manually.");
+    var status = transfer.Status.ToUpperInvariant();
+    var outcome = AirwallexTransferStatuses.Settled.Contains(status) ? PayoutOutcome.Settled
+      : AirwallexTransferStatuses.Failed.Contains(status) ? PayoutOutcome.Failed : PayoutOutcome.InFlight;
+    return new PayoutStatus
+    {
+      Outcome = outcome,
+      ConfirmationNumber = transfer.Id,
+      GatewayStatus = transfer.Status,
+      LastError = transfer.FailureDescription
+    };
   }
 
   // PayNow mobile IDs are addressed in E.164 form; local 8-digit numbers get
   // the Singapore country prefix
   private static string ToPayNowId(string payNowNumber) =>
-    payNowNumber.StartsWith('+') ? payNowNumber : $"+65{payNowNumber}";
+    payNowNumber.StartsWith("+65-") ? payNowNumber
+      : payNowNumber.StartsWith("+65") ? "+65-" + payNowNumber[3..]
+      : "+65-" + payNowNumber;
 }

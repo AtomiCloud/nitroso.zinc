@@ -1,0 +1,161 @@
+using System.Reflection;
+using System.Security.Claims;
+using System.Text.Json;
+using App.Modules.Withdrawals.API.V1;
+using App.StartUp.Options;
+using App.StartUp.Services.Auth;
+using CSharp_Result;
+using Domain.Withdrawal;
+using FluentAssertions;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+
+namespace UnitTest.Withdrawals;
+
+public class WithdrawalResponsePrivacyTests
+{
+  private const string UserId = "user-1";
+  private const string RawError = "provider-body-with-private-payout-details";
+
+  [Theory]
+  [InlineData("cancel", "customer")]
+  [InlineData("cancel", "admin")]
+  [InlineData("cancel", "owner")]
+  [InlineData("create", "customer")]
+  [InlineData("create", "admin")]
+  [InlineData("create", "owner")]
+  [InlineData("get", "customer")]
+  [InlineData("get", "admin")]
+  [InlineData("get", "owner")]
+  [InlineData("search", "customer")]
+  [InlineData("search", "admin")]
+  [InlineData("search", "owner")]
+  public async Task Customer_actions_redact_gateway_diagnostics_and_staff_keep_them(string action, string role)
+  {
+    var withdrawal = Example();
+    var service = DispatchProxy.Create<IWithdrawalService, ServiceProxy>();
+    var proxy = (ServiceProxy)(object)service;
+    proxy.Withdrawal = withdrawal;
+    var controller = new WithdrawalController(
+      service, new(), new(), new(), new(), new(), new(),
+      new WithdrawalImageEnricher(new NoFilesStorage()), null!, null!,
+      new Snapshot<WithdrawalOption>(new()), new Auth(role));
+    controller.ControllerContext = new ControllerContext {
+      HttpContext = new DefaultHttpContext {
+        User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, UserId)], "test")),
+      },
+    };
+
+    var body = action switch {
+      "cancel" => Body(await controller.Cancel(withdrawal.Principal.Id, UserId, new("Cancel after the first-send rejection"))),
+      "create" => Body(await controller.Create(UserId, new(100, "91234567", "PayNow"))),
+      "get" => Body(await controller.Get(withdrawal.Principal.Id, UserId)),
+      "search" => Body(await controller.Search(new(null, UserId, null, null, null, null, null, null, 20, 0))),
+      _ => throw new InvalidOperationException(action),
+    };
+    var principal = body switch {
+      WithdrawalPrincipalRes p => p,
+      WithdrawalRes w => w.Principal,
+      IEnumerable<WithdrawalPrincipalRes> items => items.Single(),
+      _ => throw new InvalidOperationException("Unexpected response type"),
+    };
+    proxy.Calls.Should().ContainSingle();
+    principal.Payout!.LastError.Should().Be(role == "customer" ? null : RawError);
+    var json = JsonSerializer.Serialize(body, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+    if (role == "customer") json.Should().NotContain(RawError);
+    else json.Should().Contain(RawError);
+  }
+
+  [Fact]
+  public void Default_domain_mapping_is_safe_even_when_a_caller_omits_the_audience()
+  {
+    var withdrawal = Example();
+    withdrawal.Principal.Payout!.ToRes().LastError.Should().BeNull();
+    withdrawal.Principal.ToRes().Payout!.LastError.Should().BeNull();
+    withdrawal.ToRes().Principal.Payout!.LastError.Should().BeNull();
+    withdrawal.ToRes(includePayoutDiagnostics: true).Principal.Payout!.LastError.Should().Be(RawError);
+  }
+
+  [Theory]
+  [InlineData(null, false, false)]
+  [InlineData("IN_APPROVAL", false, false)]
+  [InlineData("PROCESSING", false, false)]
+  [InlineData("SENT", false, false)]
+  [InlineData("NOT_FOUND", false, false)]
+  [InlineData("PAID", false, false)]
+  [InlineData("FAILED", false, true)]
+  [InlineData("failed", false, true)]
+  [InlineData("CANCELLED", false, true)]
+  [InlineData("REJECTED", false, true)]
+  [InlineData("RETURNED", false, true)]
+  [InlineData("FAILED", true, false)]
+  [InlineData("CANCELLED", true, false)]
+  [InlineData("REJECTED", true, false)]
+  [InlineData("RETURNED", true, false)]
+  public void Definitively_failed_requires_terminal_evidence_without_a_post_settlement_failure(
+    string? status, bool postSettlementFailure, bool expected)
+  {
+    var payout = Example().Principal.Payout! with {
+      GatewayStatus = status, PostSettlementFailure = postSettlementFailure,
+      LastError = "A diagnostic alone is not failure evidence",
+    };
+    payout.ToRes().DefinitivelyFailed.Should().Be(expected);
+    payout.ToRes().LastError.Should().BeNull();
+  }
+
+  private static object Body<T>(ActionResult<T> response) =>
+    response.Result.Should().BeOfType<OkObjectResult>().Subject.Value!;
+
+  private static Withdrawal Example() => new() {
+    Principal = new() {
+      Id = Guid.NewGuid(), CreatedAt = DateTime.UtcNow,
+      Status = new() { Status = WithdrawStatus.Cancel },
+      Record = new() { Method = WithdrawalMethod.PayNow, Amount = 100, PayNowNumber = "91234567", PayeeName = "Jane Tan" },
+      Payout = new() { Attempt = 1, Fee = 4, ConfirmationNumber = null, GatewayStatus = "REJECTED", LastError = RawError },
+      Complete = new() { CompletedAt = DateTime.UtcNow, CompleterId = UserId, Note = "Cancelled", Receipt = null },
+    },
+    User = new() { Id = UserId, Record = new() { Username = "Jane" } },
+    Wallet = new() { Id = Guid.NewGuid(), UserId = UserId, Record = new() { Usable = 100, WithdrawReserve = 0, BookingReserve = 0 } },
+    Completer = null,
+  };
+
+  public class ServiceProxy : DispatchProxy
+  {
+    public Withdrawal Withdrawal { get; set; } = null!;
+    public List<string> Calls { get; } = [];
+    protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+    {
+      var method = targetMethod!.Name;
+      Calls.Add(method);
+      return method switch {
+        nameof(IWithdrawalService.Cancel) or nameof(IWithdrawalService.Create) =>
+          Task.FromResult<Result<WithdrawalPrincipal>>(Withdrawal.Principal),
+        nameof(IWithdrawalService.Get) => Task.FromResult<Result<Withdrawal?>>(Withdrawal),
+        nameof(IWithdrawalService.Search) => Task.FromResult<Result<IEnumerable<WithdrawalPrincipal>>>(new[] { Withdrawal.Principal }),
+        _ => throw new InvalidOperationException("Unexpected service call: " + method),
+      };
+    }
+  }
+
+  private sealed class Auth(string role) : IAuthHelper
+  {
+    public IEnumerable<string> FieldToScope(ClaimsPrincipal? user, string field) => [role];
+    public bool HasAll(ClaimsPrincipal? user, string field, params string[] scopes) => scopes.All(x => x == role);
+    public bool HasAny(ClaimsPrincipal? user, string field, params string[] scopes) => scopes.Any(x => x == role);
+    public ILogger<IAuthHelper> Logger => NullLogger<IAuthHelper>.Instance;
+  }
+  private sealed class Snapshot<T>(T value) : IOptionsSnapshot<T> where T : class
+  {
+    public T Value => value;
+    public T Get(string? name) => value;
+  }
+  private sealed class NoFilesStorage : IWithdrawalStorage
+  {
+    public Task<Result<string>> Save(Stream stream) => throw new InvalidOperationException("No file expected");
+    public Task<Result<string>> Get(string key) => throw new InvalidOperationException("No receipt expected");
+    public Task<Result<string>> Get(string key, TimeSpan expiry) => Get(key);
+  }
+}

@@ -30,8 +30,9 @@
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
     <PackageReference Include="Microsoft.Extensions.Caching.StackExchangeRedis" Version="8.0.2"/>
-    <PackageReference Include="Microsoft.Extensions.Logging" Version="8.0.0"/>
+    <PackageReference Include="Microsoft.Extensions.Logging" Version="8.0.1"/>
     <PackageReference Include="Mime-Detective" Version="23.10.1"/>
+    <PackageReference Include="PDFsharp-MigraDoc" Version="6.2.2"/>
     <PackageReference Include="Minio" Version="6.0.2"/>
     <PackageReference Include="NetEscapades.Configuration.Yaml" Version="3.1.0"/>
     <PackageReference Include="NJsonSchema" Version="11.0.0"/>
@@ -336,6 +337,7 @@
 
   <ItemGroup>
     <EmbeddedResource Include="Templates\Email\templates\*.html"/>
+    <EmbeddedResource Include="Modules\Withdrawals\Fonts\*.ttf"/>
   </ItemGroup>
 
 </Project>

@@ -91,16 +91,47 @@ public static class AirwallexTransferStatuses
 // (latest_payment_attempt.id), not the intent id we store, so the fee source
 // resolves intent -> attempt before querying the fee ledger. A missing
 // attempt just means "nothing to query yet".
+public record AirwallexPaymentMethodRes
+{
+  [JsonPropertyName("type")]
+  public string? Type { get; set; }
+}
+
 public record AirwallexPaymentAttemptRes
 {
   [JsonPropertyName("id")]
   public string Id { get; set; } = null!;
+
+  // RECEIVED / AUTHORIZED / CAPTURE_REQUESTED / PAID / SETTLED / CANCELLED ...
+  [JsonPropertyName("status")]
+  public string? Status { get; set; }
+
+  [JsonPropertyName("captured_amount")]
+  public decimal CapturedAmount { get; set; }
+
+  [JsonPropertyName("payment_method")]
+  public AirwallexPaymentMethodRes? PaymentMethod { get; set; }
+}
+
+public record AirwallexPaymentAttemptListRes
+{
+  [JsonPropertyName("has_more")]
+  public bool HasMore { get; set; }
+
+  [JsonPropertyName("items")]
+  public AirwallexPaymentAttemptRes[]? Items { get; set; }
 }
 
 public record AirwallexPaymentIntentRes
 {
   [JsonPropertyName("id")]
   public string Id { get; set; } = null!;
+
+  [JsonPropertyName("status")]
+  public string? Status { get; set; }
+
+  [JsonPropertyName("captured_amount")]
+  public decimal CapturedAmount { get; set; }
 
   [JsonPropertyName("latest_payment_attempt")]
   public AirwallexPaymentAttemptRes? LatestPaymentAttempt { get; set; }

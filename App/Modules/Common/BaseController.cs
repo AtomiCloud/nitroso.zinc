@@ -85,6 +85,10 @@ public class AtomiControllerBase(IAuthHelper h) : ControllerBase
         HttpStatusCode.ServiceUnavailable,
         new RefundGatewayUnavailable(rgue.Message)
       ),
+      ResyncConfirmMismatchException rcme => this.Error(
+        HttpStatusCode.Conflict,
+        new EntityConflict(rcme.Message, typeof(Domain.Payment.Payment))
+      ),
       NotFoundException nfe => this.Error(
         HttpStatusCode.NotFound,
         new EntityNotFound(nfe.Message, nfe.Type, nfe.RequestIdentifier)

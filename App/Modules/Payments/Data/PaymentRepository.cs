@@ -10,7 +10,8 @@ using Microsoft.EntityFrameworkCore;
 namespace App.Modules.Payments.Data;
 
 public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logger)
-  : IPaymentRepository
+  : IPaymentRepository,
+    IPaymentSyncRepository
 {
   public async Task<Result<IEnumerable<PaymentPrincipal>>> Search(PaymentSearch search)
   {
@@ -111,6 +112,49 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
     catch (Exception e)
     {
       logger.LogError(e, "Failed listing captured Payments with '{@Query}'", query.ToJson());
+      return e;
+    }
+  }
+
+  // every payment of one wallet with whether its Deposit ledger row exists
+  // (Transactions.PaymentId links it): the input of the payment sync
+  public async Task<Result<IEnumerable<SyncPaymentRow>>> ListForSync(Guid walletId)
+  {
+    try
+    {
+      var rows = await db
+        .Payments.Where(x => x.WalletId == walletId)
+        .OrderBy(x => x.CreatedAt)
+        .ThenBy(x => x.Id)
+        .Select(x => new { Data = x, HasDeposit = x.Transaction != null })
+        .ToArrayAsync();
+      return rows
+        .Select(x => new SyncPaymentRow
+        {
+          Payment = x.Data.ToPrincipal(),
+          HasDepositRow = x.HasDeposit,
+        })
+        .ToArray()
+        .AsEnumerable()
+        .ToResult();
+    }
+    catch (Exception e)
+    {
+      logger.LogError(e, "Failed listing Payments of wallet '{WalletId}' for sync", walletId);
+      return e;
+    }
+  }
+
+  public async Task<Result<IEnumerable<Guid>>> WalletIdsWithPayments()
+  {
+    try
+    {
+      var ids = await db.Payments.Select(x => x.WalletId).Distinct().OrderBy(x => x).ToArrayAsync();
+      return ids.AsEnumerable().ToResult();
+    }
+    catch (Exception e)
+    {
+      logger.LogError(e, "Failed listing wallets with Payments");
       return e;
     }
   }

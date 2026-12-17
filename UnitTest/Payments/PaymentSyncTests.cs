@@ -113,6 +113,18 @@ public class PaymentSyncTests
     plan.RefundRoomByIntent.Should().ContainKey("int_d2");
   }
 
+  // a non-regressed row keeps its report label even without attempt evidence
+  [Fact]
+  public void A_cancelled_row_without_attempt_evidence_stays_unexpected_state()
+  {
+    var row = Row("int_d4", "CANCELLED", captured: 0m, deposit: 30m);
+    var plan = Plan(row, Fact("int_d4", "SUCCEEDED", 30m));
+
+    var repair = plan.Repairs.Should().ContainSingle().Subject;
+    repair.Kind.Should().Be(PaymentRepairKind.UnexpectedState);
+    repair.IsApplicable.Should().BeFalse();
+  }
+
   [Fact]
   public void A_paid_attempt_without_a_stated_amount_never_authorises_a_restore_via_the_intent()
   {

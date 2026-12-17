@@ -233,14 +233,17 @@ public static class PaymentSync
           );
           if (!alreadySucceeded)
           {
+            // labels follow the authoritative figure (unchanged report shape);
+            // the WRITE additionally needs attempt-level evidence
+            var matches = captured is not null && captured.Value == row.DepositAmount;
             var evidence = RestoreEvidence(fact);
-            var matches = evidence is not null && evidence.Value == row.DepositAmount;
-            if (!matches)
+            var regressed = IsRegressed(row.Status, row.CapturedAmount);
+            if (!matches || (regressed && evidence != row.DepositAmount))
               repairs.Add(
                 Repair(PaymentRepairKind.AmountMismatch, row, fact, captured, row.CapturedAmount)
               );
             else if (
-              IsRegressed(row.Status, row.CapturedAmount)
+              regressed
               && PaymentStatusGuard.ShouldApply(
                 row.Status,
                 row.CapturedAmount,

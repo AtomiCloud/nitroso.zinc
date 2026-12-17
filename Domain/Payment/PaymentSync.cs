@@ -175,6 +175,17 @@ public static class PaymentSync
     return fact.CapturedAmount > 0m ? fact.CapturedAmount : null;
   }
 
+  // Stricter evidence for a WRITE (RestoreSucceeded): exactly one attempt
+  // that took money AND states its own positive captured_amount. The
+  // intent-level figure is fine for display / refund room, but never alone
+  // authorises a production restore (an intent with no listed attempts, or a
+  // paid attempt with no stated amount, is report-only).
+  public static decimal? RestoreEvidence(GatewayIntentFact fact)
+  {
+    var paid = fact.Attempts.Where(a => AttemptTookMoney(a.Status)).ToArray();
+    return paid.Length == 1 && paid[0].CapturedAmount > 0m ? paid[0].CapturedAmount : null;
+  }
+
   // The only rows the resync repairs: the incident shape, an out-of-order
   // webhook regressing a credited payment to REQUIRES_* with captured 0.
   public static bool IsRegressed(string status, decimal captured) =>
@@ -222,7 +233,8 @@ public static class PaymentSync
           );
           if (!alreadySucceeded)
           {
-            var matches = captured is not null && captured.Value == row.DepositAmount;
+            var evidence = RestoreEvidence(fact);
+            var matches = evidence is not null && evidence.Value == row.DepositAmount;
             if (!matches)
               repairs.Add(
                 Repair(PaymentRepairKind.AmountMismatch, row, fact, captured, row.CapturedAmount)
@@ -233,11 +245,11 @@ public static class PaymentSync
                 row.Status,
                 row.CapturedAmount,
                 PaymentStatusGuard.Succeeded,
-                captured!.Value
+                evidence!.Value
               )
             )
               repairs.Add(
-                Repair(PaymentRepairKind.RestoreSucceeded, row, fact, captured, captured.Value)
+                Repair(PaymentRepairKind.RestoreSucceeded, row, fact, evidence, evidence.Value)
               );
             else
               repairs.Add(

@@ -97,15 +97,31 @@ public class PaymentSyncTests
     plan.Repairs.Should().ContainSingle().Which.NewCaptured.Should().Be(47.5m);
   }
 
+  // a production write needs attempt-level proof: the intent's own figure
+  // (even when it equals the Deposit) is report-only without a paid attempt
+  // stating its captured amount
   [Fact]
-  public void Without_an_attempt_figure_the_intents_captured_amount_is_used()
+  public void Without_an_attempt_figure_the_intents_captured_amount_never_authorises_a_restore()
   {
     var row = Row("int_d2", amount: 50m, deposit: 47.5m);
     var plan = Plan(row, Fact("int_d2", "SUCCEEDED", 47.5m));
 
     var repair = plan.Repairs.Should().ContainSingle().Subject;
-    repair.Kind.Should().Be(PaymentRepairKind.RestoreSucceeded);
-    repair.NewCaptured.Should().Be(47.5m);
+    repair.Kind.Should().Be(PaymentRepairKind.AmountMismatch);
+    repair.IsApplicable.Should().BeFalse();
+    // refund room may still use the intent figure (display / planning only)
+    plan.RefundRoomByIntent.Should().ContainKey("int_d2");
+  }
+
+  [Fact]
+  public void A_paid_attempt_without_a_stated_amount_never_authorises_a_restore_via_the_intent()
+  {
+    var row = Row("int_d3", amount: 30m, deposit: 30m);
+    var plan = Plan(row, Fact("int_d3", "SUCCEEDED", 30m, ("PAID", "card", 0m)));
+
+    var repair = plan.Repairs.Should().ContainSingle().Subject;
+    repair.Kind.Should().Be(PaymentRepairKind.AmountMismatch);
+    repair.IsApplicable.Should().BeFalse();
   }
 
   [Fact]
@@ -167,7 +183,7 @@ public class PaymentSyncTests
     // CANCELLED, or a partial captured figure, is outside the regressed REQUIRES_* + 0 cohort
     foreach (var (status, captured) in new[] { ("CANCELLED", 0m), ("REQUIRES_PAYMENT_METHOD", 10m), ("PENDING", 0m) })
     {
-      var plan = Plan(Row("int_f", status, captured: captured), Fact("int_f", "SUCCEEDED", 30m));
+      var plan = Plan(Row("int_f", status, captured: captured), Fact("int_f", "SUCCEEDED", 30m, ("PAID", "card", 30m)));
 
       var repair = plan.Repairs.Should().ContainSingle().Subject;
       repair.Kind.Should().Be(PaymentRepairKind.UnexpectedState, status);
@@ -333,7 +349,7 @@ public class PaymentSyncTests
   [Fact]
   public void The_plan_hash_covers_applicable_repairs_only()
   {
-    var a = Plan(Row("int_q"), Fact("int_q", "SUCCEEDED", 30m)).Repairs;
+    var a = Plan(Row("int_q"), Fact("int_q", "SUCCEEDED", 30m, ("PAID", "card", 30m))).Repairs;
 
     var hash = PaymentSync.PlanHash(a);
     hash.Should().HaveLength(32);

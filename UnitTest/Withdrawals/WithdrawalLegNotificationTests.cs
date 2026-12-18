@@ -1,0 +1,108 @@
+using App.Modules.Withdrawals.Data;
+using CSharp_Result;
+using Domain.Withdrawal;
+using Microsoft.Extensions.Logging.Abstractions;
+using App.StartUp.Database;
+using App.StartUp.Options;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
+
+namespace UnitTest.Withdrawals;
+
+public class WithdrawalLegNotificationTests
+{
+  [Fact]
+  public void Combined_leg_and_email_snapshot_has_no_pending_model_changes()
+  {
+    // Model comparison only. Port1 is deliberately unusable; no connection opens.
+    using var db = new MainDbContext(new OfflineOptions(), NullLoggerFactory.Instance);
+    db.Database.HasPendingModelChanges().Should().BeFalse();
+  }
+  [Fact]
+  public async Task Completion_maps_each_legs_own_receipt_beneficiary_and_manual_evidence_to_Z7()
+  {
+    var w = Example(); var id = w.Principal.Id;
+    var switched = Leg(id, 1, WithdrawalLegRail.Card) with { Status = WithdrawalLegStatus.SwitchedToPayNow, Fee = 1, Net = 9 };
+    var automatic = Leg(id, 2, WithdrawalLegRail.PayNow) with { PayNowFullName = "FIRST PERSON", PayNowPhone = "+65-91234567" };
+    var manual = Leg(id, 3, WithdrawalLegRail.PayNow) with { PayNowFullName = "SECOND PERSON", PayNowPhone = "+65-81112222", Receipt = "manual.png" };
+    w = w with { Principal = w.Principal with { Legs = [switched, automatic, manual] } };
+    byte[] pdf = "%PDF-own-transfer"u8.ToArray();
+    var emails = new Emails();
+    await Adapter(emails).TryNotify(w, new Dictionary<Guid, byte[]> { [automatic.Id] = pdf });
+    emails.Completed.Should().Be(1);
+    var sent = emails.Legs!;
+    sent.Single(l => l.Id == switched.Id.ToString()).Should().Match<WithdrawalEmailLeg>(l =>
+      l.Status == WithdrawalEmailLegStatus.SwitchedToPayNow && l.Gross == 10 && l.Fee == 1 && l.Net == 9);
+    sent.Single(l => l.Id == automatic.Id.ToString()).ReceiptPdf.Should().BeSameAs(pdf);
+    sent.Single(l => l.Id == automatic.Id.ToString()).PayNowFullName.Should().Be("FIRST PERSON");
+    var paidByHand = sent.Single(l => l.Id == manual.Id.ToString());
+    paidByHand.PaidByHand.Should().BeTrue(); paidByHand.ReceiptPdf.Should().BeNull();
+    paidByHand.PayNowPhone.Should().Be("+65-81112222");
+  }
+
+  [Fact]
+  public async Task Missing_details_calls_the_Z7_notice_without_a_completion_notice()
+  {
+    var w = Example();
+    w = w with { Principal = w.Principal with { Status = new() { Status = WithdrawStatus.RequireManualIntervention }, ManualReason = "paynow_details_required" } };
+    var emails = new Emails(); await Adapter(emails).TryNotify(w, new Dictionary<Guid, byte[]>());
+    emails.Details.Should().Be(1); emails.Completed.Should().Be(0);
+  }
+
+  [Fact]
+  public async Task Legacy_and_post_settlement_failures_never_send_piece_completion_email()
+  {
+    var w = Example(); var emails = new Emails();
+    await Adapter(emails).TryNotify(w with { Principal = w.Principal with { Flow = WithdrawalFlow.Legacy } }, new Dictionary<Guid, byte[]>());
+    await Adapter(emails).TryNotify(w with { Principal = w.Principal with { Legs = [Leg(w.Principal.Id, 1, WithdrawalLegRail.PayNow) with { PostSettlementFailure = true }] } }, new Dictionary<Guid, byte[]>());
+    emails.Completed.Should().Be(0); emails.Details.Should().Be(0);
+    var probe = new WithdrawalPiecesFlowProbe();
+    probe.IsLegacy(w).Should().BeFalse();
+    probe.IsLegacy(w with { Principal = w.Principal with { Flow = WithdrawalFlow.Legacy } }).Should().BeTrue();
+  }
+
+  [Fact]
+  public async Task Email_failure_is_reported_without_throwing_after_the_money_committed()
+  {
+    var emails = new Emails { Fail = true };
+    await Adapter(emails).TryNotify(Example(), new Dictionary<Guid, byte[]>());
+    emails.Completed.Should().Be(1);
+  }
+
+  private static WithdrawalLegNotifications Adapter(Emails emails) => new(emails, NullLogger<WithdrawalLegNotifications>.Instance);
+  private static WithdrawalLeg Leg(Guid id, int number, WithdrawalLegRail rail) => new() {
+    Id = Guid.NewGuid(), WithdrawalId = id, LegNo = number, Rail = rail, Status = WithdrawalLegStatus.Completed,
+    Gross = 10, Fee = 0, Net = 10,
+  };
+  private static Withdrawal Example() => new() {
+    Principal = new() { Id = Guid.NewGuid(), CreatedAt = DateTime.UtcNow, Flow = WithdrawalFlow.Pieces,
+      Status = new() { Status = WithdrawStatus.Completed },
+      Record = new() { Amount = 20, Method = WithdrawalMethod.Pieces, PayeeName = "CURRENT PERSON", PayNowNumber = "+65-91234567" },
+      Complete = null, Payout = null },
+    User = new() { Id = "synthetic-user", Record = new() { Username = "Synthetic" } },
+    Wallet = new() { Id = Guid.NewGuid(), UserId = "synthetic-user", Record = new() { Usable = 0, WithdrawReserve = 0, BookingReserve = 0 } },
+    Completer = null,
+  };
+  private sealed class Emails : IWithdrawalEmailService
+  {
+    public int Completed { get; private set; }
+    public int Details { get; private set; }
+    public bool Fail { get; init; }
+    public IReadOnlyList<WithdrawalEmailLeg>? Legs { get; private set; }
+    public Task<Result<EmailSendOutcome>> SendWithdrawalCompleted(Withdrawal w, IReadOnlyList<WithdrawalEmailLeg> legs)
+    {
+      Completed++; Legs = legs;
+      return Task.FromResult<Result<EmailSendOutcome>>(Fail ? new InvalidOperationException("synthetic delivery failure") : EmailSendOutcome.Sent);
+    }
+    public Task<Result<EmailSendOutcome>> SendPayNowDetailsRequired(Withdrawal w) { Details++; return Task.FromResult<Result<EmailSendOutcome>>(EmailSendOutcome.Sent); }
+    public Task<Result<EmailSendOutcome>> SendCancelledUpgrade(Withdrawal w) => throw new InvalidOperationException("Pieces flow must not send upgrade-cancel mail");
+  }
+  private sealed class OfflineOptions : IOptionsMonitor<Dictionary<string, DatabaseOption>>
+  {
+    public Dictionary<string, DatabaseOption> CurrentValue => new() {
+      [MainDbContext.Key] = new() { Host = "127.0.0.1", Port = 1, User = "offline", Password = "", Database = "offline", AutoMigrate = false },
+    };
+    public Dictionary<string, DatabaseOption> Get(string? name) => CurrentValue;
+    public IDisposable? OnChange(Action<Dictionary<string, DatabaseOption>, string?> listener) => null;
+  }
+}

@@ -410,13 +410,14 @@ public partial class WithdrawalController(
 
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/payout-receipt")]
   public async Task<ActionResult<WithdrawalPrincipalRes>> PayoutReceipt(Guid id,
-    [FromServices] App.Modules.Withdrawals.Data.WithdrawalSettlementEffects effects)
+    [FromServices] App.Modules.Withdrawals.Data.WithdrawalSettlementEffects effects,
+    [FromServices] App.Modules.Withdrawals.Data.WithdrawalLegEffects legEffects)
   {
-    var x = await effects.Regenerate(id)
+    var x = await service.Get(id, null).NullToError(id.ToString())
+      .ThenAwait(w => w.Principal.Flow == WithdrawalFlow.Pieces ? legEffects.Regenerate(id) : effects.Regenerate(id))
       .ThenAwait(_ => service.Get(id, null).NullToError(id.ToString()))
-      .Then(w => w.Principal.ToRes(this.CanSeePayoutDiagnostics), Errors.MapNone)
-      .ThenAwait(enrich.Enrich);
-    return this.ReturnResult(x);
+      .Then(w => w.Principal, Errors.MapNone);
+    return await OperationResponse(x);
   }
 
   // Admin resolution for a parked withdrawal: back to Pending for another

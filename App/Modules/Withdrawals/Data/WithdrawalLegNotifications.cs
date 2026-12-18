@@ -1,0 +1,38 @@
+using Domain.Withdrawal;
+
+namespace App.Modules.Withdrawals.Data;
+
+// Z7 owns opt-out checks and durable once-only email claims. This adapter only
+// supplies the exact, committed legs and each transfer's own generated PDF.
+public class WithdrawalLegNotifications(IWithdrawalEmailService emails, ILogger<WithdrawalLegNotifications> logger)
+  : IWithdrawalLegNotifications
+{
+  public async Task TryNotify(Withdrawal withdrawal, IReadOnlyDictionary<Guid, byte[]> receipts)
+  {
+    var p = withdrawal.Principal;
+    if (p.Flow != WithdrawalFlow.Pieces || p.Legs.Any(l => l.PostSettlementFailure || l.Payout?.PostSettlementFailure == true)) return;
+    if (p.ManualReason == "paynow_details_required")
+    {
+      var result = await emails.SendPayNowDetailsRequired(withdrawal);
+      if (result.IsFailure()) logger.LogError(result.FailureOrDefault(), "PayNow details email failed for {WithdrawalId}", p.Id);
+    }
+    if (p.Status.Status != WithdrawStatus.Completed) return;
+    var legs = p.Legs.Select(l => new WithdrawalEmailLeg {
+      Id = l.Id.ToString("D"), Rail = l.Rail == WithdrawalLegRail.Card ? WithdrawalEmailLegRail.Card : WithdrawalEmailLegRail.PayNow,
+      Status = Enum.Parse<WithdrawalEmailLegStatus>(l.Status.ToString()),
+      Gross = l.Gross, Fee = l.Fee, Net = l.Net, AbsorbedByFee = l.AbsorbedByFee,
+      CardBrand = l.Rail == WithdrawalLegRail.Card ? l.Card?.Brand : null,
+      CardLast4 = l.Rail == WithdrawalLegRail.Card ? l.Card?.Last4 : null,
+      PayNowFullName = l.PayNowFullName ?? p.Record.PayeeName, PayNowPhone = l.PayNowPhone ?? p.Record.PayNowNumber,
+      PaidByHand = l.Receipt != null,
+      ReceiptPdf = l.Rail == WithdrawalLegRail.PayNow ? receipts.GetValueOrDefault(l.Id) : null,
+    }).ToArray();
+    var completed = await emails.SendWithdrawalCompleted(withdrawal, legs);
+    if (completed.IsFailure()) logger.LogError(completed.FailureOrDefault(), "Withdrawal completion email failed for {WithdrawalId}", p.Id);
+  }
+}
+
+public class WithdrawalPiecesFlowProbe : IWithdrawalFlowProbe
+{
+  public bool IsLegacy(Withdrawal withdrawal) => withdrawal.Principal.Flow == WithdrawalFlow.Legacy;
+}

@@ -25,7 +25,8 @@ public class WithdrawalEmailClaimRepository(MainDbContext db) : IWithdrawalEmail
         .ExecuteUpdateAsync(s => s.SetProperty(x => x.PayoutEmailClaimedAt, now)),
       WithdrawalEmailKind.PayNowDetailsRequired => await db.Withdrawals
         .Where(x => x.Id == id && x.PayNowDetailsEmailClaimedAt == null
-          && x.Status == (byte)WithdrawStatus.RequireManualIntervention)
+          && x.Status == (byte)WithdrawStatus.RequireManualIntervention
+          && x.ManualReason == "paynow_details_required")
         .ExecuteUpdateAsync(s => s.SetProperty(x => x.PayNowDetailsEmailClaimedAt, now)),
       WithdrawalEmailKind.CancelledUpgrade => await db.Withdrawals
         .Where(x => x.Id == id && x.UpgradeCancelEmailClaimedAt == null && x.Status == (byte)WithdrawStatus.Cancel)

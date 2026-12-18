@@ -1,3 +1,11 @@
+## [1.78.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.78.0...v1.78.1) (2026-12-18)
+
+
+### 🐛 Bug Fixes 🐛
+
+* **payments:** live Airwallex only in prod or by explicit AllowLive opt-in, enforced at startup ([#95](https://github.com/AtomiCloud/nitroso.zinc/issues/95)) ([106ce21](https://github.com/AtomiCloud/nitroso.zinc/commit/106ce2145ae3916909f662529302060c3233df1a))
+* **withdrawals:** payout webhooks only trigger a re-check; settle from the gateway GET ([#92](https://github.com/AtomiCloud/nitroso.zinc/issues/92)) ([9ed6cf0](https://github.com/AtomiCloud/nitroso.zinc/commit/9ed6cf00d9ec43883d64e332949994c283234ae8))
+
 ## [1.78.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.77.0...v1.78.0) (2026-12-17)
 
 

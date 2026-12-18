@@ -47,10 +47,11 @@ public static class AirwallexMethodExtractor
 // The whole call (the authenticator's token fetch included, which is not
 // cancellable) runs on the pool and is awaited with a hard timeout. At most
 // MaxInFlight calls exist process-wide, and a slot is held until its call
-// REALLY ends (not merely until we stop waiting): when none is free the lookup
-// is skipped (unknown), so a stalled gateway can never pile up work behind the
-// webhooks. Never throws (cancellation aside): the caller credits the money
-// whatever this returns.
+// REALLY ends (not merely until we stop waiting). A lookup waits for a slot
+// within the SAME overall deadline (a healthy burst just queues briefly) and
+// uses what is left of it for its one GET; on expiry it is unknown, so a
+// stalled gateway can never pile up work behind the webhooks. Never throws
+// (cancellation aside): the caller credits the money whatever this returns.
 public class AirwallexPaymentMethodLookup(
   AirWallexClient client,
   ILogger<AirwallexPaymentMethodLookup> logger,
@@ -64,16 +65,27 @@ public class AirwallexPaymentMethodLookup(
 
   public async Task<CapturedMethod?> ForIntent(string intentId, CancellationToken ct = default)
   {
-    if (!Slots.Wait(0))
+    var limit = timeout ?? DefaultTimeout;
+    var started = global::System.Diagnostics.Stopwatch.StartNew();
+    try
     {
-      logger.LogWarning(
-        "Payment method lookup for intent '{IntentId}' skipped: too many lookups already in flight",
-        intentId
-      );
+      if (!await Slots.WaitAsync(limit, ct))
+      {
+        logger.LogWarning(
+          "Payment method lookup for intent '{IntentId}' gave up waiting for a free slot",
+          intentId
+        );
+        return null;
+      }
+    }
+    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+    {
       return null;
     }
-
-    var limit = timeout ?? DefaultTimeout;
+    // the rest of the one deadline
+    limit = limit - started.Elapsed;
+    if (limit < TimeSpan.FromMilliseconds(1))
+      limit = TimeSpan.FromMilliseconds(1);
     var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
     Task<Result<AirwallexPaymentIntentRes?>> work;
     try

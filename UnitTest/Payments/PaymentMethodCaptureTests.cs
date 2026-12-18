@@ -581,10 +581,11 @@ public class PaymentMethodCaptureTests
       var stalled = Enumerable.Range(0, AirwallexPaymentMethodLookup.MaxInFlight).Select(_ => Make().ForIntent("int_abc")).ToArray();
       (await Task.WhenAll(stalled)).Should().AllBeEquivalentTo((CapturedMethod?)null);
 
-      // their slots are still held (the calls have not really ended): the next lookup is skipped at once
+      // their slots are still held (the calls have not really ended): the next
+      // lookup waits for one only within its own deadline, then is unknown
       var clock = System.Diagnostics.Stopwatch.StartNew();
       (await Make().ForIntent("int_abc")).Should().BeNull();
-      clock.Elapsed.Should().BeLessThan(TimeSpan.FromMilliseconds(80));
+      clock.Elapsed.Should().BeLessThan(TimeSpan.FromMilliseconds(1000));
     }
     finally
     {
@@ -609,6 +610,41 @@ public class PaymentMethodCaptureTests
         await Task.Delay(20);
     }
     got!.Method.Should().Be("card", "capacity is restored once the stalled calls end");
+  }
+
+  private sealed class SlowStub(TimeSpan delay) : HttpMessageHandler
+  {
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage r, CancellationToken ct)
+    {
+      await Task.Delay(delay, ct);
+      return new HttpResponseMessage(HttpStatusCode.OK)
+      {
+        Content = new StringContent(
+          "{ \"id\":\"i\",\"status\":\"SUCCEEDED\",\"latest_payment_attempt\": " + PayNowAttempt + " }",
+          Encoding.UTF8,
+          "application/json"
+        ),
+      };
+    }
+  }
+
+  [Fact]
+  public async Task A_healthy_burst_larger_than_the_slot_cap_still_gets_every_method()
+  {
+    // 12 overlapping lookups, each GET takes 150 ms (healthy), cap is 4: they queue
+    // inside the one 4 s deadline instead of being skipped
+    var handler = new SlowStub(TimeSpan.FromMilliseconds(150));
+    var lookups = Enumerable.Range(0, 12).Select(_ =>
+      new AirwallexPaymentMethodLookup(
+        new AirWallexClient(new Factory(handler), new Token(), NullLogger<AirWallexClient>.Instance),
+        NullLogger<AirwallexPaymentMethodLookup>.Instance,
+        TimeSpan.FromSeconds(4)
+      ).ForIntent("int_abc")
+    ).ToArray();
+
+    var results = await Task.WhenAll(lookups);
+
+    results.Should().OnlyContain(m => m != null && m.Method == "pay_now");
   }
 
   [Fact]

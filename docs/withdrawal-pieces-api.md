@@ -1,6 +1,6 @@
 # Withdrawal by pieces — API contract (Z5 / Z6 / Z7 / A1)
 
-Status: **contract v1.13** — the source of truth for the zinc implementation
+Status: **contract v1.14** — the source of truth for the zinc implementation
 (Z5 quote, Z6 mixed-leg withdrawals, Z7 emails) and the argon screens (A1).
 Change it only by PR, and bump the version line.
 
@@ -369,4 +369,5 @@ special cases.
 - Leg completeness: `Σ gross(legs not SwitchedToPayNow) + Σ fee(SwitchedToPayNow legs) == record.amount` (= totalGross). A replacement PayNow leg has gross = the switched leg's net, fee 0.
 - `definitivelyFailed` is false whenever a leg is `Completed`.
 - Card-leg mark-paid is allowed when `definitivelyFailed` is true (a refund id may be absent if the refund create was definitively refused); the server re-validates.
-- PayNow details can no longer be changed once any PayNow leg of the withdrawal is not `Pending` (has a payout attempt, or is Processing/Completed/Failed).
+- PayNow details can no longer be changed once any PayNow leg of the withdrawal has a payout attempt (attempt > 0 / payout record) or is Processing/Completed/Failed;
+  unattempted Skipped (fee-absorbed) and Cancelled legs do not freeze them.

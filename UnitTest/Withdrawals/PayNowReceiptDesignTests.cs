@@ -149,15 +149,24 @@ public class PayNowReceiptDesignTests
   [InlineData("陈伟明 .", "陈•••")]
   [InlineData("Tan .", "T•••")]
   [InlineData(". Jane , Ann Tan", "Jane A. T.")]
-  [InlineData("A", "A•••")]
+  [InlineData("A", "•••")]
+  [InlineData("陈 伟", "陈 •")]
+  [InlineData("Jane A Tan", "Jane • T.")]
+  [InlineData("Jane A. Tan", "Jane • T.")]
+  [InlineData("J. R. R. Tolkien", "J. • • T.")]
   [InlineData("Zoe\u0308 Tan", "Zo\u00eb T.")] // NFC-normalised
   [InlineData("Ajay अजय", "Ajay अ.")]
   [InlineData("\U00020000\U00020001", "\U00020000•••")]
   [InlineData("Jane \U00020000\U00020001", "Jane \U00020000.")]
   [InlineData("", "")]
   [InlineData(null, "")]
-  public void Legal_name_mask_edge_cases(string? name, string expected) =>
-    PayNowTransferFields.MaskPayeeName(name).Should().Be(expected);
+  public void Legal_name_mask_edge_cases(string? name, string expected)
+  {
+    var masked = PayNowTransferFields.MaskPayeeName(name);
+    masked.Should().Be(expected);
+    if (PayNowTransferFields.NormalizePayeeName(name) is { } full)
+      masked.Should().NotContain(full, "the full legal name never appears");
+  }
 
   [Theory]
   [InlineData("Jane Ann Tan", "+65-91234567", "Jane A. T.", "•••• 4567")]

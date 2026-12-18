@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using System.Text.RegularExpressions;
 namespace Domain.Withdrawal;
 
@@ -92,11 +93,19 @@ public static class PayNowTransferFields
     var words = (NormalizePayeeName(name) ?? string.Empty)
       .Split([' ', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
       // punctuation-only tokens ("Tan ." or "陈伟明 .") are not name words
-      .Where(w => w.EnumerateRunes().Any(System.Text.Rune.IsLetter))
+      .Where(w => w.EnumerateRunes().Any(Rune.IsLetter))
       .ToArray();
     if (words.Length == 0) return string.Empty;
     // a single word is the whole legal name: never shown, even when one character long
-    if (words.Length == 1) return StringInfo.GetNextTextElement(words[0]) + "•••";
-    return string.Join(' ', words.Select((w, i) => i == 0 ? w : StringInfo.GetNextTextElement(w) + "."));
+    if (words.Length == 1) return Initial(words[0]) is "•" ? "•••" : StringInfo.GetNextTextElement(words[0]) + "•••";
+    return string.Join(' ', words.Select((w, i) => i == 0 ? w : Initial(w)));
+  }
+
+  // A later word's initial, unless the initial would be the whole word ("陈 伟",
+  // "Jane A Tan"): then it is hidden too, so the full name never appears.
+  private static string Initial(string word)
+  {
+    var first = StringInfo.GetNextTextElement(word);
+    return word[first.Length..].EnumerateRunes().Any(Rune.IsLetter) ? first + "." : "•";
   }
 }

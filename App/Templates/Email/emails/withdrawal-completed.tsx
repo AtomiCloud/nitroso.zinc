@@ -161,7 +161,8 @@ export default function WithdrawalCompleted({
         {/* reference */}
         <Section style={{ backgroundColor: '#f9fafb', borderTop: `1px solid ${line}`, padding: '12px 20px' }}>
           <Text style={{ ...small, margin: '0' }}>
-            Withdrawal ID <span style={{ color: ink, fontFamily: 'ui-monospace, Menlo, Consolas, monospace' }}>{withdrawalId}</span>
+            Withdrawal ID{' '}
+            <span style={{ color: ink, fontFamily: 'ui-monospace, Menlo, Consolas, monospace' }}>{withdrawalId}</span>
           </Text>
         </Section>
       </Section>

@@ -1,6 +1,6 @@
 # Withdrawal by pieces — API contract (Z5 / Z6 / Z7 / A1)
 
-Status: **contract v1.10** — the source of truth for the zinc implementation
+Status: **contract v1.11** — the source of truth for the zinc implementation
 (Z5 quote, Z6 mixed-leg withdrawals, Z7 emails) and the argon screens (A1).
 Change it only by PR, and bump the version line.
 
@@ -178,6 +178,13 @@ The legacy body `{ amount, payNowNumber, method }` keeps working while
 `WalletPiecesEnabled = false`; when it is `true` the legacy body returns
 `400 withdrawal_flow_upgraded`.
 
+### Create idempotency
+
+`POST /api/v1/Withdrawal` accepts `clientRequestId` (client-generated UUID,
+required from argon). Unique per wallet. Same key + same picks → `200` with the
+original withdrawal (no second reserve); same key + different body →
+`409 idempotency_conflict` with the original id in `data.withdrawalId`.
+
 ### `PUT /api/v1/Withdrawal/{id}/paynow-details`
 
 `{ "payNowFullName": "…", "payNowPhone": "…" }` — allowed while the withdrawal
@@ -221,9 +228,13 @@ automatically). Runs a fresh sync, then:
 
 Idempotent: a re-click while anything is in flight changes nothing.
 
-Body may include `expectedLegs: [{ legId, status, gross, net }]` (argon always
-sends the executable legs it displayed). If they differ from the server's
-current executable legs → `409 legs_changed`, nothing executed.
+Body may include `expectedLegs: [{ legId, status, gross, net }]` = exactly the
+legs with `executable: true` that argon displayed (absorbed/Completed/Switched
+siblings are NOT sent and NOT compared). Mismatch with the server's current
+executable set → `409 legs_changed`. Body may include `expectedPayNow:
+{ fullName, phone }` (phone normalised `+65-XXXXXXXX`); if the stored PayNow
+details differ → `409 beneficiary_changed`. argon always sends both. Both checks
+run atomically with the claim; nothing is executed on mismatch.
 
 ### `POST /api/v1/Withdrawal/{id}/sync`
 
@@ -282,6 +293,9 @@ the admin paid by hand.
       "refund": { …WithdrawalRefundRes… },             // CARD legs only, once created, else null
       "payout": { …WithdrawalPayoutRes… },             // PAYNOW legs only, once created, else null (lastError admin-only)
       "receipt": null,                  // PayNow legs: {key, url} once PAID; principal.payoutReceipt is null for Pieces
+      "executable": true,            // approve would execute this leg now (Pending non-absorbed, or Processing + unconfirmed + inside redrive window)
+      "redrivableUntil": null,       // Processing+unconfirmed legs: end of the 6-day same-attempt re-drive window; past it reconcile/manual only, and it does not block other legs
+      "postSettlementFailure": false, // both rails
       "definitivelyFailed": false,     // THE failure signal for both rails (server-computed); false once the leg is Completed (incl. mark-paid)
       "railChanged": false, "railChangedReason": null,   // too_old | no_refund_room | card_refund_disabled | card_refund_failed
       "completedAt": null
@@ -313,6 +327,8 @@ special cases.
 | `amount_exceeds_available` | 400    | pick > piece available (detail names the lotId)                                                                               |
 | `amount_below_fee`         | 400    | quote/create where the fee would consume everything (totalNet ≤ 0); such a withdrawal is never created                        |
 | `legs_changed`             | 409    | approve with `expectedLegs` that no longer match                                                                              |
+| `beneficiary_changed`      | 409    | approve with `expectedPayNow` that no longer matches stored PayNow details                                                    |
+| `idempotency_conflict`     | 409    | create with a reused `clientRequestId` and a different body                                                                   |
 | `quote_changed`            | 409    | create: hash mismatch or expired; body has `quote`                                                                            |
 | `paynow_details_required`  | 400    | PayNow part present but name/phone missing                                                                                    |
 | `paynow_phone_invalid`     | 400    | phone not an SG mobile                                                                                                        |
@@ -339,3 +355,10 @@ special cases.
 - Respect the user's email opt-out like the existing templates, EXCEPT
   `withdrawal-cancelled-upgrade`: a transactional notice about a cancellation
   of the user's own money that they did not request, sent regardless.
+
+## Invariants clients may rely on
+
+- Leg completeness: `Σ gross(legs not SwitchedToPayNow) + Σ fee(SwitchedToPayNow legs) == record.amount` (= totalGross). A replacement PayNow leg has gross = the switched leg's net, fee 0.
+- `definitivelyFailed` is false whenever a leg is `Completed`.
+- Card-leg mark-paid is allowed when `definitivelyFailed` is true (a refund id may be absent if the refund create was definitively refused); the server re-validates.
+- PayNow details can no longer be changed once any PayNow leg of the withdrawal has a transfer created.

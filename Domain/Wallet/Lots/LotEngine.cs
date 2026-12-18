@@ -156,6 +156,19 @@ public static class LotEngine
     var remaining = Remaining(owned, taken);
     return Move(state, tx, taken, LotContainer.WithdrawReserve, null).Then(c => c with { State = c.State with { Withdrawals = remaining.IsEmpty ? state.Withdrawals.Remove(withdrawalId) : state.Withdrawals.SetItem(withdrawalId, remaining) } }, Errors.MapAll);
   }
+  // Single-source withdrawals: returns exactly the named slices of this withdrawal's
+  // reservation to Usable on the SAME pieces (a card leg whose refund definitively
+  // failed). The rest stays reserved. Invalid input changes nothing.
+  public static Result<LotChange> ReturnWithdrawSlices(LotState state, Guid tx, Guid withdrawalId, IEnumerable<LotSlice> slices)
+  {
+    if (!state.Withdrawals.TryGetValue(withdrawalId, out var owned)) return Fail("Withdrawal reserve not found");
+    var returned = slices.ToImmutableArray();
+    if (returned.IsEmpty || returned.Any(s => s.Amount <= 0) || returned.Select(s => s.LotId).Distinct().Count() != returned.Length
+      || returned.Any(s => owned.Where(o => o.LotId == s.LotId).Sum(o => o.Amount) < s.Amount))
+      return Fail("Invalid withdrawal return slices");
+    var remaining = Remaining(owned, returned);
+    return Move(state, tx, returned, LotContainer.WithdrawReserve, LotContainer.Usable).Then(c => c with { State = c.State with { Withdrawals = remaining.IsEmpty ? state.Withdrawals.Remove(withdrawalId) : state.Withdrawals.SetItem(withdrawalId, remaining) } }, Errors.MapAll);
+  }
   public static Result<LotChange> CancelWithdraw(LotState state, Guid tx, Guid id)
   {
     if (!state.Withdrawals.TryGetValue(id, out var slices)) return Fail("Withdrawal reserve not found");

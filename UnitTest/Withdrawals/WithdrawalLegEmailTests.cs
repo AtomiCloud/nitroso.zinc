@@ -22,6 +22,15 @@ public class EmailTemplateFactAttribute : FactAttribute
   }
 }
 
+public class CardRefundTemplateFactAttribute : FactAttribute
+{
+  public CardRefundTemplateFactAttribute()
+  {
+    if (typeof(EmailRenderer).Assembly.GetManifestResourceStream("App.Templates.Email.templates.withdrawal-card-refund-failed.html") == null)
+      Skip = "Email templates are not exported (run `task n` in App/Templates/Email): withdrawal-card-refund-failed";
+  }
+}
+
 public class WithdrawalLegEmailTests
 {
   private const string Statement =
@@ -309,6 +318,58 @@ public class WithdrawalLegEmailTests
     h.Smtp.Messages.Should().ContainSingle();
   }
 
+  private static (Withdrawal W, WithdrawalLeg Leg) Returned(bool notifications = true, WithdrawalLegStatus status = WithdrawalLegStatus.ReturnedToWallet,
+    bool absorbed = false)
+  {
+    var w = W(notifications, status: WithdrawStatus.Completed);
+    var leg = new WithdrawalLeg {
+      Id = Guid.Parse("0d6b6c55-1111-4d2a-9a8b-6b3d1b0f0c01"), WithdrawalId = w.Principal.Id, LegNo = 2, Rail = WithdrawalLegRail.Card,
+      Status = status, Gross = 30m, Fee = absorbed ? 30m : 1.25m, Net = absorbed ? 0m : 28.75m, AbsorbedByFee = absorbed,
+      Card = new Domain.Withdrawal.Pieces.PieceCard("mastercard", "1111"),
+    };
+    return (w with { Principal = w.Principal with { Flow = WithdrawalFlow.Pieces, Legs = [leg] } }, leg);
+  }
+
+  [Fact]
+  public async Task Card_refund_returned_is_sent_once_per_leg_with_the_returned_gross_and_card()
+  {
+    var h = Harness();
+    var (w, leg) = Returned();
+    (await h.Service.SendCardRefundReturned(w, leg)).SuccessOrDefault().Should().Be(EmailSendOutcome.Sent);
+    (await h.Service.SendCardRefundReturned(w, leg)).SuccessOrDefault().Should().Be(EmailSendOutcome.SkippedAlreadySent);
+    h.Smtp.Messages.Should().ContainSingle().Which.Subject.Should().Contain("card refund could not go through");
+    h.Renderer.Templates.Distinct().Should().Equal("withdrawal-card-refund-failed");
+    var vars = (IReadOnlyDictionary<string, object?>)h.Renderer.LastVariables!;
+    (vars["returnedAmount"], vars["cardLabel"], vars["amount"]).Should().Be(("30.00", "Mastercard •••• 1111", "46.00"));
+    h.Claims.Claimed.Should().Contain((leg.Id, WithdrawalEmailKind.CardRefundReturned));
+  }
+
+  [Fact]
+  public async Task Card_refund_returned_respects_opt_out_and_only_describes_a_returned_card_leg()
+  {
+    var h = Harness();
+    var (optedOut, leg) = Returned(notifications: false);
+    (await h.Service.SendCardRefundReturned(optedOut, leg)).SuccessOrDefault().Should().Be(EmailSendOutcome.SkippedOptOut);
+    var (failed, failedLeg) = Returned(status: WithdrawalLegStatus.Failed);
+    (await h.Service.SendCardRefundReturned(failed, failedLeg)).SuccessOrDefault().Should().Be(EmailSendOutcome.SkippedNothingToSend);
+    var (absorbed, absorbedLeg) = Returned(absorbed: true);
+    (await h.Service.SendCardRefundReturned(absorbed, absorbedLeg)).SuccessOrDefault().Should().Be(EmailSendOutcome.SkippedNothingToSend);
+    h.Smtp.Messages.Should().BeEmpty();
+    h.Claims.Claimed.Should().BeEmpty();
+  }
+
+  [CardRefundTemplateFact]
+  public async Task Template_card_refund_failed_says_the_money_is_back_and_to_use_PayNow()
+  {
+    var h = Harness();
+    var (w, leg) = Returned();
+    await h.Service.SendCardRefundReturned(w, leg);
+    var html = await Render("withdrawal-card-refund-failed", h.Renderer.LastVariables!);
+    Text(html).Should().Contain("We could not refund SGD 30.00 to your Mastercard •••• 1111")
+      .And.Contain("back in your BunnyBooker wallet").And.Contain("choose PayNow");
+    html.Should().Contain("/withdrawals\"");
+  }
+
   // ---------- real templates (skipped unless exported) ----------
 
   private static async Task<string> Render(string id, object vars) =>
@@ -437,6 +498,7 @@ public class WithdrawalLegEmailTests
   {
     public HashSet<(Guid, WithdrawalEmailKind)> Claimed { get; } = [];
     public Task<bool> Claim(Guid id, WithdrawalEmailKind kind) => Task.FromResult(Claimed.Add((id, kind)));
+    public Task<bool> ClaimLeg(Guid withdrawalId, Guid legId, WithdrawalEmailKind kind) => Task.FromResult(Claimed.Add((legId, kind)));
   }
 
   private sealed class Renderer : IEmailRenderer

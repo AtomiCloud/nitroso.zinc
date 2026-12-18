@@ -1,4 +1,5 @@
 using CSharp_Result;
+using Microsoft.Extensions.Logging;
 using Domain.Exceptions;
 using Domain.Payment;
 using Domain.Wallet.Lots;
@@ -168,7 +169,7 @@ public partial class WithdrawalLegService
     }
     var pendingIds = pending.Select(l => l.Id).ToHashSet();
     foreach (var leg in p.Legs.Where(l => !l.AbsorbedByFee && !pendingIds.Contains(l.Id)
-      && l.Status is not (WithdrawalLegStatus.SwitchedToPayNow or WithdrawalLegStatus.Cancelled)))
+      && l.Status is not (WithdrawalLegStatus.SwitchedToPayNow or WithdrawalLegStatus.Cancelled or WithdrawalLegStatus.ReturnedToWallet)))
     {
       // only a leg whose intents this read was asked for is re-judged; an unread (expired / failed / completed) one is left alone
       var intents = RoomIntents([leg]);
@@ -591,6 +592,18 @@ public partial class WithdrawalLegService
   {
     Result<WithdrawalPrincipal> result;
     try { result = await run(); } catch (Exception error) { result = error; }
+    // Single-source (contract v2.0): a card leg that definitively failed goes back to the
+    // wallet. Runs after every path that can record a failure (approve, sync, reconcile,
+    // gateway events), so a failed return (e.g. the gateway proof timed out) is retried by
+    // the next sync / reconcile.
+    try
+    {
+      var returned = await ReturnFailedCardLegs(id);
+      if (returned.IsFailure())
+        logger?.LogError(returned.FailureOrDefault(), "Returning failed card legs of withdrawal {WithdrawalId} to the wallet failed; will retry", id);
+      else if (result.IsSuccess() && returned.Get() is { } after) result = after;
+    }
+    catch (Exception error) { logger?.LogError(error, "Returning failed card legs of withdrawal {WithdrawalId} threw; will retry", id); }
     return await AfterCommit(result, id);
   }
 
@@ -640,7 +653,7 @@ public partial class WithdrawalLegService
     if (before.Principal.Status.Status is WithdrawStatus.Rejected or WithdrawStatus.Cancel) return before.Principal;
     var principal = before.Principal;
     var unsubmitted = principal.Legs.Where(l => !l.AbsorbedByFee
-      && l.Status is not (WithdrawalLegStatus.SwitchedToPayNow or WithdrawalLegStatus.Cancelled)).ToArray();
+      && l.Status is not (WithdrawalLegStatus.SwitchedToPayNow or WithdrawalLegStatus.Cancelled or WithdrawalLegStatus.ReturnedToWallet)).ToArray();
     if (unsubmitted.Length > 0)
     {
       var freshR = await FreshFacts(before, unsubmitted, force: true);

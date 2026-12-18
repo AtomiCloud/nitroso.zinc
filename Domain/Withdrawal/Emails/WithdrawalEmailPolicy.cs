@@ -7,6 +7,10 @@ public enum WithdrawalEmailKind
   Completed,
   PayNowDetailsRequired,
   CancelledUpgrade,
+
+  // single-source (contract v2.0): a card leg's refund failed and its money went
+  // back to the wallet; claimed once per LEG
+  CardRefundReturned,
 }
 
 public static class WithdrawalEmailPolicy

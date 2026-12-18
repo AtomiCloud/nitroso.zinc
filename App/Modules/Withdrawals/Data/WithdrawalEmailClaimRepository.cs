@@ -10,6 +10,10 @@ public interface IWithdrawalEmailClaimRepository
   // duplicate). One conditional UPDATE: true only for the single caller that
   // flipped the column from null while the withdrawal is in the right status.
   Task<bool> Claim(Guid id, WithdrawalEmailKind kind);
+
+  // Per-leg claim (CardRefundReturned): true only for the single caller that flipped
+  // the leg's claim column while the leg is ReturnedToWallet.
+  Task<bool> ClaimLeg(Guid withdrawalId, Guid legId, WithdrawalEmailKind kind);
 }
 
 public class WithdrawalEmailClaimRepository(MainDbContext db) : IWithdrawalEmailClaimRepository
@@ -41,6 +45,17 @@ public class WithdrawalEmailClaimRepository(MainDbContext db) : IWithdrawalEmail
       if (tracked != null) await tracked.ReloadAsync();
     }
     catch (Exception) { /* detached next to the claim: nothing else reads this tracked row */ }
+    return changed == 1;
+  }
+
+  public async Task<bool> ClaimLeg(Guid withdrawalId, Guid legId, WithdrawalEmailKind kind)
+  {
+    if (kind != WithdrawalEmailKind.CardRefundReturned) return false;
+    var now = DateTime.UtcNow;
+    var changed = await db.WithdrawalLegs
+      .Where(x => x.Id == legId && x.WithdrawalId == withdrawalId && x.ReturnEmailClaimedAt == null
+        && x.Status == (byte)WithdrawalLegStatus.ReturnedToWallet && x.Rail == (byte)WithdrawalLegRail.Card && !x.AbsorbedByFee)
+      .ExecuteUpdateAsync(s => s.SetProperty(x => x.ReturnEmailClaimedAt, now));
     return changed == 1;
   }
 }

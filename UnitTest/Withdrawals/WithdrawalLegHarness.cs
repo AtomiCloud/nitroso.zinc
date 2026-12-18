@@ -160,15 +160,37 @@ internal sealed class LegWorld
 
   // ----- funding
 
-  public LegWorld Card(int n, decimal amount, int ageDays = 1)
+  public LegWorld Card(int n, decimal amount, int ageDays = 1, string? fingerprint = null, string brand = "visa", string last4 = "4242")
   {
     var payment = Id(1000 + n);
     State = LotEngine.Deposit(State, Id(n), Now.AddDays(-ageDays), amount, LotSource.Card, payment).Get().State;
     Payments[payment] = new PiecePayment {
       PaymentId = payment, IntentId = $"int_{n}", Gateway = "Airwallex", Status = "SUCCEEDED",
-      CapturedAmount = amount, CardBrand = "visa", CardLast4 = "4242", Fragments = [],
+      CapturedAmount = amount, CardBrand = brand, CardLast4 = last4, CardFingerprint = fingerprint, Fragments = [],
     };
     return this;
+  }
+
+  // ----- single-source (contract v2.0)
+
+  public async Task<WithdrawalSourcesView> Sources() => (await Pieces.Sources(UserId, true)).Get();
+
+  public async Task<Result<WithdrawalQuote>> TryQuoteSource(string source, decimal amount) =>
+    await Pieces.QuoteSource(UserId, source, amount, true);
+
+  public async Task<Result<WithdrawalPrincipal>> TryCreateSource(string source, decimal amount, string? name = Name, string? phone = Phone, Guid? key = null)
+  {
+    var quote = await TryQuoteSource(source, amount);
+    if (quote.IsFailure()) return quote.FailureOrDefault()!;
+    return await Svc.Create(UserId, CreatePiecesWithdrawal.FromSource(source, amount, quote.Get().QuoteHash, name, phone, key ?? Guid.NewGuid()));
+  }
+
+  public async Task<WithdrawalPrincipal> CreateSource(string source, decimal amount, string? name = Name, string? phone = Phone)
+  {
+    var created = await TryCreateSource(source, amount, name, phone);
+    created.IsSuccess().Should().BeTrue(created.FailureOrDefault()?.ToString());
+    AssertPieces();
+    return created.Get();
   }
 
   public LegWorld Other(int n, LotSource source, decimal amount, int ageDays = 1)
@@ -283,7 +305,15 @@ internal sealed class LegWorld
         ? LotEngine.WithdrawSlices(w.State, m.Ledger.Id, m.Ledger.WithdrawalId!.Value, m.Slices)
         : LotEngine.Withdraw(w.State, m.Ledger.Id, m.Ledger.WithdrawalId!.Value, amount)));
     public Task<Result<WalletPrincipal?>> CancelWithdraw(Guid id, decimal amount, WalletMutation? m) =>
-      Task.FromResult(Apply(LotEngine.CancelWithdraw(w.State, m!.Ledger.Id, m.Ledger.WithdrawalId!.Value)));
+      Task.FromResult(Apply(m!.Slices != null
+        ? m.Ledger.Type == TransactionType.WithdrawReturned && m.Slices.Sum(s => s.Amount) == amount
+          ? LotEngine.ReturnWithdrawSlices(w.State, m.Ledger.Id, m.Ledger.WithdrawalId!.Value, m.Slices)
+          : new InvalidOperationException("exact return requires a WithdrawReturned ledger and matching slices")
+        : CancelExactly(amount, LotEngine.CancelWithdraw(w.State, m.Ledger.Id, m.Ledger.WithdrawalId!.Value))));
+    // the real wallet aborts when the amount differs from what the engine restores
+    private Result<LotChange> CancelExactly(decimal amount, Result<LotChange> change) =>
+      change.IsFailure() || change.Get().State.Balance.WithdrawReserve == w.State.Balance.WithdrawReserve - amount ? change
+        : new InvalidOperationException("cancel amount must equal the remaining reserve");
     public Task<Result<IEnumerable<WalletPrincipal>>> Search(WalletSearch search) => throw new NotSupportedException();
     public Task<Result<Wallet?>> Get(Guid id, string? userId) => throw new NotSupportedException();
     public Task<Result<Wallet?>> GetByUserId(string userId) => throw new NotSupportedException();

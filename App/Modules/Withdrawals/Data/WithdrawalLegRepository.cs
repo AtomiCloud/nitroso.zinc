@@ -147,6 +147,8 @@ public class WithdrawalLegRepository(MainDbContext db, ILogger<WithdrawalLegRepo
         throw new InvalidOperationException("Cannot replace legacy withdrawal or change withdrawal identity.");
       if (fresh.ClientRequestId != principal.ClientRequestId || fresh.ClientRequestHash != principal.ClientRequestHash)
         throw new InvalidOperationException("A withdrawal must preserve its original client request identity and hash.");
+      if (fresh.SourceKey != principal.Source?.Key || fresh.SourceKind != (principal.Source is { } s ? (byte)s.Kind : null))
+        throw new InvalidOperationException("A withdrawal must preserve its original source.");
       if (principal.Record.Amount != fresh.Amount
         || !SameLots(SliceTotals(fresh.Legs.Select(l => l.ToDomain())), SliceTotals(principal.Legs)))
         throw new InvalidOperationException("A withdrawal must preserve its original gross and funding lots.");
@@ -228,6 +230,13 @@ public class WithdrawalLegRepository(MainDbContext db, ILogger<WithdrawalLegRepo
       throw new InvalidOperationException("Withdrawal slices must preserve the entire reserved gross amount.");
     if (principal.Legs.Sum(l => l.Status == WithdrawalLegStatus.SwitchedToPayNow ? l.Fee : l.Gross) != principal.Record.Amount)
       throw new InvalidOperationException("Active leg gross plus switched leg fees must preserve the original withdrawal amount.");
+    if (principal.Source is { } source && (string.IsNullOrWhiteSpace(source.Key) || source.Key.Length > 300 || !Enum.IsDefined(source.Kind)
+        || (source.Kind == WithdrawalSourceKind.PayNow) != (source.Key == WithdrawalSource.PayNowKey)
+        || principal.Legs.Any(l => l.Rail != (source.Kind == WithdrawalSourceKind.Card ? WithdrawalLegRail.Card : WithdrawalLegRail.PayNow))))
+      throw new InvalidOperationException("A single-source withdrawal must pay only its own source's rail.");
+    if (principal.Legs.Any(l => l.Status == WithdrawalLegStatus.ReturnedToWallet)
+      && principal.Source is not { Kind: WithdrawalSourceKind.Card })
+      throw new InvalidOperationException("Only single-source card withdrawals return legs to the wallet.");
     var refundIds = principal.Legs.Where(x => x.RefundFragmentId != null).Select(x => x.RefundFragmentId).ToArray();
     if (refundIds.Distinct().Count() != refundIds.Length)
       throw new InvalidOperationException("A refund fragment may belong to only one leg.");
@@ -244,6 +253,7 @@ public class WithdrawalLegRepository(MainDbContext db, ILogger<WithdrawalLegRepo
         || leg.Slices.Sum(x => x.Fee) != leg.Fee
         || leg.Slices.Sum(x => x.Amount) != (leg.Status == WithdrawalLegStatus.SwitchedToPayNow ? leg.Fee : leg.Gross)
         || (leg.Status == WithdrawalLegStatus.SwitchedToPayNow && leg.Rail != WithdrawalLegRail.Card)
+        || (leg.Status == WithdrawalLegStatus.ReturnedToWallet && (leg.Rail != WithdrawalLegRail.Card || leg.ReturnedAt == null))
         || (leg.RefundFragmentId != null && leg.Rail != WithdrawalLegRail.Card)
         || (leg.Refund != null && (leg.RefundFragmentId != leg.Refund.Id || leg.Refund.WithdrawalId != principal.Id || leg.Refund.Amount != leg.Net))
         || (leg.Payout != null && leg.Payout.Fee != leg.Fee))

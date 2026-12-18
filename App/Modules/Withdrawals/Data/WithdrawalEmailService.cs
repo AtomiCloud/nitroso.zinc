@@ -134,6 +134,44 @@ public class WithdrawalEmailService(
     catch (Exception ex) { return ex; }
   }
 
+  public const string CardRefundFailedTemplate = "withdrawal-card-refund-failed";
+
+  public async Task<Result<EmailSendOutcome>> SendCardRefundReturned(Withdrawal withdrawal, WithdrawalLeg leg)
+  {
+    try
+    {
+      var gate = Gate(withdrawal, WithdrawalEmailKind.CardRefundReturned);
+      if (gate != null) return gate.Value;
+      if (leg.Status != WithdrawalLegStatus.ReturnedToWallet || leg.Rail != WithdrawalLegRail.Card || leg.AbsorbedByFee
+          || withdrawal.Principal.Legs.All(l => l.Id != leg.Id))
+        return EmailSendOutcome.SkippedNothingToSend;
+      var vars = new Dictionary<string, object?>(this.Common(withdrawal))
+      {
+        ["returnedAmount"] = WithdrawalCompletedEmailModel.Money(leg.Gross),
+        ["cardLabel"] = WithdrawalCompletedEmailModel.CardLabel(leg.Card?.Brand, leg.Card?.Last4),
+      };
+      var html = await renderer.RenderEmail(CardRefundFailedTemplate, vars);
+      if (html.IsFailure()) return html.FailureOrDefault()!;
+      var message = new SmtpEmailMessage
+      {
+        To = withdrawal.User.Record.Email!,
+        Subject = "BunnyBooker - Your card refund could not go through",
+        Body = html.SuccessOrDefault(),
+        IsHtml = true,
+        MessageId = $"<withdrawal-returned-{withdrawal.Principal.Id}-{leg.Id}@bunnybooker.com>",
+      };
+      if (!global::System.Net.Mail.MailAddress.TryCreate(message.To, out _))
+        return new FormatException("the recipient address is not a valid email address");
+      var client = smtp.Get(SmtpProviders.Transactional);
+      if (!await claims.ClaimLeg(withdrawal.Principal.Id, leg.Id, WithdrawalEmailKind.CardRefundReturned))
+        return EmailSendOutcome.SkippedAlreadySent;
+      var sent = await client.SendAsync(message);
+      if (sent.IsFailure()) return sent.FailureOrDefault()!;
+      return EmailSendOutcome.Sent;
+    }
+    catch (Exception ex) { return ex; }
+  }
+
   private static EmailSendOutcome? Gate(Withdrawal w, WithdrawalEmailKind kind)
   {
     if (!WithdrawalEmailPolicy.HasAddress(w.User.Record)) return EmailSendOutcome.SkippedNoEmail;

@@ -19,6 +19,11 @@ public static class PiecesProblem
   // 409: the wallet's pieces are broken or missing (not backfilled): nothing
   // can be offered safely until an admin repairs them
   public const string PiecesUnavailable = "pieces_unavailable";
+
+  // contract v2.0 (single-source withdrawals)
+  public const string SourceNotFound = "source_not_found"; // 400: no such source with money in it
+  public const string UseSources = "use_sources"; // 400: a picks body for a new withdrawal
+  public const string NotSupportedForSingleSource = "not_supported_for_single_source"; // 400
 }
 
 // Why a part is not on the card rail / is blocked (contract: payNowReason, blockedReason)
@@ -68,6 +73,10 @@ public record PieceInput
   // a card refund on this intent has definitively failed before
   public bool PriorCardLegFailed { get; init; }
 
+  // the single-source key of the card behind a Card piece (WithdrawalSources.CardKey);
+  // null when no gateway payment backs it
+  public string? CardSourceKey { get; init; }
+
   // the refund room was read fresh from the gateway (always true for pieces
   // that need no gateway read)
   public bool Verified { get; init; } = true;
@@ -89,12 +98,19 @@ public record WithdrawablePiece
   public string? BlockedReason { get; init; }
   public PieceCard? Card { get; init; }
 
+  // the card source the CARD part belongs to (contract v2.0); null unless a Card piece
+  public string? CardSourceKey { get; init; }
+
   // after this instant the card part turns PayNow; null unless a Card piece
   public DateTime? CardRailUntil { get; init; }
   public required bool Verified { get; init; }
 }
 
-public record QuotePick(Guid LotId, decimal Amount);
+// Which rail of the piece a pick draws on. null (v1 picks): the card part first,
+// then the PayNow part. Single-source picks always name their rail.
+public enum PickRail { Card = 0, PayNow = 1 }
+
+public record QuotePick(Guid LotId, decimal Amount, PickRail? Rail = null);
 
 // Input of WithdrawalQuoter.Quote. Pure: the fee is computed by the caller
 // (FeeCalculator.Compute(FeeType.Withdrawal, WithdrawalQuoter.TotalGross(picks)))
@@ -117,6 +133,9 @@ public record QuoteInput
   // quote or forge one. Derived from the app's encryption secret, so every
   // replica signs and verifies alike.
   public required byte[] Key { get; init; }
+
+  // single-source quote (contract v2.0): the source the picks were allocated from
+  public WithdrawalSource? Source { get; init; }
 }
 
 public record QuoteCardLeg
@@ -162,6 +181,9 @@ public record WithdrawalQuote
 
   // a PayNow leg exists and is not absorbed by the fee
   public required bool NeedsPayNowDetails { get; init; }
+
+  // single-source quote: echoed source (contract v2.0); null for v1 picks
+  public WithdrawalSource? Source { get; init; }
 }
 
 public record PieceTotals(decimal Available, decimal Card, decimal PayNow, decimal Blocked);

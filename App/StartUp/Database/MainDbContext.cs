@@ -297,6 +297,8 @@ public class MainDbContext(
       t.HasCheckConstraint("CK_WithdrawalLegs_Identity", "\"LegNo\" > 0 AND \"Attempt\" >= 0");
       t.HasCheckConstraint("CK_WithdrawalLegs_RefundRail", "\"RefundFragmentId\" IS NULL OR \"Rail\" = 0");
       t.HasCheckConstraint("CK_WithdrawalLegs_PayoutFee", "\"PayoutFee\" IS NULL OR (\"PayoutFee\" >= 0 AND \"PayoutFee\" = \"Fee\")");
+      // ReturnedToWallet (7) is a card-rail terminal state that always records when it happened
+      t.HasCheckConstraint("CK_WithdrawalLegs_Returned", "\"Status\" <> 7 OR (\"Rail\" = 0 AND \"ReturnedAt\" IS NOT NULL)");
     });
     var slice = modelBuilder.Entity<WithdrawalLegSliceData>();
     slice.HasKey(x => new { x.LegId, x.LotId });

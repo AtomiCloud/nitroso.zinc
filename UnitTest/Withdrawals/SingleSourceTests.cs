@@ -1,0 +1,421 @@
+using CSharp_Result;
+using Domain;
+using Domain.Exceptions;
+using Domain.Payment;
+using Domain.Transaction;
+using Domain.Wallet.Lots;
+using Domain.Withdrawal;
+using Domain.Withdrawal.Pieces;
+using static UnitTest.Withdrawals.Pieces.PieceFixtures;
+
+namespace UnitTest.Withdrawals;
+
+// Contract v2.0 (single-source withdrawals), owner-style worked examples on the
+// fake-edge harness: the REAL WithdrawalLegService / WithdrawalPiecesService /
+// quoter / LotEngine; only gateways, sync and repositories are in-memory. Every
+// step asserts the pieces still equal the wallet numbers. Synthetic data only.
+public class SingleSourceTests
+{
+  private const string Fp = "card:fp_A";
+
+  private static string Code<T>(Result<T> r) =>
+    r.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Subject.Code;
+
+  private static async Task FailCard(LegWorld w, WithdrawalPrincipal p, int legNo, bool proven = true)
+  {
+    var leg = w.Now_(p.Id).Legs.Single(l => l.LegNo == legNo);
+    var refundId = LegGateway.RefundId(leg.GetRequestId());
+    if (proven) w.Gateway.ConfirmFailedRefund(refundId);
+    await w.Ok(w.Svc.ObserveRefund(p.Id, legNo, leg.Attempt, refundId, PayoutOutcome.Failed, "FAILED"));
+  }
+
+  private static (decimal Usable, decimal Reserve) Wallet(LegWorld w) => (w.State.Balance.Usable, w.State.Balance.WithdrawReserve);
+
+  private static decimal PieceSum(LegWorld w, Func<WalletLot, decimal> container) => w.State.Lots.Sum(container);
+
+  private static void Exact(LegWorld w)
+  {
+    w.AssertPieces();
+    PieceSum(w, l => l.Usable).Should().Be(w.State.Balance.Usable);
+    PieceSum(w, l => l.WithdrawReserve).Should().Be(w.State.Balance.WithdrawReserve);
+  }
+
+  // ------------------------------------------------------------------ sources
+
+  [Fact]
+  public async Task One_card_paid_twice_is_one_source_and_withdraws_as_two_card_legs_oldest_first()
+  {
+    var w = new LegWorld(x => x.Card(1, 20m, ageDays: 10, fingerprint: "fp_A").Card(2, 30m, ageDays: 2, fingerprint: "fp_A"));
+    var sources = await w.Sources();
+    sources.Sources.Select(s => (s.Key, s.Kind, s.Available)).Should().Equal(
+      (Fp, WithdrawalSourceKind.Card, 50m), ("paynow", WithdrawalSourceKind.PayNow, 0m));
+    sources.Sources[0].AvailableUntil.Should().Be(Now.AddDays(-10).AddDays(177), "the oldest part turns PayNow first");
+
+    var quote = (await w.TryQuoteSource(Fp, 40m)).Get();
+    quote.Source.Should().Be(new WithdrawalSource(Fp, WithdrawalSourceKind.Card, new PieceCard("visa", "4242")));
+    quote.PayNowLeg.Should().BeNull();
+    quote.NeedsPayNowDetails.Should().BeFalse();
+    quote.CardLegs.Select(l => (l.LotId, l.Gross, l.Fee, l.Net)).Should().Equal(
+      (Id(1), 20m, 0m, 20m), (Id(2), 20m, 1.00m, 19.00m)); // oldest first; the fee comes off the newest leg
+    (quote.TotalGross, quote.TotalFee, quote.TotalNet).Should().Be((40m, 1.00m, 39.00m));
+
+    var p = await w.CreateSource(Fp, 40m);
+    p.Source!.Key.Should().Be(Fp);
+    p.Legs.Select(l => (l.LegNo, l.Rail, l.Slices.Single().LotId, l.Gross, l.Net)).Should().Equal(
+      (1, WithdrawalLegRail.Card, Id(1), 20m, 20m), (2, WithdrawalLegRail.Card, Id(2), 20m, 19m));
+    p.Record.PayeeName.Should().BeNull("a card source takes no PayNow details");
+    Wallet(w).Should().Be((10m, 40m));
+    (w.Lot(1).Usable, w.Lot(2).Usable).Should().Be((0m, 10m));
+
+    await w.Ok(w.Approve(p.Id));
+    w.Gateway.RefundCalls.Select(r => (r.PaymentIntentId, r.Amount)).Should().Equal(("int_1", 20m), ("int_2", 19m));
+    await w.Settle(p, 1);
+    await w.Settle(p, 2);
+    w.Now_(p.Id).Status.Status.Should().Be(WithdrawStatus.Completed);
+    (w.Sum(TransactionType.WithdrawComplete), w.Sum(TransactionType.WithdrawFee)).Should().Be((39m, 1m));
+    Wallet(w).Should().Be((10m, 0m));
+    Exact(w);
+  }
+
+  [Fact]
+  public async Task Cards_without_a_fingerprint_group_by_brand_and_last4_and_differ_by_card()
+  {
+    var w = new LegWorld(x => x.Card(1, 10m, ageDays: 5).Card(2, 12m, ageDays: 4, brand: "Mastercard", last4: "1111").Card(3, 8m, ageDays: 3));
+    var sources = (await w.Sources()).Sources;
+    sources.Select(s => (s.Key, s.Available)).Should().Equal(
+      ("card:visa-4242", 18m), ("card:mastercard-1111", 12m), ("paynow", 0m));
+    sources[1].Card.Should().Be(new PieceCard("Mastercard", "1111"));
+    WithdrawalSources.CardKey(null, null, null, "int_9").Should().Be("intent:int_9");
+    WithdrawalSources.CardKey("  fp_Z ", "visa", "4242", "int_9").Should().Be("card:fp_Z");
+  }
+
+  [Fact]
+  public async Task PayNow_only_wallet_withdraws_as_exactly_one_PayNow_leg_and_needs_details()
+  {
+    var w = new LegWorld(x => x.PayNow(1, 16m, ageDays: 9).PayNow(2, 10m, ageDays: 3));
+    var sources = (await w.Sources()).Sources;
+    sources.Should().ContainSingle().Which.Should().Match<WithdrawalSourceRow>(s =>
+      s.Key == "paynow" && s.Available == 26m && s.Reasons.SequenceEqual(new[] { "paynow_deposit" }));
+
+    Code(await w.TryCreateSource("paynow", 26m, name: null, phone: null)).Should().Be("paynow_details_required");
+    var p = await w.CreateSource("paynow", 26m, name: "  TAN AH KOW ", phone: "91234567");
+    var leg = p.Legs.Should().ContainSingle().Subject;
+    (leg.Rail, leg.Gross, leg.Fee, leg.Net).Should().Be((WithdrawalLegRail.PayNow, 26m, 0.65m, 25.35m));
+    leg.Slices.Select(s => (s.LotId, s.Amount)).Should().BeEquivalentTo(new[] { (Id(1), 16m), (Id(2), 10m) });
+    (p.Record.PayeeName, p.Record.PayNowNumber).Should().Be(("TAN AH KOW", "+65-91234567"));
+    p.Source.Should().Be(new WithdrawalSource("paynow", WithdrawalSourceKind.PayNow));
+    Exact(w);
+  }
+
+  [Fact]
+  public async Task Mixed_wallet_card_source_never_takes_PayNow_money_and_PayNow_never_takes_card_money()
+  {
+    var w = new LegWorld(x => x.Card(1, 30m, ageDays: 20, fingerprint: "fp_A").PayNow(2, 26m, ageDays: 10)
+      .Other(3, LotSource.AdminCredit, 10m, ageDays: 5).Other(4, LotSource.Promo, 5m, ageDays: 1));
+    var sources = (await w.Sources()).Sources;
+    sources.Select(s => (s.Key, s.Available)).Should().Equal((Fp, 30m), ("paynow", 36m));
+    sources[1].Reasons.Should().Equal("paynow_deposit", "admin_credit"); // promo is never listed
+
+    var over = await w.TryQuoteSource(Fp, 31m);
+    Code(over).Should().Be("amount_exceeds_available");
+    ((WithdrawalPiecesException)over.FailureOrDefault()!).Available.Should().Be(30m);
+    Code(await w.TryQuoteSource("paynow", 36.01m)).Should().Be("amount_exceeds_available");
+    Code(await w.TryQuoteSource("card:fp_unknown", 1m)).Should().Be("source_not_found");
+
+    var card = await w.CreateSource(Fp, 30m);
+    card.Legs.Should().OnlyContain(l => l.Rail == WithdrawalLegRail.Card);
+    (w.Lot(1).WithdrawReserve, w.Lot(2).Usable, w.Lot(3).Usable, w.Lot(4).Usable).Should().Be((30m, 26m, 10m, 5m));
+
+    var payNow = await w.CreateSource("paynow", 36m);
+    payNow.Legs.Should().ContainSingle().Which.Slices.Select(s => s.LotId).Should().BeEquivalentTo(new[] { Id(2), Id(3) });
+    (w.Lot(2).WithdrawReserve, w.Lot(3).WithdrawReserve, w.Lot(4).Usable).Should().Be((26m, 10m, 5m));
+    Wallet(w).Should().Be((5m, 66m));
+    (await w.Sources()).Sources.Should().ContainSingle(s => s.Key == "paynow" && s.Available == 0m);
+    Exact(w);
+  }
+
+  [Fact]
+  public async Task Card_money_older_than_the_card_window_is_listed_and_paid_under_PayNow()
+  {
+    var w = new LegWorld(x => x.Card(1, 40m, ageDays: 200, fingerprint: "fp_A").Card(2, 10m, ageDays: 5, fingerprint: "fp_A"));
+    var sources = (await w.Sources()).Sources;
+    sources.Select(s => (s.Key, s.Available)).Should().Equal((Fp, 10m), ("paynow", 40m));
+    sources[1].Reasons.Should().Equal("too_old");
+    Code(await w.TryQuoteSource(Fp, 10.01m)).Should().Be("amount_exceeds_available");
+
+    var p = await w.CreateSource("paynow", 40m);
+    var leg = p.Legs.Should().ContainSingle().Subject;
+    leg.Rail.Should().Be(WithdrawalLegRail.PayNow);
+    leg.Slices.Should().ContainSingle().Which.Should().Match<WithdrawalLegSlice>(s => s.LotId == Id(1) && s.Amount == 40m && s.Source == LotSource.Card);
+    (w.Lot(1).Usable, w.Lot(2).Usable).Should().Be((0m, 10m), "the young card money stays on the card rail");
+    Exact(w);
+  }
+
+  [Fact]
+  public async Task A_PayNow_withdrawal_takes_only_the_PayNow_part_of_a_card_piece_without_refund_room()
+  {
+    // 50 paid by card, 20 of it already refunded by hand on the dashboard: 30 card, 20 no_refund_room
+    var w = new LegWorld(x => { x.Card(1, 50m, ageDays: 3, fingerprint: "fp_A"); x.ExternalRefunded = 20m; x.ExternalRefundIntent = "int_1"; });
+    (await w.Sources()).Sources.Select(s => (s.Key, s.Available)).Should().Equal((Fp, 30m), ("paynow", 20m));
+    var quote = (await w.TryQuoteSource("paynow", 20m)).Get();
+    quote.CardLegs.Should().BeEmpty("a PayNow pick never spills into the card part");
+    quote.PayNowLeg!.Parts.Should().ContainSingle().Which.Should().Be(new QuotePayNowPart(Id(1), 20m, "no_refund_room"));
+    await w.CreateSource("paynow", 20m);
+    (await w.Sources()).Sources.Select(s => (s.Key, s.Available)).Should().Equal((Fp, 30m), ("paynow", 0m));
+    var card = (await w.TryQuoteSource(Fp, 30m)).Get();
+    card.CardLegs.Should().ContainSingle().Which.Gross.Should().Be(30m);
+  }
+
+  // ------------------------------------------------------- card refund failed
+
+  [Fact]
+  public async Task A_failed_card_refund_goes_back_to_the_wallet_on_the_same_piece_and_moves_to_the_PayNow_source()
+  {
+    var w = new LegWorld(x => x.Card(1, 20m, ageDays: 10, fingerprint: "fp_A").Card(2, 30m, ageDays: 2, fingerprint: "fp_A").PayNow(3, 5m));
+    Wallet(w).Should().Be((55m, 0m));
+    var p = await w.CreateSource(Fp, 50m);
+    p.Legs.Select(l => (l.Gross, l.Fee, l.Net)).Should().Equal((20m, 0m, 20m), (30m, 1.25m, 28.75m));
+    Wallet(w).Should().Be((5m, 50m));
+    await w.Ok(w.Approve(p.Id));
+    await w.Settle(p, 1);
+
+    await FailCard(w, p, 2);
+
+    var after = w.Now_(p.Id);
+    var returned = after.Legs.Single(l => l.LegNo == 2);
+    returned.Status.Should().Be(WithdrawalLegStatus.ReturnedToWallet);
+    returned.ReturnedAt.Should().Be(Now);
+    returned.DefinitivelyFailed.Should().BeFalse("a returned leg is terminal; there is nothing left to mark paid");
+    after.Status.Status.Should().Be(WithdrawStatus.Completed, "leg 1 was paid; leg 2 is back in the wallet");
+    // exact money: 20 paid by card, 30 (incl. its 1.25 fee) back on piece 2, no fee charged
+    (w.Sum(TransactionType.WithdrawComplete), w.Sum(TransactionType.WithdrawFee), w.Sum(TransactionType.WithdrawReturned))
+      .Should().Be((20m, 0m, 30m));
+    Wallet(w).Should().Be((35m, 0m));
+    (w.Lot(1).Usable, w.Lot(2).Usable, w.Lot(3).Usable).Should().Be((0m, 30m, 5m));
+    w.State.Lots.Should().OnlyContain(l => l.WithdrawReserve == 0m);
+    Exact(w);
+
+    var sources = (await w.Sources()).Sources;
+    sources.Select(s => (s.Key, s.Available)).Should().Equal(("paynow", 35m));
+    sources[0].Reasons.Should().Equal("paynow_deposit", "card_refund_failed");
+    var pieces = (await w.Pieces.Pieces(LegWorld.UserId, true)).Get();
+    pieces.Pieces.Single(x => x.LotId == Id(2)).PayNowReason.Should().Be("card_refund_failed");
+
+    // the returned money is withdrawable again, by PayNow only
+    var again = await w.CreateSource("paynow", 35m);
+    again.Legs.Single().Slices.Select(s => s.LotId).Should().BeEquivalentTo(new[] { Id(2), Id(3) });
+    Exact(w);
+  }
+
+  [Fact]
+  public async Task When_every_card_leg_fails_the_whole_withdrawal_returns_and_no_fee_is_charged()
+  {
+    var w = new LegWorld(x => x.Card(1, 30m, ageDays: 4, fingerprint: "fp_A"));
+    var p = await w.CreateSource(Fp, 30m);
+    await w.Ok(w.Approve(p.Id));
+    await FailCard(w, p, 1);
+
+    var after = w.Now_(p.Id);
+    after.Status.Status.Should().Be(WithdrawStatus.Rejected);
+    after.ReserveCollectedAt.Should().Be(Now, "the accounting fence is closed");
+    after.Complete!.Note.Should().Contain("back in your wallet");
+    after.Legs.Single().Status.Should().Be(WithdrawalLegStatus.ReturnedToWallet);
+    (w.Count(TransactionType.WithdrawComplete), w.Count(TransactionType.WithdrawFee), w.Sum(TransactionType.WithdrawReturned))
+      .Should().Be((0, 0, 30m));
+    Wallet(w).Should().Be((30m, 0m));
+    Exact(w);
+
+    // nothing more happens to it
+    (await w.Approve(p.Id)).FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>();
+    (await w.Svc.Sync(p.Id)).IsSuccess().Should().BeTrue();
+    Wallet(w).Should().Be((30m, 0m));
+  }
+
+  [Fact]
+  public async Task A_returned_withdrawal_also_returns_its_fee_absorbed_leg()
+  {
+    var w = new LegWorld(x => { x.Fees = new FeeSpec { Percentage = 0m, FlatAmount = 1.00m }; x.Card(1, 10m, ageDays: 9, fingerprint: "fp_A").Card(2, 0.50m, ageDays: 2, fingerprint: "fp_A"); });
+    var p = await w.CreateSource(Fp, 10.50m);
+    p.Legs.Select(l => (l.Gross, l.Fee, l.Net, l.AbsorbedByFee, l.Status)).Should().Equal(
+      (10m, 0.50m, 9.50m, false, WithdrawalLegStatus.Pending), (0.50m, 0.50m, 0m, true, WithdrawalLegStatus.Skipped));
+    await w.Ok(w.Approve(p.Id));
+    w.Gateway.RefundCalls.Should().ContainSingle("the absorbed leg is never executed");
+    await FailCard(w, p, 1);
+    w.Now_(p.Id).Legs.Should().OnlyContain(l => l.Status == WithdrawalLegStatus.ReturnedToWallet);
+    w.Now_(p.Id).Status.Status.Should().Be(WithdrawStatus.Rejected);
+    w.Sum(TransactionType.WithdrawReturned).Should().Be(10.50m);
+    w.Count(TransactionType.WithdrawFee).Should().Be(0);
+    Wallet(w).Should().Be((10.50m, 0m));
+    Exact(w);
+  }
+
+  [Fact]
+  public async Task The_fee_is_absorbed_by_a_tiny_newest_card_leg()
+  {
+    var w = new LegWorld(x => { x.Fees = new FeeSpec { Percentage = 0m, FlatAmount = 1.00m }; x.Card(1, 10m, ageDays: 9, fingerprint: "fp_A").Card(2, 0.50m, ageDays: 2, fingerprint: "fp_A"); });
+    var q = (await w.TryQuoteSource(Fp, 10.50m)).Get();
+    q.CardLegs.Select(l => (l.LotId, l.Gross, l.Fee, l.Net, l.AbsorbedByFee)).Should().Equal(
+      (Id(1), 10m, 0.50m, 9.50m, false), (Id(2), 0.50m, 0.50m, 0m, true));
+    var p = await w.CreateSource(Fp, 10.50m);
+    await w.Ok(w.Approve(p.Id));
+    w.Gateway.RefundCalls.Should().ContainSingle().Which.Amount.Should().Be(9.50m);
+    await w.Settle(p, 1);
+    w.Now_(p.Id).Status.Status.Should().Be(WithdrawStatus.Completed);
+    (w.Sum(TransactionType.WithdrawComplete), w.Sum(TransactionType.WithdrawFee)).Should().Be((9.50m, 1.00m));
+    Exact(w);
+  }
+
+  [Fact]
+  public async Task An_unproven_failure_keeps_the_money_reserved_until_a_later_sync_proves_it()
+  {
+    var w = new LegWorld(x => x.Card(1, 30m, ageDays: 4, fingerprint: "fp_A"));
+    var p = await w.CreateSource(Fp, 30m);
+    await w.Ok(w.Approve(p.Id));
+    await FailCard(w, p, 1, proven: false); // the gateway read says "in flight": no proof
+
+    var failed = w.Now_(p.Id);
+    failed.Legs.Single().Status.Should().Be(WithdrawalLegStatus.Failed);
+    failed.Status.Status.Should().Be(WithdrawStatus.RequireManualIntervention);
+    Wallet(w).Should().Be((0m, 30m), "money never returns without gateway proof");
+
+    w.Gateway.ConfirmFailedRefund(LegGateway.RefundId(failed.Legs.Single().GetRequestId()));
+    await w.Ok(w.Svc.Sync(p.Id));
+    w.Now_(p.Id).Legs.Single().Status.Should().Be(WithdrawalLegStatus.ReturnedToWallet);
+    Wallet(w).Should().Be((30m, 0m));
+    w.Sum(TransactionType.WithdrawReturned).Should().Be(30m);
+
+    // replaying the failure event and re-syncing never returns it twice
+    var leg = w.Now_(p.Id).Legs.Single();
+    await w.Svc.ObserveRefund(p.Id, 1, leg.Attempt, LegGateway.RefundId(leg.GetRequestId()), PayoutOutcome.Failed, "FAILED");
+    await w.Svc.Sync(p.Id);
+    w.Count(TransactionType.WithdrawReturned).Should().Be(1);
+    Wallet(w).Should().Be((30m, 0m));
+    Exact(w);
+  }
+
+  [Fact]
+  public async Task Rejecting_after_a_partial_return_releases_only_what_is_still_reserved()
+  {
+    var w = new LegWorld(x => x.Card(1, 20m, ageDays: 10, fingerprint: "fp_A").Card(2, 30m, ageDays: 2, fingerprint: "fp_A"));
+    var p = await w.CreateSource(Fp, 50m);
+    await w.Ok(w.Approve(p.Id));
+    await FailCard(w, p, 1);              // proven: returned
+    await FailCard(w, p, 2, proven: false); // unproven: stays Failed
+    Wallet(w).Should().Be((20m, 30m));
+    w.Now_(p.Id).Status.Status.Should().Be(WithdrawStatus.RequireManualIntervention);
+
+    w.Gateway.RefundStatusAnswer = id => id.Contains("-L2-")
+      ? Task.FromResult<Result<RefundStatus>>(new RefundStatus { Outcome = PayoutOutcome.Failed, ConfirmationNumber = id, AcquirerReferenceNumber = null })
+      : Task.FromResult<Result<RefundStatus>>(new RefundStatus { Outcome = PayoutOutcome.InFlight, ConfirmationNumber = id, AcquirerReferenceNumber = null });
+    // the reject's own proof succeeds; it must release exactly the 30 still reserved
+    var rejected = await w.Ok(w.Svc.Reject(p.Id, "admin", "card refund failed"));
+    rejected.Status.Status.Should().BeOneOf(WithdrawStatus.Rejected);
+    Wallet(w).Should().Be((50m, 0m));
+    (w.Sum(TransactionType.WithdrawReturned) + w.Sum(TransactionType.WithdrawRejected)).Should().Be(50m);
+    Exact(w);
+  }
+
+  // ------------------------------------------------- failover is not allowed
+
+  [Fact]
+  public async Task Switch_to_PayNow_is_refused_for_single_source_withdrawals()
+  {
+    var w = new LegWorld(x => x.Card(1, 30m, ageDays: 4, fingerprint: "fp_A"));
+    var p = await w.CreateSource(Fp, 30m);
+    await w.Ok(w.Approve(p.Id));
+    await FailCard(w, p, 1, proven: false);
+    var leg = w.Now_(p.Id).Legs.Single();
+    Code(await w.Svc.SwitchToPayNow(p.Id, leg.Id)).Should().Be("not_supported_for_single_source");
+    w.Now_(p.Id).Legs.Should().ContainSingle("no PayNow leg is ever added");
+    w.Gateway.PayoutCalls.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task A_failed_PayNow_transfer_can_still_be_marked_paid()
+  {
+    var w = new LegWorld(x => x.PayNow(1, 26m));
+    var p = await w.CreateSource("paynow", 26m);
+    await w.Ok(w.Approve(p.Id));
+    var leg = w.Now_(p.Id).Legs.Single();
+    var transfer = LegGateway.TransferId(leg.GetRequestId());
+    w.Gateway.PayoutStatuses[leg.GetRequestId()] = new PayoutStatus { Outcome = PayoutOutcome.Failed, ConfirmationNumber = transfer, GatewayStatus = "FAILED" };
+    await w.Ok(w.Svc.ObservePayout(p.Id, 1, leg.Attempt, transfer, PayoutOutcome.Failed, "FAILED", "synthetic"));
+    w.Now_(p.Id).Legs.Single().Status.Should().Be(WithdrawalLegStatus.Failed, "PayNow failures are never returned automatically");
+    Wallet(w).Should().Be((0m, 26m));
+    var paid = await w.Ok(w.Svc.MarkPaid(p.Id, leg.Id, "admin", new MemoryStream([1, 2, 3])));
+    paid.Status.Status.Should().Be(WithdrawStatus.Completed);
+    (w.Sum(TransactionType.WithdrawComplete), w.Sum(TransactionType.WithdrawFee)).Should().Be((25.35m, 0.65m));
+    Exact(w);
+  }
+
+  // ------------------------------------------------------------ create rules
+
+  [Fact]
+  public async Task Create_replays_by_client_request_id_with_source_amount_and_normalised_details()
+  {
+    var w = new LegWorld(x => x.PayNow(1, 26m));
+    var key = Guid.NewGuid();
+    var first = await w.TryCreateSource("paynow", 20m, " TAN AH KOW ", "+65 9123 4567", key);
+    first.IsSuccess().Should().BeTrue(first.FailureOrDefault()?.ToString());
+    Wallet(w).Should().Be((6m, 20m));
+
+    // same body, refreshed quote, differently written name/phone: the original, no second reserve
+    var outcome = await w.Svc.CreateWithOutcome(LegWorld.UserId, CreatePiecesWithdrawal.FromSource(
+      "paynow", 20.00m, "stale-or-fresh-hash-is-not-part-of-the-key", "TAN AH KOW", "91234567", key));
+    outcome.Get().Replayed.Should().BeTrue();
+    outcome.Get().Principal.Id.Should().Be(first.Get().Id);
+    Wallet(w).Should().Be((6m, 20m));
+
+    var conflict = await w.Svc.Create(LegWorld.UserId, CreatePiecesWithdrawal.FromSource("paynow", 21m, null, "TAN AH KOW", "91234567", key));
+    Code(conflict).Should().Be("idempotency_conflict");
+    ((WithdrawalPiecesException)conflict.FailureOrDefault()!).WithdrawalId.Should().Be(first.Get().Id);
+    w.Store.Should().ContainSingle();
+    Exact(w);
+  }
+
+  [Fact]
+  public async Task A_changed_allocation_answers_quote_changed_with_the_fresh_quote()
+  {
+    var w = new LegWorld(x => x.PayNow(1, 10m, ageDays: 1));
+    var quote = (await w.TryQuoteSource("paynow", 10m)).Get();
+    w.PayNow(2, 10m, ageDays: 5); // older money arrives: oldest-first now picks it
+    var r = await w.Svc.Create(LegWorld.UserId, CreatePiecesWithdrawal.FromSource("paynow", 10m, quote.QuoteHash, LegWorld.Name, LegWorld.Phone, Guid.NewGuid()));
+    Code(r).Should().Be("quote_changed");
+    var fresh = ((WithdrawalPiecesException)r.FailureOrDefault()!).Quote!;
+    fresh.PayNowLeg!.Parts.Single().LotId.Should().Be(Id(2));
+    fresh.Source!.Key.Should().Be("paynow");
+    w.Store.Should().BeEmpty();
+    Wallet(w).Should().Be((20m, 0m));
+  }
+
+  [Fact]
+  public async Task A_picks_body_is_refused_for_new_withdrawals()
+  {
+    var w = new LegWorld(x => x.PayNow(1, 26m));
+    var r = await w.Svc.Create(LegWorld.UserId, new CreatePiecesWithdrawal([new QuotePick(Id(1), 5m)], null,
+      LegWorld.Name, LegWorld.Phone, Guid.NewGuid(), "paynow", 5m));
+    Code(r).Should().Be("use_sources");
+    w.Store.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task The_flag_is_checked_first_even_for_replays()
+  {
+    var w = new LegWorld(x => x.PayNow(1, 26m));
+    var key = Guid.NewGuid();
+    (await w.TryCreateSource("paynow", 5m, key: key)).IsSuccess().Should().BeTrue();
+    w.Config.Enabled = false;
+    Code(await w.Svc.Create(LegWorld.UserId, CreatePiecesWithdrawal.FromSource("paynow", 5m, null, LegWorld.Name, LegWorld.Phone, key)))
+      .Should().Be("pieces_not_enabled");
+    Code(await w.Pieces.Sources(LegWorld.UserId)).Should().Be("pieces_not_enabled");
+    Code(await w.Pieces.QuoteSource(LegWorld.UserId, "paynow", 5m)).Should().Be("pieces_not_enabled");
+  }
+
+  [Fact]
+  public async Task Card_details_sent_with_a_card_source_are_ignored()
+  {
+    var w = new LegWorld(x => x.Card(1, 30m, ageDays: 4, fingerprint: "fp_A"));
+    var p = await w.CreateSource(Fp, 10m, name: "x", phone: "not-a-phone");
+    (p.Record.PayeeName, p.Record.PayNowNumber).Should().Be((null, null));
+  }
+}

@@ -68,6 +68,9 @@ public record Withdrawal
 public record WithdrawalPrincipal
 {
   public WithdrawalFlow Flow { get; init; } = WithdrawalFlow.Legacy;
+  // Single-source withdrawal (contract v2.0): the one card or PayNow the money
+  // goes to. Null for legacy and v1 (picks) withdrawals.
+  public WithdrawalSource? Source { get; init; }
   // Immutable create-request identity, scoped to the owning wallet.
   public Guid? ClientRequestId { get; init; }
   public string? ClientRequestHash { get; init; }

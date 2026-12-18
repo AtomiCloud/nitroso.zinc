@@ -136,6 +136,7 @@ public static class WithdrawalQuoter
       PayNowReason = payNowReason,
       BlockedReason = blockedReason,
       Card = lot.Source == LotSource.Card ? input.Card ?? new PieceCard(null, null) : null,
+      CardSourceKey = lot.Source == LotSource.Card ? input.CardSourceKey : null,
       CardRailUntil = cardRailUntil,
       Verified = input.Verified,
     };
@@ -218,7 +219,15 @@ public static class WithdrawalQuoter
           400,
           $"Pick {pick.Amount} exceeds the {piece.Available} available on piece {pick.LotId}."
         );
-      var card = Math.Min(pick.Amount, piece.CardAmount);
+      // a single-source pick names its rail and never spills into the other one
+      if (pick.Rail == PickRail.Card && pick.Amount > piece.CardAmount
+        || pick.Rail == PickRail.PayNow && pick.Amount > piece.PayNowAmount)
+        return Problem<WithdrawalQuote>(
+          PiecesProblem.AmountExceedsAvailable,
+          400,
+          $"Pick {pick.Amount} exceeds the {pick.Rail} part of piece {pick.LotId}."
+        );
+      var card = pick.Rail switch { PickRail.Card => pick.Amount, PickRail.PayNow => 0m, _ => Math.Min(pick.Amount, piece.CardAmount) };
       var payNow = pick.Amount - card;
       if (payNow > piece.PayNowAmount)
         return Problem<WithdrawalQuote>(
@@ -301,9 +310,10 @@ public static class WithdrawalQuoter
       TotalFee = totalFee,
       TotalNet = totalGross - totalFee,
       NeedsPayNowDetails = payNowLeg is { AbsorbedByFee: false },
+      Source = input.Source,
     };
     var pickedPieces = picks.Select(p => byId[p.LotId]).ToArray();
-    var hash = Hash(input.Key, input.UserId, picks, pickedPieces, quote);
+    var hash = Hash(input.Key, input.UserId, picks, pickedPieces, quote, input.Source);
     return quote with { QuoteHash = QuoteToken.Encode(issuedAt, hash) };
   }
 
@@ -351,7 +361,8 @@ public static class WithdrawalQuoter
     string userId,
     ImmutableArray<QuotePick> picks,
     IEnumerable<WithdrawablePiece> pieces,
-    WithdrawalQuote q
+    WithdrawalQuote q,
+    WithdrawalSource? source = null
   )
   {
     var sb = new StringBuilder();
@@ -360,8 +371,16 @@ public static class WithdrawalQuoter
 
     Line("wq1", userId, QuoteToken.UnixSeconds(q.IssuedAt));
     Line("fee", q.FeeSpec.Percentage, q.FeeSpec.FlatAmount, q.FeeSpec.Cap);
+    // v1 (rail-less) picks hash exactly as before; single-source quotes add the
+    // source, each pick's rail and each picked piece's card source key
+    if (source != null)
+      Line("source", source.Key, source.Kind, source.Card?.Brand, source.Card?.Last4);
     foreach (var p in picks)
-      Line("pick", p.LotId, p.Amount);
+      if (p.Rail == null) Line("pick", p.LotId, p.Amount);
+      else Line("pick", p.LotId, p.Amount, p.Rail);
+    if (source != null)
+      foreach (var p in pieces.OrderBy(p => p.LotId))
+        Line("piecesource", p.LotId, p.CardSourceKey);
     foreach (var p in pieces.OrderBy(p => p.LotId))
       Line("piece", p.LotId, p.Source, p.CreatedAt, p.Original, p.Available, p.CardAmount, p.PayNowAmount, p.BlockedAmount,
         p.PayNowReason, p.BlockedReason, p.Card?.Brand, p.Card?.Last4, p.CardRailUntil, p.Verified);

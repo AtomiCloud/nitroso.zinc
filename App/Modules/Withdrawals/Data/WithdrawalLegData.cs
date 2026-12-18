@@ -45,6 +45,10 @@ public class WithdrawalLegData
   public bool PostSettlementFailure { get; set; }
   public bool CreateRefused { get; set; }
   public DateTime? DispatchStartedAt { get; set; }
+  // single-source: when the gross went back to the wallet (status ReturnedToWallet)
+  public DateTime? ReturnedAt { get; set; }
+  // at-most-once claim of the "card refund failed, withdraw by PayNow" email
+  public DateTime? ReturnEmailClaimedAt { get; set; }
   public List<WithdrawalLegSliceData> Slices { get; set; } = [];
 }
 

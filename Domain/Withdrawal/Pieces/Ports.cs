@@ -17,6 +17,9 @@ public record PiecePayment
   public string? CardBrand { get; init; }
   public string? CardLast4 { get; init; }
 
+  // the gateway's card fingerprint (one card source per fingerprint)
+  public string? CardFingerprint { get; init; }
+
   // EVERY refund fragment zinc ever made on this payment, any status. Active
   // ones (not Failed) claim refund room; a Failed one is a definitively failed
   // card refund on this intent (Z6's legs will add theirs).
@@ -115,6 +118,30 @@ public interface IWithdrawalPiecesService
   Task<Result<QuoteInput>> BuildQuoteInput(
     string userId,
     IEnumerable<QuotePick> picks,
+    bool fresh = false,
+    CancellationToken ct = default,
+    bool exhaustive = false
+  );
+
+  // contract v2.0: GET /Withdrawal/sources
+  Task<Result<WithdrawalSourcesView>> Sources(string userId, bool fresh = false, CancellationToken ct = default);
+
+  // contract v2.0: POST /Withdrawal/quote with { source, amount }
+  Task<Result<WithdrawalQuote>> QuoteSource(
+    string userId,
+    string? source,
+    decimal amount,
+    bool fresh = false,
+    CancellationToken ct = default
+  );
+
+  // The same as BuildQuoteInput, but the picks are allocated server-side from
+  // (source, amount): oldest piece first inside that source. Create (v2) calls this
+  // under the wallet lock and checks the customer's quoteHash against it.
+  Task<Result<QuoteInput>> BuildSourceQuoteInput(
+    string userId,
+    string? source,
+    decimal amount,
     bool fresh = false,
     CancellationToken ct = default,
     bool exhaustive = false

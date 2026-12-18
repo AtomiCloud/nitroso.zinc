@@ -12,8 +12,18 @@ using Domain.Withdrawal.Pieces;
 
 namespace Domain.Withdrawal;
 
+// v1: Picks. v2 (contract v2.0, single-source): Source + Amount and no picks; the
+// server allocates the picks (oldest piece first inside that source).
 public record CreatePiecesWithdrawal(IReadOnlyList<QuotePick> Picks, string? QuoteHash,
-  string? PayNowFullName, string? PayNowPhone, Guid? ClientRequestId = null);
+  string? PayNowFullName, string? PayNowPhone, Guid? ClientRequestId = null,
+  string? Source = null, decimal? Amount = null)
+{
+  public bool SingleSource => Source != null || Amount != null;
+
+  public static CreatePiecesWithdrawal FromSource(string? source, decimal amount, string? quoteHash,
+    string? payNowFullName, string? payNowPhone, Guid? clientRequestId) =>
+    new([], quoteHash, payNowFullName, payNowPhone, clientRequestId, source ?? string.Empty, amount);
+}
 
 public record CreatedPiecesWithdrawal(WithdrawalPrincipal Principal, bool Replayed);
 
@@ -111,6 +121,13 @@ public partial class WithdrawalLegService(
       return Task.FromResult<Result<CreatedPiecesWithdrawal>>(Problem(PiecesProblem.NotEnabled, 400, "Withdrawal by pieces is not enabled."));
     if (request.ClientRequestId is null || request.ClientRequestId == Guid.Empty)
       return Task.FromResult<Result<CreatedPiecesWithdrawal>>(Problem(PiecesProblem.AmountInvalid, 400, "A nonempty clientRequestId UUID is required."));
+    if (request.SingleSource && request.Picks.Count > 0)
+      return Task.FromResult<Result<CreatedPiecesWithdrawal>>(Problem(PiecesProblem.UseSources, 400, "Withdraw from one source: send source and amount, not picks."));
+    // A card source never takes PayNow details: nothing of it can be paid by PayNow.
+    var sourceKey = request.Source?.Trim();
+    var payNowSource = sourceKey == WithdrawalSource.PayNowKey;
+    if (request.SingleSource && !payNowSource)
+      request = request with { PayNowFullName = null, PayNowPhone = null };
     return Money<CreatedPiecesWithdrawal>(async () =>
     {
       var locked = await legsRepo.LockWallet(userId).NullToError(userId);
@@ -123,7 +140,9 @@ public partial class WithdrawalLegService(
           ? new WithdrawalPiecesException("idempotency_conflict", 409,
             "This clientRequestId was already used with a different withdrawal request.", withdrawalId: saved.Id)
           : detailsR.FailureOrDefault();
-      var bodyHash = CreateBodyHash(request.Picks, detailsR.Get().Name, detailsR.Get().Phone);
+      var bodyHash = request.SingleSource
+        ? CreateSourceBodyHash(sourceKey, request.Amount ?? 0m, detailsR.Get().Name, detailsR.Get().Phone)
+        : CreateBodyHash(request.Picks, detailsR.Get().Name, detailsR.Get().Phone);
       if (existing.Get() is { Principal: var original })
       {
         if (original.ClientRequestHash != bodyHash)
@@ -133,7 +152,9 @@ public partial class WithdrawalLegService(
       }
       // Read the quote AFTER taking the wallet row lock, so racing creates
       // cannot both quote and reserve the same usable piece.
-      var inputR = await piecesService.BuildQuoteInput(userId, request.Picks, true, ct);
+      var inputR = request.SingleSource
+        ? await piecesService.BuildSourceQuoteInput(userId, sourceKey, request.Amount ?? 0m, true, ct)
+        : await piecesService.BuildQuoteInput(userId, request.Picks, true, ct);
       if (inputR.IsFailure()) return inputR.FailureOrDefault();
       var input = inputR.Get();
       var check = WithdrawalQuoter.Check(request.QuoteHash, input, Now, out var quote);
@@ -182,7 +203,7 @@ public partial class WithdrawalLegService(
       }
       legs = legs.Select((leg, index) => leg with { LegNo = index + 1 }).ToList();
       var principal = new WithdrawalPrincipal {
-        Id = id, CreatedAt = Now, Flow = WithdrawalFlow.Pieces, QuoteHash = q.QuoteHash,
+        Id = id, CreatedAt = Now, Flow = WithdrawalFlow.Pieces, QuoteHash = q.QuoteHash, Source = q.Source,
         ClientRequestId = request.ClientRequestId, ClientRequestHash = bodyHash,
         SyncedAt = q.SyncedAt, Verified = q.Verified, Legs = legs,
         Record = new WithdrawalRecord { Amount = q.TotalGross, Method = WithdrawalMethod.Pieces,
@@ -203,6 +224,14 @@ public partial class WithdrawalLegService(
   private static string CreateBodyHash(IReadOnlyList<QuotePick> picks, string? name, string? phone) =>
     Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new {
       Picks = picks.OrderBy(p => p.LotId).Select(p => new { p.LotId, Amount = p.Amount.ToString("G29", System.Globalization.CultureInfo.InvariantCulture) }),
+      Name = name, Phone = phone,
+    }))));
+
+  // Single-source idempotency fingerprint: source + amount + normalised name/phone
+  // (contract v2.0). The quoteHash is not part of it, so a refreshed-quote retry replays.
+  private static string CreateSourceBodyHash(string? source, decimal amount, string? name, string? phone) =>
+    Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new {
+      V = 2, Source = source, Amount = amount.ToString("0.########", System.Globalization.CultureInfo.InvariantCulture),
       Name = name, Phone = phone,
     }))));
 

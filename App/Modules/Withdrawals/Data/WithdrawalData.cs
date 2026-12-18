@@ -8,6 +8,11 @@ namespace App.Modules.Withdrawals.Data;
 public class WithdrawalData
 {
   public byte Flow { get; set; }
+  // single-source withdrawals (contract v2.0); null for legacy and v1 picks
+  [MaxLength(300)] public string? SourceKey { get; set; }
+  public byte? SourceKind { get; set; }
+  [MaxLength(64)] public string? SourceCardBrand { get; set; }
+  [MaxLength(4)] public string? SourceCardLast4 { get; set; }
   public Guid? ClientRequestId { get; set; }
   [MaxLength(256)] public string? ClientRequestHash { get; set; }
   [MaxLength(256)] public string? QuoteHash { get; set; }

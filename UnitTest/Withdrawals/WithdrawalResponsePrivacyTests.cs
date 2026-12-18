@@ -73,7 +73,7 @@ public class WithdrawalResponsePrivacyTests
         User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, UserId)], "test")),
       } },
     };
-    var result = await controller.CreatePieces(new(Picks: [], ClientRequestId: Guid.NewGuid()), legs,
+    var result = await controller.CreatePieces(new(Amount: 20m, Source: "paynow", ClientRequestId: Guid.NewGuid()), legs,
       new Pieces.FakePiecesConfig { Enabled = true });
     if (replayed) result.Result.Should().BeOfType<OkObjectResult>();
     else

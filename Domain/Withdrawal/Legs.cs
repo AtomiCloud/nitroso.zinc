@@ -7,7 +7,19 @@ namespace Domain.Withdrawal;
 
 public enum WithdrawalFlow { Legacy = 0, Pieces = 1 }
 public enum WithdrawalLegRail { Card = 0, PayNow = 1 }
-public enum WithdrawalLegStatus { Pending = 0, Processing = 1, Completed = 2, Failed = 3, SwitchedToPayNow = 4, Cancelled = 5, Skipped = 6 }
+// ReturnedToWallet (single-source, contract v2.0): a card leg whose refund definitively failed;
+// its gross went back to the wallet on the same pieces. Terminal: never executed again.
+public enum WithdrawalLegStatus { Pending = 0, Processing = 1, Completed = 2, Failed = 3, SwitchedToPayNow = 4, Cancelled = 5, Skipped = 6, ReturnedToWallet = 7 }
+
+public enum WithdrawalSourceKind { Card = 0, PayNow = 1 }
+
+// Where a single-source withdrawal (contract v2.0) sends its money: one card
+// (key card:<fingerprint> | card:<brand>-<last4> | intent:<intentId>) or PayNow
+// (key "paynow"). Null on legacy and v1 (picks) withdrawals.
+public record WithdrawalSource(string Key, WithdrawalSourceKind Kind, PieceCard? Card = null)
+{
+  public const string PayNowKey = "paynow";
+}
 
 public record WithdrawalSyncDiff(Guid LotId, string Field, decimal Before, decimal After);
 
@@ -47,6 +59,8 @@ public record WithdrawalLeg
   // an ambiguous error is not durable evidence that no transfer exists.
   public bool CreateRefused { get; init; }
   public DateTime? DispatchStartedAt { get; init; }
+  // when the leg's gross went back to the wallet (status ReturnedToWallet)
+  public DateTime? ReturnedAt { get; init; }
   public bool DefinitivelyFailed => Status == WithdrawalLegStatus.Failed && !PostSettlementFailure && (Rail == WithdrawalLegRail.Card
     ? Refund?.Status == RefundFragmentStatus.Failed
     : Payout is { PostSettlementFailure: false } p && p.GatewayStatus?.ToUpperInvariant() is "FAILED" or "CANCELLED" or "REJECTED" or "RETURNED");

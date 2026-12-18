@@ -27,6 +27,7 @@ public static class TransactionMapper
       TransactionType.WithdrawFee => TransactionTypes.WithdrawFee,
       TransactionType.DepositFee => TransactionTypes.DepositFee,
       TransactionType.PriorityFee => TransactionTypes.PriorityFee,
+      TransactionType.WithdrawReturned => TransactionTypes.WithdrawReturned,
       _ => throw new ArgumentOutOfRangeException(nameof(type), type, null),
     };
 
@@ -65,6 +66,7 @@ public static class TransactionMapper
       TransactionTypes.WithdrawFee => TransactionType.WithdrawFee,
       TransactionTypes.DepositFee => TransactionType.DepositFee,
       TransactionTypes.PriorityFee => TransactionType.PriorityFee,
+      TransactionTypes.WithdrawReturned => TransactionType.WithdrawReturned,
       _ => throw new ArgumentOutOfRangeException(nameof(type), type, null),
     };
 

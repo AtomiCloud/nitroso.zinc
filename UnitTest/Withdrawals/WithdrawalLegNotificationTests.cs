@@ -62,6 +62,20 @@ public class WithdrawalLegNotificationTests
   }
 
   [Fact]
+  public async Task Each_card_leg_returned_to_the_wallet_gets_its_own_notice_and_absorbed_legs_none()
+  {
+    var w = Example(); var id = w.Principal.Id;
+    var paid = Leg(id, 1, WithdrawalLegRail.Card);
+    var returned = Leg(id, 2, WithdrawalLegRail.Card) with { Status = WithdrawalLegStatus.ReturnedToWallet };
+    var absorbed = Leg(id, 3, WithdrawalLegRail.Card) with { Status = WithdrawalLegStatus.ReturnedToWallet, Fee = 10, Net = 0, AbsorbedByFee = true };
+    var emails = new Emails();
+    await Adapter(emails).TryNotify(w with { Principal = w.Principal with { Legs = [paid, returned, absorbed] } }, new Dictionary<Guid, byte[]>());
+    emails.Returned.Should().Equal(returned.Id);
+    emails.Completed.Should().Be(1, "leg 1 was paid: the completion email still goes out");
+    emails.Legs!.Single(l => l.Id == returned.Id.ToString()).Status.Should().Be(WithdrawalEmailLegStatus.ReturnedToWallet);
+  }
+
+  [Fact]
   public async Task Email_failure_is_reported_without_throwing_after_the_money_committed()
   {
     var emails = new Emails { Fail = true };
@@ -96,6 +110,8 @@ public class WithdrawalLegNotificationTests
     }
     public Task<Result<EmailSendOutcome>> SendPayNowDetailsRequired(Withdrawal w) { Details++; return Task.FromResult<Result<EmailSendOutcome>>(EmailSendOutcome.Sent); }
     public Task<Result<EmailSendOutcome>> SendCancelledUpgrade(Withdrawal w) => throw new InvalidOperationException("Pieces flow must not send upgrade-cancel mail");
+    public List<Guid> Returned { get; } = [];
+    public Task<Result<EmailSendOutcome>> SendCardRefundReturned(Withdrawal w, WithdrawalLeg leg) { Returned.Add(leg.Id); return Task.FromResult<Result<EmailSendOutcome>>(EmailSendOutcome.Sent); }
   }
   private sealed class OfflineOptions : IOptionsMonitor<Dictionary<string, DatabaseOption>>
   {

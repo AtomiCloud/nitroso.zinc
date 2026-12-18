@@ -65,14 +65,24 @@ public class WithdrawalPiecesApiTests
 
   [Theory]
   [InlineData(false, "pieces_not_enabled")]
-  [InlineData(true, "amount_invalid")]
-  public async Task Null_create_pick_is_a_problem_response_and_feature_gate_runs_before_projection(bool enabled, string code)
+  [InlineData(true, "use_sources")]
+  public async Task A_picks_create_body_is_refused_and_the_feature_gate_runs_first(bool enabled, string code)
   {
     var c = Controller("customer");
     var req = new CreateWithdrawalReq(Picks: new QuotePickReq[] { null! }, ClientRequestId: Guid.NewGuid());
     var result = await c.CreatePieces(req, null!, new FakePiecesConfig { Enabled = enabled });
     (result.Result as StatusCodeResult)!.StatusCode.Should().Be(400);
     Problem(c).Should().BeOfType<WithdrawalPiecesProblem>().Which.Code.Should().Be(code);
+  }
+
+  [Fact]
+  public async Task A_picks_create_body_with_a_source_is_still_refused()
+  {
+    var c = Controller("customer");
+    var req = new CreateWithdrawalReq(Amount: 1m, Picks: [new QuotePickReq(Id(1), 1m)], Source: "paynow", ClientRequestId: Guid.NewGuid());
+    var result = await c.CreatePieces(req, null!, new FakePiecesConfig { Enabled = true });
+    (result.Result as StatusCodeResult)!.StatusCode.Should().Be(400);
+    Problem(c).Should().BeOfType<WithdrawalPiecesProblem>().Which.Code.Should().Be("use_sources");
   }
 
   [Fact]
@@ -117,45 +127,72 @@ public class WithdrawalPiecesApiTests
     pieces[2].GetProperty("blockedReason").GetString().Should().Be("promo");
   }
 
+  private static FakePiecesConfig On => new() { Enabled = true };
+
   [Fact]
-  public async Task Quote_json_has_exactly_the_contract_shape()
+  public async Task Sources_json_has_exactly_the_contract_shape()
   {
     var (c, svc) = World();
-    var req = new WithdrawalQuoteReq { Picks = [new(Id(1), 20m), new(Id(2), 26m)] };
-    var json = Json(OkValue(await c.Quote(req, svc)));
+    var json = Json(OkValue(await c.Sources(null, svc)));
 
-    Keys(json).Should().Equal("quoteHash", "expiresAt", "syncedAt", "verified", "feeSpec", "cardLegs", "payNowLeg",
-      "totalGross", "totalFee", "totalNet", "needsPayNowDetails");
-    json.GetProperty("quoteHash").GetString().Should().MatchRegex("^[A-Za-z0-9_-]+$");
-    json.GetProperty("expiresAt").GetString().Should().Be("2026-12-18T03:22:44Z");
+    Keys(json).Should().Equal("syncedAt", "verified", "feeSpec", "sources");
     json.GetProperty("verified").GetBoolean().Should().BeTrue();
-
-    var leg = json.GetProperty("cardLegs").EnumerateArray().Single();
-    Keys(leg).Should().Equal("lotId", "card", "pieceCreatedAt", "gross", "fee", "net", "absorbedByFee", "verified");
-    (leg.GetProperty("gross").GetDecimal(), leg.GetProperty("fee").GetDecimal(), leg.GetProperty("net").GetDecimal())
-      .Should().Be((20m, 0m, 20m));
-    leg.GetProperty("card").GetProperty("brand").GetString().Should().Be("visa");
-
-    var payNow = json.GetProperty("payNowLeg");
-    Keys(payNow).Should().Equal("gross", "fee", "net", "absorbedByFee", "parts");
-    (payNow.GetProperty("gross").GetDecimal(), payNow.GetProperty("fee").GetDecimal(), payNow.GetProperty("net").GetDecimal())
-      .Should().Be((26m, 1.15m, 24.85m));
-    var part = payNow.GetProperty("parts").EnumerateArray().Single();
-    Keys(part).Should().Equal("lotId", "amount", "reason");
-    part.GetProperty("reason").GetString().Should().Be("paynow_deposit");
-    (json.GetProperty("totalGross").GetDecimal(), json.GetProperty("totalFee").GetDecimal(), json.GetProperty("totalNet").GetDecimal())
-      .Should().Be((46m, 1.15m, 44.85m));
-    json.GetProperty("needsPayNowDetails").GetBoolean().Should().BeTrue();
+    var sources = json.GetProperty("sources").EnumerateArray().ToArray();
+    sources.Select(x => x.GetProperty("key").GetString()).Should().Equal("card:visa-4242", "paynow");
+    foreach (var x in sources)
+      Keys(x).Should().Equal("key", "kind", "card", "available", "verified", "availableUntil", "reasons");
+    var card = sources[0];
+    card.GetProperty("kind").GetString().Should().Be("card");
+    Keys(card.GetProperty("card")).Should().Equal("brand", "last4");
+    card.GetProperty("card").GetProperty("last4").GetString().Should().Be("4242");
+    card.GetProperty("available").GetDecimal().Should().Be(30m);
+    card.GetProperty("availableUntil").GetString().Should().Be("2027-05-14T03:12:44Z"); // created + 177 days
+    card.GetProperty("reasons").ValueKind.Should().Be(JsonValueKind.Null);
+    var payNow = sources[1];
+    payNow.GetProperty("kind").GetString().Should().Be("paynow");
+    payNow.GetProperty("card").ValueKind.Should().Be(JsonValueKind.Null);
+    payNow.GetProperty("available").GetDecimal().Should().Be(26m); // promo is never listed
+    payNow.GetProperty("availableUntil").ValueKind.Should().Be(JsonValueKind.Null);
+    payNow.GetProperty("reasons").EnumerateArray().Select(r => r.GetString()).Should().Equal("paynow_deposit");
   }
 
   [Fact]
-  public async Task Quote_without_a_paynow_leg_serialises_it_as_null_and_needs_no_details()
+  public async Task Quote_json_has_exactly_the_contract_shape_and_echoes_the_source()
   {
     var (c, svc) = World();
-    var json = Json(OkValue(await c.Quote(new WithdrawalQuoteReq { Picks = [new(Id(1), 30m)] }, svc)));
+    var req = new WithdrawalQuoteReq { Source = "paynow", Amount = 26m };
+    var json = Json(OkValue(await c.Quote(req, svc, On)));
+
+    Keys(json).Should().Equal("quoteHash", "expiresAt", "syncedAt", "verified", "feeSpec", "cardLegs", "payNowLeg",
+      "totalGross", "totalFee", "totalNet", "needsPayNowDetails", "source");
+    json.GetProperty("quoteHash").GetString().Should().MatchRegex("^[A-Za-z0-9_-]+$");
+    json.GetProperty("expiresAt").GetString().Should().Be("2026-12-18T03:22:44Z");
+    json.GetProperty("cardLegs").GetArrayLength().Should().Be(0);
+    var payNow = json.GetProperty("payNowLeg");
+    Keys(payNow).Should().Equal("gross", "fee", "net", "absorbedByFee", "parts");
+    (payNow.GetProperty("gross").GetDecimal(), payNow.GetProperty("fee").GetDecimal(), payNow.GetProperty("net").GetDecimal())
+      .Should().Be((26m, 0.65m, 25.35m));
+    payNow.GetProperty("parts").EnumerateArray().Single().GetProperty("reason").GetString().Should().Be("paynow_deposit");
+    json.GetProperty("needsPayNowDetails").GetBoolean().Should().BeTrue();
+    var source = json.GetProperty("source");
+    Keys(source).Should().Equal("key", "kind", "card");
+    source.GetProperty("key").GetString().Should().Be("paynow");
+    source.GetProperty("kind").GetString().Should().Be("paynow");
+    source.GetProperty("card").ValueKind.Should().Be(JsonValueKind.Null);
+  }
+
+  [Fact]
+  public async Task A_card_source_quote_has_only_card_legs_and_needs_no_paynow_details()
+  {
+    var (c, svc) = World();
+    var json = Json(OkValue(await c.Quote(new WithdrawalQuoteReq { Source = "card:visa-4242", Amount = 30m }, svc, On)));
     json.GetProperty("payNowLeg").ValueKind.Should().Be(JsonValueKind.Null);
     json.GetProperty("needsPayNowDetails").GetBoolean().Should().BeFalse();
-    json.GetProperty("cardLegs")[0].GetProperty("fee").GetDecimal().Should().Be(0.75m);
+    var leg = json.GetProperty("cardLegs").EnumerateArray().Single();
+    Keys(leg).Should().Equal("lotId", "card", "pieceCreatedAt", "gross", "fee", "net", "absorbedByFee", "verified");
+    (leg.GetProperty("gross").GetDecimal(), leg.GetProperty("fee").GetDecimal(), leg.GetProperty("net").GetDecimal())
+      .Should().Be((30m, 0.75m, 29.25m));
+    json.GetProperty("source").GetProperty("card").GetProperty("brand").GetString().Should().Be("visa");
   }
 
   [Fact]
@@ -170,27 +207,30 @@ public class WithdrawalPiecesApiTests
   public async Task Problems_carry_the_contract_code_and_status()
   {
     var (c, svc) = World();
-    foreach (var (req, code, status) in new (WithdrawalQuoteReq, string, int)[]
+    foreach (var (req, code, status, available) in new (WithdrawalQuoteReq, string, int, decimal?)[]
     {
-      (new() { Picks = [new(Id(1), 31m)] }, "amount_exceeds_available", 400),
-      (new() { Picks = [new(Id(3), 1m)] }, "piece_not_withdrawable", 400),
-      (new() { Picks = [new(Id(9), 1m)] }, "piece_not_found", 404),
-      (new() { Picks = [new(Id(1), 1m), new(Id(1), 1m)] }, "amount_invalid", 400),
-      (new() { Picks = [new(Id(1), 1.001m)] }, "amount_invalid", 400),
-      (new() { Picks = null }, "amount_invalid", 400),
+      (new() { Source = "card:visa-4242", Amount = 31m }, "amount_exceeds_available", 400, 30m),
+      (new() { Source = "paynow", Amount = 26.01m }, "amount_exceeds_available", 400, 26m),
+      (new() { Source = "card:mastercard-1111", Amount = 1m }, "source_not_found", 400, null),
+      (new() { Source = null, Amount = 1m }, "source_not_found", 400, null),
+      (new() { Source = "paynow", Amount = 1.001m }, "amount_invalid", 400, null),
+      (new() { Source = "paynow", Amount = 0m }, "amount_invalid", 400, null),
+      (new() { Picks = [new(Id(1), 1m)] }, "use_sources", 400, null),
     })
     {
-      var r = await c.Quote(req, svc);
+      var r = await c.Quote(req, svc, On);
       (r.Result as StatusCodeResult)?.StatusCode.Should().Be(status, code);
-      Problem(c).Should().BeOfType<WithdrawalPiecesProblem>().Which.Code.Should().Be(code);
+      var problem = Problem(c).Should().BeOfType<WithdrawalPiecesProblem>().Subject;
+      problem.Code.Should().Be(code);
+      problem.Available.Should().Be(available, code);
       c.HttpContext.Items.Clear();
     }
   }
 
   [Fact]
-  public async Task Both_endpoints_answer_400_pieces_not_enabled_while_the_flag_is_off()
+  public async Task Every_endpoint_answers_400_pieces_not_enabled_while_the_flag_is_off()
   {
-    var (c, svc) = World(enabled: false);
+    var (c, _) = World(enabled: false);
     var disabled = Service(Snapshot([]), new FakePiecesSync(Synced(true)), new FakePiecesConfig { Enabled = false });
 
     var r = await c.Pieces(null, disabled);
@@ -198,10 +238,24 @@ public class WithdrawalPiecesApiTests
     Problem(c).Should().BeOfType<WithdrawalPiecesProblem>().Which.Code.Should().Be("pieces_not_enabled");
     c.HttpContext.Items.Clear();
 
-    var q = await c.Quote(new WithdrawalQuoteReq { Picks = [new(Id(1), 1m)] }, disabled);
-    (q.Result as StatusCodeResult)?.StatusCode.Should().Be(400);
+    var s = await c.Sources(null, disabled);
+    (s.Result as StatusCodeResult)?.StatusCode.Should().Be(400);
     Problem(c).Should().BeOfType<WithdrawalPiecesProblem>().Which.Code.Should().Be("pieces_not_enabled");
-    svc.Should().NotBeNull();
+    c.HttpContext.Items.Clear();
+
+    // the flag is checked first: even a picks body answers pieces_not_enabled
+    foreach (var body in new[] { new WithdrawalQuoteReq { Source = "paynow", Amount = 1m }, new WithdrawalQuoteReq { Picks = [new(Id(1), 1m)] } })
+    {
+      var q = await c.Quote(body, disabled, new FakePiecesConfig { Enabled = false });
+      (q.Result as StatusCodeResult)?.StatusCode.Should().Be(400);
+      Problem(c).Should().BeOfType<WithdrawalPiecesProblem>().Which.Code.Should().Be("pieces_not_enabled");
+      c.HttpContext.Items.Clear();
+    }
+
+    var create = await c.CreatePieces(new CreateWithdrawalReq(Amount: 1m, Source: "paynow", ClientRequestId: Guid.NewGuid()),
+      null!, new FakePiecesConfig { Enabled = false });
+    (create.Result as StatusCodeResult)?.StatusCode.Should().Be(400);
+    Problem(c).Should().BeOfType<WithdrawalPiecesProblem>().Which.Code.Should().Be("pieces_not_enabled");
   }
 
   [Fact]
@@ -210,14 +264,15 @@ public class WithdrawalPiecesApiTests
     var (c, svc) = World("customer");
     var other = await c.Pieces("someone-else", svc);
     (other.Result as StatusCodeResult)?.StatusCode.Should().Be(403);
-    var otherQuote = await c.Quote(new WithdrawalQuoteReq { UserId = "someone-else", Picks = [new(Id(1), 1m)] }, svc);
+    (await c.Sources("someone-else", svc)).Result.Should().BeOfType<StatusCodeResult>().Which.StatusCode.Should().Be(403);
+    var otherQuote = await c.Quote(new WithdrawalQuoteReq { UserId = "someone-else", Source = "paynow", Amount = 1m }, svc, On);
     (otherQuote.Result as StatusCodeResult)?.StatusCode.Should().Be(403);
-    var own = await c.Pieces(Me, svc);
+    var own = await c.Sources(Me, svc);
     own.Result.Should().BeOfType<OkObjectResult>();
 
     var (admin, svc2) = World(App.StartUp.Registry.AuthRoles.Admin);
-    (await admin.Pieces("someone-else", svc2)).Result.Should().BeOfType<OkObjectResult>();
-    (await admin.Quote(new WithdrawalQuoteReq { UserId = "someone-else", Picks = [new(Id(1), 1m)] }, svc2)).Result
+    (await admin.Sources("someone-else", svc2)).Result.Should().BeOfType<OkObjectResult>();
+    (await admin.Quote(new WithdrawalQuoteReq { UserId = "someone-else", Source = "paynow", Amount = 1m }, svc2, On)).Result
       .Should().BeOfType<OkObjectResult>();
   }
 

@@ -100,6 +100,37 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
         withPayNow ? "  TAN AH KOW " : null, withPayNow ? "+65 9123 4567" : null, Guid.NewGuid()));
     }
 
+    // ----- single-source (contract v2.0)
+    public async Task<WithdrawalSourcesView> Sources()
+    {
+      var (_, pieces, db) = Build();
+      await using var _ = db;
+      return (await pieces.Sources(User, true)).Get();
+    }
+
+    public async Task<Result<WithdrawalPrincipal>> TryCreateSource(string source, decimal amount, Guid? key = null)
+    {
+      var (svc, pieces, db) = Build();
+      await using var _ = db;
+      var quote = await pieces.QuoteSource(User, source, amount, true);
+      if (quote.IsFailure()) return quote.FailureOrDefault()!;
+      var payNow = source == WithdrawalSource.PayNowKey;
+      return await svc.Create(User, CreatePiecesWithdrawal.FromSource(source, amount, quote.Get().QuoteHash,
+        payNow ? "  TAN AH KOW " : null, payNow ? "+65 9123 4567" : null, key ?? Guid.NewGuid()));
+    }
+
+    public async Task<WithdrawalPrincipal> CreateSource(string source, decimal amount, Guid? key = null) =>
+      Ok(await TryCreateSource(source, amount, key));
+
+    // a definitive refund failure the gateway can prove (or not)
+    public async Task FailCard(Guid id, int legNo, bool proven = true)
+    {
+      var leg = (await Read(id)).Legs.Single(l => l.LegNo == legNo);
+      var refundId = LegGateway.RefundId(leg.GetRequestId());
+      if (proven) Gateway.ConfirmFailedRefund(refundId);
+      await Do(s => s.ObserveRefund(id, legNo, leg.Attempt, refundId, PayoutOutcome.Failed, "FAILED"));
+    }
+
     public async Task<Result<WithdrawalPrincipal>> Run(Func<IWithdrawalLegService, Task<Result<WithdrawalPrincipal>>> call)
     {
       var (svc, _, db) = Build();

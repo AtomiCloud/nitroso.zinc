@@ -17,6 +17,7 @@ public enum WithdrawalEmailLegStatus
   SwitchedToPayNow,
   Cancelled,
   Skipped,
+  ReturnedToWallet,
 }
 
 // The only thing the email layer needs to know about a leg. A withdrawal can
@@ -85,6 +86,10 @@ public interface IWithdrawalEmailService
 
   // One-off cut-over notice: the request was cancelled and the money is back.
   Task<CSharp_Result.Result<EmailSendOutcome>> SendCancelledUpgrade(Withdrawal withdrawal);
+
+  // Single-source (contract v2.0): this card leg's refund failed, its money is back in
+  // the wallet, withdraw it by PayNow. Idempotent per leg; respects the opt-out.
+  Task<CSharp_Result.Result<EmailSendOutcome>> SendCardRefundReturned(Withdrawal withdrawal, WithdrawalLeg leg);
 }
 
 // Is this withdrawal a legacy-flow (single-method) one? The pieces flow (Z6)

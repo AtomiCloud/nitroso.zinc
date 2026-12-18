@@ -127,7 +127,9 @@ internal sealed class WalletPiecesWriter(MainDbContext db, ILogger logger)
   }
   private static bool ExactOperationMatches(WalletMutation m, string operation) =>
     (m.Picks == null || operation == nameof(WalletRepository.PrepareWithdraw))
-    && (m.Slices == null || operation == nameof(WalletRepository.Withdraw))
+    && (m.Slices == null || operation == nameof(WalletRepository.Withdraw)
+      || (operation == nameof(WalletRepository.CancelWithdraw) && m.Ledger.Type == TransactionType.WithdrawReturned))
+    && (m.Ledger.Type != TransactionType.WithdrawReturned || (operation == nameof(WalletRepository.CancelWithdraw) && m.Slices != null))
     && (m.Picks == null || m.Slices == null);
   private static Result<LotChange> PrepareExact(LotState state, Guid tx, Guid withdrawal, decimal amount, IReadOnlyList<LotPick> picks) =>
     picks.Sum(p => p.Amount) == amount
@@ -138,10 +140,17 @@ internal sealed class WalletPiecesWriter(MainDbContext db, ILogger logger)
       ? LotEngine.WithdrawSlices(state, tx, withdrawal, slices)
       : new InvalidOperationException("Withdrawal slices do not sum to the withdrawal amount");
 
+  private static Result<LotChange> ReturnExact(LotState state, Guid tx, Guid withdrawal, decimal amount, IReadOnlyList<LotSlice> slices) =>
+    slices.Sum(s => s.Amount) == amount
+      ? LotEngine.ReturnWithdrawSlices(state, tx, withdrawal, slices)
+      : new InvalidOperationException("Withdrawal return slices do not sum to the returned amount");
+
   public async Task Apply(WalletData wallet, LotState? state, WalletMutation? mutation,
     string operation, decimal amount, decimal collect = 0)
   {
-    var exact = mutation?.Strict == true || mutation?.Picks != null || mutation?.Slices != null;
+    // a withdrawal return is always exact: it can never fall back to a whole cancel
+    var exact = mutation?.Strict == true || mutation?.Picks != null || mutation?.Slices != null
+      || mutation?.Ledger.Type == TransactionType.WithdrawReturned;
     if (exact)
     {
       Require(ExactOperationMatches(mutation!, operation), "Exact pieces were supplied for an unsupported operation");
@@ -184,6 +193,7 @@ internal sealed class WalletPiecesWriter(MainDbContext db, ILogger logger)
       nameof(WalletRepository.PrepareWithdraw) => LotEngine.PrepareWithdrawFifo(state, row.Id, withdrawal, amount),
       nameof(WalletRepository.Withdraw) when mutation.Slices != null => WithdrawExact(state, row.Id, withdrawal, amount, mutation.Slices),
       nameof(WalletRepository.Withdraw) => LotEngine.Withdraw(state, row.Id, withdrawal, amount),
+      nameof(WalletRepository.CancelWithdraw) when mutation.Slices != null => ReturnExact(state, row.Id, withdrawal, amount, mutation.Slices),
       nameof(WalletRepository.CancelWithdraw) => LotEngine.CancelWithdraw(state, row.Id, withdrawal),
       _ => (Result<LotChange>)new InvalidOperationException("Unsupported piece operation"),
     };

@@ -16,6 +16,13 @@ public class WithdrawalLegNotifications(IWithdrawalEmailService emails, ILogger<
       var result = await emails.SendPayNowDetailsRequired(withdrawal);
       if (result.IsFailure()) logger.LogError(result.FailureOrDefault(), "PayNow details email failed for {WithdrawalId}", p.Id);
     }
+    // single-source: one notice per card leg whose refund failed and went back to the wallet
+    foreach (var returned in p.Legs.Where(l => l.Status == WithdrawalLegStatus.ReturnedToWallet
+      && l.Rail == WithdrawalLegRail.Card && !l.AbsorbedByFee))
+    {
+      var sent = await emails.SendCardRefundReturned(withdrawal, returned);
+      if (sent.IsFailure()) logger.LogError(sent.FailureOrDefault(), "Card refund returned email failed for {WithdrawalId} leg {LegId}", p.Id, returned.Id);
+    }
     if (p.Status.Status != WithdrawStatus.Completed) return;
     var legs = p.Legs.Select(l => new WithdrawalEmailLeg {
       Id = l.Id.ToString("D"), Rail = l.Rail == WithdrawalLegRail.Card ? WithdrawalEmailLegRail.Card : WithdrawalEmailLegRail.PayNow,

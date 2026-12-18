@@ -3,6 +3,7 @@ using Domain.Exceptions;
 using Domain.Transaction;
 using Domain.Wallet;
 using Domain.Wallet.Lots;
+using Domain.Withdrawal.Pieces;
 
 namespace Domain.Withdrawal;
 
@@ -19,7 +20,7 @@ public partial class WithdrawalLegService
     var peek = await withdrawals.Get(id, userId).NullToError(id.ToString());
     if (peek.IsFailure()) return peek.FailureOrDefault();
     if (peek.Get().Principal.Legs.Any(l => l.PostSettlementFailure || l.Status is WithdrawalLegStatus.Processing or WithdrawalLegStatus.Completed
-      || l.Attempt > 0 && !l.DefinitivelyFailed && l.Status != WithdrawalLegStatus.SwitchedToPayNow))
+      || l.Attempt > 0 && !l.DefinitivelyFailed && l.Status is not (WithdrawalLegStatus.SwitchedToPayNow or WithdrawalLegStatus.ReturnedToWallet)))
       return Problem("withdrawal_in_flight", 409, "The reserve cannot be released while any leg has settled or may still move money.");
     var proven = peek.Get().Principal.Legs.Where(l => l.DefinitivelyFailed).ToArray();
     foreach (var failed in proven)
@@ -38,10 +39,15 @@ public partial class WithdrawalLegService
         || p.Legs.Where(l => l.DefinitivelyFailed).Any(current => !proven.Any(old => old.Id == current.Id && SameFailedAttempt(old, current)))
         || (reject ? p.Status.Status is not (WithdrawStatus.Pending or WithdrawStatus.RequireManualIntervention) : p.Status.Status != WithdrawStatus.Pending)
         || p.Legs.Any(l => l.PostSettlementFailure || l.Status is WithdrawalLegStatus.Processing or WithdrawalLegStatus.Completed
-          || (l.Attempt > 0 && !l.DefinitivelyFailed && l.Status != WithdrawalLegStatus.SwitchedToPayNow)))
+          || (l.Attempt > 0 && !l.DefinitivelyFailed && l.Status is not (WithdrawalLegStatus.SwitchedToPayNow or WithdrawalLegStatus.ReturnedToWallet))))
         return Problem("withdrawal_in_flight", 409, "The reserve cannot be released while any leg has settled or may still move money.");
-      var ledger = (reject ? generator.RejectWithdrawalRequest(p.Record) : generator.CancelWithdrawalRequest(p.Record)) with { WithdrawalId = id };
-      var restored = await walletRepo.CancelWithdraw(w.Wallet.Id, p.Record.Amount,
+      // Legs already returned to the wallet released their own slices: only the rest is still reserved.
+      var reserved = p.Record.Amount - p.Legs.Where(l => l.Status == WithdrawalLegStatus.ReturnedToWallet).Sum(l => l.Gross);
+      if (reserved <= 0)
+        return Problem("withdrawal_in_flight", 409, "Nothing of this withdrawal is still reserved.");
+      var released = p.Record with { Amount = reserved };
+      var ledger = (reject ? generator.RejectWithdrawalRequest(released) : generator.CancelWithdrawalRequest(released)) with { WithdrawalId = id };
+      var restored = await walletRepo.CancelWithdraw(w.Wallet.Id, reserved,
         new WalletMutation(ledger) { Strict = true }).NullToError(w.Wallet.Id.ToString());
       if (restored.IsFailure()) return restored.FailureOrDefault();
       var recorded = await transactions.Create(w.Wallet.Id, ledger);
@@ -49,7 +55,7 @@ public partial class WithdrawalLegService
       return await legsRepo.Save(p with {
         Status = new WithdrawalStatus { Status = reject ? WithdrawStatus.Rejected : WithdrawStatus.Cancel },
         Complete = new WithdrawalComplete { CompletedAt = Now, CompleterId = completerId, Note = note, Receipt = null },
-        Legs = p.Legs.Select(l => l.Status == WithdrawalLegStatus.SwitchedToPayNow ? l
+        Legs = p.Legs.Select(l => l.Status is WithdrawalLegStatus.SwitchedToPayNow or WithdrawalLegStatus.ReturnedToWallet ? l
           : l with { Status = WithdrawalLegStatus.Cancelled }).ToArray(), ManualReason = null,
       });
     });
@@ -85,6 +91,9 @@ public partial class WithdrawalLegService
   {
     var peek = await withdrawals.Get(id, null).NullToError(id.ToString());
     if (peek.IsFailure()) return peek.FailureOrDefault();
+    // Contract v2.0: no cross-rail failover for single-source withdrawals (a failed card
+    // leg goes back to the wallet instead).
+    if (peek.Get().Principal.Source != null) return SingleSourceRefusal();
     var before = peek.Get().Principal.Legs.SingleOrDefault(l => l.Id == legId);
     if (before?.DefinitivelyFailed == true)
     {
@@ -97,6 +106,7 @@ public partial class WithdrawalLegService
       if (read.IsFailure()) return read.FailureOrDefault();
       var w = read.Get(); var p = w.Principal;
       var leg = p.Legs.SingleOrDefault(l => l.Id == legId);
+      if (p.Source != null) return SingleSourceRefusal();
       if (p.Flow != WithdrawalFlow.Pieces || p.ReserveCollectedAt != null || leg == null
         || leg.Rail != WithdrawalLegRail.Card || leg.PostSettlementFailure
         || !(leg.DefinitivelyFailed && before != null && SameFailedAttempt(before, leg)
@@ -158,6 +168,9 @@ public partial class WithdrawalLegService
     }));
   }
 
+  private static WithdrawalPiecesException SingleSourceRefusal() => Problem(PiecesProblem.NotSupportedForSingleSource, 400,
+    "Single-source withdrawals never switch rails: a failed card refund returns to the wallet.");
+
   private static bool SameFailedAttempt(WithdrawalLeg before, WithdrawalLeg? current) =>
     current?.DefinitivelyFailed == true && current.Attempt == before.Attempt
       && current.CreateRefused == before.CreateRefused
@@ -201,26 +214,44 @@ public partial class WithdrawalLegService
     var needsDetails = legs.Any(l => l.Rail == WithdrawalLegRail.PayNow && !l.AbsorbedByFee
         && l.Status == WithdrawalLegStatus.Pending) &&
       (string.IsNullOrWhiteSpace(p.Record.PayeeName) || string.IsNullOrWhiteSpace(p.Record.PayNowNumber));
-    var allFinal = legs.Count > 0 && legs.Any(l => !l.AbsorbedByFee) && legs.All(l => l.AbsorbedByFee
+    static bool Returned(WithdrawalLeg l) => l.Status == WithdrawalLegStatus.ReturnedToWallet;
+    // Single-source: every leg went back to the wallet (absorbed ones too); nothing is paid.
+    var allReturned = legs.Count > 0 && legs.All(Returned);
+    var allFinal = !allReturned && legs.Any(l => !l.AbsorbedByFee && !Returned(l)) && legs.All(l => l.AbsorbedByFee || Returned(l)
       || l.Status is WithdrawalLegStatus.Completed or WithdrawalLegStatus.SwitchedToPayNow);
     var unknown = p.ManualReason == "payout_unknown" && legs.Any(l => l.Status == WithdrawalLegStatus.Processing && l.Payout?.ReconcileAttempts >= 8);
-    var status = postFailure || needsDetails || unknown || legs.Any(l => l.Status == WithdrawalLegStatus.Failed)
+    var status = allReturned ? WithdrawStatus.Rejected
+      : postFailure || needsDetails || unknown || legs.Any(l => l.Status == WithdrawalLegStatus.Failed)
       ? WithdrawStatus.RequireManualIntervention
       : allFinal ? WithdrawStatus.Completed
       : legs.Any(l => l.Status == WithdrawalLegStatus.Processing) ? WithdrawStatus.Processing : WithdrawStatus.Pending;
-    var reason = postFailure ? "post_settlement_failure" : needsDetails ? "paynow_details_required"
+    var reason = allReturned ? null : postFailure ? "post_settlement_failure" : needsDetails ? "paynow_details_required"
       : unknown ? "payout_unknown" : legs.Any(l => l.Status == WithdrawalLegStatus.Failed) ? "leg_failed" : null;
+    if (p.ReserveCollectedAt == null && allReturned)
+    {
+      if (legs.Sum(l => l.Gross) != p.Record.Amount)
+        return Problem("pieces_unavailable", 409, "Returned legs do not match the withdrawal.");
+      // Accounting fence: the whole reserve went back to the wallet, leg by leg.
+      p = p with { ReserveCollectedAt = Now, Complete = new WithdrawalComplete {
+        CompletedAt = Now, CompleterId = null, Receipt = null,
+        Note = "The card refund could not go through. The money is back in your wallet; you can withdraw it by PayNow.",
+      } };
+    }
     if (p.ReserveCollectedAt == null && status == WithdrawStatus.Completed)
     {
-      var totalFee = legs.Sum(l => l.Fee);
-      var totalNet = legs.Where(l => l.Status != WithdrawalLegStatus.SwitchedToPayNow).Sum(l => l.Net);
-      var netSlices = SumSlices(legs.SelectMany(l => l.Slices).Select(s => new LotSlice(s.LotId, s.Amount - s.Fee)));
-      var feeSlices = SumSlices(legs.SelectMany(l => l.Slices).Select(s => new LotSlice(s.LotId, s.Fee)));
-      if (totalFee + totalNet != p.Record.Amount || netSlices.Sum(s => s.Amount) != totalNet || feeSlices.Sum(s => s.Amount) != totalFee)
+      // Legs returned to the wallet already released their own gross (fee included).
+      var kept = legs.Where(l => !Returned(l)).ToArray();
+      var returned = legs.Where(Returned).Sum(l => l.Gross);
+      var totalFee = kept.Sum(l => l.Fee);
+      var totalNet = kept.Where(l => l.Status != WithdrawalLegStatus.SwitchedToPayNow).Sum(l => l.Net);
+      var netSlices = SumSlices(kept.SelectMany(l => l.Slices).Select(s => new LotSlice(s.LotId, s.Amount - s.Fee)));
+      var feeSlices = SumSlices(kept.SelectMany(l => l.Slices).Select(s => new LotSlice(s.LotId, s.Fee)));
+      if (totalFee + totalNet + returned != p.Record.Amount || netSlices.Sum(s => s.Amount) != totalNet || feeSlices.Sum(s => s.Amount) != totalFee)
         return Problem("pieces_unavailable", 409, "Leg amounts and reserved funding slices do not match the withdrawal.");
+      var collectedRecord = p.Record with { Amount = totalNet + totalFee };
       if (totalNet > 0)
       {
-        var ledger = generator.CompleteWithdrawalRequest(p.Record, totalFee) with { WithdrawalId = p.Id };
+        var ledger = generator.CompleteWithdrawalRequest(collectedRecord, totalFee) with { WithdrawalId = p.Id };
         var collected = await walletRepo.Withdraw(w.Wallet.Id, totalNet, new WalletMutation(ledger) { Slices = netSlices }).NullToError(w.Wallet.Id.ToString());
         if (collected.IsFailure()) return collected.FailureOrDefault();
         var recorded = await transactions.Create(w.Wallet.Id, ledger);
@@ -228,7 +259,7 @@ public partial class WithdrawalLegService
       }
       if (totalFee > 0)
       {
-        var ledger = generator.WithdrawalFeeCharge(p.Record, totalFee) with { WithdrawalId = p.Id };
+        var ledger = generator.WithdrawalFeeCharge(collectedRecord, totalFee) with { WithdrawalId = p.Id };
         var collected = await walletRepo.Withdraw(w.Wallet.Id, totalFee, new WalletMutation(ledger) { Slices = feeSlices }).NullToError(w.Wallet.Id.ToString());
         if (collected.IsFailure()) return collected.FailureOrDefault();
         var recorded = await transactions.Create(w.Wallet.Id, ledger);
@@ -239,7 +270,7 @@ public partial class WithdrawalLegService
       } };
     }
     return await legsRepo.Save(p with { Legs = legs, Status = new WithdrawalStatus { Status = status }, ManualReason = reason,
-      Verified = legs.Where(l => !l.AbsorbedByFee && l.Status != WithdrawalLegStatus.SwitchedToPayNow).All(l => l.Verified) });
+      Verified = legs.Where(l => !l.AbsorbedByFee && l.Status is not (WithdrawalLegStatus.SwitchedToPayNow or WithdrawalLegStatus.ReturnedToWallet)).All(l => l.Verified) });
   }
 
   private static IReadOnlyList<LotSlice> SumSlices(IEnumerable<LotSlice> slices) =>

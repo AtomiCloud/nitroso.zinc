@@ -20,6 +20,7 @@ public static class TransactionTypes
   public const string WithdrawRejected = "WithdrawRejected";
   public const string WithdrawCancelled = "WithdrawCancelled";
   public const string WithdrawFee = "WithdrawFee";
+  public const string WithdrawReturned = "WithdrawReturned";
   public const string DepositFee = "DepositFee";
 
   // Additional
@@ -44,6 +45,7 @@ public static class TransactionTypes
     WithdrawFee,
     DepositFee,
     PriorityFee,
+    WithdrawReturned,
   ];
 }
 
@@ -77,6 +79,11 @@ public enum TransactionType
   // Product related (appended to preserve stored smallint values): the fee
   // charged (and, on refund/cancel, returned) for jumping the purchase queue
   PriorityFee = 15,
+
+  // Wallet Related (appended to preserve stored smallint values): part of a
+  // single-source withdrawal (one card leg whose refund definitively failed)
+  // returned from the Withdraw Reserve to Usable, on exactly its own pieces
+  WithdrawReturned = 16,
 }
 
 public record TransactionSearch

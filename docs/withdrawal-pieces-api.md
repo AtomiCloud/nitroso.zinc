@@ -263,6 +263,7 @@ the admin paid by hand.
       "slices": [ { "lotId": "…", "amount": 20.00, "source": "Card", "pieceCreatedAt": "…" } ],
       "refund": { …WithdrawalRefundRes… },             // card legs once created, else null
       "payout": { …WithdrawalPayoutRes… },             // PayNow leg once created, else null (lastError admin-only)
+      "receipt": null,                  // PayNow legs: {key, url} once PAID; principal.payoutReceipt is null for Pieces
       "definitivelyFailed": false,
       "railChanged": false, "railChangedReason": null,   // too_old | no_refund_room | card_refund_disabled
       "completedAt": null

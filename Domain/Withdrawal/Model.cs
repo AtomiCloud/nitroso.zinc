@@ -87,6 +87,13 @@ public record WithdrawalPrincipal
   // release the already-accounted reserve for a second time.
   public DateTime? ReserveCollectedAt { get; init; }
   public IReadOnlyList<WithdrawalLeg> Legs { get; init; } = [];
+  // The fee rate this withdrawal was quoted with, persisted at create (pieces flow). Rows created
+  // before the fair-share fee have none: the fair-share recompute is skipped for them and they keep
+  // the legacy behaviour (the quoted per-leg fees, collected as they are).
+  public FeeSpec? FeeSpec { get; init; }
+  // The fee actually collected when the pieces reserve was settled (fair share of what was paid
+  // out); null until then and on rows settled before the fair-share fee.
+  public decimal? FinalFee { get; init; }
   public string? PayoutReceipt { get; init; }
   public DateTime? PayoutEmailClaimedAt { get; init; }
   public required Guid Id { get; init; }

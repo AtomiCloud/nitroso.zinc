@@ -61,6 +61,9 @@ public record WithdrawalLeg
   public DateTime? DispatchStartedAt { get; init; }
   // when the leg's gross went back to the wallet (status ReturnedToWallet)
   public DateTime? ReturnedAt { get; init; }
+  // Fair-share fee (single-source card): money of a RETURNED leg that stays in WithdrawReserve as
+  // fee because a fee-carrying leg failed (see WithdrawalLegService.ReturnLegs). 0 on every other leg.
+  public decimal FeeRetained { get; init; }
   public bool DefinitivelyFailed => Status == WithdrawalLegStatus.Failed && !PostSettlementFailure && (Rail == WithdrawalLegRail.Card
     ? Refund?.Status == RefundFragmentStatus.Failed
     : Payout is { PostSettlementFailure: false } p && p.GatewayStatus?.ToUpperInvariant() is "FAILED" or "CANCELLED" or "REJECTED" or "RETURNED");

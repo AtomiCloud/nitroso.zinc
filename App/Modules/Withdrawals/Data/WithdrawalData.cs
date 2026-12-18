@@ -21,6 +21,12 @@ public class WithdrawalData
   public string SyncDiff { get; set; } = "[]";
   [MaxLength(4096)] public string? ManualReason { get; set; }
   public DateTime? ReserveCollectedAt { get; set; }
+  // the fee rate the pieces withdrawal was quoted with (null on rows from before the fair-share fee)
+  [Precision(16, 8)] public decimal? FeePercentage { get; set; }
+  [Precision(16, 8)] public decimal? FeeFlat { get; set; }
+  [Precision(16, 8)] public decimal? FeeCap { get; set; }
+  // the fee collected when the pieces reserve was settled
+  [Precision(16, 8)] public decimal? FinalFee { get; set; }
   public List<WithdrawalLegData> Legs { get; set; } = [];
 
   public Guid Id { get; set; }

@@ -211,7 +211,7 @@ public partial class WithdrawalLegService(
       var principal = new WithdrawalPrincipal {
         Id = id, CreatedAt = Now, Flow = WithdrawalFlow.Pieces, QuoteHash = q.QuoteHash, Source = q.Source,
         ClientRequestId = request.ClientRequestId, ClientRequestHash = bodyHash,
-        SyncedAt = q.SyncedAt, Verified = q.Verified, Legs = legs,
+        SyncedAt = q.SyncedAt, Verified = q.Verified, Legs = legs, FeeSpec = q.FeeSpec,
         Record = new WithdrawalRecord { Amount = q.TotalGross, Method = WithdrawalMethod.Pieces,
           PayeeName = name, PayNowNumber = phone },
         Status = new WithdrawalStatus { Status = WithdrawStatus.Pending }, Complete = null, Payout = null,

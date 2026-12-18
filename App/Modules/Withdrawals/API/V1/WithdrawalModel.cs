@@ -97,7 +97,10 @@ public record WithdrawalPrincipalRes(
   string Flow = "Legacy", string? QuoteHash = null, DateTime? SyncedAt = null,
   bool Verified = false, IReadOnlyList<WithdrawalSyncDiffRes>? SyncDiff = null,
   string? PayNowFullName = null, string? PayNowPhone = null, string? ManualReason = null, Guid? ClientRequestId = null,
-  WithdrawalSourceRes? Source = null
+  WithdrawalSourceRes? Source = null,
+  // the fee actually collected when a pieces withdrawal settled (the fair share of what was paid
+  // out); null until then and on withdrawals settled before the fair-share fee
+  decimal? FinalFee = null
 );
 
 // DEPRECATED: rollout-compat shape for GET Withdrawal/fee — use the Fee
@@ -123,7 +126,9 @@ public record WithdrawalLegRes(Guid Id, string Rail, string Status, bool Absorbe
   WithdrawalPayoutRes? Payout, bool DefinitivelyFailed, DateTime? CompletedAt,
   PayoutReceiptRes? Receipt = null, bool RailChanged = false, string? RailChangedReason = null,
   bool Executable = false, DateTime? RedrivableUntil = null, bool PostSettlementFailure = false,
-  PayNowBeneficiaryRes? PayNow = null);
+  PayNowBeneficiaryRes? PayNow = null,
+  // money of a returned leg kept as fee because a fee-carrying leg failed (fair-share fee)
+  decimal FeeRetained = 0m);
 public record PayNowBeneficiaryRes(string? FullName, string? Phone);
 
 public record PayNowDetailsReq(string? PayNowFullName, string? PayNowPhone);

@@ -72,6 +72,9 @@ public static class WithdrawalMapper
       SyncDiff = JsonSerializer.Deserialize<WithdrawalSyncDiff[]>(data.SyncDiff) ?? [],
       ManualReason = data.ManualReason,
       ReserveCollectedAt = data.ReserveCollectedAt,
+      FeeSpec = data.FeePercentage is decimal pct && data.FeeFlat is decimal flat
+        ? new Domain.FeeSpec { Percentage = pct, FlatAmount = flat, Cap = data.FeeCap } : null,
+      FinalFee = data.FinalFee,
       Legs = data.Legs.OrderBy(x => x.LegNo).Select(x => x.ToDomain()).ToArray(),
       PayoutReceipt = data.Flow == (byte)WithdrawalFlow.Pieces ? null : data.PayoutReceipt,
       PayoutEmailClaimedAt = data.PayoutEmailClaimedAt,
@@ -113,6 +116,10 @@ public static class WithdrawalMapper
     data.SyncDiff = JsonSerializer.Serialize(principal.SyncDiff);
     data.ManualReason = principal.ManualReason;
     data.ReserveCollectedAt = principal.ReserveCollectedAt;
+    data.FeePercentage = principal.FeeSpec?.Percentage;
+    data.FeeFlat = principal.FeeSpec?.FlatAmount;
+    data.FeeCap = principal.FeeSpec?.Cap;
+    data.FinalFee = principal.FinalFee;
     data.PayoutReceipt = principal.Flow == WithdrawalFlow.Pieces ? null : principal.PayoutReceipt;
     data.PayoutEmailClaimedAt = principal.PayoutEmailClaimedAt;
     data.CompletedAt = principal.Complete?.CompletedAt;
@@ -152,7 +159,7 @@ public static class WithdrawalMapper
     },
     CompletedAt = data.CompletedAt, CompleterId = data.CompleterId, Receipt = data.Receipt, PayoutReceipt = data.PayoutReceipt, PayNowFullName = data.PayNowFullName,
     PayNowPhone = data.PayNowPhone, PostSettlementFailure = data.PostSettlementFailure, CreateRefused = data.CreateRefused, DispatchStartedAt = data.DispatchStartedAt,
-    ReturnedAt = data.ReturnedAt,
+    ReturnedAt = data.ReturnedAt, FeeRetained = data.FeeRetained,
     Slices = data.Slices.OrderBy(x => x.PieceCreatedAt).ThenBy(x => x.LotId).Select(x => x.ToDomain()).ToArray(),
   };
 
@@ -186,6 +193,7 @@ public static class WithdrawalMapper
     data.CreateRefused = leg.CreateRefused;
     data.DispatchStartedAt = leg.DispatchStartedAt;
     data.ReturnedAt = leg.ReturnedAt;
+    data.FeeRetained = leg.FeeRetained;
     return data;
   }
 

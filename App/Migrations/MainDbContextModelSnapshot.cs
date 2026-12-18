@@ -1210,6 +1210,22 @@ namespace App.Migrations
                         .HasPrecision(16, 8)
                         .HasColumnType("numeric(16,8)");
 
+                    b.Property<decimal?>("FeeCap")
+                        .HasPrecision(16, 8)
+                        .HasColumnType("numeric(16,8)");
+
+                    b.Property<decimal?>("FeeFlat")
+                        .HasPrecision(16, 8)
+                        .HasColumnType("numeric(16,8)");
+
+                    b.Property<decimal?>("FeePercentage")
+                        .HasPrecision(16, 8)
+                        .HasColumnType("numeric(16,8)");
+
+                    b.Property<decimal?>("FinalFee")
+                        .HasPrecision(16, 8)
+                        .HasColumnType("numeric(16,8)");
+
                     b.Property<byte>("Flow")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("smallint")
@@ -1383,6 +1399,10 @@ namespace App.Migrations
                         .HasPrecision(16, 8)
                         .HasColumnType("numeric(16,8)");
 
+                    b.Property<decimal>("FeeRetained")
+                        .HasPrecision(16, 8)
+                        .HasColumnType("numeric(16,8)");
+
                     b.Property<DateTime?>("GatewayCheckedAt")
                         .HasColumnType("timestamp with time zone");
 
@@ -1489,6 +1509,8 @@ namespace App.Migrations
 
                     b.ToTable("WithdrawalLegs", t =>
                         {
+                            t.HasCheckConstraint("CK_WithdrawalLegs_FeeRetained", "\"FeeRetained\" >= 0 AND \"FeeRetained\" <= \"Gross\" AND (\"FeeRetained\" = 0 OR \"Status\" = 7)");
+
                             t.HasCheckConstraint("CK_WithdrawalLegs_Identity", "\"LegNo\" > 0 AND \"Attempt\" >= 0");
 
                             t.HasCheckConstraint("CK_WithdrawalLegs_Money", "\"Gross\" > 0 AND \"Fee\" >= 0 AND \"Net\" >= 0 AND \"Gross\" = \"Fee\" + \"Net\"");

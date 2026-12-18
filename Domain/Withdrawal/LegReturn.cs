@@ -105,6 +105,40 @@ public partial class WithdrawalLegService
     return done.Get();
   }
 
+  // ---------------------------------------------------------------- fair-share fee
+  //
+  // OWNER RULE: the withdrawal fee is always the configured rate (FeeSpec) of what was actually
+  // paid out. The fee was quoted on the whole amount and allocated newest card leg first, so when
+  // a leg fails the quoted fee no longer matches what is paid. Each time legs go back to the wallet
+  // the fee is recomputed on the legs that stay (K, absorbed-by-fee legs included, so an
+  // all-succeed withdrawal pays exactly the quoted fee):
+  //     target   = max(0, FeeSpec.Fee(sum K.Gross) - sum K.Fee)       fee still owed beyond K's own fees
+  //     delta    = target - sum(returned legs' FeeRetained)           how much more to hold back now
+  // The returning legs go back to the wallet EXCEPT `delta`, which stays in WithdrawReserve on their
+  // own slices as FeeRetained (a negative delta releases earlier holds). At settlement
+  // (SaveAndRollup) the fee collected is FeeSpec.Fee(kept gross) and any surplus goes back too.
+  // Why delta <= the returning legs' own fee: every leg fee sums to Fee(total gross) and Fee() never
+  // decreases with the amount, so target <= the fee of the returned legs; the check below is a fence.
+
+  // the slices of a returned leg that stay reserved as fee, newest piece first
+  private static IReadOnlyList<LotSlice> RetainedSlices(WithdrawalLeg leg)
+  {
+    var left = leg.FeeRetained;
+    var held = new List<LotSlice>();
+    foreach (var s in leg.Slices.OrderByDescending(s => s.PieceCreatedAt).ThenBy(s => s.LotId))
+    {
+      if (left <= 0) break;
+      var take = Math.Min(left, s.Amount);
+      held.Add(new LotSlice(s.LotId, take));
+      left -= take;
+    }
+    return held;
+  }
+
+  // newest funding first, then the later leg
+  private static IOrderedEnumerable<WithdrawalLeg> NewestFirst(IEnumerable<WithdrawalLeg> legs) =>
+    legs.OrderByDescending(l => l.Slices.Count == 0 ? DateTime.MinValue : l.Slices.Max(s => s.PieceCreatedAt)).ThenByDescending(l => l.LegNo);
+
   private async Task<Result<WithdrawalPrincipal>> ReturnLegs(Withdrawal w, IReadOnlyList<WithdrawalLeg> proven)
   {
     var p = w.Principal;
@@ -118,24 +152,61 @@ public partial class WithdrawalLegService
     var stillPaying = p.Legs.Any(l => !l.AbsorbedByFee && !ids.Contains(l.Id) && l.Status != WithdrawalLegStatus.ReturnedToWallet);
     var absorbed = stillPaying ? [] : p.Legs.Where(l => l.AbsorbedByFee && l.Status == WithdrawalLegStatus.Skipped).ToArray();
     var all = returning.Concat(absorbed).ToArray();
-    var amount = all.Sum(l => l.Gross);
+    var allIds = all.Select(l => l.Id).ToHashSet();
     var slices = SumSlices(all.SelectMany(l => l.Slices).Select(s => new LotSlice(s.LotId, s.Amount)));
-    if (amount <= 0 || slices.Sum(s => s.Amount) != amount)
+    if (all.Sum(l => l.Gross) <= 0 || slices.Sum(s => s.Amount) != all.Sum(l => l.Gross))
       return Problem(PiecesProblem.PiecesUnavailable, 409, "The failed card legs do not match their reserved slices.");
 
-    var destination = string.Join(", ", returning.Select(l => WithdrawalCompletedEmailModel.CardLabel(l.Card?.Brand, l.Card?.Last4)));
-    var ledger = generator.ReturnWithdrawalPart(p.Record, amount, destination) with { WithdrawalId = p.Id };
-    var moved = await walletRepo.CancelWithdraw(w.Wallet.Id, amount, new WalletMutation(ledger) { Slices = slices })
-      .NullToError(w.Wallet.Id.ToString());
-    if (moved.IsFailure()) return moved.FailureOrDefault();
-    var recorded = await transactions.Create(w.Wallet.Id, ledger);
-    if (recorded.IsFailure()) return recorded.FailureOrDefault();
-
+    // fair-share fee (see the block comment above); rows created before the fee spec was
+    // persisted (FeeSpec == null) keep the old behaviour: the whole gross goes back
+    var earlier = p.Legs.Where(l => l.Status == WithdrawalLegStatus.ReturnedToWallet).ToArray();
+    var kept = p.Legs.Where(l => !allIds.Contains(l.Id) && l.Status != WithdrawalLegStatus.ReturnedToWallet).ToArray();
+    var delta = p.FeeSpec is { } spec
+      ? Math.Max(0m, spec.Fee(kept.Sum(l => l.Gross)) - kept.Sum(l => l.Fee)) - earlier.Sum(l => l.FeeRetained)
+      : 0m;
+    if (delta > all.Sum(l => l.Fee) || delta > all.Sum(l => l.Gross))
+      return Problem(PiecesProblem.PiecesUnavailable, 409, "The fair-share fee exceeds the returned legs' own fee.");
+    var retained = p.Legs.ToDictionary(l => l.Id, l => l.FeeRetained);
+    if (delta > 0)
+    {
+      var left = delta;
+      foreach (var l in NewestFirst(all)) { var hold = Math.Min(left, l.Gross); retained[l.Id] = hold; left -= hold; }
+    }
+    else if (delta < 0)
+    {
+      var left = -delta;
+      foreach (var l in NewestFirst(earlier.Where(x => x.FeeRetained > 0)))
+      { var release = Math.Min(left, l.FeeRetained); retained[l.Id] = l.FeeRetained - release; left -= release; }
+      if (left > 0) return Problem(PiecesProblem.PiecesUnavailable, 409, "The held fee does not cover the release.");
+    }
     var now = Now;
-    var allIds = all.Select(l => l.Id).ToHashSet();
     var legs = p.Legs.Select(l => allIds.Contains(l.Id)
-      ? l with { Status = WithdrawalLegStatus.ReturnedToWallet, ReturnedAt = now }
-      : l).ToArray();
+      ? l with { Status = WithdrawalLegStatus.ReturnedToWallet, ReturnedAt = now, FeeRetained = retained[l.Id] }
+      : retained[l.Id] != l.FeeRetained ? l with { FeeRetained = retained[l.Id] } : l).ToArray();
+
+    // what goes back = the returning legs' whole slices + what earlier legs no longer hold,
+    // minus what is held now (always on the legs' own pieces)
+    var moveByLot = new Dictionary<Guid, decimal>();
+    void Add(IEnumerable<LotSlice> parts, int sign) { foreach (var s in parts) moveByLot[s.LotId] = moveByLot.GetValueOrDefault(s.LotId) + sign * s.Amount; }
+    Add(slices, 1);
+    foreach (var l in earlier) Add(RetainedSlices(l), 1);
+    foreach (var l in legs.Where(l => allIds.Contains(l.Id) || l.Status == WithdrawalLegStatus.ReturnedToWallet)) Add(RetainedSlices(l), -1);
+    var move = moveByLot.Where(x => x.Value > 0).Select(x => new LotSlice(x.Key, x.Value)).ToArray();
+    var amount = move.Sum(s => s.Amount);
+    if (moveByLot.Any(x => x.Value < 0) || amount != all.Sum(l => l.Gross) - delta)
+      return Problem(PiecesProblem.PiecesUnavailable, 409, "The failed card legs do not match their reserved slices.");
+
+    // a leg whose whole gross is held as fee has nothing to move; it is still returned
+    if (amount > 0)
+    {
+      var destination = string.Join(", ", returning.Select(l => WithdrawalCompletedEmailModel.CardLabel(l.Card?.Brand, l.Card?.Last4)));
+      var ledger = generator.ReturnWithdrawalPart(p.Record, amount, destination) with { WithdrawalId = p.Id };
+      var moved = await walletRepo.CancelWithdraw(w.Wallet.Id, amount, new WalletMutation(ledger) { Slices = move })
+        .NullToError(w.Wallet.Id.ToString());
+      if (moved.IsFailure()) return moved.FailureOrDefault();
+      var recorded = await transactions.Create(w.Wallet.Id, ledger);
+      if (recorded.IsFailure()) return recorded.FailureOrDefault();
+    }
     return await SaveAndRollup(w, legs);
   }
 }

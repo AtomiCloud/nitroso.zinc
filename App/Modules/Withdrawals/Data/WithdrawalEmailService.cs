@@ -147,7 +147,7 @@ public class WithdrawalEmailService(
         return EmailSendOutcome.SkippedNothingToSend;
       var vars = new Dictionary<string, object?>(this.Common(withdrawal))
       {
-        ["returnedAmount"] = WithdrawalCompletedEmailModel.Money(leg.Gross),
+        ["returnedAmount"] = WithdrawalCompletedEmailModel.Money(leg.Gross - leg.FeeRetained),
         ["cardLabel"] = WithdrawalCompletedEmailModel.CardLabel(leg.Card?.Brand, leg.Card?.Last4),
       };
       var html = await renderer.RenderEmail(CardRefundFailedTemplate, vars);

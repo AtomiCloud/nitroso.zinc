@@ -237,6 +237,9 @@ public class WithdrawalLegRepository(MainDbContext db, ILogger<WithdrawalLegRepo
     if (principal.Legs.Any(l => l.Status == WithdrawalLegStatus.ReturnedToWallet)
       && principal.Source is not { Kind: WithdrawalSourceKind.Card })
       throw new InvalidOperationException("Only single-source card withdrawals return legs to the wallet.");
+    if (principal.FeeSpec is { } feeSpec && (feeSpec.Percentage < 0 || feeSpec.FlatAmount < 0 || feeSpec.Cap < 0)
+      || principal.FinalFee is { } finalFee && (finalFee < 0 || finalFee > principal.Record.Amount || !Money(finalFee)))
+      throw new InvalidOperationException("The withdrawal fee spec or final fee is invalid.");
     var refundIds = principal.Legs.Where(x => x.RefundFragmentId != null).Select(x => x.RefundFragmentId).ToArray();
     if (refundIds.Distinct().Count() != refundIds.Length)
       throw new InvalidOperationException("A refund fragment may belong to only one leg.");
@@ -254,6 +257,9 @@ public class WithdrawalLegRepository(MainDbContext db, ILogger<WithdrawalLegRepo
         || leg.Slices.Sum(x => x.Amount) != (leg.Status == WithdrawalLegStatus.SwitchedToPayNow ? leg.Fee : leg.Gross)
         || (leg.Status == WithdrawalLegStatus.SwitchedToPayNow && leg.Rail != WithdrawalLegRail.Card)
         || (leg.Status == WithdrawalLegStatus.ReturnedToWallet && (leg.Rail != WithdrawalLegRail.Card || leg.ReturnedAt == null))
+        // fair-share fee: only a returned leg holds money back, and never more than its own gross
+        || !Money(leg.FeeRetained) || leg.FeeRetained < 0 || leg.FeeRetained > leg.Gross
+        || (leg.FeeRetained != 0 && leg.Status != WithdrawalLegStatus.ReturnedToWallet)
         || (leg.RefundFragmentId != null && leg.Rail != WithdrawalLegRail.Card)
         || (leg.Refund != null && (leg.RefundFragmentId != leg.Refund.Id || leg.Refund.WithdrawalId != principal.Id || leg.Refund.Amount != leg.Net))
         || (leg.Payout != null && leg.Payout.Fee != leg.Fee))

@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Diagnostics;
 using Domain.Payment;
 using Domain.Withdrawal.Pieces;
 using Microsoft.Extensions.Caching.Memory;
@@ -206,10 +205,10 @@ public class WithdrawalPiecesSync(
       // chunk is started, but one already in flight is allowed to finish (to its
       // backstop) so a slow sibling cannot throw away what its chunk-mates read.
       // An exhaustive (approve) read has no overall deadline at all.
-      var startedAt = Stopwatch.GetTimestamp();
+      var startedAt = this.Clock.GetTimestamp();
       foreach (var chunk in order.Chunk(ReadConcurrency))
       {
-        if (!exhaustive && Stopwatch.GetElapsedTime(startedAt) >= config.SyncTimeout)
+        if (!exhaustive && this.Clock.GetElapsedTime(startedAt, this.Clock.GetTimestamp()) >= config.SyncTimeout)
           break; // out of time: the rest is not read, the next request carries on
         foreach (var id in chunk)
           cache.Set(AttemptKey(walletId, id), Interlocked.Increment(ref sequence), LastKnownFor);

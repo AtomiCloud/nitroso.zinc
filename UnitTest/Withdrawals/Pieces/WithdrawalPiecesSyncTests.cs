@@ -110,7 +110,7 @@ public class WithdrawalPiecesSyncTests
       return ids.ToDictionary(i => i, i => Fact(i, me == "A" ? 10m : 3m));
     };
     var a = sync.Sync(WalletId0, "u", One, true);
-    await Task.Delay(30);
+    SpinWait.SpinUntil(() => order.Contains("A:start"), 10000).Should().BeTrue(); // A really holds the turn
     clock[0] = Now.AddSeconds(10);
     var b = sync.Sync(WalletId0, "u", One, true); // B must wait for A: it can never look BEFORE A and win
     await Task.Delay(30);
@@ -131,8 +131,8 @@ public class WithdrawalPiecesSyncTests
     await sync.Sync(WalletId0, "u", One, false); // known, fresh
     var gate = new TaskCompletionSource();
     source.Behave = async (_, ct) => { await gate.Task; return null!; };
-    var blocker = sync.Sync(WalletId0, "u", One, true); // holds the wallet's turn until its own budget ends
-    await Task.Delay(10);
+    var blocker = sync.Sync(WalletId0, "u", One, true); // holds the wallet's turn until it is released
+    SpinWait.SpinUntil(() => source.Calls >= 2, 10000).Should().BeTrue(); // it is inside the gateway read
     clock[0] = Now.AddSeconds(5);
     var waiting = await sync.Sync(WalletId0, "u", One, true); // times out waiting for the turn
     waiting.Verified.Should().BeFalse();
@@ -222,16 +222,19 @@ public class WithdrawalPiecesSyncTests
   [Fact]
   public async Task Repeated_requests_make_progress_through_a_long_list_instead_of_rereading_its_head()
   {
-    var (sync, source, clock) = Make(TimeSpan.FromMilliseconds(250));
-    source.Behave = async (ids, ct) =>
+    var (sync, source, clock) = Make(TimeSpan.FromSeconds(5));
+    var spent = TimeSpan.Zero;
+    source.Behave = (ids, _) =>
     {
-      await Task.Delay(150, ct); // every chunk of four takes 150 ms: nine intents cannot fit in 250 ms
-      return ids.ToDictionary(i => i, i => Fact(i, 5m));
+      spent += TimeSpan.FromSeconds(3); // every chunk of four "takes" 3 s of the 5 s budget (fake clock, no real waiting)
+      clock[0] = Now + spent;
+      return Task.FromResult<IReadOnlyDictionary<string, GatewayIntentFact>>(ids.ToDictionary(i => i, i => Fact(i, 5m)));
     };
     var all = Enumerable.Range(1, 9).Select(i => $"int_{i}").ToArray();
     var first = await sync.Sync(WalletId0, "u", all, false);
-    first.Verified.Should().BeFalse(); // the last chunk ran out of time
-    clock[0] = Now.AddSeconds(1);
+    first.Verified.Should().BeFalse(); // chunks 1 and 2 ran (0 s, 3 s), the third would start at 6 s: out of time
+    first.Facts.Count.Should().Be(8);
+    clock[0] = Now.AddSeconds(7);
     var second = await sync.Sync(WalletId0, "u", all, false);
     second.Verified.Should().BeTrue(); // the first eight are still fresh and skipped: the ninth got its turn
     second.Facts.Keys.Should().BeEquivalentTo(all);
@@ -240,32 +243,45 @@ public class WithdrawalPiecesSyncTests
   [Fact]
   public async Task An_exhaustive_sync_reads_every_intent_four_at_a_time_without_an_overall_deadline()
   {
-    var (sync, source, _) = Make(TimeSpan.FromMilliseconds(150));
+    var (sync, source, clock) = Make(TimeSpan.FromSeconds(5));
     var chunks = new List<int>();
-    var running = 0;
-    var maxRunning = 0;
-    source.Behave = async (ids, ct) =>
+    var spent = TimeSpan.Zero;
+    source.Behave = (ids, _) =>
     {
       chunks.Add(ids.Count);
-      var now = Interlocked.Add(ref running, ids.Count);
-      maxRunning = Math.Max(maxRunning, now);
-      await Task.Delay(100, ct);
-      Interlocked.Add(ref running, -ids.Count);
-      return ids.ToDictionary(i => i, i => Fact(i, 5m));
+      spent += TimeSpan.FromSeconds(1); // 3 chunks x 1 s on the fake clock...
+      return Task.FromResult<IReadOnlyDictionary<string, GatewayIntentFact>>(ids.ToDictionary(i => i, i => Fact(i, 5m)));
     };
-    var all = Enumerable.Range(1, 10).Select(i => $"int_{i}").ToArray(); // 3 chunks x 100 ms > the 150 ms customer budget
+    var all = Enumerable.Range(1, 10).Select(i => $"int_{i}").ToArray();
     var r = await sync.Sync(WalletId0, "u", all, true, exhaustive: true);
     r.Verified.Should().BeTrue();
     r.Facts.Keys.Should().BeEquivalentTo(all);
-    chunks.Should().Equal(4, 4, 2);
-    maxRunning.Should().BeLessThanOrEqualTo(4);
+    chunks.Should().Equal(4, 4, 2); // four at a time
     r.FetchedAt.Keys.Should().BeEquivalentTo(all);
     r.FetchedAt.Values.Should().OnlyContain(t => t == Now);
 
-    // the same list time-boxed (customer) does not finish
-    var (boxed, boxedSource, _) = Make(TimeSpan.FromMilliseconds(150));
-    boxedSource.Behave = source.Behave;
-    (await boxed.Sync(WalletId0, "u", all, true)).Verified.Should().BeFalse();
+    // exhaustive has NO overall deadline: even when the (fake) clock runs far past SyncTimeout it reads on
+    var (long1, long1Source, longClock) = Make(TimeSpan.FromSeconds(5));
+    var t = TimeSpan.Zero;
+    long1Source.Behave = (ids, _) =>
+    {
+      t += TimeSpan.FromSeconds(60);
+      longClock[0] = Now + t;
+      return Task.FromResult<IReadOnlyDictionary<string, GatewayIntentFact>>(ids.ToDictionary(i => i, i => Fact(i, 5m)));
+    };
+    (await long1.Sync(WalletId0, "u", all, true, exhaustive: true)).Facts.Count.Should().Be(10);
+    // while the same list time-boxed (customer) stops starting chunks once SyncTimeout has passed
+    var (boxed, boxedSource, boxedClock) = Make(TimeSpan.FromSeconds(5));
+    var b = TimeSpan.Zero;
+    boxedSource.Behave = (ids, _) =>
+    {
+      b += TimeSpan.FromSeconds(60);
+      boxedClock[0] = Now + b;
+      return Task.FromResult<IReadOnlyDictionary<string, GatewayIntentFact>>(ids.ToDictionary(i => i, i => Fact(i, 5m)));
+    };
+    var boxedResult = await boxed.Sync(WalletId0, "u", all, true);
+    boxedResult.Verified.Should().BeFalse();
+    boxedResult.Facts.Count.Should().Be(4); // only the first chunk ran
   }
 
   [Fact]
@@ -331,7 +347,7 @@ public class WithdrawalPiecesSyncTests
   [Fact]
   public async Task Queueing_for_the_wallet_does_not_eat_the_reads_own_budget()
   {
-    var (sync, source, clock) = Make(TimeSpan.FromMilliseconds(300));
+    var (sync, source, clock) = Make(TimeSpan.FromSeconds(3));
     var release = new TaskCompletionSource();
     var first = true;
     source.Behave = async (ids, ct) =>
@@ -346,7 +362,7 @@ public class WithdrawalPiecesSyncTests
       return ids.ToDictionary(i => i, i => Fact(i, 5m));
     };
     var front = sync.Sync(WalletId0, "u", ["int_A"], true);
-    await Task.Delay(30);
+    SpinWait.SpinUntil(() => source.Calls >= 1, 10000).Should().BeTrue();
     var queued = sync.Sync(WalletId0, "u", ["int_B"], true);
     await Task.Delay(250); // the queued one has waited most of ITS wait budget
     release.SetResult();
@@ -374,12 +390,11 @@ public class WithdrawalPiecesSyncTests
   [Fact]
   public async Task A_slow_chunk_mate_does_not_throw_away_what_its_siblings_read_for_a_customer()
   {
-    var (sync, source, _) = Make(TimeSpan.FromMilliseconds(150));
-    source.Behave = async (ids, ct) =>
+    var (sync, source, clock) = Make(TimeSpan.FromSeconds(5));
+    source.Behave = (ids, _) =>
     {
-      if (ids.Contains("int_D"))
-        await Task.Delay(220, ct); // slower than the 150 ms customer budget, but inside the chunk backstop (300 ms)
-      return ids.ToDictionary(i => i, i => Fact(i, 6m));
+      clock[0] = Now.AddSeconds(8); // the chunk runs past the 5 s customer budget (but is not cancelled)
+      return Task.FromResult<IReadOnlyDictionary<string, GatewayIntentFact>>(ids.ToDictionary(i => i, i => Fact(i, 6m)));
     };
     var r = await sync.Sync(WalletId0, "u", ["int_A", "int_B", "int_C", "int_D"], false);
     r.Verified.Should().BeTrue();

@@ -85,6 +85,8 @@ public class WithdrawalLegSchemaTests
     Valid(p with { Legs = [leg, leg with { Id = Guid.NewGuid() }] }).Should().BeFalse("leg numbers are unique");
     Valid(p with { Legs = [leg with { WithdrawalId = Guid.NewGuid() }] }).Should().BeFalse();
     Valid(p with { Legs = [leg with { Net = 8 }] }).Should().BeFalse();
+    Valid(p with { Legs = [leg with { AbsorbedByFee = true }] }).Should().BeFalse("net money may never be skipped as fee");
+    Valid(p with { Legs = [leg with { Status = WithdrawalLegStatus.Skipped }] }).Should().BeFalse();
     Valid(p with { Legs = [leg with { Slices = [slice with { Fee = 0 }] }] }).Should().BeFalse();
     Valid(p with { Legs = [leg with { Slices = [slice with { Amount = 9 }] }] }).Should().BeFalse();
     Valid(p with { Legs = [leg with { Slices = [slice, slice] }] }).Should().BeFalse();

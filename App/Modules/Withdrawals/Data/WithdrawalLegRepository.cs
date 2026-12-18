@@ -184,6 +184,8 @@ public class WithdrawalLegRepository(MainDbContext db, ILogger<WithdrawalLegRepo
         || !Enum.IsDefined(leg.Rail) || !Enum.IsDefined(leg.Status)
         || !Money(leg.Gross) || leg.Gross == 0 || !Money(leg.Fee) || !Money(leg.Net)
         || leg.Gross != leg.Fee + leg.Net
+        || leg.AbsorbedByFee != (leg.Net == 0)
+        || (leg.Status == WithdrawalLegStatus.Skipped && !leg.AbsorbedByFee)
         || leg.Slices.Select(x => x.LotId).Distinct().Count() != leg.Slices.Count
         || leg.Slices.Any(x => x.LotId == Guid.Empty || !Money(x.Amount) || x.Amount == 0 || !Money(x.Fee) || x.Fee > x.Amount)
         || leg.Slices.Sum(x => x.Fee) != leg.Fee

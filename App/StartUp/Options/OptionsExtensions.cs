@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Options;
 using App.StartUp.Options.Auth;
 using App.StartUp.Options.Logging;
 using App.StartUp.Options.Metrics;
@@ -139,7 +140,19 @@ public static class OptionsExtensions
     services.RegisterOption<EncryptionOption>(EncryptionOption.Key);
 
     // Payment Configuration
-    services.RegisterOption<PaymentOption>(PaymentOption.Key);
+    services
+      .RegisterOption<PaymentOption>(PaymentOption.Key)
+      .Validate<IOptions<AppOption>, IOptions<Dictionary<string, HttpClientOption>>>(
+        (payment, app, http) =>
+          AirwallexEnvironmentGuard.IsAllowed(
+            app.Value.Landscape,
+            Environment.GetEnvironmentVariable("LANDSCAPE"),
+            payment.Airwallex.AllowLive,
+            payment.Airwallex.BaseAddress,
+            http.Value.TryGetValue(App.StartUp.Registry.HttpClients.Airwallex, out var c) ? c.BaseAddress : null
+          ),
+        AirwallexEnvironmentGuard.Message
+      );
 
     // Register Terminator Options
     services.RegisterOption<TerminatorOption>(TerminatorOption.Key);

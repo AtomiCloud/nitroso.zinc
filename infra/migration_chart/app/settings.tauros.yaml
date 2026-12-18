@@ -40,4 +40,9 @@ BlockStorage:
     UseSSL: false
     EnsureBucketCreation: true
 # external
-HttpClient: {}
+HttpClient:
+  Airwallex:
+    BaseAddress: https://api-demo.airwallex.com
+Payment:
+  Airwallex:
+    BaseAddress: https://api-demo.airwallex.com

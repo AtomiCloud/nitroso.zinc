@@ -1219,6 +1219,10 @@ public class WithdrawalServiceGuardTests
     // null = the lookup itself fails (transport error); otherwise returned
     public PayoutStatus? LookupResult { get; set; }
     public (string RequestId, string? ConfirmationNumber)? LastLookup { get; private set; }
+    public int LookupCount { get; private set; }
+    public void ResetCounts() => LookupCount = 0;
+    // the lookup THROWS instead of returning a failure
+    public Exception? ThrowOnLookup { get; set; }
 
     public Task<Result<PayoutConfirmation>> CreatePayout(PayoutRequest request)
     {
@@ -1239,6 +1243,9 @@ public class WithdrawalServiceGuardTests
     )
     {
       LastLookup = (requestId, confirmationNumber);
+      LookupCount++;
+      if (ThrowOnLookup != null)
+        throw ThrowOnLookup;
       if (LookupResult == null)
         return Task.FromResult<Result<PayoutStatus>>(
           new HttpRequestException("lookup transport error")
@@ -1339,9 +1346,13 @@ public class WithdrawalServiceGuardTests
 
     // webhook poke lookups (mirror the real repository for this one withdrawal)
     public int? LastOpenLimit { get; private set; }
+    // how many times the open-payout list repeats this one withdrawal
+    public int OpenIdsRepeat { get; set; } = 1;
+    public int FindByTransferCalls { get; private set; }
 
     public Task<Result<Guid?>> FindIdByTransferId(string transferId)
     {
+      FindByTransferCalls++;
       var payout = payoutTouched ? currentPayout : withdrawal?.Principal.Payout;
       return Task.FromResult((Result<Guid?>)(
         withdrawal != null && payout?.ConfirmationNumber == transferId ? withdrawal.Principal.Id : (Guid?)null));
@@ -1355,7 +1366,7 @@ public class WithdrawalServiceGuardTests
       IReadOnlyList<Guid> ids =
         withdrawal != null && status == WithdrawStatus.Processing
         && withdrawal.Principal.Record.Method == WithdrawalMethod.PayNow && payout != null
-          ? [withdrawal.Principal.Id] : [];
+          ? Enumerable.Repeat(withdrawal.Principal.Id, OpenIdsRepeat).Take(limit).ToList() : [];
       return Task.FromResult(new Result<IReadOnlyList<Guid>>(ids));
     }
 

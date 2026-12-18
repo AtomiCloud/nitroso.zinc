@@ -14,9 +14,13 @@ namespace App.Modules.Payments.Airwallex;
 // may sit in data.object.* or flat in data.*, and ids have come through
 // empty), so the ids are searched for rather than read from fixed paths.
 public sealed record PayoutPokeBody(
-  string? RequestId,
-  string? TransferId,
-  IReadOnlyList<string> KeyPaths
+  IReadOnlyList<string> RequestIds,
+  IReadOnlyList<string> TransferIds,
+  IReadOnlyList<string> KeyPaths,
+  // data.object.request_id / data.request_id: the documented payout fields.
+  // Only a value found THERE can prove a transfer is foreign; a request_id
+  // found by the generic search proves nothing about ownership.
+  string? ReliableRequestId = null
 )
 {
   // Objects deeper than this (root object = depth 0, so root.data.object.x
@@ -28,7 +32,10 @@ public sealed record PayoutPokeBody(
   private const int MaxLogDepth = 6;
   private const int MaxLogPaths = 100;
 
-  public static readonly PayoutPokeBody Empty = new(null, null, []);
+  // At most this many candidate values are kept per key
+  private const int MaxCandidates = 8;
+
+  public static readonly PayoutPokeBody Empty = new([], [], []);
 
   // Parse the (signature-verified) raw body. Never throws: anything
   // unparseable yields no ids and no key paths, which routes the poke to the
@@ -45,11 +52,14 @@ public sealed record PayoutPokeBody(
         return Empty;
       var paths = new List<string>();
       CollectKeyPaths(root, "", 0, paths);
+      var reliableRequest = Reliable(root, "request_id");
+      var reliableId = Reliable(root, "id");
       return new PayoutPokeBody(
-        FindString(root, "request_id", skipRootKey: false),
+        Prioritise(reliableRequest, FindStrings(root, "request_id", skipRootKey: false)),
         // the root-level "id" is the EVENT id, never the transfer id
-        FindString(root, "id", skipRootKey: true),
-        paths
+        Prioritise(reliableId, FindStrings(root, "id", skipRootKey: true)),
+        paths,
+        reliableRequest
       );
     }
     catch (JsonException)
@@ -58,32 +68,60 @@ public sealed record PayoutPokeBody(
     }
   }
 
-  // Breadth-first so the shallowest match wins (data.object.id before a
-  // nested data.object.beneficiary.id). Only objects are traversed; the first
-  // non-empty string value for the key is returned.
-  private static string? FindString(JsonElement root, string key, bool skipRootKey)
+  // The documented payout locations: data.object.<key>, else flat data.<key>
+  private static string? Reliable(JsonElement root, string key)
   {
+    if (!root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object)
+      return null;
+    foreach (var holder in new[] { data.TryGetProperty("object", out var o) ? o : default, data })
+      if (
+        holder.ValueKind == JsonValueKind.Object
+        && holder.TryGetProperty(key, out var v)
+        && v.ValueKind == JsonValueKind.String
+        && !string.IsNullOrWhiteSpace(v.GetString())
+      )
+        return v.GetString()!.Trim();
+    return null;
+  }
+
+  private static IReadOnlyList<string> Prioritise(string? first, IReadOnlyList<string> rest) =>
+    first == null ? rest : [first, .. rest.Where(x => x != first)];
+
+  // Every distinct non-empty string value for the key, breadth-first (so the
+  // shallowest comes first), capped. ALL candidates are kept — not just the
+  // first — because an early shallow "request_id"/"id" can belong to
+  // something else while the real one sits deeper; the caller tries each
+  // against what only we can recognise (our request id format, our stored
+  // transfer ids). Only objects are traversed.
+  private static IReadOnlyList<string> FindStrings(JsonElement root, string key, bool skipRootKey)
+  {
+    var found = new List<string>();
     var level = new List<JsonElement> { root };
     for (var depth = 0; depth <= MaxSearchDepth && level.Count > 0; depth++)
     {
       var next = new List<JsonElement>();
       foreach (var obj in level)
       {
-        if (!(skipRootKey && depth == 0))
-          foreach (var prop in obj.EnumerateObject())
-            if (
-              prop.NameEquals(key)
-              && prop.Value.ValueKind == JsonValueKind.String
-              && !string.IsNullOrWhiteSpace(prop.Value.GetString())
-            )
-              return prop.Value.GetString()!.Trim();
         foreach (var prop in obj.EnumerateObject())
+        {
+          if (
+            !(skipRootKey && depth == 0)
+            && prop.NameEquals(key)
+            && prop.Value.ValueKind == JsonValueKind.String
+            && !string.IsNullOrWhiteSpace(prop.Value.GetString())
+          )
+          {
+            var v = prop.Value.GetString()!.Trim();
+            if (found.Count < MaxCandidates && !found.Contains(v))
+              found.Add(v);
+          }
           if (prop.Value.ValueKind == JsonValueKind.Object)
             next.Add(prop.Value);
+        }
       }
       level = next;
     }
-    return null;
+    return found;
   }
 
   // JSON key paths only — NEVER values — so we can learn the real payload

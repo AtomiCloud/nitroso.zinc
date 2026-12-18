@@ -1233,6 +1233,15 @@ public class WithdrawalService(
         WithdrawalOperations.Reconcile
       );
 
+    // a webhook poke only ever concerns PayNow transfers; card refunds are
+    // driven by refund.* events and the sweep
+    if (!countInconclusive && w.Principal.Record.Method != WithdrawalMethod.PayNow)
+      return new InvalidWithdrawalOperationException(
+        "A payout poke only re-checks PayNow withdrawals",
+        w.Principal.Status.Status,
+        WithdrawalOperations.Reconcile
+      );
+
     if (w.Principal.Record.Method == WithdrawalMethod.CardRefund)
     {
       var (resolved, healthyWait) = await this.ReconcileCardRefund(id, payout);
@@ -1252,10 +1261,20 @@ public class WithdrawalService(
     }
     else
     {
-      var lookup = await payoutGateway.GetPayoutStatus(
-        $"{id}-{payout.Attempt}",
-        payout.ConfirmationNumber
-      );
+      Result<PayoutStatus> lookup;
+      try
+      {
+        lookup = await payoutGateway.GetPayoutStatus(
+          $"{id}-{payout.Attempt}",
+          payout.ConfirmationNumber
+        );
+      }
+      catch (Exception e)
+      {
+        // a lookup that throws is a failed lookup (inconclusive), never a
+        // reason to abort the reconcile half way
+        lookup = e;
+      }
 
       if (lookup.IsSuccess())
       {

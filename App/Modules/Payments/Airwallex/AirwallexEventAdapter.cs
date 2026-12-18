@@ -34,6 +34,41 @@ public class AirwallexEventAdapter
     return (id, record, complete);
   }
 
+  // Webhook body -> event. Payout (transfer) events are reduced to name + id
+  // so a drifted payload shape can never make the typed bind fail; anything
+  // else binds to the typed model. null = not a JSON object / does not fit
+  // (the caller answers 400).
+  public static AirwallexEvent? ParseWebhookEvent(string body)
+  {
+    try
+    {
+      using var doc = JsonDocument.Parse(body);
+      if (doc.RootElement.ValueKind != JsonValueKind.Object)
+        return null;
+      var name =
+        doc.RootElement.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String
+          ? n.GetString() ?? ""
+          : "";
+      var shell = new AirwallexEvent { Name = name };
+      if (IsTransferEvent(shell))
+      {
+        shell.Id =
+          doc.RootElement.TryGetProperty("id", out var i) && i.ValueKind == JsonValueKind.String
+            ? i.GetString() ?? ""
+            : "";
+        return shell;
+      }
+      return JsonSerializer.Deserialize<AirwallexEvent>(
+        body,
+        new JsonSerializerOptions(JsonSerializerDefaults.Web)
+      );
+    }
+    catch (JsonException)
+    {
+      return null;
+    }
+  }
+
   // True for payout (transfer.*) events, which resolve a Withdrawal instead
   // of a Payment
   public static bool IsTransferEvent(AirwallexEvent evt) =>

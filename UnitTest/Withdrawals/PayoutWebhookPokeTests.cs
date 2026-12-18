@@ -3,6 +3,7 @@ using App.Modules.Payments.Airwallex;
 using App.StartUp.Options;
 using Domain.Withdrawal;
 using FluentAssertions;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using static UnitTest.Withdrawals.WithdrawalServiceGuardTests;
@@ -68,7 +69,9 @@ public class PayoutWebhookPokeTests
     string name,
     string body,
     CapturingLogger? logger = null,
-    string? signatureOverride = null
+    string? signatureOverride = null,
+    IServiceScopeFactory? scopes = null,
+    TimeSpan? budget = null
   )
   {
     var web = new AirwallexWebhookService(
@@ -76,9 +79,13 @@ public class PayoutWebhookPokeTests
       service,
       new AirwallexEventAdapter(),
       Calc,
-      logger ?? new CapturingLogger()
-    );
-    var evt = JsonSerializer.Deserialize<AirwallexEvent>(body)!;
+      logger ?? new CapturingLogger(),
+      scopes
+    )
+    {
+      SweepBudget = budget ?? TimeSpan.FromSeconds(8),
+    };
+    var evt = AirwallexEventAdapter.ParseWebhookEvent(body)!;
     var signature = signatureOverride ?? Calc.Compute(Ts, body).SuccessOrDefault()!;
     return await web.ProcessEvent(evt, Ts, body, signature);
   }
@@ -122,6 +129,8 @@ public class PayoutWebhookPokeTests
 
     result.IsSuccess().Should().BeTrue();
     gateway.LastLookup.Should().NotBeNull("the GET is what decides");
+    repo.LastOpenLimit.Should().BeNull("resolved by request id, not by the sweep");
+    repo.FindByTransferCalls.Should().Be(0);
     repo.StatusWrites.Should().ContainSingle(s => s.Status == WithdrawStatus.Completed);
     wallet.WithdrawCalls.Should().Be(2);
   }
@@ -137,11 +146,13 @@ public class PayoutWebhookPokeTests
   public async Task Every_non_funding_transfer_event_is_a_poke(string name)
   {
     var w = Processing();
-    var (service, _, _, _, gateway) = Make(w);
+    var (service, repo0, _, _, gateway) = Make(w);
     gateway.LookupResult = Processing_;
     var result = await Send(service, name, Flat(w.Principal.Id, name, "X", $"{w.Principal.Id}-1"));
     result.IsSuccess().Should().BeTrue();
     gateway.LastLookup.Should().NotBeNull();
+    gateway.LookupCount.Should().Be(1);
+    repo0.LastOpenLimit.Should().BeNull();
   }
 
   [Theory]
@@ -170,12 +181,15 @@ public class PayoutWebhookPokeTests
   public async Task Our_request_id_forms_resolve_the_withdrawal_id(string template)
   {
     var w = Processing();
-    var (service, _, _, _, gateway) = Make(w);
+    var (service, repo, _, _, gateway) = Make(w);
     gateway.LookupResult = Processing_;
     var requestId = string.Format(template, w.Principal.Id);
     var result = await Send(service, "payout.transfer.sent", Flat(w.Principal.Id, "payout.transfer.sent", "SENT", requestId, transferId: "unrelated-transfer"));
     result.IsSuccess().Should().BeTrue();
     gateway.LastLookup.Should().NotBeNull();
+    gateway.LookupCount.Should().Be(1);
+    repo.LastOpenLimit.Should().BeNull("found by request id, not the sweep");
+    repo.FindByTransferCalls.Should().Be(0);
   }
 
   [Theory]
@@ -216,6 +230,9 @@ public class PayoutWebhookPokeTests
     var result = await Send(service, "payout.transfer.paid", body);
     result.IsSuccess().Should().BeTrue();
     gateway.LastLookup!.Value.ConfirmationNumber.Should().Be("transfer-9");
+    repo.FindByTransferCalls.Should().Be(1);
+    repo.LastOpenLimit.Should().BeNull("found by transfer id, not the sweep");
+    gateway.LookupCount.Should().Be(1);
     repo.StatusWrites.Should().ContainSingle(s => s.Status == WithdrawStatus.Completed);
   }
 
@@ -301,6 +318,7 @@ public class PayoutWebhookPokeTests
       var result = await Send(service, "payout.transfer.processing", Flat(id, "payout.transfer.processing", "PROCESSING", $"{id}-1"));
       result.IsSuccess().Should().BeTrue();
     }
+    gateway.LookupCount.Should().Be(12, "every poke really looked at the gateway");
     repo.StatusWrites.Should().BeEmpty("a poke must never park");
     (repo.LastPayoutWritten?.ReconcileAttempts ?? WithdrawalService.MaxReconcileAttempts - 1)
       .Should().Be(WithdrawalService.MaxReconcileAttempts - 1);
@@ -421,17 +439,17 @@ public class PayoutWebhookPokeTests
   public void Parser_finds_ids_in_both_layouts_and_other_shallow_nesting_but_not_beyond_depth_3()
   {
     PayoutPokeBody.Parse("""{"id":"e","data":{"id":"t1","request_id":"r1"}}""")
-      .Should().Match<PayoutPokeBody>(b => b.TransferId == "t1" && b.RequestId == "r1");
+      .Should().Match<PayoutPokeBody>(b => b.TransferIds[0] == "t1" && b.RequestIds[0] == "r1");
     PayoutPokeBody.Parse("""{"id":"e","data":{"object":{"id":"t2","request_id":"r2"}}}""")
-      .Should().Match<PayoutPokeBody>(b => b.TransferId == "t2" && b.RequestId == "r2");
+      .Should().Match<PayoutPokeBody>(b => b.TransferIds[0] == "t2" && b.RequestIds[0] == "r2");
     // an object at depth 3 is still searched ...
-    PayoutPokeBody.Parse("""{"a":{"b":{"c":{"request_id":"deep3"}}}}""").RequestId.Should().Be("deep3");
+    PayoutPokeBody.Parse("""{"a":{"b":{"c":{"request_id":"deep3"}}}}""").RequestIds.Should().Equal("deep3");
     // ... one level deeper is not
-    PayoutPokeBody.Parse("""{"a":{"b":{"c":{"d":{"request_id":"deep4"}}}}}""").RequestId.Should().BeNull();
-    // shallowest wins; root id is the event id
+    PayoutPokeBody.Parse("""{"a":{"b":{"c":{"d":{"request_id":"deep4"}}}}}""").RequestIds.Should().BeEmpty();
+    // documented data.object.id first, then shallowest; root id is the event id
     PayoutPokeBody.Parse("""{"id":"evt","data":{"object":{"id":"inner","beneficiary":{"id":"ben"}},"id":"outer"}}""")
-      .TransferId.Should().Be("outer");
-    PayoutPokeBody.Parse("""{"id":"evt"}""").TransferId.Should().BeNull();
+      .TransferIds.Should().Equal("inner", "outer", "ben");
+    PayoutPokeBody.Parse("""{"id":"evt"}""").TransferIds.Should().BeEmpty();
   }
 
   [Theory]
@@ -442,8 +460,8 @@ public class PayoutWebhookPokeTests
   public void Parser_never_throws_on_junk(string payload)
   {
     var body = PayoutPokeBody.Parse(payload);
-    body.RequestId.Should().BeNull();
-    body.TransferId.Should().BeNull();
+    body.RequestIds.Should().BeEmpty();
+    body.TransferIds.Should().BeEmpty();
     body.KeyPaths.Should().BeEmpty();
   }
 
@@ -459,6 +477,201 @@ public class PayoutWebhookPokeTests
     var result = await Send(service, "payout.transfer.paid", Flat(id, "payout.transfer.paid", "PAID", $"{id}-1"), signatureOverride: "deadbeef");
     result.IsFailure().Should().BeTrue();
     gateway.LastLookup.Should().BeNull();
+    repo.UpdateCalls.Should().Be(0);
+  }
+
+  // ---- review hardening ----
+
+  [Fact]
+  public async Task Poke_for_a_card_refund_withdrawal_touches_neither_gateway_nor_any_row()
+  {
+    var w = WithdrawalWith(
+      WithdrawStatus.Processing,
+      new WithdrawalPayout { ConfirmationNumber = "refund-1", Fee = 4m, Attempt = 1 }
+    );
+    w = w with { Principal = w.Principal with { Record = w.Principal.Record with { Method = WithdrawalMethod.CardRefund } } };
+    var (service, repo, wallet, txn, gateway) = Make(w);
+    gateway.LookupResult = Paid;
+    var id = w.Principal.Id;
+    var result = await Send(service, "payout.transfer.paid", Flat(id, "payout.transfer.paid", "PAID", $"{id}-1"));
+    result.IsSuccess().Should().BeTrue("acknowledged");
+    gateway.LookupCount.Should().Be(0);
+    repo.UpdateCalls.Should().Be(0);
+    repo.StatusWrites.Should().BeEmpty();
+    wallet.WithdrawCalls.Should().Be(0);
+    txn.Records.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task Thrown_gateway_lookup_is_acknowledged_without_any_write()
+  {
+    var w = Processing();
+    var (service, repo, _, _, gateway) = Make(w);
+    gateway.ThrowOnLookup = new NullReferenceException("status was null");
+    var id = w.Principal.Id;
+    var result = await Send(service, "payout.transfer.paid", Flat(id, "payout.transfer.paid", "PAID", $"{id}-1"));
+    result.IsSuccess().Should().BeTrue();
+    gateway.LookupCount.Should().Be(1);
+    repo.UpdateCalls.Should().Be(0);
+    repo.StatusWrites.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task Gateway_failure_text_never_reaches_the_logs()
+  {
+    var w = Processing();
+    var (service, _, _, _, gateway) = Make(w);
+    gateway.ThrowOnLookup = new HttpRequestException("body: beneficiary Jane Tan +6591234567");
+    var logger = new CapturingLogger();
+    var id = w.Principal.Id;
+    await Send(service, "payout.transfer.paid", Flat(id, "payout.transfer.paid", "PAID", $"{id}-1"), logger);
+    string.Join("\n", logger.Lines).Should().NotContain("Jane Tan").And.NotContain("6591234567");
+  }
+
+  [Fact]
+  public async Task Sweep_gives_every_open_payout_its_own_scope_and_stops_when_the_budget_is_spent()
+  {
+    var w = Processing();
+    var (service, repo, _, _, gateway) = Make(w);
+    gateway.LookupResult = Processing_;
+    repo.OpenIdsRepeat = 5;
+    var scopes = new CountingScopeFactory(service);
+    var body = JsonSerializer.Serialize(new { id = "evt-5", name = "payout.transfer.sent", data = new { state = "SENT" } });
+
+    (await Send(service, "payout.transfer.sent", body, scopes: scopes)).IsSuccess().Should().BeTrue();
+    scopes.Created.Should().Be(5, "one fresh scope (EF context) per withdrawal");
+    gateway.LookupCount.Should().Be(5);
+
+    // budget spent: the first lookup always runs, no further one starts
+    gateway.ResetCounts();
+    scopes.Created = 0;
+    (await Send(service, "payout.transfer.sent", body, scopes: scopes, budget: TimeSpan.Zero)).IsSuccess().Should().BeTrue();
+    gateway.LookupCount.Should().Be(1);
+  }
+
+  private sealed class CountingScopeFactory(IWithdrawalService service) : IServiceScopeFactory
+  {
+    public int Created { get; set; }
+
+    public IServiceScope CreateScope()
+    {
+      Created++;
+      return new Scope(service);
+    }
+
+    private sealed class Scope(IWithdrawalService service) : IServiceScope
+    {
+      public IServiceProvider ServiceProvider { get; } = new Provider(service);
+
+      public void Dispose() { }
+    }
+
+    private sealed class Provider(IWithdrawalService service) : IServiceProvider
+    {
+      public object? GetService(Type t) => t == typeof(IWithdrawalService) ? service : null;
+    }
+  }
+
+  [Fact]
+  public async Task Sweep_failure_of_one_withdrawal_does_not_stop_the_rest_but_is_reported()
+  {
+    var w = Processing();
+    var (service, repo, _, _, gateway) = Make(w);
+    gateway.LookupResult = Paid;
+    repo.OpenIdsRepeat = 3;
+    repo.UpdateFailure = new InvalidOperationException("db down");
+    var body = JsonSerializer.Serialize(new { id = "evt-6", name = "payout.transfer.paid", data = new { state = "PAID" } });
+    var result = await Send(service, "payout.transfer.paid", body);
+    result.IsFailure().Should().BeTrue("a redelivery could fix our own DB failure");
+    gateway.LookupCount.Should().Be(3, "every selected withdrawal is still attempted");
+  }
+
+  [Fact]
+  public async Task Generic_search_request_id_that_is_not_ours_does_not_prove_a_foreign_transfer()
+  {
+    // no documented payout field carries a request_id; a stray one elsewhere
+    var w = Processing();
+    var (service, repo, _, _, gateway) = Make(w);
+    gateway.LookupResult = Processing_;
+    var body = JsonSerializer.Serialize(new { id = "evt-7", name = "payout.transfer.sent", meta = new { request_id = "something-else" } });
+    (await Send(service, "payout.transfer.sent", body)).IsSuccess().Should().BeTrue();
+    repo.LastOpenLimit.Should().Be(50, "falls through to the sweep");
+  }
+
+  [Fact]
+  public async Task Our_request_id_wins_over_a_foreign_looking_shallower_one_even_when_unconfirmed_locally()
+  {
+    var w = Processing(transferId: null); // transfer id not persisted yet
+    var (service, repo, _, _, gateway) = Make(w);
+    gateway.LookupResult = Processing_;
+    var id = w.Principal.Id;
+    var body = JsonSerializer.Serialize(new
+    {
+      id = "evt-8",
+      name = "payout.transfer.processing",
+      request_id = "envelope-foreign",
+      data = new { @object = new { id = "transfer-new", request_id = $"{id}-1" } },
+    });
+    (await Send(service, "payout.transfer.processing", body)).IsSuccess().Should().BeTrue();
+    gateway.LookupCount.Should().Be(1);
+    repo.LastOpenLimit.Should().BeNull();
+  }
+
+  [Fact]
+  public async Task Deeper_transfer_id_matches_even_when_a_shallower_id_is_unrelated()
+  {
+    var w = Processing("transfer-9");
+    var (service, repo, _, _, gateway) = Make(w);
+    gateway.LookupResult = Processing_;
+    var body = JsonSerializer.Serialize(new
+    {
+      id = "evt-9",
+      name = "payout.transfer.processing",
+      data = new { id = "unrelated", transfer = new { id = "transfer-9" } },
+    });
+    (await Send(service, "payout.transfer.processing", body)).IsSuccess().Should().BeTrue();
+    repo.LastOpenLimit.Should().BeNull();
+    gateway.LookupCount.Should().Be(1);
+  }
+
+  // ---- signed shape drift must never be a 400 ----
+
+  [Theory]
+  [InlineData("""{"id":"e","name":"payout.transfer.paid","data":{"request_id":{"v":1},"amount":"96.50","object":[1,2]}}""")]
+  [InlineData("""{"id":"e","name":"payout.transfer.funding.funded","data":{"object":[{"x":1}],"id":123}}""")]
+  [InlineData("""{"id":"e","name":"transfer.paid","data":"weird"}""")]
+  [InlineData("""{"id":7,"name":"payout.transfer.sent"}""")]
+  public void Drifted_payout_shapes_still_parse_to_an_event(string body)
+  {
+    var evt = AirwallexEventAdapter.ParseWebhookEvent(body);
+    evt.Should().NotBeNull();
+    AirwallexEventAdapter.IsTransferEvent(evt!).Should().BeTrue();
+  }
+
+  [Theory]
+  [InlineData("not json")]
+  [InlineData("[1]")]
+  [InlineData("")]
+  public void Non_object_bodies_are_rejected(string body) =>
+    AirwallexEventAdapter.ParseWebhookEvent(body).Should().BeNull();
+
+  [Fact]
+  public void Payment_events_still_use_the_typed_model()
+  {
+    var evt = AirwallexEventAdapter.ParseWebhookEvent("""{"id":"e","name":"payment_intent.succeeded","data":{"object":{"request_id":"22a4d164-ce43-47de-b54d-d64d4c648c8c","status":"SUCCEEDED","amount":5}}}""");
+    evt!.Data.Payload.Status.Should().Be("SUCCEEDED");
+    evt.Data.Payload.Amount.Should().Be(5);
+  }
+
+  // ---- lookup by transfer id: nothing else is touched ----
+
+  [Fact]
+  public async Task Funding_event_with_drifted_shape_is_acknowledged()
+  {
+    var (service, repo, _, _, gateway) = Make(Processing());
+    var body = """{"id":"e","name":"payout.transfer.funding.funded","data":{"object":[{"x":1}],"request_id":{"v":1}}}""";
+    (await Send(service, "payout.transfer.funding.funded", body)).IsSuccess().Should().BeTrue();
+    gateway.LookupCount.Should().Be(0);
     repo.UpdateCalls.Should().Be(0);
   }
 }

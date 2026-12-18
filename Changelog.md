@@ -1,3 +1,11 @@
+## [1.79.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.79.0...v1.79.1) (2026-12-18)
+
+
+### 🐛 Bug Fixes 🐛
+
+* **db:** prune idle pooled connections before Neon suspends the compute ([#99](https://github.com/AtomiCloud/nitroso.zinc/issues/99)) ([02dfaab](https://github.com/AtomiCloud/nitroso.zinc/commit/02dfaabb183e3f40691e5af6954ec896101b12f1))
+* **payments:** run Airwallex background syncs on one pod with jitter and 429 backoff; targeted credited-payment resync ([#98](https://github.com/AtomiCloud/nitroso.zinc/issues/98)) ([3ec244e](https://github.com/AtomiCloud/nitroso.zinc/commit/3ec244e93e7d98067dbad563a69e3a2dc1138cd9))
+
 ## [1.79.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.78.1...v1.79.0) (2026-12-18)
 
 

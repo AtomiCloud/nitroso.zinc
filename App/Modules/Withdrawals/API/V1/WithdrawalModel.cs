@@ -31,9 +31,17 @@ public record ExportWithdrawalQuery(
 
 // Method: "PayNow" (default when omitted, rollout compat) or "CardRefund".
 // PayNowNumber is required for PayNow and must be null/absent for CardRefund.
-public record CreateWithdrawalReq(decimal Amount, string? PayNowNumber, string? Method);
+// PayeeName (legacy flow): the PayNow account holder's full legal name. Required for PayNow
+// (400 payee_name_required / payee_name_invalid); ignored for CardRefund.
+// PayNowFullName/PayNowPhone: the pieces flow's PayNow details.
+public record CreateWithdrawalReq(decimal Amount = 0, string? PayNowNumber = null, string? Method = null,
+  IReadOnlyList<QuotePickReq>? Picks = null, string? QuoteHash = null,
+  string? PayNowFullName = null, string? PayNowPhone = null, Guid? ClientRequestId = null,
+  string? PayeeName = null);
 
-public record ApproveWithdrawalReq(string? PayeeName);
+public record ApproveWithdrawalReq(string? PayeeName, IReadOnlyList<ExpectedWithdrawalLegReq>? ExpectedLegs = null);
+public record ExpectedWithdrawalLegReq(Guid LegId, string Status, decimal Gross, decimal Net, ExpectedPayNowReq? PayNow = null);
+public record ExpectedPayNowReq(string FullName, string Phone);
 
 public record CancelWithdrawalReq(string Note);
 
@@ -83,7 +91,10 @@ public record WithdrawalPrincipalRes(
   WithdrawalCompleteRes? Complete,
   WithdrawalPayoutRes? Payout,
   string? PayeeName = null,
-  PayoutReceiptRes? PayoutReceipt = null
+  PayoutReceiptRes? PayoutReceipt = null,
+  string Flow = "Legacy", string? QuoteHash = null, DateTime? SyncedAt = null,
+  bool Verified = false, IReadOnlyList<WithdrawalSyncDiffRes>? SyncDiff = null,
+  string? PayNowFullName = null, string? PayNowPhone = null, string? ManualReason = null, Guid? ClientRequestId = null
 );
 
 // DEPRECATED: rollout-compat shape for GET Withdrawal/fee — use the Fee
@@ -96,7 +107,23 @@ public record WithdrawalRes(
   UserPrincipalRes? Completer,
   WalletPrincipalRes Wallet,
   IEnumerable<WithdrawalRefundRes> Refunds
-);
+)
+{
+  public IReadOnlyList<WithdrawalLegRes> Legs { get; init; } = [];
+}
+
+public record WithdrawalSyncDiffRes(Guid LotId, string Field, decimal Before, decimal After);
+public record WithdrawalLegSliceRes(Guid LotId, decimal Amount, string Source, DateTime PieceCreatedAt);
+public record WithdrawalLegRes(Guid Id, string Rail, string Status, bool AbsorbedByFee,
+  decimal Gross, decimal Fee, decimal Net, bool Verified, PieceCardRes? Card,
+  IReadOnlyList<WithdrawalLegSliceRes> Slices, WithdrawalRefundRes? Refund,
+  WithdrawalPayoutRes? Payout, bool DefinitivelyFailed, DateTime? CompletedAt,
+  PayoutReceiptRes? Receipt = null, bool RailChanged = false, string? RailChangedReason = null,
+  bool Executable = false, DateTime? RedrivableUntil = null, bool PostSettlementFailure = false,
+  PayNowBeneficiaryRes? PayNow = null);
+public record PayNowBeneficiaryRes(string? FullName, string? Phone);
+
+public record PayNowDetailsReq(string? PayNowFullName, string? PayNowPhone);
 
 // GET Withdrawal/refundable/{userId}: how much the user could withdraw via
 // card refunds right now, and the window that pool was computed over

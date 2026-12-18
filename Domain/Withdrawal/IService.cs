@@ -55,8 +55,14 @@ public interface IWithdrawalService
   Task<Result<WithdrawalPrincipal>> Approve(
     Guid id,
     int refundWindowDays = DefaultRefundWindowDays,
-    string? payeeName = null
+    string? payeeName = null,
+    // true when the caller is the machine identity (tin), not a human admin:
+    // PayNow approval is then refused with PayNowApprovalRequiresAdminException
+    bool byMachine = false
   );
+
+  Task<Result<WithdrawalPrincipal>> Approve(Guid id, int refundWindowDays, string? payeeName,
+    IReadOnlyList<ExpectedWithdrawalLeg>? expectedLegs, bool byMachine = false) => Approve(id, refundWindowDays, payeeName, byMachine);
 
   Task<Result<WithdrawalPrincipal>> RecordPayoutProgress(Guid id, int? attempt, string? transferId,
     string? gatewayStatus, string? lastError = null) => throw new NotImplementedException();
@@ -124,8 +130,16 @@ public interface IWithdrawalService
   Task<Result<WithdrawalPrincipal>> ForceCompletePayout(Guid id, string completerId);
 
   // Reconciliation sweep (admin or tin): look the transfer up at the gateway;
-  // settle/fail accordingly, else count the sweep and park at the cap
-  Task<Result<WithdrawalPrincipal>> Reconcile(Guid id);
+  // settle/fail accordingly, else count the sweep and park at the cap.
+  // countInconclusive = false (webhook pokes): an inconclusive lookup leaves
+  // the withdrawal untouched — a poke can never advance the strike counter or
+  // park it. Settle/fail decisions always come from the gateway GET.
+  Task<Result<WithdrawalPrincipal>> Reconcile(Guid id, bool countInconclusive = true);
+
+  // Webhook poke helpers (see AirwallexWebhookService)
+  Task<Result<Guid?>> FindIdByTransferId(string transferId);
+
+  Task<Result<IReadOnlyList<Guid>>> OpenPayNowPayoutIds(int limit);
 
   // Admin only: RequireManualIntervention -> Pending, after verifying at the
   // gateway that no live transfer exists

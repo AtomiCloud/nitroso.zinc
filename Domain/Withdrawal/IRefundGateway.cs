@@ -19,6 +19,12 @@ public record RefundRequest
 public record RefundConfirmation
 {
   public required string Id { get; init; }
+
+  // What the create response itself said: the gateway's own word (upper-cased) and its classification. A
+  // synchronous terminal answer must be handled at once, never lost. Defaulted so fakes need no change.
+  public string? GatewayStatus { get; init; }
+  public PayoutOutcome Outcome { get; init; } = PayoutOutcome.InFlight;
+  public string? AcquirerReferenceNumber { get; init; }
 }
 
 // Point-in-time gateway view of a refund. Deliberately NOT PayoutStatus,

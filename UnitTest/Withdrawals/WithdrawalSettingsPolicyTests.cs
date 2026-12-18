@@ -78,6 +78,7 @@ public class WithdrawalSettingsPolicyTests
       Amount = amount,
       Method = method,
       PayNowNumber = method == WithdrawalMethod.PayNow ? "91234567" : null,
+      PayeeName = method == WithdrawalMethod.PayNow ? "Jane Tan" : null,
     };
 
   private static FundingPayment Payment(decimal captured) =>
@@ -289,6 +290,85 @@ public class WithdrawalSettingsPolicyTests
     (await h.Service.GetCurrentSettings()).SuccessOrDefault().Should().Be(next);
   }
 
+  // ---- payee legal name at create (PayNow requires it; card refund ignores it) ----
+
+  [Theory]
+  [InlineData(null)]
+  [InlineData("")]
+  [InlineData("   \t ")]
+  public async Task Paynow_create_without_a_payee_name_is_payee_name_required_before_reserving(string? name)
+  {
+    var h = Make(Settings());
+
+    var result = await Create(h, Record(WithdrawalMethod.PayNow) with { PayeeName = name });
+
+    result.FailureOrDefault().Should().BeOfType<PayeeNameException>()
+      .Which.Code.Should().Be("payee_name_required");
+    h.Wallet.PrepareWithdrawCalls.Should().Be(0, "a rejected request must not lock funds");
+    h.Txn.Records.Should().BeEmpty();
+  }
+
+  [Theory]
+  [InlineData("J")]
+  [InlineData("Jane Tan 2")]
+  [InlineData("Jane 😀 Tan")]
+  [InlineData("Jane / Tan")]
+  [InlineData("...")]
+  public async Task Paynow_create_with_an_invalid_payee_name_is_payee_name_invalid_before_reserving(string name)
+  {
+    var h = Make(Settings());
+
+    var result = await Create(h, Record(WithdrawalMethod.PayNow) with { PayeeName = name });
+
+    result.FailureOrDefault().Should().BeOfType<PayeeNameException>()
+      .Which.Code.Should().Be("payee_name_invalid");
+    h.Wallet.PrepareWithdrawCalls.Should().Be(0);
+    h.Txn.Records.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task Paynow_create_with_an_overlong_payee_name_is_payee_name_invalid()
+  {
+    var h = Make(Settings());
+
+    var result = await Create(h, Record(WithdrawalMethod.PayNow) with { PayeeName = new string('A', 141) });
+
+    result.FailureOrDefault().Should().BeOfType<PayeeNameException>()
+      .Which.Code.Should().Be("payee_name_invalid");
+  }
+
+  [Theory]
+  [InlineData("  Jane    Ann\tTan  ", "Jane Ann Tan")]
+  [InlineData("Nguyễn Văn An", "Nguyễn Văn An")]
+  [InlineData("陈伟", "陈伟")]
+  [InlineData("O'Neil-Smith, J.", "O'Neil-Smith, J.")]
+  [InlineData("José Tan", "José Tan")]
+  public async Task Paynow_create_stores_the_normalized_payee_name(string name, string stored)
+  {
+    var h = Make(Settings());
+
+    var result = await Create(h, Record(WithdrawalMethod.PayNow) with { PayeeName = name });
+
+    result.IsSuccess().Should().BeTrue();
+    result.SuccessOrDefault().Record.PayeeName.Should().Be(stored);
+    h.Wallet.PrepareWithdrawCalls.Should().Be(1);
+  }
+
+  [Theory]
+  [InlineData(null)]
+  [InlineData("Jane Tan")]
+  [InlineData("not a valid name 123")]
+  public async Task Card_refund_create_ignores_any_payee_name(string? name)
+  {
+    var h = Make(Settings());
+    h.Refunds.FundingPayments = [Payment(200m)];
+
+    var result = await Create(h, Record(WithdrawalMethod.CardRefund) with { PayeeName = name });
+
+    result.IsSuccess().Should().BeTrue();
+    result.SuccessOrDefault().Record.PayeeName.Should().BeNull();
+  }
+
   // ---- fakes (create-path only; everything else is never touched) ----
 
   private sealed class PassThroughTransactionManager : ITransactionManager
@@ -404,6 +484,12 @@ public class WithdrawalSettingsPolicyTests
     ) => throw new NotImplementedException();
 
     public Task<Result<Unit?>> Delete(Guid id) => throw new NotImplementedException();
+
+    public Task<Result<Guid?>> FindIdByTransferId(string transferId) =>
+      throw new NotImplementedException();
+
+    public Task<Result<IReadOnlyList<Guid>>> OpenPayNowPayoutIds(int limit) =>
+      throw new NotImplementedException();
 
     public Task<Result<int>> ClearReconcileAttempts(Guid id, int attempt) =>
       throw new NotImplementedException();

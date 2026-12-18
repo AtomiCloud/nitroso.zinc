@@ -55,6 +55,9 @@
     "KtmbCheck": {
       "$ref": "#/definitions/KtmbCheck"
     },
+    "BackgroundSync": {
+      "$ref": "#/definitions/BackgroundSync"
+    },
     "Recovery": {
       "$ref": "#/definitions/Recovery"
     },
@@ -1277,6 +1280,9 @@
               "type": "string",
               "maxLength": 1,
               "minLength": 1
+            },
+            "AllowLive": {
+              "type": "boolean"
             }
           }
         }
@@ -1314,6 +1320,55 @@
         "QueueName": {
           "type": "string",
           "minLength": 1
+        }
+      }
+    },
+    "BackgroundSync": {
+      "title": "BackgroundSyncOption",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "InitialDelayMinSeconds": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 86400.0,
+          "minimum": 0.0
+        },
+        "InitialDelayMaxSeconds": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 86400.0,
+          "minimum": 0.0
+        },
+        "IntervalJitterPercent": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 50.0,
+          "minimum": 0.0
+        },
+        "GatewayCallSpacingMs": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 60000.0,
+          "minimum": 0.0
+        },
+        "RateLimitMaxRetries": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 10.0,
+          "minimum": 0.0
+        },
+        "RateLimitBaseBackoffMs": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 60000.0,
+          "minimum": 0.0
+        },
+        "MaxRetryAfterSeconds": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 3600.0,
+          "minimum": 0.0
         }
       }
     },

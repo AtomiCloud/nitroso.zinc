@@ -417,6 +417,12 @@ public class UserWipeServiceTests
 
     public Task<Result<Unit?>> Delete(Guid id) => throw new NotImplementedException();
 
+    public Task<Result<Guid?>> FindIdByTransferId(string transferId) =>
+      throw new NotImplementedException();
+
+    public Task<Result<IReadOnlyList<Guid>>> OpenPayNowPayoutIds(int limit) =>
+      throw new NotImplementedException();
+
     public Task<Result<int>> ClearReconcileAttempts(Guid id, int attempt) =>
       throw new NotImplementedException();
   }

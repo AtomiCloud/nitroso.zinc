@@ -4,6 +4,7 @@ using App.StartUp.Registry;
 using App.Utility;
 using CSharp_Result;
 using Domain.Exceptions;
+using Domain.Payment;
 
 namespace App.Modules.Payments.Airwallex;
 
@@ -42,18 +43,40 @@ public class AirWallexClient(
 
   // A failed GET as an exception that names only the HTTP status and the
   // Airwallex request id — never the response body, so whoever logs the
-  // exception message cannot leak provider text.
+  // exception message cannot leak provider text. A 429 comes back as the
+  // GatewayRateLimitedException subclass (same message and StatusCode) so the
+  // background jobs can back off; every other caller sees no difference.
   private static HttpRequestException GatewayFailure(string what, HttpResponseMessage response)
   {
     var requestId = RequestIdOf(response);
-    var e = new HttpRequestException(
+    var message =
       $"{what} failed (HTTP {(int)response.StatusCode}"
-        + (requestId is null ? string.Empty : $", request id {requestId}")
-        + ")",
-      null,
-      response.StatusCode
-    );
-    return e;
+      + (requestId is null ? string.Empty : $", request id {requestId}")
+      + ")";
+    if (response.StatusCode == global::System.Net.HttpStatusCode.TooManyRequests)
+      return new GatewayRateLimitedException(message, RetryAfterOf(response, DateTimeOffset.UtcNow));
+    return new HttpRequestException(message, null, response.StatusCode);
+  }
+
+  // A failed GET of the background-job lookups, keeping their historical
+  // message (and, like before, no StatusCode on non-429 failures). A 429 is
+  // the GatewayRateLimitedException subclass carrying the gateway's
+  // Retry-After, so the background jobs can back off and stop early.
+  private static HttpRequestException GetFailure(HttpResponseMessage response, string message) =>
+    response.StatusCode == global::System.Net.HttpStatusCode.TooManyRequests
+      ? new GatewayRateLimitedException(message, RetryAfterOf(response, DateTimeOffset.UtcNow))
+      : new HttpRequestException(message);
+
+  // The gateway's Retry-After as a wait from now: delta-seconds as given, an
+  // HTTP date as the time left until then (never negative); null when absent.
+  public static TimeSpan? RetryAfterOf(HttpResponseMessage response, DateTimeOffset now)
+  {
+    var header = response.Headers.RetryAfter;
+    if (header?.Delta is { } delta)
+      return delta < TimeSpan.Zero ? TimeSpan.Zero : delta;
+    if (header?.Date is { } date)
+      return date > now ? date - now : TimeSpan.Zero;
+    return null;
   }
 
   public Task<Result<AirwallexCreateIntentRes>> CreateIntent(AirwallexCreateIntentReq req)
@@ -125,6 +148,21 @@ public class AirWallexClient(
     catch (Exception ex) when (ex is JsonException or InvalidOperationException) { return false; }
   }
 
+  // Payout (transfer) calls pin the Airwallex API version. The account default
+  // is older than 2024-09-27, the version that introduced /transfers/* with
+  // transfer_currency / transfer_method: on the default, transfers/create
+  // rejected our body with "field [currency] is required" (BB staging,
+  // 2026-12-18), while POST /transfers/validate accepted the SAME body under
+  // 2024-09-27, 2026-02-27 and 2026-08-21. 2026-02-27 is the version
+  // SnatcherSeal ran real transfers with. Only transfer calls send it:
+  // payment intents, refunds and webhooks keep the account default.
+  // https://www.airwallex.com/docs/api/versioning
+  // Do NOT bump past 2026-06-30 without code changes: that version replaces
+  // the top-level failure_reason (read as FailureDescription) with a failure
+  // object, which would silently drop the payout error text.
+  public const string TransferApiVersion = "2026-02-27";
+  public const string ApiVersionHeader = "x-api-version";
+
   public Task<Result<AirwallexTransferRes>> CreateTransfer(AirwallexCreateTransferReq req)
   {
     return authenticator
@@ -138,6 +176,7 @@ public class AirWallexClient(
           Headers = { Authorization = new AuthenticationHeaderValue("Bearer", token) },
           Content = JsonContent.Create(req),
         };
+        request.Headers.Add(ApiVersionHeader, TransferApiVersion);
         // every failure below is returned as a failed Result, never thrown:
         // Approve's compensation logic must be able to classify it
         try
@@ -286,7 +325,7 @@ public class AirWallexClient(
               body
             );
             return (Result<AirwallexRefundRes?>)
-              new HttpRequestException(
+              GetFailure(response,
                 $"Airwallex refund lookup failed ({(int)response.StatusCode}): {body}"
               );
           }
@@ -464,6 +503,9 @@ public class AirWallexClient(
       .GetToken()
       .ThenAwait(async token =>
       {
+        // a caller that gave up while the (non-cancellable) token fetch was
+        // still running must not send the request afterwards
+        ct.ThrowIfCancellationRequested();
         var request = new HttpRequestMessage
         {
           Method = HttpMethod.Get,
@@ -614,7 +656,7 @@ public class AirWallexClient(
                 body
               );
               return (Result<AirwallexFinancialTransactionRes[]>)
-                new HttpRequestException(
+                GetFailure(response,
                   $"Airwallex financial transaction listing failed ({(int)response.StatusCode}): {body}"
                 );
             }
@@ -688,7 +730,7 @@ public class AirWallexClient(
                 body
               );
               return (Result<AirwallexFinancialTransactionRes[]>)
-                new HttpRequestException(
+                GetFailure(response,
                   $"Airwallex financial transaction listing failed ({(int)response.StatusCode}): {body}"
                 );
             }
@@ -742,6 +784,7 @@ public class AirWallexClient(
           RequestUri = new Uri(path, UriKind.Relative),
           Headers = { Authorization = new AuthenticationHeaderValue("Bearer", token) },
         };
+        request.Headers.Add(ApiVersionHeader, TransferApiVersion);
         try
         {
           using var response = await this.HttpClient.SendAsync(request);
@@ -750,14 +793,16 @@ public class AirWallexClient(
             return (Result<AirwallexTransferRes?>)(AirwallexTransferRes?)null;
           if (!response.IsSuccessStatusCode)
           {
+            // status only: the error body can describe the beneficiary / account
             logger.LogError(
-              "Failed to look up Airwallex transfer, Status: {Status}, Response: {Body}",
-              (int)response.StatusCode,
-              body
+              "Failed to look up Airwallex transfer, Status: {Status}",
+              (int)response.StatusCode
             );
             return (Result<AirwallexTransferRes?>)
               new HttpRequestException(
-                $"Airwallex transfer lookup failed ({(int)response.StatusCode}): {body}"
+                $"Airwallex transfer lookup failed ({(int)response.StatusCode})",
+                null,
+                response.StatusCode
               );
           }
           if (!isList)
@@ -838,7 +883,7 @@ public class AirWallexClient(
                 body
               );
               return (Result<AirwallexIssuingTransactionRes[]>)
-                new HttpRequestException(
+                GetFailure(response,
                   $"Airwallex issuing transaction listing failed ({(int)response.StatusCode}): {body}"
                 );
             }

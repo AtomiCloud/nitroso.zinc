@@ -11,7 +11,8 @@ namespace App.Modules.Payments.Data;
 
 public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logger)
   : IPaymentRepository,
-    IPaymentSyncRepository
+    IPaymentSyncRepository,
+    IPaymentMethodBackfillRepository
 {
   public async Task<Result<IEnumerable<PaymentPrincipal>>> Search(PaymentSearch search)
   {
@@ -188,6 +189,100 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
     }
   }
 
+  // "credited" resync candidates: not SUCCEEDED (case-insensitive, as the
+  // plan compares) AND a linked TransactionType.Deposit ledger row. Raw SQL
+  // for the page of ids, so the uuid order and the "strictly after" cursor
+  // are Postgres's own (as in WalletIdsWithPayments); the rows are then read
+  // untracked with the same projection as ListForSync. The page keeps every
+  // selected id (so paging stays exact); a row that turned SUCCEEDED between
+  // the two reads is filtered out by the plan's own not-SUCCEEDED rule, and
+  // any write still re-checks everything under the row lock.
+  public async Task<Result<CreditedCandidatePage>> CreditedCandidates(
+    Guid? after,
+    int take,
+    CancellationToken ct = default
+  )
+  {
+    try
+    {
+      var deposit = (short)global::Domain.Transaction.TransactionType.Deposit;
+      var ids = after is null
+        ? await db
+          .Database.SqlQuery<Guid>(
+            $"""
+            SELECT p."Id" AS "Value" FROM "Payments" p
+            WHERE upper(p."Status") <> 'SUCCEEDED'
+              AND EXISTS (SELECT 1 FROM "Transactions" t WHERE t."PaymentId" = p."Id" AND t."TransactionType" = {deposit})
+            ORDER BY 1 LIMIT {take}
+            """
+          )
+          .ToArrayAsync(ct)
+        : await db
+          .Database.SqlQuery<Guid>(
+            $"""
+            SELECT p."Id" AS "Value" FROM "Payments" p
+            WHERE upper(p."Status") <> 'SUCCEEDED'
+              AND EXISTS (SELECT 1 FROM "Transactions" t WHERE t."PaymentId" = p."Id" AND t."TransactionType" = {deposit})
+              AND p."Id" > {after.Value}
+            ORDER BY 1 LIMIT {take}
+            """
+          )
+          .ToArrayAsync(ct);
+      if (ids.Length == 0)
+        return new CreditedCandidatePage { Ids = [], Rows = [] }.ToResult();
+
+      var rows = await db
+        .Payments.AsNoTracking()
+        .Where(x => ids.Contains(x.Id))
+        .Select(x => new
+        {
+          Data = x,
+          DepositAmount = x.Transaction != null && x.Transaction.TransactionType == deposit
+            ? (decimal?)x.Transaction.Amount
+            : null,
+        })
+        .ToArrayAsync(ct);
+      var byId = rows.ToDictionary(x => x.Data.Id);
+      var page = ids.Where(byId.ContainsKey)
+        .Select(id => byId[id])
+        .Select(x => new CreditedPaymentRow
+        {
+          WalletId = x.Data.WalletId,
+          Row = new SyncPaymentRow { Payment = x.Data.ToPrincipal(), DepositAmount = x.DepositAmount },
+        })
+        .ToArray();
+      return new CreditedCandidatePage { Ids = ids, Rows = page }.ToResult();
+    }
+    catch (Exception e) when (e is not OperationCanceledException)
+    {
+      logger.LogError(e, "Failed listing credited resync candidates");
+      return e;
+    }
+  }
+
+  public async Task<Result<int>> CountCreditedCandidates(CancellationToken ct = default)
+  {
+    try
+    {
+      var deposit = (short)global::Domain.Transaction.TransactionType.Deposit;
+      var count = await db
+        .Database.SqlQuery<int>(
+          $"""
+          SELECT COUNT(*)::int AS "Value" FROM "Payments" p
+          WHERE upper(p."Status") <> 'SUCCEEDED'
+            AND EXISTS (SELECT 1 FROM "Transactions" t WHERE t."PaymentId" = p."Id" AND t."TransactionType" = {deposit})
+          """
+        )
+        .SingleAsync(ct);
+      return count;
+    }
+    catch (Exception e) when (e is not OperationCanceledException)
+    {
+      logger.LogError(e, "Failed counting credited resync candidates");
+      return e;
+    }
+  }
+
   // The sync's only write. Its own RepeatableRead transaction (RequiresNew: an
   // ambient caller transaction is never joined, so a skip can never doom it):
   // lock the payment row AND its Deposit ledger row, read both UNTRACKED after
@@ -301,6 +396,142 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
     }
   }
 
+  // Backfill candidates: Method null AND a linked Deposit ledger row. Raw SQL
+  // so uuid ordering is Postgres's own and the cursor is a stable "after".
+  public async Task<Result<IReadOnlyList<Guid>>> WalletIdsWithMethodCandidates(
+    Guid? after,
+    int take,
+    CancellationToken ct = default
+  )
+  {
+    try
+    {
+      var deposit = (short)global::Domain.Transaction.TransactionType.Deposit;
+      var ids = after is null
+        ? await db
+          .Database.SqlQuery<Guid>(
+            $"SELECT DISTINCT p.\"WalletId\" AS \"Value\" FROM \"Payments\" p JOIN \"Transactions\" t ON t.\"PaymentId\" = p.\"Id\" WHERE p.\"Method\" IS NULL AND t.\"TransactionType\" = {deposit} ORDER BY 1 LIMIT {take}"
+          )
+          .ToArrayAsync(ct)
+        : await db
+          .Database.SqlQuery<Guid>(
+            $"SELECT DISTINCT p.\"WalletId\" AS \"Value\" FROM \"Payments\" p JOIN \"Transactions\" t ON t.\"PaymentId\" = p.\"Id\" WHERE p.\"Method\" IS NULL AND t.\"TransactionType\" = {deposit} AND p.\"WalletId\" > {after.Value} ORDER BY 1 LIMIT {take}"
+          )
+          .ToArrayAsync(ct);
+      return ((IReadOnlyList<Guid>)ids).ToResult();
+    }
+    catch (Exception e) when (e is not OperationCanceledException)
+    {
+      logger.LogError(e, "Failed listing wallets with payment-method backfill candidates");
+      return e;
+    }
+  }
+
+  public async Task<Result<IReadOnlyList<MethodBackfillRow>>> ListMethodCandidates(
+    Guid walletId,
+    CancellationToken ct = default
+  )
+  {
+    try
+    {
+      var deposit = (short)global::Domain.Transaction.TransactionType.Deposit;
+      var rows = await db
+        .Payments.AsNoTracking()
+        .Where(x =>
+          x.WalletId == walletId
+          && x.Method == null
+          && x.Transaction != null
+          && x.Transaction.TransactionType == deposit
+        )
+        .OrderBy(x => x.CreatedAt)
+        .ThenBy(x => x.Id)
+        .Select(x => new MethodBackfillRow
+        {
+          PaymentId = x.Id,
+          IntentId = x.ExternalReference,
+          HasStrayCardValues =
+            x.CardBrand != null || x.CardLast4 != null || x.CardFingerprint != null,
+        })
+        .ToArrayAsync(ct);
+      return ((IReadOnlyList<MethodBackfillRow>)rows).ToResult();
+    }
+    catch (Exception e) when (e is not OperationCanceledException)
+    {
+      logger.LogError(e, "Failed listing payment-method candidates of wallet '{WalletId}'", walletId);
+      return e;
+    }
+  }
+
+  // One atomic conditional UPDATE: Postgres re-evaluates the WHERE against the
+  // committed row after waiting for a concurrent writer, so a webhook that
+  // filled Method first makes this a no-op. The row must still be exactly what
+  // the plan saw: no method AND no card values (a row with stray card values is
+  // skipped, never half-merged), for the planned intent, and its Deposit ledger
+  // row is locked (FOR SHARE, in a CTE Postgres never inlines) so a concurrent
+  // delete of it cannot slip past. Status, amounts, LastUpdated, wallets and
+  // the ledger are never touched.
+  public async Task<Result<MethodBackfillWriteResult>> WriteMethodIfNull(
+    Guid paymentId,
+    string intentId,
+    CapturedMethod method,
+    CancellationToken ct = default
+  )
+  {
+    try
+    {
+      if (global::System.Transactions.Transaction.Current is not null)
+        return new InvalidOperationException(
+          "WriteMethodIfNull must not run inside an ambient transaction"
+        );
+
+      var deposit = (short)global::Domain.Transaction.TransactionType.Deposit;
+      // its own transaction, locking in the SAME order as RestoreSucceeded and
+      // the webhook (payment row, then its ledger row) so overlapping writers
+      // queue instead of deadlocking
+      using var scope = new global::System.Transactions.TransactionScope(
+        global::System.Transactions.TransactionScopeOption.RequiresNew,
+        new global::System.Transactions.TransactionOptions
+        {
+          IsolationLevel = global::System.Transactions.IsolationLevel.ReadCommitted,
+        },
+        global::System.Transactions.TransactionScopeAsyncFlowOption.Enabled
+      );
+      await db.Database.ExecuteSqlInterpolatedAsync(
+        $"SELECT 1 FROM \"Payments\" WHERE \"Id\" = {paymentId} FOR UPDATE",
+        ct
+      );
+      await db.Database.ExecuteSqlInterpolatedAsync(
+        $"SELECT 1 FROM \"Transactions\" WHERE \"PaymentId\" = {paymentId} AND \"TransactionType\" = {deposit} FOR SHARE",
+        ct
+      );
+      // both rows are locked: re-check every planned predicate and write
+      var changed = await db.Database.ExecuteSqlInterpolatedAsync(
+        $@"UPDATE ""Payments"" p SET
+             ""Method"" = {method.Method},
+             ""CardBrand"" = {method.CardBrand},
+             ""CardLast4"" = {method.CardLast4},
+             ""CardFingerprint"" = {method.CardFingerprint}
+           WHERE p.""Id"" = {paymentId}
+             AND p.""ExternalReference"" = {intentId}
+             AND p.""Method"" IS NULL
+             AND p.""CardBrand"" IS NULL
+             AND p.""CardLast4"" IS NULL
+             AND p.""CardFingerprint"" IS NULL
+             AND EXISTS (SELECT 1 FROM ""Transactions"" t WHERE t.""PaymentId"" = p.""Id"" AND t.""TransactionType"" = {deposit})",
+        ct
+      );
+      scope.Complete();
+      return changed == 1
+        ? MethodBackfillWriteResult.Done()
+        : MethodBackfillWriteResult.Skip();
+    }
+    catch (Exception e) when (e is not OperationCanceledException)
+    {
+      logger.LogError(e, "Failed to backfill the payment method of Payment '{Id}'", paymentId);
+      return e;
+    }
+  }
+
   private static bool IsSerializationFailure(Exception? e)
   {
     for (; e is not null; e = e.InnerException)
@@ -358,7 +589,7 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
       logger.LogInformation(
         "Creating Payment: {@Reference} with record '{@Record}' in Wallet '{WalletId}",
         reference.ToJson(),
-        record.ToJson(),
+        record.ForLog(),
         walletId
       );
 
@@ -384,7 +615,7 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
         "Failed creating payment under wallet '{WalletId}' with ref '{@Reference}' and record {@Record} ",
         walletId,
         reference.ToJson(),
-        record.ToJson()
+        record.ForLog()
       );
       throw;
     }
@@ -394,7 +625,7 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
   {
     try
     {
-      logger.LogInformation("Updating Payment '{Id} (ID)' with: {@Record}", id, v2.ToJson());
+      logger.LogInformation("Updating Payment '{Id} (ID)' with: {@Record}", id, v2.ForLog());
 
       // Lock the row before the guard reads it. Callers run this inside the
       // RepeatableRead transaction manager, so a concurrent writer either
@@ -423,9 +654,19 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
       var fresh = await db
         .Payments.AsNoTracking()
         .Where(x => x.Id == id)
-        .Select(x => new { x.Status, x.CapturedAmount })
+        .Select(x => new { x.Status, x.CapturedAmount, x.Method, x.CardBrand, x.CardLast4, x.CardFingerprint })
         .FirstAsync();
-      if (fresh.Status != v1.Status || fresh.CapturedAmount != v1.CapturedAmount)
+      // the method columns count too: the payment-method backfill writes them
+      // without moving status or captured, and a stale tracked copy would be
+      // written back over it
+      if (
+        fresh.Status != v1.Status
+        || fresh.CapturedAmount != v1.CapturedAmount
+        || fresh.Method != v1.Method
+        || fresh.CardBrand != v1.CardBrand
+        || fresh.CardLast4 != v1.CardLast4
+        || fresh.CardFingerprint != v1.CardFingerprint
+      )
       {
         // stale tracked instance: refresh it (and its Deposit ledger link,
         // which CompleteById's exactly-once credit check relies on)
@@ -452,6 +693,13 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
         return v1.ToDomain();
       }
 
+      if (PaymentMapper.MethodConflicts(v1, v2))
+        logger.LogWarning(
+          "Payment '{Id}' already has method '{Method}'; the incoming '{IncomingMethod}' is ignored (the lot source must not change)",
+          v1.Id,
+          v1.Method,
+          v2.Method
+        );
       v1 = v1.UpdateData(v2);
       v1.Statuses.Statuses.Add(
         new PaymentStatusEntryData { Status = v2.Status, Updated = v2.LastUpdated }
@@ -467,7 +715,7 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
         e,
         "Failed to update Payment '{Id} (ID)' with: {@Record} due to conflict with existing record",
         id,
-        v2.ToJson()
+        v2.ForLog()
       );
       return new EntityConflict(
         $"Failed to update Payment '{id} (ID)' due to conflicting with existing record",
@@ -480,7 +728,7 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
         e,
         "Failed to update Payment '{Id} (ID)' under with: '{@Record}'",
         id,
-        v2.ToJson()
+        v2.ForLog()
       );
       throw;
     }
@@ -493,7 +741,7 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
       logger.LogInformation(
         "Updating Payment '{Reference} (Reference)' with: {@Record}",
         reference,
-        v2.ToJson()
+        v2.ForLog()
       );
 
       await db.Database.ExecuteSqlInterpolatedAsync(
@@ -517,9 +765,19 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
       var fresh = await db
         .Payments.AsNoTracking()
         .Where(x => x.ExternalReference == reference)
-        .Select(x => new { x.Status, x.CapturedAmount })
+        .Select(x => new { x.Status, x.CapturedAmount, x.Method, x.CardBrand, x.CardLast4, x.CardFingerprint })
         .FirstAsync();
-      if (fresh.Status != v1.Status || fresh.CapturedAmount != v1.CapturedAmount)
+      // the method columns count too: the payment-method backfill writes them
+      // without moving status or captured, and a stale tracked copy would be
+      // written back over it
+      if (
+        fresh.Status != v1.Status
+        || fresh.CapturedAmount != v1.CapturedAmount
+        || fresh.Method != v1.Method
+        || fresh.CardBrand != v1.CardBrand
+        || fresh.CardLast4 != v1.CardLast4
+        || fresh.CardFingerprint != v1.CardFingerprint
+      )
       {
         // stale tracked instance: refresh it (and its Deposit ledger link,
         // which CompleteById's exactly-once credit check relies on)
@@ -546,6 +804,13 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
         return v1.ToDomain();
       }
 
+      if (PaymentMapper.MethodConflicts(v1, v2))
+        logger.LogWarning(
+          "Payment '{Id}' already has method '{Method}'; the incoming '{IncomingMethod}' is ignored (the lot source must not change)",
+          v1.Id,
+          v1.Method,
+          v2.Method
+        );
       v1 = v1.UpdateData(v2);
       v1.Statuses.Statuses.Add(
         new PaymentStatusEntryData { Status = v2.Status, Updated = v2.LastUpdated }
@@ -561,7 +826,7 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
         e,
         "Failed to update Payment '{Reference} (Reference)' with: {@Record} due to conflict with existing record",
         reference,
-        v2.ToJson()
+        v2.ForLog()
       );
       return new EntityConflict(
         $"Failed to update Payment '{reference} (Reference)' due to conflicting with existing record",
@@ -574,7 +839,7 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
         e,
         "Failed to update Payment '{Reference} (Reference)' under with: '{@Record}'",
         reference,
-        v2.ToJson()
+        v2.ForLog()
       );
       throw;
     }

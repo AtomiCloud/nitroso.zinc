@@ -1,5 +1,6 @@
 using App.Modules.Payments.Airwallex;
 using CSharp_Result;
+using Domain.Exceptions;
 using Domain.Withdrawal;
 
 namespace App.Modules.Withdrawals.Data;
@@ -17,9 +18,36 @@ public class AirwallexRefundGateway(AirWallexClient client) : IRefundGateway
       Amount = request.Amount,
       Reason = "BunnyBooker Withdrawal",
     };
-    return client
-      .CreateRefund(req)
-      .Then(res => new RefundConfirmation { Id = res.Id }, Errors.MapNone);
+    return CreateAndConfirm(request, req);
+  }
+
+  private async Task<Result<RefundConfirmation>> CreateAndConfirm(RefundRequest request, AirwallexCreateRefundReq req)
+  {
+    var created = await client.CreateRefund(req);
+    if (created.IsFailure()) return created.FailureOrDefault();
+    return Confirm(request, created.SuccessOrDefault());
+  }
+
+  // The create response must echo exactly what was asked for before anything is bound to the leg: the same
+  // request id, payment intent and amount. Anything else is ambiguous (the refund may or may not exist), so
+  // it is surfaced as a failed create and the exact-list recovery decides later; a foreign id is never bound.
+  public static Result<RefundConfirmation> Confirm(RefundRequest request, AirwallexRefundRes res)
+  {
+    if (string.IsNullOrWhiteSpace(res.Id)
+      || !string.Equals(res.RequestId, request.RequestId, StringComparison.Ordinal)
+      || !string.Equals(res.PaymentIntentId, request.PaymentIntentId, StringComparison.Ordinal)
+      || res.Amount != request.Amount)
+      return new RefundCreateFailedException(
+        "Airwallex returned a refund that does not match this request; resolve by exact listing.",
+        "Airwallex refund response did not match the request (unconfirmed)"
+      );
+    return new RefundConfirmation
+    {
+      Id = res.Id,
+      GatewayStatus = string.IsNullOrWhiteSpace(res.Status) ? null : res.Status.ToUpperInvariant(),
+      Outcome = string.IsNullOrWhiteSpace(res.Status) ? PayoutOutcome.InFlight : Classify(res.Status),
+      AcquirerReferenceNumber = string.IsNullOrWhiteSpace(res.AcquirerReferenceNumber) ? null : res.AcquirerReferenceNumber,
+    };
   }
 
   public Task<Result<List<GatewayRefund>>> ListRefunds(DateTime fromUtc, DateTime toUtc)

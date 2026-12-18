@@ -37,7 +37,12 @@ Cache:
     SSL: false
 
 # external
-HttpClient: {}
+HttpClient:
+  Airwallex:
+    BaseAddress: https://api-demo.airwallex.com
+Payment:
+  Airwallex:
+    BaseAddress: https://api-demo.airwallex.com
 Auth:
   Settings:
     Issuer: https://api.descope.com/P2Ya3WPmBmUBwJzhWoVB5uNeK7gg

@@ -1,0 +1,105 @@
+using System.Net.Mime;
+using App.StartUp.Registry;
+using App.Utility;
+using CSharp_Result;
+using Domain;
+using Domain.Exceptions;
+using Domain.Withdrawal;
+using Domain.Withdrawal.Pieces;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+
+namespace App.Modules.Withdrawals.API.V1;
+
+public partial class WithdrawalController
+{
+  [Authorize, HttpPost]
+  public async Task<ActionResult<WithdrawalRes>> CreatePieces(
+    [FromBody] CreateWithdrawalReq req, [FromServices] IWithdrawalLegService legs,
+    [FromServices] IWithdrawalPiecesConfig config)
+  {
+    var user = this.Sub() ?? string.Empty;
+    var replayed = false;
+    Result<WithdrawalPrincipal> created;
+    if (req.Picks == null)
+    {
+      if (config.Enabled)
+        created = new WithdrawalPiecesException("withdrawal_flow_upgraded", 400, "Choose the pieces to withdraw and request a quote.");
+      else
+        created = await createWithdrawalReqValidator.ValidateAsyncResult(req, "Invalid CreateWithdrawalReq")
+          .ThenAwait(r => service.Create(user, r.ToDomain(), this.RefundWindowDays));
+    }
+    else if (!config.Enabled)
+      created = new WithdrawalPiecesException(PiecesProblem.NotEnabled, 400, "Withdrawal by pieces is not enabled.");
+    else if (req.Picks.Any(p => p == null))
+      created = new WithdrawalPiecesException(PiecesProblem.AmountInvalid, 400, "Every pick must name a piece and amount.");
+    else
+    {
+      var outcome = await legs.CreateWithOutcome(user, new CreatePiecesWithdrawal(
+        req.Picks.Select(p => new QuotePick(p.LotId, p.Amount)).ToArray(), req.QuoteHash,
+        req.PayNowFullName, req.PayNowPhone, req.ClientRequestId), this.HttpContext.RequestAborted);
+      replayed = outcome.IsSuccess() && outcome.Get().Replayed;
+      created = outcome.Then(x => x.Principal, Errors.MapNone);
+    }
+    var response = await FullLegResponse(created);
+    if (response.IsFailure()) return this.ReturnResult(response);
+    if (replayed) return this.Ok(response.Get());
+    return this.CreatedAtAction(nameof(Get), new { id = response.Get().Principal.Id, userId = user }, response.Get());
+  }
+
+  [Authorize, HttpPost("{id:guid}/cancel")]
+  public async Task<ActionResult<WithdrawalRes>> CancelPieces(Guid id,
+    [FromBody] CancelWithdrawalReq req, [FromServices] IWithdrawalLegService legs)
+  {
+    var result = await cancelWithdrawalReqValidator.ValidateAsyncResult(req, "Invalid CancelWithdrawalReq")
+      .ThenAwait(_ => legs.Cancel(id, this.Sub() ?? string.Empty, req.Note));
+    return this.ReturnResult(await FullLegResponse(result));
+  }
+
+  [Authorize, HttpPut("{id:guid}/paynow-details")]
+  public async Task<ActionResult<WithdrawalRes>> PayNowDetails(Guid id,
+    [FromBody] PayNowDetailsReq req, [FromServices] IWithdrawalLegService legs,
+    [FromQuery] string? userId = null)
+  {
+    var target = userId ?? this.Sub() ?? string.Empty;
+    var result = await this.GuardOrAllAsync(target, AuthRoles.Field, AuthRoles.Admin)
+      .ThenAwait(_ => legs.SetPayNowDetails(id, target, req.PayNowFullName, req.PayNowPhone));
+    return this.ReturnResult(await FullLegResponse(result));
+  }
+
+  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/sync")]
+  public async Task<ActionResult<WithdrawalRes>> SyncPieces(Guid id, [FromServices] IWithdrawalLegService legs) =>
+    this.ReturnResult(await FullLegResponse(await legs.Sync(id)));
+
+  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/switch-to-paynow")]
+  public async Task<ActionResult<WithdrawalRes>> SwitchLegToPayNow(Guid id, Guid legId,
+    [FromServices] IWithdrawalLegService legs) =>
+    this.ReturnResult(await FullLegResponse(await legs.SwitchToPayNow(id, legId)));
+
+  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/mark-paid")]
+  [Consumes(MediaTypeNames.Multipart.FormData)]
+  public async Task<ActionResult<WithdrawalRes>> MarkLegPaid(Guid id, Guid legId, IFormFile file,
+    [FromServices] IWithdrawalLegService legs)
+  {
+    using var stream = new MemoryStream();
+    await file.CopyToAsync(stream);
+    stream.Position = 0;
+    return this.ReturnResult(await FullLegResponse(await legs.MarkPaid(id, legId, this.Sub()!, stream)));
+  }
+
+  private Task<Result<WithdrawalRes>> FullLegResponse(Result<WithdrawalPrincipal> principal) =>
+    principal.ToAsyncResult().ThenAwait(p => service.Get(p.Id, null).NullToError(p.Id.ToString()))
+      .Then(w => w.ToRes(this.CanSeePayoutDiagnostics), Errors.MapNone).ThenAwait(enrich.Enrich);
+
+  private async Task<ActionResult<WithdrawalPrincipalRes>> OperationResponse(Result<WithdrawalPrincipal> result)
+  {
+    if (result.IsSuccess() && result.Get().Flow == WithdrawalFlow.Pieces)
+    {
+      var full = await FullLegResponse(result);
+      if (full.IsFailure()) return this.ReturnUnitResult((Result<Unit>)full.FailureOrDefault());
+      return this.Ok(full.Get());
+    }
+    return this.ReturnResult(await result.Then(p => p.ToRes(this.CanSeePayoutDiagnostics), Errors.MapNone)
+      .ToAsyncResult().ThenAwait(enrich.Enrich));
+  }
+}

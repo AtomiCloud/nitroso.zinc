@@ -9,8 +9,10 @@ using App.Utility;
 using Asp.Versioning;
 using CSharp_Result;
 using Domain;
+using Domain.Exceptions;
 using Domain.Wallet;
 using Domain.Withdrawal;
+using Domain.Withdrawal.Pieces;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
@@ -22,7 +24,7 @@ namespace App.Modules.Withdrawals.API.V1;
 [Consumes(MediaTypeNames.Application.Json)]
 [Route("api/v{version:apiVersion}/[controller]")]
 [Route("api/v{version:apiVersion}/withdrawals")]
-public class WithdrawalController(
+public partial class WithdrawalController(
   IWithdrawalService service,
   CreateWithdrawalReqValidator createWithdrawalReqValidator,
   RejectWithdrawalReqValidator rejectWithdrawalReqValidator,
@@ -42,6 +44,19 @@ public class WithdrawalController(
     .Any(role => role.Equals(AuthRoles.Admin, StringComparison.OrdinalIgnoreCase)
       || role.Equals(AuthRoles.Owner, StringComparison.OrdinalIgnoreCase));
 
+  // The machine identity (tin's M2M token carries the tin role) — or anything
+  // that is not plainly an admin. Fails closed: only an admin without the tin
+  // role counts as a human approver.
+  private bool IsMachineCaller
+  {
+    get
+    {
+      var roles = h.FieldToScope(this.User, AuthRoles.Field).ToArray();
+      return roles.Any(r => r.Equals(AuthRoles.Tin, StringComparison.OrdinalIgnoreCase))
+        || !roles.Any(r => r.Equals(AuthRoles.Admin, StringComparison.OrdinalIgnoreCase));
+    }
+  }
+
   // DEPRECATED: kept only so already-deployed frontends keep working during
   // rollout — use GET Fee/{type} instead, which also carries the flat
   // component. Returns the percentage as a rate, e.g. 0.04 = 4%.
@@ -51,6 +66,35 @@ public class WithdrawalController(
     var x = await feeCalculator
       .Current(FeeType.Withdrawal)
       .Then(s => new FeeRes(s.Percentage / 100m), Errors.MapNone);
+    return this.ReturnResult(x);
+  }
+
+  // Withdrawal by pieces (contract: docs/withdrawal-pieces-api.md). Both
+  // endpoints answer 400 pieces_not_enabled while App:WalletPiecesEnabled is
+  // false and touch nothing. Own user, or staff acting for a user via userId.
+  [Authorize, HttpGet("pieces")]
+  public async Task<ActionResult<WithdrawablePiecesRes>> Pieces(
+    [FromQuery] string? userId,
+    [FromServices] IWithdrawalPiecesService pieces
+  )
+  {
+    var target = userId ?? this.Sub() ?? string.Empty;
+    var x = await this.GuardOrAllAsync(target, AuthRoles.Field, AuthRoles.Admin)
+      .ThenAwait(_ => pieces.Pieces(target, false, this.HttpContext.RequestAborted))
+      .Then(v => v.ToRes(), Errors.MapNone);
+    return this.ReturnResult(x);
+  }
+
+  [Authorize, HttpPost("quote")]
+  public async Task<ActionResult<WithdrawalQuoteRes>> Quote(
+    [FromBody] WithdrawalQuoteReq req,
+    [FromServices] IWithdrawalPiecesService pieces
+  )
+  {
+    var target = req.UserId ?? this.Sub() ?? string.Empty;
+    var x = await this.GuardOrAllAsync(target, AuthRoles.Field, AuthRoles.Admin)
+      .ThenAwait(_ => pieces.Quote(target, req.ToPicks(), false, this.HttpContext.RequestAborted))
+      .Then(q => q.ToRes(), Errors.MapNone);
     return this.ReturnResult(x);
   }
 
@@ -268,30 +312,40 @@ public class WithdrawalController(
     var userId = this.Sub();
     var withdrawal = await rejectWithdrawalReqValidator
       .ValidateAsyncResult(req, "Invalid RejectWithdrawalReq")
-      .ThenAwait(x => service.Reject(id, userId!, req.Note))
-      .Then(x => x.ToRes(this.CanSeePayoutDiagnostics), Errors.MapNone)
-      .ThenAwait(enrich.Enrich);
+      .ThenAwait(x => service.Reject(id, userId!, req.Note));
 
-    return this.ReturnResult(withdrawal);
+    return await OperationResponse(withdrawal);
   }
 
   // Initiates the automated Airwallex payout: Pending -> Processing; the
   // gateway webhooks complete (or fail/park) the withdrawal. PayNow creates
   // a transfer; CardRefund creates refunds against the payments that funded
   // the wallet. Callable by admins (argon Approve button) and by tin's
-  // withdrawer sweep — no caller is assumed, the flow is fully interactive-
-  // safe (the tin nightly sweep is being disabled by config; approve then
-  // happens on an admin click and behaves identically).
+  // withdrawer sweep — but tin may approve CARD REFUNDS only: a PayNow
+  // payout needs a human admin (403 paynow_requires_admin for tin).
   [Authorize(Policy = AuthPolicies.AdminOrTin), HttpPost("{id:guid}/approve")]
   public async Task<ActionResult<WithdrawalPrincipalRes>> Approve(
     Guid id,
     [FromBody(EmptyBodyBehavior = Microsoft.AspNetCore.Mvc.ModelBinding.EmptyBodyBehavior.Allow)] ApproveWithdrawalReq? req = null)
   {
+    // pieces approval is for a human admin only: refuse non-admins AND the
+    // machine identity (a token carrying tin, even alongside admin)
+    if (!this.CanSeePayoutDiagnostics || this.IsMachineCaller)
+    {
+      var current = await service.Get(id, null);
+      if (current.IsFailure()) return await OperationResponse(current.FailureOrDefault()!);
+      if (current.Get()?.Principal.Flow == WithdrawalFlow.Pieces)
+        return this.ReturnUnitResult((Result<Unit>)new App.Error.V1.Unauthorized(
+          "Pieces withdrawals require a human administrator to approve.", [], [new App.Error.Common.Scope(AuthRoles.Field, AuthRoles.Admin)]).ToException());
+    }
+    if (req?.ExpectedLegs?.Any(l => l == null) == true)
+      return await OperationResponse(new WithdrawalPiecesException("legs_changed", 409,
+        "The approval snapshot contains an invalid leg. Reload and review the current legs."));
     var x = await service
-      .Approve(id, this.RefundWindowDays, req?.PayeeName)
-      .Then(w => w.ToRes(this.CanSeePayoutDiagnostics), Errors.MapNone)
-      .ThenAwait(enrich.Enrich);
-    return this.ReturnResult(x);
+      .Approve(id, this.RefundWindowDays, req?.PayeeName, req?.ExpectedLegs?.Select(l => new ExpectedWithdrawalLeg(
+        l.LegId, Enum.TryParse<WithdrawalLegStatus>(l.Status, out var status) && Enum.IsDefined(status) ? status : (WithdrawalLegStatus)(-1),
+        l.Gross, l.Net, l.PayNow is { } beneficiary ? new ExpectedPayNow(beneficiary.FullName, beneficiary.Phone) : null)).ToArray(), this.IsMachineCaller);
+    return await OperationResponse(x);
   }
 
   // The withdrawal settings in effect right now (defaults when never
@@ -340,10 +394,8 @@ public class WithdrawalController(
   {
     var userId = this.Sub();
     var x = await service
-      .ForceCompletePayout(id, userId!)
-      .Then(w => w.ToRes(this.CanSeePayoutDiagnostics), Errors.MapNone)
-      .ThenAwait(enrich.Enrich);
-    return this.ReturnResult(x);
+      .ForceCompletePayout(id, userId!);
+    return await OperationResponse(x);
   }
 
   // Reconciliation sweep entry (tin every 6h, or an admin): looks the
@@ -352,10 +404,8 @@ public class WithdrawalController(
   public async Task<ActionResult<WithdrawalPrincipalRes>> Reconcile(Guid id)
   {
     var x = await service
-      .Reconcile(id)
-      .Then(w => w.ToRes(this.CanSeePayoutDiagnostics), Errors.MapNone)
-      .ThenAwait(enrich.Enrich);
-    return this.ReturnResult(x);
+      .Reconcile(id);
+    return await OperationResponse(x);
   }
 
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/payout-receipt")]

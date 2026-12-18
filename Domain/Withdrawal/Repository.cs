@@ -19,6 +19,13 @@ public interface IWithdrawalRepository
     WithdrawalPayout? payout = null
   );
 
+  // Webhook poke lookups: the withdrawal whose payout carries this gateway
+  // transfer id (null = none), and the ids of open automated PayNow payouts
+  // (Processing with payout bookkeeping), oldest first, at most `limit`.
+  Task<Result<Guid?>> FindIdByTransferId(string transferId);
+
+  Task<Result<IReadOnlyList<Guid>>> OpenPayNowPayoutIds(int limit);
+
   Task<Result<Unit?>> Delete(Guid id);
 
   // Atomically clear the reconcile strike counter, only while the withdrawal

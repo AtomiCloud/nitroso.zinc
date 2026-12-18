@@ -8,10 +8,27 @@ public class AirwallexPayoutGateway(AirWallexClient client) : IPayoutGateway
 {
   private const string Currency = "SGD";
 
-  public Task<Result<PayoutConfirmation>> CreatePayout(PayoutRequest request)
+  public async Task<Result<PayoutConfirmation>> CreatePayout(PayoutRequest request)
   {
     var req = BuildRequest(request);
-    return client.CreateTransfer(req).Then(res => new PayoutConfirmation { Id = res.Id, LastError = res.FailureDescription, GatewayStatus = string.IsNullOrWhiteSpace(res.Status) ? null : res.Status }, Errors.MapNone);
+    var created = await client.CreateTransfer(req);
+    if (created.IsFailure()) return created.FailureOrDefault();
+    return Confirm(request, created.SuccessOrDefault());
+  }
+
+  // The create response must echo the request id before its transfer id is bound to the leg. The response
+  // exposes neither amount nor beneficiary, so the request id is the only echo there is to check. A mismatch is
+  // ambiguous (the transfer may or may not exist) and is NOT a definitive rejection.
+  public static Result<PayoutConfirmation> Confirm(PayoutRequest request, AirwallexTransferRes res)
+  {
+    if (string.IsNullOrWhiteSpace(res.Id) || !string.Equals(res.RequestId, request.RequestId, StringComparison.Ordinal))
+      return new InvalidOperationException("Airwallex returned a transfer that does not match this payout request; resolve by lookup.");
+    return new PayoutConfirmation
+    {
+      Id = res.Id,
+      LastError = res.FailureDescription,
+      GatewayStatus = string.IsNullOrWhiteSpace(res.Status) ? null : res.Status,
+    };
   }
 
   public static AirwallexCreateTransferReq BuildRequest(PayoutRequest request) => new()
@@ -54,8 +71,8 @@ public class AirwallexPayoutGateway(AirWallexClient client) : IPayoutGateway
   {
     if (transfer == null) return new PayoutStatus { Outcome = PayoutOutcome.NotFound, ConfirmationNumber = null };
     if (transfer.RequestId != requestId || (confirmationNumber != null && transfer.Id != confirmationNumber))
-      return new InvalidOperationException("Airwallex returned a transfer that does not match this payout attempt; resolve manually.");
-    var status = transfer.Status.ToUpperInvariant();
+      return new Domain.Exceptions.PayoutIdentityMismatchException("Airwallex returned a transfer that does not match this payout attempt; resolve manually.");
+    var status = (transfer.Status ?? "").ToUpperInvariant();
     var outcome = AirwallexTransferStatuses.Settled.Contains(status) ? PayoutOutcome.Settled
       : AirwallexTransferStatuses.Failed.Contains(status) ? PayoutOutcome.Failed : PayoutOutcome.InFlight;
     return new PayoutStatus
@@ -67,10 +84,16 @@ public class AirwallexPayoutGateway(AirWallexClient client) : IPayoutGateway
     };
   }
 
-  // PayNow mobile IDs are addressed in E.164 form; local 8-digit numbers get
-  // the Singapore country prefix
-  private static string ToPayNowId(string payNowNumber) =>
-    payNowNumber.StartsWith("+65-") ? payNowNumber
-      : payNowNumber.StartsWith("+65") ? "+65-" + payNowNumber[3..]
-      : "+65-" + payNowNumber;
+  // Airwallex accepts PayNow mobiles only as +65-XXXXXXXX. Only separators
+  // (spaces, "-", "+") are removed, and the result must be (65)? + exactly 8
+  // digits. Anything else (e.g. free text stored before the 2026-07-08
+  // validator, like a UEN "53312345K") is sent UNCHANGED so Airwallex
+  // rejects it and no money moves; stripping letters could turn it into a
+  // real phone number that belongs to someone else.
+  public static string ToPayNowId(string payNowNumber)
+  {
+    var compact = new string(payNowNumber.Where(c => c is not (' ' or '-' or '+')).ToArray());
+    var m = global::System.Text.RegularExpressions.Regex.Match(compact, @"\A(?:65)?([0-9]{8})\z");
+    return m.Success ? "+65-" + m.Groups[1].Value : payNowNumber;
+  }
 }

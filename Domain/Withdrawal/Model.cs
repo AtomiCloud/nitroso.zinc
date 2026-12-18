@@ -53,6 +53,7 @@ public enum WithdrawalMethod
 {
   PayNow = 0,
   CardRefund = 1,
+  Pieces = 2,
 }
 
 public record Withdrawal
@@ -70,6 +71,19 @@ public record Withdrawal
 
 public record WithdrawalPrincipal
 {
+  public WithdrawalFlow Flow { get; init; } = WithdrawalFlow.Legacy;
+  // Immutable create-request identity, scoped to the owning wallet.
+  public Guid? ClientRequestId { get; init; }
+  public string? ClientRequestHash { get; init; }
+  public string? QuoteHash { get; init; }
+  public DateTime? SyncedAt { get; init; }
+  public bool Verified { get; init; }
+  public IReadOnlyList<WithdrawalSyncDiff> SyncDiff { get; init; } = [];
+  public string? ManualReason { get; init; }
+  // Durable accounting fence: a later gateway failure must never collect or
+  // release the already-accounted reserve for a second time.
+  public DateTime? ReserveCollectedAt { get; init; }
+  public IReadOnlyList<WithdrawalLeg> Legs { get; init; } = [];
   public string? PayoutReceipt { get; init; }
   public DateTime? PayoutEmailClaimedAt { get; init; }
   public required Guid Id { get; init; }

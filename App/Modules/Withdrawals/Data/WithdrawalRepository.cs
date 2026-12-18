@@ -18,7 +18,9 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
     try
     {
       logger.LogInformation("Searching for Withdrawal with '{@Search}'", search.ToJson());
-      var query = db.Withdrawals.AsNoTracking();
+      var query = db.Withdrawals.AsNoTracking()
+        .Include(x => x.Legs).ThenInclude(x => x.Slices)
+        .Include(x => x.Legs).ThenInclude(x => x.Refund).AsQueryable();
       if (!string.IsNullOrWhiteSpace(search.UserId))
         query = query.Include(x => x.Wallet);
       query = this.Filter(query, search);
@@ -60,6 +62,8 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
         .ThenInclude(x => x.User)
         .Include(x => x.Completer)
         .Include(x => x.Refunds)
+        .Include(x => x.Legs).ThenInclude(x => x.Slices)
+        .Include(x => x.Legs).ThenInclude(x => x.Refund)
         // One statement keeps each page and its refund evidence on the same snapshot.
         .OrderBy(x => x.CreatedAt)
         .ThenBy(x => x.Id)
@@ -131,6 +135,8 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
         .ThenInclude(x => x.User)
         .Include(x => x.Completer)
         .Include(x => x.Refunds)
+        .Include(x => x.Legs).ThenInclude(x => x.Slices)
+        .Include(x => x.Legs).ThenInclude(x => x.Refund)
         .Where(x => x.Id == id && (userId == null || userId == x.Wallet.UserId))
         .FirstOrDefaultAsync();
       return wallet?.ToDomain();
@@ -282,6 +288,69 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
     catch (Exception e)
     {
       logger.LogError(e, "Failed clearing reconcile attempts on Withdrawal '{Id}'", id);
+      return e;
+    }
+  }
+
+  // Withdrawal whose payout carries this gateway transfer id (null = none).
+  // Webhook "poke" lookup only; the table is small so no index is needed.
+  public async Task<Result<Guid?>> FindIdByTransferId(string transferId)
+  {
+    try
+    {
+      return await db
+        .Withdrawals.AsNoTracking()
+        .Where(x =>
+          (x.ConfirmationNumber == transferId
+          && x.Method == (byte)WithdrawalMethod.PayNow
+          && x.Fee != null)
+          || x.Flow == (byte)WithdrawalFlow.Pieces && x.Legs.Any(l => l.Rail == (byte)WithdrawalLegRail.PayNow && l.ConfirmationNumber == transferId)
+        )
+        .OrderBy(x => x.CreatedAt)
+        .Select(x => (Guid?)x.Id)
+        .FirstOrDefaultAsync();
+    }
+    catch (Exception e)
+    {
+      logger.LogError(e, "Failed looking up Withdrawal by transfer id");
+      return e;
+    }
+  }
+
+  // Open automated PayNow payouts (Processing with payout bookkeeping),
+  // least-recently-checked first (oldest first within ties), capped.
+  public async Task<Result<IReadOnlyList<Guid>>> OpenPayNowPayoutIds(int limit)
+  {
+    try
+    {
+      var processing = (byte)WithdrawStatus.Processing;
+      var payNow = (byte)WithdrawalMethod.PayNow;
+      var pieces = (byte)WithdrawalFlow.Pieces;
+      var legProcessing = (byte)WithdrawalLegStatus.Processing;
+      var payNowRail = (byte)WithdrawalLegRail.PayNow;
+      var ids = await db
+        .Withdrawals.AsNoTracking()
+        .Where(x => x.Status == processing && x.Method == payNow && x.Fee != null
+          || x.Flow == pieces && (x.Status == processing || x.Status == (byte)WithdrawStatus.RequireManualIntervention)
+            && x.Legs.Any(l => l.Rail == payNowRail && l.Status == legProcessing && l.Attempt > 0))
+        .Select(x => new { x.Id, x.CreatedAt, Checked = x.Flow == pieces
+          ? x.Legs.Where(l => l.Rail == payNowRail && l.Status == legProcessing).Min(l => l.GatewayCheckedAt)
+          : x.GatewayCheckedAt })
+        // never-checked first, then least recently checked (each re-check
+        // stamps GatewayCheckedAt), oldest first within ties: a few stuck
+        // old payouts can never starve the rest of a capped, time-boxed sweep
+        .OrderBy(x => x.Checked != null)
+        .ThenBy(x => x.Checked)
+        .ThenBy(x => x.CreatedAt)
+        .ThenBy(x => x.Id)
+        .Take(limit)
+        .Select(x => x.Id)
+        .ToListAsync();
+      return ids;
+    }
+    catch (Exception e)
+    {
+      logger.LogError(e, "Failed listing open PayNow payouts");
       return e;
     }
   }

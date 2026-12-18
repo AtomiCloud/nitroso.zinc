@@ -15,7 +15,10 @@ public class AirwallexWebhookService(
   IWithdrawalService withdrawalService,
   AirwallexEventAdapter adapter,
   AirwallexHmacCalculator airwallexHmacCalculator,
-  ILogger<AirwallexWebhookService> logger
+  ILogger<AirwallexWebhookService> logger,
+  IServiceScopeFactory? scopeFactory = null,
+  IWithdrawalLegService? legService = null,
+  IPaymentMethodLookup? methodLookup = null
 )
 {
   public Task<Result<Unit>> ProcessEvent(
@@ -37,10 +40,27 @@ public class AirwallexWebhookService(
           : new Unauthorized("Incorrect Signature", [], []).ToException()
       )
       .ThenAwait(_ =>
-        AirwallexEventAdapter.IsTransferEvent(evt) ? this.ProcessTransfer(evt)
+        AirwallexEventAdapter.IsRefundEvent(evt)
+          && WithdrawalLegRequestId.TryParse(evt.Data.Payload.RequestId, out var withdrawalId, out var legNo, out var attempt)
+          ? this.ProcessCardLeg(evt, withdrawalId, legNo, attempt)
+        : AirwallexEventAdapter.IsTransferEvent(evt) ? this.ProcessTransfer(evt, payload)
         : AirwallexEventAdapter.IsRefundEvent(evt) ? this.ProcessRefund(evt)
         : this.ProcessPayment(evt)
       );
+  }
+
+  // Bind canonical leg keys before the legacy adapters: an L-key must never
+  // be acknowledged as a foreign transfer or handled as a legacy refund.
+  private async Task<Result<Unit>> ProcessCardLeg(AirwallexEvent evt, Guid id, int legNo, int attempt)
+  {
+    if (legService == null) return new InvalidOperationException("Withdrawal leg handling is unavailable; retry this event.");
+    var parsed = adapter.ProcessRefundEvent(evt);
+    var outcome = parsed.Outcome == TransferOutcome.Settled ? PayoutOutcome.Settled
+      : parsed.Outcome == TransferOutcome.Failed ? PayoutOutcome.Failed : PayoutOutcome.InFlight;
+    var result = await legService.ObserveRefund(id, legNo, attempt, parsed.RefundId,
+      outcome, evt.Data.Payload.Status, parsed.AcquirerReferenceNumber);
+    return result.IsFailure() && result.FailureOrDefault() is not StalePayoutEventException
+      ? result.FailureOrDefault() : new Unit();
   }
 
   // Constant-time compare of the hex digests; empty never matches.
@@ -55,88 +75,298 @@ public class AirwallexWebhookService(
   }
 
   // Deposits: payment_intent.* events resolve a Payment
-  private Task<Result<Unit>> ProcessPayment(AirwallexEvent evt)
+  private async Task<Result<Unit>> ProcessPayment(AirwallexEvent evt)
   {
     var (guid, record, complete) = adapter.ProcessEvent(evt);
-    return complete
+    // the method must be known BEFORE the credit: it decides the Deposit
+    // piece's lot source
+    if (complete && record.Method is null)
+      record = await this.WithLookedUpMethod(evt, guid, record);
+    return await (complete
       ? paymentService.CompleteById(guid, record).Then(_ => new Unit(), Errors.MapNone)
-      : paymentService.UpdateById(guid, record).Then(_ => new Unit(), Errors.MapNone);
+      : paymentService.UpdateById(guid, record).Then(_ => new Unit(), Errors.MapNone));
   }
 
-  // Payouts: transfer.* events resolve a Withdrawal
-  private async Task<Result<Unit>> ProcessTransfer(AirwallexEvent evt)
+  // The event carried no usable latest_payment_attempt: ONE extra GET of the
+  // intent. Never blocks the credit: any failure is logged and the payment is
+  // credited with Method null, left for the payment-method backfill.
+  private async Task<PaymentRecord> WithLookedUpMethod(
+    AirwallexEvent evt,
+    Guid paymentId,
+    PaymentRecord record
+  )
   {
-    var (withdrawalId, transferId, attempt, outcome) = adapter.ProcessTransferEvent(evt);
+    var intentId = evt.Data.Payload.Id;
+    if (methodLookup is null || string.IsNullOrWhiteSpace(intentId))
+      return record;
+    try
+    {
+      var method = await methodLookup.ForIntent(intentId);
+      if (method is not null)
+        return record.WithMethod(method);
+      logger.LogWarning(
+        "Payment '{PaymentId}' (intent '{IntentId}') is being credited without a payment method: the lookup found none; the payment-method backfill will fill it",
+        paymentId,
+        intentId
+      );
+    }
+    catch (Exception e)
+    {
+      logger.LogWarning(
+        "Payment '{PaymentId}' (intent '{IntentId}') is being credited without a payment method: the lookup failed ({ErrorType}); the payment-method backfill will fill it",
+        paymentId,
+        intentId,
+        e.GetType().Name
+      );
+    }
+    return record;
+  }
+
+  // Payouts: payout.transfer.* / transfer.* events are a POKE. The body is
+  // never trusted for money: it is only mined (best effort, see
+  // PayoutPokeBody) for a hint of WHICH withdrawal to re-check, and the
+  // settle/fail decision comes only from WithdrawalService.Reconcile, which
+  // GETs the transfer from the gateway.
+  //
+  //   funding events (*.funding.*)         -> acknowledge + log, nothing else
+  //   request_id is ours ({id}-{n} or      -> reconcile that withdrawal
+  //     {id}-L{leg}-{n})
+  //   transfer id matches a payout         -> reconcile that withdrawal
+  //   request_id present but not ours and  -> a transfer we did not mint
+  //     transfer id matches nothing           (hand-made in the dashboard):
+  //                                           acknowledge and ignore
+  //   no usable ids at all (unknown        -> reconcile ALL open PayNow
+  //     layout)                               payouts, oldest first, <= 50
+  //
+  // 2xx always, except when our own DB/infra failed in a way a redelivery
+  // could fix (then the failure is returned and the controller answers 5xx).
+  // A gateway GET failure is logged and acknowledged: the 6-hourly tin sweep
+  // is the safety net. Pokes never count inconclusive lookups (never park).
+  public const int MaxSweepPerPoke = 50;
+
+  // The reconcile-all sweep runs inside the webhook request, so it is time
+  // boxed: no NEW lookup is started once the budget is spent (the first one
+  // always runs). The rest is picked up by the next poke (least recently
+  // checked first) and the 6-hourly tin sweep.
+  public TimeSpan SweepBudget { get; init; } = TimeSpan.FromSeconds(8);
+
+  private async Task<Result<Unit>> ProcessTransfer(AirwallexEvent evt, string payload)
+  {
+    var body = PayoutPokeBody.Parse(payload);
+    // key paths only — never values (amounts, names, phone numbers, account
+    // details) — so we learn the real payload layout safely
     logger.LogInformation(
-      "Airwallex transfer event '{Name}' for Withdrawal '{WithdrawalId}' (transfer '{TransferId}', attempt {Attempt}): {Outcome}",
+      "Airwallex payout event '{Name}' (event '{EventId}') body key paths: {KeyPaths}",
       evt.Name,
-      withdrawalId,
-      transferId,
-      attempt,
-      outcome
+      evt.Id,
+      string.Join(",", body.KeyPaths)
     );
 
-    // a transfer we did not mint (e.g. created by hand in the Airwallex
-    // dashboard): acknowledge and ignore
-    if (withdrawalId == null)
+    if (PayoutPokeBody.IsFundingEvent(evt.Name))
     {
-      logger.LogWarning(
-        "Ignoring Airwallex transfer event '{Name}' with foreign request id '{RequestId}' (transfer '{TransferId}')",
+      logger.LogInformation(
+        "Acknowledging Airwallex payout funding event '{Name}' (event '{EventId}'): funding events do not move our withdrawals",
         evt.Name,
-        evt.Data.Payload.RequestId,
-        transferId
+        evt.Id
       );
       return new Unit();
     }
 
-    var progress = await withdrawalService.RecordPayoutProgress(withdrawalId.Value, attempt,
-      transferId, evt.Data.Payload.Status,
-      outcome == TransferOutcome.Failed ? $"Airwallex transfer {transferId}: {evt.Data.Payload.Status}: {evt.Data.Payload.FailureDescription}. Retry with requeue or mark paid with a receipt." : null);
-    if (progress.IsFailure())
-    {
-      if (outcome is TransferOutcome.Settled or TransferOutcome.Failed)
-        return progress.FailureOrDefault();
-      logger.LogWarning(progress.FailureOrDefault(),
-        "Could not record display-only transfer progress for {WithdrawalId}; acknowledging in-flight event", withdrawalId);
-      return new Unit();
-    }
-    var observed = progress.SuccessOrDefault();
-    if (observed.Record.Method != Domain.Withdrawal.WithdrawalMethod.PayNow
-        || (attempt != null && observed.Payout?.Attempt != attempt)
-        || (observed.Payout?.ConfirmationNumber != null && observed.Payout.ConfirmationNumber != transferId))
-      return new Unit();
+    // Every hint is re-checked, not just the first: the distinct withdrawals
+    // named by our-shaped request-id candidates AND those whose payout carries
+    // a candidate transfer id (bounded: 8 candidates per key). An early
+    // generic hint that merely names some other withdrawal must not hide the
+    // real one, and each withdrawal is decided by its own gateway GET anyway.
+    var targets = new List<(Guid Id, string Hint)>();
+    foreach (
+      var byRequest in body
+        .RequestIds.Select(PayoutPokeBody.ParseOurWithdrawalId)
+        .Where(x => x != null)
+        .Distinct()
+    )
+      targets.Add((byRequest!.Value, "request id"));
 
-    var result = await (
-      outcome switch
+    foreach (var transferId in body.TransferIds)
+    {
+      var found = await withdrawalService.FindIdByTransferId(transferId);
+      if (found.IsFailure())
       {
-        TransferOutcome.Settled => withdrawalService
-          .CompletePayout(withdrawalId.Value, transferId, attempt)
-          .Then(_ => new Unit(), Errors.MapNone),
-        TransferOutcome.Failed => withdrawalService
-          .FailPayout(
-            withdrawalId.Value,
-            $"Airwallex transfer '{transferId}' ended as '{evt.Data.Payload.Status}': {evt.Data.Payload.FailureDescription}. Requeue to retry or mark paid with a receipt.",
-            attempt
-          )
-          .Then(_ => new Unit(), Errors.MapNone),
-        // NEW / PROCESSING / SENT etc: acknowledge, settlement decides later
-        _ => Task.FromResult(new Unit().ToResult()),
+        logger.LogError(
+          "Could not look up the withdrawal for payout event '{Name}' (event '{EventId}') ({Failure}); failing so the gateway redelivers",
+          evt.Name,
+          evt.Id,
+          found.FailureOrDefault().GetType().Name
+        );
+        return new PayoutPokeInfraException(found.FailureOrDefault().GetType().Name);
       }
-    );
+      var withdrawalId = found.SuccessOrDefault();
+      if (withdrawalId != null && targets.All(t => t.Id != withdrawalId.Value))
+        targets.Add((withdrawalId.Value, "transfer id"));
+    }
 
-    // stale events (superseded attempt, already-terminal withdrawal) must be
-    // acknowledged with 2xx or the gateway redelivers them forever
-    if (result.IsFailure() && result.FailureOrDefault() is StalePayoutEventException stale)
+    var anyHandled = false;
+    Result<Unit> firstFailure = new Unit();
+    foreach (var (targetId, hint) in targets)
+    {
+      var (outcome, handled) = await PokeOneInOwnScope(evt, targetId, hint);
+      anyHandled |= handled;
+      if (outcome.IsFailure() && firstFailure.IsSuccess())
+        firstFailure = outcome;
+    }
+    if (firstFailure.IsFailure() || anyHandled)
+      return firstFailure;
+
+    // A request id in the documented payout field that is not ours (and whose
+    // transfer id matches nothing of ours) is a transfer we did not mint:
+    // nothing to re-check. A request_id found only by the generic search
+    // proves nothing about ownership, so that case falls through to the sweep.
+    if (body.ReliableRequestId != null)
     {
       logger.LogWarning(
-        "Ignoring stale Airwallex transfer event '{Name}' for Withdrawal '{WithdrawalId}': {Reason}",
+        "Ignoring Airwallex payout event '{Name}' (event '{EventId}'): request id is not one of ours and the transfer id matches no payout",
         evt.Name,
-        withdrawalId,
-        stale.Message
+        evt.Id
       );
       return new Unit();
     }
-    return result;
+
+    // Unknown layout / nothing to go on: re-check every open PayNow payout
+    return await PokeAllOpen(evt);
+  }
+
+  private async Task<Result<Unit>> PokeAllOpen(AirwallexEvent evt)
+  {
+    var open = await withdrawalService.OpenPayNowPayoutIds(MaxSweepPerPoke);
+    if (open.IsFailure())
+    {
+      logger.LogError(
+        "Could not list open payouts for payout event '{Name}' (event '{EventId}') ({Failure}); failing so the gateway redelivers",
+        evt.Name,
+        evt.Id,
+        open.FailureOrDefault().GetType().Name
+      );
+      return new PayoutPokeInfraException(open.FailureOrDefault().GetType().Name);
+    }
+    var ids = open.SuccessOrDefault();
+    logger.LogInformation(
+      "Airwallex payout event '{Name}' (event '{EventId}') carried no usable ids: re-checking up to {Count} open PayNow payout(s)",
+      evt.Name,
+      evt.Id,
+      ids.Count
+    );
+    // Sequential. Each withdrawal gets its OWN DI scope (so its own EF
+    // context): a failed settlement must never leave tracked entity state
+    // behind that a later withdrawal's SaveChanges could flush. One failing
+    // withdrawal must not starve the rest, so keep going and surface the
+    // first infra failure at the end.
+    Exception? infraFailure = null;
+    var clock = global::System.Diagnostics.Stopwatch.StartNew();
+    for (var i = 0; i < ids.Count; i++)
+    {
+      if (i > 0 && clock.Elapsed >= SweepBudget)
+      {
+        logger.LogWarning(
+          "Airwallex payout sweep for event '{EventId}' stopped after {Done} of {Total}: time budget spent; the next poke / tin sweep continues",
+          evt.Id,
+          i,
+          ids.Count
+        );
+        break;
+      }
+      var (r, _) = await PokeOneInOwnScope(evt, ids[i], "open payout sweep");
+      if (r.IsFailure())
+        infraFailure ??= r.FailureOrDefault();
+    }
+    return infraFailure != null ? infraFailure : new Unit();
+  }
+
+  // Each re-check gets its OWN DI scope (so its own EF context and change
+  // tracker): a failed settlement must never leave tracked entity state
+  // behind that a later withdrawal's SaveChanges could flush.
+  private async Task<(Result<Unit> Outcome, bool Handled)> PokeOneInOwnScope(
+    AirwallexEvent evt,
+    Guid withdrawalId,
+    string hint
+  )
+  {
+    if (scopeFactory == null)
+      return await PokeOne(withdrawalService, evt, withdrawalId, hint);
+    using var scope = scopeFactory.CreateScope();
+    return await PokeOne(
+      scope.ServiceProvider.GetRequiredService<IWithdrawalService>(),
+      evt,
+      withdrawalId,
+      hint
+    );
+  }
+
+  // Re-check one withdrawal from the gateway. Returns success for anything
+  // that is a final answer (settled, failed, still in flight, stale, not
+  // ours, gateway lookup failed — Reconcile itself absorbs gateway GET
+  // failures without writing anything) and a failure only for our own
+  // DB/infra trouble, which a redelivery could fix. Failures are logged by
+  // TYPE only: their messages can carry gateway response bodies or row data.
+  // Handled = the withdrawal was actually re-checked (false: not found /
+  // not reconcilable / stale, so the caller may try another hint)
+  private async Task<(Result<Unit> Outcome, bool Handled)> PokeOne(
+    IWithdrawalService service,
+    AirwallexEvent evt,
+    Guid withdrawalId,
+    string hint
+  )
+  {
+    Result<WithdrawalPrincipal> result;
+    try
+    {
+      // countInconclusive: false => a poke can never advance the strike
+      // counter or park a withdrawal
+      result = await service.Reconcile(withdrawalId, countInconclusive: false);
+    }
+    catch (Exception e)
+    {
+      result = e;
+    }
+
+    if (result.IsSuccess())
+    {
+      logger.LogInformation(
+        "Airwallex payout event '{Name}' (event '{EventId}', matched by {Hint}) re-checked Withdrawal '{WithdrawalId}': now {Status}",
+        evt.Name,
+        evt.Id,
+        hint,
+        withdrawalId,
+        result.SuccessOrDefault().Status.Status
+      );
+      return (new Unit(), true);
+    }
+
+    var failure = result.FailureOrDefault();
+    if (failure is StalePayoutEventException or InvalidWithdrawalOperationException or NotFoundException)
+    {
+      // not reconcilable (not found, not a PayNow payout in a reconcilable
+      // state, superseded attempt): acknowledge or the gateway redelivers
+      // forever
+      logger.LogWarning(
+        "Ignoring Airwallex payout event '{Name}' (event '{EventId}') for Withdrawal '{WithdrawalId}': {Reason}",
+        evt.Name,
+        evt.Id,
+        withdrawalId,
+        failure.GetType().Name
+      );
+      return (new Unit(), false);
+    }
+
+    logger.LogError(
+      "Failed re-checking Withdrawal '{WithdrawalId}' for payout event '{Name}' (event '{EventId}') ({Failure}); failing so the gateway redelivers",
+      withdrawalId,
+      evt.Name,
+      evt.Id,
+      failure.GetType().Name
+    );
+    // our own failure, whatever its type: it must surface as a 5xx so the
+    // gateway redelivers (domain problems such as an inconsistent reserve
+    // would otherwise be mapped to a 4xx by the generic API error mapper)
+    return (new PayoutPokeInfraException(failure.GetType().Name), false);
   }
 
   // Card refunds: refund.* events resolve a fragment of a card-refund
@@ -248,3 +478,8 @@ public class AirwallexWebhookService(
     return (dot >= 0 ? evt.Name[(dot + 1)..] : evt.Name).ToUpperInvariant();
   }
 }
+
+// A payout poke that failed on OUR side (DB / invariant / infra). Deliberately
+// not a domain problem: the webhook answers 5xx so the gateway redelivers.
+public class PayoutPokeInfraException(string cause)
+  : Exception($"Payout poke failed locally ({cause})");

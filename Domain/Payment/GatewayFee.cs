@@ -118,6 +118,11 @@ public record GatewayFeeSyncResult
 
   // more pending sources exist beyond the per-call bound — call again
   public required bool HasMore { get; init; }
+
+  // the gateway kept answering HTTP 429 even after backing off, so this call
+  // stopped early: the sources it did not reach stay pending (HasMore is set)
+  // and a later sync picks them up
+  public bool RateLimited { get; init; }
 }
 
 public interface IGatewayFeeRepository
@@ -152,7 +157,10 @@ public interface IGatewayFeeSource
 
 public interface IGatewayFeeSyncService
 {
-  Task<Result<GatewayFeeSyncResult>> Sync(GatewayFeeSyncQuery query);
+  Task<Result<GatewayFeeSyncResult>> Sync(
+    GatewayFeeSyncQuery query,
+    CancellationToken ct = default
+  );
 }
 
 // Pure upsert planning, shared by the repository and the unit tests: rows
@@ -183,18 +191,26 @@ public static class GatewayFeePlanner
 // gateway for each one's financial transactions and upsert what it returns.
 // A source with no rows yet (gateway fees post with delay) or a failed
 // lookup stays in Missing and is retried by a later sync — one flaky source
-// never fails the batch.
+// never fails the batch. Gateway lookups go through the pacer (spacing, 429
+// backoff); when the gateway keeps rate limiting, the call stops early and
+// leaves the rest of the batch pending instead of hammering through it.
 public class GatewayFeeSyncService(
   IGatewayFeeRepository repo,
   IGatewayFeeSource gateway,
-  ILogger<GatewayFeeSyncService> logger
+  ILogger<GatewayFeeSyncService> logger,
+  GatewayCallPacer? pacer = null
 ) : IGatewayFeeSyncService
 {
   // bound the per-call work so an admin backfilling months of history gets
   // fast, resumable batches instead of one giant request
   public const int MaxSourcesPerSync = 200;
 
-  public async Task<Result<GatewayFeeSyncResult>> Sync(GatewayFeeSyncQuery query)
+  private readonly GatewayCallPacer pacer = pacer ?? new GatewayCallPacer(GatewayPacing.None);
+
+  public async Task<Result<GatewayFeeSyncResult>> Sync(
+    GatewayFeeSyncQuery query,
+    CancellationToken ct = default
+  )
   {
     var sgt = TimeZoneInfo.FindSystemTimeZoneById("Asia/Singapore");
     // inclusive SGT dates -> half-open UTC instant range [after, before)
@@ -222,9 +238,32 @@ public class GatewayFeeSyncService(
 
     var synced = 0;
     var missing = new List<string>();
+    var rateLimited = false;
     foreach (var source in batch)
     {
-      var lines = await gateway.BySource(source);
+      if (ct.IsCancellationRequested)
+      {
+        // not reached: stays pending for the next sync
+        hasMore = true;
+        break;
+      }
+      var lines = await this.pacer.Call(() => gateway.BySource(source), ct);
+      if (!lines.IsSuccess() && GatewayRateLimit.IsRateLimited(lines.FailureOrDefault()))
+      {
+        // the gateway is still rate limiting after the backoff: stop here.
+        // This source and the rest of the batch stay pending for the next
+        // sync (they were never written), instead of hammering through.
+        logger.LogWarning(
+          "Gateway fee sync stopped early: gateway rate limited (HTTP 429) at {SourceType} '{SourceId}'; "
+            + "the remaining sources stay pending for the next run",
+          source.SourceType,
+          source.SourceId
+        );
+        missing.Add(source.SourceId);
+        rateLimited = true;
+        hasMore = true;
+        break;
+      }
       if (!lines.IsSuccess())
       {
         // transient gateway trouble: leave the source for the next sync
@@ -270,6 +309,7 @@ public class GatewayFeeSyncService(
       Synced = synced,
       Missing = missing.ToArray(),
       HasMore = hasMore,
+      RateLimited = rateLimited,
     };
   }
 }
@@ -285,6 +325,9 @@ public record GatewayFeeSyncRunReport
   // distinct sources found still without fee data this run — fees post with
   // delay, so they stay pending and the next run retries them
   public required int Missing { get; init; }
+
+  // the run stopped early because the gateway kept answering HTTP 429
+  public bool RateLimited { get; init; }
 }
 
 // Drains the pending-fee backlog for the recurring sync worker: run Sync
@@ -309,10 +352,14 @@ public class GatewayFeeSyncRunner(
   {
     var batches = 0;
     var synced = 0;
+    var rateLimited = false;
     var missing = new HashSet<string>();
     while (batches < maxBatches && !ct.IsCancellationRequested)
     {
-      var r = await service.Sync(new GatewayFeeSyncQuery { ExcludeSourceIds = missing.ToArray() });
+      var r = await service.Sync(
+        new GatewayFeeSyncQuery { ExcludeSourceIds = missing.ToArray() },
+        ct
+      );
       if (!r.IsSuccess())
         return r.FailureOrDefault();
 
@@ -327,6 +374,12 @@ public class GatewayFeeSyncRunner(
         result.Missing.Length,
         result.HasMore
       );
+      if (result.RateLimited)
+      {
+        // the gateway is still throttling us: leave the rest for the next run
+        rateLimited = true;
+        break;
+      }
       if (!result.HasMore)
         break;
     }
@@ -336,6 +389,7 @@ public class GatewayFeeSyncRunner(
       Batches = batches,
       Synced = synced,
       Missing = missing.Count,
+      RateLimited = rateLimited,
     };
   }
 }
@@ -432,10 +486,16 @@ public record GatewayAccountFeeSweepReport
 public class GatewayAccountFeeSweep(
   IGatewayFeeRepository repo,
   IGatewayAccountFeeSource gateway,
-  ILogger<GatewayAccountFeeSweep> logger
+  ILogger<GatewayAccountFeeSweep> logger,
+  GatewayCallPacer? pacer = null
 )
 {
-  public async Task<Result<GatewayAccountFeeSweepReport>> Sweep(DateTime nowUtc)
+  private readonly GatewayCallPacer pacer = pacer ?? new GatewayCallPacer(GatewayPacing.None);
+
+  public async Task<Result<GatewayAccountFeeSweepReport>> Sweep(
+    DateTime nowUtc,
+    CancellationToken ct = default
+  )
   {
     return await repo
       .LatestAccountFeeTransactedAt()
@@ -448,8 +508,8 @@ public class GatewayAccountFeeSweep(
           nowUtc,
           watermark
         );
-        return gateway
-          .InRange(from, nowUtc)
+        return this
+          .pacer.Call(() => gateway.InRange(from, nowUtc), ct)
           .ThenAwait(lines => repo.Upsert(lines.Select(GatewayAccountFeePlanner.ToRecord)))
           .Then(
             wrote => new GatewayAccountFeeSweepReport

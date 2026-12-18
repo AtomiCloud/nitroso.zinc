@@ -35,6 +35,13 @@ public record GatewayAttemptFact
 
   // the attempt's own captured_amount
   public decimal CapturedAmount { get; init; }
+
+  // payment_method.card details, when the attempt paid by card (null otherwise)
+  public string? CardBrand { get; init; }
+
+  public string? CardLast4 { get; init; }
+
+  public string? CardFingerprint { get; init; }
 }
 
 public record GatewayRefundFact
@@ -42,6 +49,13 @@ public record GatewayRefundFact
   public required decimal Amount { get; init; }
 
   public required string Status { get; init; }
+
+  // the gateway's refund id and the merchant request id: let a refund room
+  // recognise the zinc fragment that this refund IS (see RefundPool.Room).
+  // Null = not known; the room then errs towards the smaller figure.
+  public string? Id { get; init; }
+
+  public string? RequestId { get; init; }
 }
 
 // What the gateway says about ONE intent. Verified=false means the facts are
@@ -82,6 +96,31 @@ public enum PaymentRepairKind
   // row is not a regressed REQUIRES_* row with captured 0 (e.g. CANCELLED, or
   // a partial captured figure). REPORT ONLY — outside what the resync repairs.
   UnexpectedState,
+
+  // The kinds below are produced ONLY by the "credited" resync scope, for a
+  // credited candidate (not SUCCEEDED, linked Deposit row) the plan above has
+  // no row for. All REPORT ONLY, all flagged NeedsHumanLook.
+
+  // the gateway definitively does not know the intent (HTTP 404)
+  GatewayNotFound,
+
+  // the gateway was read and does NOT show the money arriving, yet the
+  // wallet holds a Deposit for it
+  GatewayNotPaid,
+
+  // the intent could not be read freshly (timeout, error, 429)
+  Unverified,
+}
+
+// Why a credited-scope row needs a person to look at it (wire values)
+public static class HumanLookReasons
+{
+  public const string GatewayNotFound = "gateway_not_found";
+  public const string AmountMismatch = "amount_mismatch";
+  public const string Unverified = "unverified";
+  public const string UnexpectedState = "unexpected_state";
+  public const string GatewayNotPaid = "gateway_not_paid";
+  public const string MissedCredit = "missed_credit";
 }
 
 public record PaymentRepair
@@ -113,11 +152,21 @@ public record PaymentRepair
       PaymentRepairKind.MissedCredit => "missed-credit",
       PaymentRepairKind.AmountMismatch => "amount-mismatch",
       PaymentRepairKind.UnexpectedState => "unexpected-state",
+      PaymentRepairKind.GatewayNotFound => "gateway-not-found",
+      PaymentRepairKind.GatewayNotPaid => "gateway-not-paid",
+      PaymentRepairKind.Unverified => "unverified",
       _ => this.Kind.ToString(),
     };
 
   // only a verified restore is ever written
   public bool IsApplicable => this.Kind == PaymentRepairKind.RestoreSucceeded && this.Verified;
+
+  // set by the "credited" scope only (see HumanLookReasons): the row is
+  // report-only and a person should look at it. Null = nothing to look at
+  // (or a scope that does not classify).
+  public string? HumanLookReason { get; init; }
+
+  public bool NeedsHumanLook => this.HumanLookReason is not null;
 }
 
 public record PaymentSyncPlan

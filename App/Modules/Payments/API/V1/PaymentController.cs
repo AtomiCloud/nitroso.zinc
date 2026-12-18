@@ -140,8 +140,14 @@ public class PaymentController(
     return this.ReturnResult(p);
   }
 
+  // The body is read raw and NOT bound to AirwallexEvent by MVC: a typed bind
+  // rejects (400) any signed event whose shape drifted from our model (live
+  // payout events already did), and a 400 means the poke is lost. Payout
+  // events are reduced to name + event id (their ids are mined from the raw
+  // body later); other events keep the typed model, and a body that does not
+  // fit it is still a 400 as before.
   [HttpPost("webhook")]
-  public async Task<ActionResult> Webhook(AirwallexEvent evt)
+  public async Task<ActionResult> Webhook()
   {
     this.Request.Headers.TryGetValue("x-timestamp", out var timestamp);
     this.Request.Headers.TryGetValue("x-signature", out var signature);
@@ -149,6 +155,9 @@ public class PaymentController(
     this.Request.Body.Seek(0, SeekOrigin.Begin);
     using var stream = new StreamReader(this.HttpContext.Request.Body);
     var body = await stream.ReadToEndAsync();
+    var evt = AirwallexEventAdapter.ParseWebhookEvent(body);
+    if (evt == null)
+      return this.BadRequest();
     var o = body.ToObj<object>();
     var payload = JsonSerializer.Serialize(
       o,

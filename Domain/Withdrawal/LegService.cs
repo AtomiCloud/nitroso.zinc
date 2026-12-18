@@ -1,0 +1,226 @@
+using System.Text.RegularExpressions;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Extensions.Logging;
+using CSharp_Result;
+using Domain.Exceptions;
+using Domain.Transaction;
+using Domain.Wallet;
+using Domain.Wallet.Lots;
+using Domain.Withdrawal.Pieces;
+
+namespace Domain.Withdrawal;
+
+public record CreatePiecesWithdrawal(IReadOnlyList<QuotePick> Picks, string? QuoteHash,
+  string? PayNowFullName, string? PayNowPhone, Guid? ClientRequestId = null);
+
+public record CreatedPiecesWithdrawal(WithdrawalPrincipal Principal, bool Replayed);
+
+public interface IWithdrawalLegService
+{
+  Task<Result<WithdrawalPrincipal>> Create(string userId, CreatePiecesWithdrawal request, CancellationToken ct = default);
+  async Task<Result<CreatedPiecesWithdrawal>> CreateWithOutcome(string userId, CreatePiecesWithdrawal request, CancellationToken ct = default) =>
+    (await Create(userId, request, ct)).Then(p => new CreatedPiecesWithdrawal(p, false), Errors.MapNone);
+  Task<Result<WithdrawalPrincipal>> Approve(Guid id, string? payeeName = null);
+  Task<Result<WithdrawalPrincipal>> Approve(Guid id, string? payeeName, IReadOnlyList<ExpectedWithdrawalLeg>? expectedLegs) => Approve(id, payeeName);
+  Task<Result<WithdrawalPrincipal>> Cancel(Guid id, string userId, string note);
+  Task<Result<WithdrawalPrincipal>> Reject(Guid id, string completerId, string note);
+  Task<Result<WithdrawalPrincipal>> Sync(Guid id);
+  Task<Result<WithdrawalPrincipal>> SetPayNowDetails(Guid id, string userId, string? name, string? phone);
+  Task<Result<WithdrawalPrincipal>> SwitchToPayNow(Guid id, Guid legId);
+  Task<Result<WithdrawalPrincipal>> MarkPaid(Guid id, Guid legId, string completerId, Stream receipt);
+  Task<Result<WithdrawalPrincipal>> Reconcile(Guid id);
+  Task<Result<WithdrawalPrincipal>> Reconcile(Guid id, bool countInconclusive) => Reconcile(id);
+  Task<Result<WithdrawalPrincipal>> ObserveRefund(Guid id, int legNo, int attempt, string refundId,
+    PayoutOutcome outcome, string? status, string? arn = null);
+  Task<Result<WithdrawalPrincipal>> ObservePayout(Guid id, int legNo, int attempt, string transferId,
+    PayoutOutcome outcome, string? status, string? reason = null);
+}
+
+public partial class WithdrawalLegService(
+  IWithdrawalLegRepository legsRepo,
+  IWithdrawalPiecesService piecesService,
+  IWithdrawalPiecesRepository piecesRepo,
+  IWithdrawalPiecesSync piecesSync,
+  IWithdrawalPiecesConfig config,
+  IWalletRepository walletRepo,
+  ITransactionRepository transactions,
+  ITransactionGenerator generator,
+  ITransactionManager transactionManager,
+  IWithdrawalRefundRepository refunds,
+  IRefundGateway refundGateway,
+  IPayoutGateway payoutGateway,
+  IWithdrawalStorage storage,
+  IWithdrawalSettingsRepository settingsRepo,
+  IWithdrawalRepository withdrawals,
+  TimeProvider? clock = null,
+  IWithdrawalLegEffects? effects = null,
+  IWithdrawalPayoutLock? payoutLock = null,
+  ILogger<WithdrawalLegService>? logger = null
+) : IWithdrawalLegService
+{
+  private DateTime Now => (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime;
+  private static WithdrawalPiecesException Problem(string code, int status, string detail) => new(code, status, detail);
+
+  private async Task<Result<T>> Money<T>(Func<Task<Result<T>>> body)
+  {
+    for (var attempt = 0; ; attempt++)
+    {
+      try
+      {
+        var result = await transactionManager.Start(body);
+        if (!RetryableMoney(result.FailureOrDefault())) return result;
+      }
+      catch (WithdrawalPiecesException problem) { return problem; }
+      catch (Exception e) when (RetryableMoney(e)) { }
+      if (attempt >= 2) return Problem("wallet_busy", 409, "The wallet changed concurrently. Reload and retry.");
+    }
+  }
+
+  private static bool RetryableMoney(Exception? e) => e != null &&
+    (e is System.Data.Common.DbException { SqlState: "40001" or "40P01" }
+      || RetryableMoney(e.InnerException));
+
+  private async Task<Result<WithdrawalPrincipal>> AfterCommit(Result<WithdrawalPrincipal> result, Guid? withdrawalId = null)
+  {
+    var id = result.IsSuccess() ? result.Get().Id : withdrawalId;
+    if (id != null && effects != null)
+    {
+      try
+      {
+        await effects.TryDeliver(id.Value);
+        if (result.IsSuccess())
+        {
+          var fresh = await withdrawals.Get(id.Value, null);
+          if (fresh.IsSuccess() && fresh.Get() is { } w) return w.Principal;
+          if (fresh.IsFailure()) logger?.LogError(fresh.FailureOrDefault(), "Post-commit withdrawal refresh failed for {WithdrawalId}", id);
+        }
+      }
+      catch (Exception error) { logger?.LogError(error, "Post-commit withdrawal effects or refresh failed for {WithdrawalId}; committed result retained", id); }
+    }
+    return result;
+  }
+
+  public async Task<Result<WithdrawalPrincipal>> Create(string userId, CreatePiecesWithdrawal request, CancellationToken ct = default) =>
+    (await CreateWithOutcome(userId, request, ct)).Then(p => p.Principal, Errors.MapNone);
+
+  public Task<Result<CreatedPiecesWithdrawal>> CreateWithOutcome(string userId, CreatePiecesWithdrawal request, CancellationToken ct = default)
+  {
+    if (!config.Enabled)
+      return Task.FromResult<Result<CreatedPiecesWithdrawal>>(Problem(PiecesProblem.NotEnabled, 400, "Withdrawal by pieces is not enabled."));
+    if (request.ClientRequestId is null || request.ClientRequestId == Guid.Empty)
+      return Task.FromResult<Result<CreatedPiecesWithdrawal>>(Problem(PiecesProblem.AmountInvalid, 400, "A nonempty clientRequestId UUID is required."));
+    return Money<CreatedPiecesWithdrawal>(async () =>
+    {
+      var locked = await legsRepo.LockWallet(userId).NullToError(userId);
+      if (locked.IsFailure()) return locked.FailureOrDefault();
+      var existing = await legsRepo.FindByClientRequestId(locked.Get().Id, request.ClientRequestId.Value);
+      if (existing.IsFailure()) return existing.FailureOrDefault();
+      var detailsR = Details(request.PayNowFullName, request.PayNowPhone, false);
+      if (detailsR.IsFailure())
+        return existing.Get() is { Principal: var saved }
+          ? new WithdrawalPiecesException("idempotency_conflict", 409,
+            "This clientRequestId was already used with a different withdrawal request.", withdrawalId: saved.Id)
+          : detailsR.FailureOrDefault();
+      var bodyHash = CreateBodyHash(request.Picks, detailsR.Get().Name, detailsR.Get().Phone);
+      if (existing.Get() is { Principal: var original })
+      {
+        if (original.ClientRequestHash != bodyHash)
+          return new WithdrawalPiecesException("idempotency_conflict", 409,
+            "This clientRequestId was already used with a different withdrawal request.", withdrawalId: original.Id);
+        return new CreatedPiecesWithdrawal(original, true);
+      }
+      // Read the quote AFTER taking the wallet row lock, so racing creates
+      // cannot both quote and reserve the same usable piece.
+      var inputR = await piecesService.BuildQuoteInput(userId, request.Picks, true, ct);
+      if (inputR.IsFailure()) return inputR.FailureOrDefault();
+      var input = inputR.Get();
+      var check = WithdrawalQuoter.Check(request.QuoteHash, input, Now, out var quote);
+      if (check != QuoteTokenCheck.Valid)
+      {
+        var freshR = WithdrawalQuoter.Quote(input with { IssuedAt = Now });
+        if (freshR.IsFailure()) return freshR.FailureOrDefault();
+        return new WithdrawalPiecesException("quote_changed", 409, "The withdrawal quote changed. Review the fresh quote.", freshR.Get());
+      }
+      var q = quote!;
+      var details = Details(request.PayNowFullName, request.PayNowPhone, q.NeedsPayNowDetails);
+      if (details.IsFailure()) return details.FailureOrDefault();
+      var (name, phone) = details.Get();
+      var snapshotR = await piecesRepo.Load(userId, ct).NullToError(userId);
+      if (snapshotR.IsFailure()) return snapshotR.FailureOrDefault();
+      var snapshot = snapshotR.Get();
+      var id = Guid.NewGuid();
+      WithdrawalLegSlice Slice(Guid lotId, decimal amount) {
+        var lot = snapshot.Lots.Single(l => l.Id == lotId);
+        var intent = lot.PaymentId is Guid paymentId && snapshot.Payments.TryGetValue(paymentId, out var payment)
+          ? payment.IntentId : null;
+        return new(lotId, amount, 0, lot.Source, lot.CreatedAt, lot.PaymentId, intent);
+      }
+      var legs = q.CardLegs.Select(c => new WithdrawalLeg {
+        Id = Guid.NewGuid(), WithdrawalId = id, Rail = WithdrawalLegRail.Card,
+        Gross = c.Gross, Fee = c.Fee, Net = c.Net, AbsorbedByFee = c.AbsorbedByFee,
+        Status = c.AbsorbedByFee ? WithdrawalLegStatus.Skipped : WithdrawalLegStatus.Pending,
+        Verified = c.Verified, Card = c.Card, Slices = [Slice(c.LotId, c.Gross) with { Fee = c.Fee }],
+      }).ToList();
+      if (q.PayNowLeg is { } pn)
+      {
+        var remainingFee = pn.Fee;
+        // Within the PayNow leg, retain a deterministic fee lineage. The
+        // contract allocates to this rail first; newest funding goes first.
+        var slices = pn.Parts.Select(p => Slice(p.LotId, p.Amount))
+          .OrderByDescending(s => s.PieceCreatedAt).ThenBy(s => s.LotId).Select(s => {
+            var fee = Math.Min(s.Amount, remainingFee); remainingFee -= fee;
+            return s with { Fee = fee };
+          }).ToArray();
+        legs.Add(new WithdrawalLeg {
+          Id = Guid.NewGuid(), WithdrawalId = id, Rail = WithdrawalLegRail.PayNow,
+          Gross = pn.Gross, Fee = pn.Fee, Net = pn.Net, AbsorbedByFee = pn.AbsorbedByFee,
+          Status = pn.AbsorbedByFee ? WithdrawalLegStatus.Skipped : WithdrawalLegStatus.Pending,
+          Verified = pn.Verified, Slices = slices,
+        });
+      }
+      legs = legs.Select((leg, index) => leg with { LegNo = index + 1 }).ToList();
+      var principal = new WithdrawalPrincipal {
+        Id = id, CreatedAt = Now, Flow = WithdrawalFlow.Pieces, QuoteHash = q.QuoteHash,
+        ClientRequestId = request.ClientRequestId, ClientRequestHash = bodyHash,
+        SyncedAt = q.SyncedAt, Verified = q.Verified, Legs = legs,
+        Record = new WithdrawalRecord { Amount = q.TotalGross, Method = WithdrawalMethod.Pieces,
+          PayeeName = name, PayNowNumber = phone },
+        Status = new WithdrawalStatus { Status = WithdrawStatus.Pending }, Complete = null, Payout = null,
+      };
+      var wallet = locked.Get();
+      var ledger = generator.CreateWithdrawalRequest(principal.Record) with { WithdrawalId = id };
+      var reserved = await walletRepo.PrepareWithdraw(wallet.Id, q.TotalGross,
+        new WalletMutation(ledger) { Picks = input.Picks.Select(p => new LotPick(p.LotId, p.Amount)).ToArray() }).NullToError(wallet.Id.ToString());
+      if (reserved.IsFailure()) return reserved.FailureOrDefault();
+      var recorded = await transactions.Create(wallet.Id, ledger);
+      if (recorded.IsFailure()) return recorded.FailureOrDefault();
+      return (await legsRepo.Create(wallet.Id, principal)).Then(p => new CreatedPiecesWithdrawal(p, false), Errors.MapNone);
+    });
+  }
+
+  private static string CreateBodyHash(IReadOnlyList<QuotePick> picks, string? name, string? phone) =>
+    Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new {
+      Picks = picks.OrderBy(p => p.LotId).Select(p => new { p.LotId, Amount = p.Amount.ToString("G29", System.Globalization.CultureInfo.InvariantCulture) }),
+      Name = name, Phone = phone,
+    }))));
+
+  public static Result<(string? Name, string? Phone)> Details(string? name, string? phone, bool required)
+  {
+    name = name?.Trim().Normalize();
+    phone = phone?.Trim();
+    if (!required && string.IsNullOrEmpty(name) && string.IsNullOrEmpty(phone))
+      return ((string?)null, (string?)null);
+    if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(phone))
+      return Problem("paynow_details_required", 400, "The legal PayNow name and mobile number are required.");
+    if (!PayNowTransferFields.ValidPayeeName(name))
+      return Problem("payee_name_invalid", 400, "The PayNow name must contain 2–140 valid name characters.");
+    // Accept only the four documented formats; never silently discard
+    // arbitrary punctuation or country prefixes from a beneficiary number.
+    var match = Regex.Match(phone, @"\A(?:\+65[ -]?)?([89][0-9]{3}) ?([0-9]{4})\z");
+    if (!match.Success)
+      return Problem("paynow_phone_invalid", 400, "Use a Singapore mobile number starting with 8 or 9.");
+    return (name, $"+65-{match.Groups[1].Value}{match.Groups[2].Value}");
+  }
+}

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Domain.Payment;
+using Domain.Withdrawal;
 
 namespace App.Modules.Payments.Airwallex;
 
@@ -31,7 +32,56 @@ public class AirwallexEventAdapter
       AdditionalData = JsonDocument.Parse("{}"),
     };
     var complete = record.Status == PaymentStatusGuard.Succeeded;
+    // The method is recorded ONLY from the event that captured the money: an
+    // earlier event's latest attempt may be a failed try with another method,
+    // and a recorded method is never overwritten (it fixes the lot source).
+    if (complete)
+    {
+      var method = AirwallexMethodExtractor.FromEventAttempt(evt.Data.Payload.LatestPaymentAttempt);
+      if (method is not null)
+        record = record.WithMethod(method);
+    }
     return (id, record, complete);
+  }
+
+  // Webhook body -> event. Payout (transfer) events are reduced to name + id
+  // so a drifted payload shape can never make the typed bind fail; anything
+  // else binds to the typed model. null = not a JSON object / does not fit
+  // (the caller answers 400).
+  public static AirwallexEvent? ParseWebhookEvent(string body)
+  {
+    try
+    {
+      using var doc = JsonDocument.Parse(body);
+      if (doc.RootElement.ValueKind != JsonValueKind.Object)
+        return null;
+      // envelope keys are matched case-insensitively, like MVC's web defaults
+      var name = RootString(doc.RootElement, "name") ?? "";
+      var shell = new AirwallexEvent { Name = name };
+      if (IsTransferEvent(shell))
+      {
+        shell.Id = RootString(doc.RootElement, "id") ?? "";
+        return shell;
+      }
+      var typed = JsonSerializer.Deserialize<AirwallexEvent>(
+        body,
+        new JsonSerializerOptions(JsonSerializerDefaults.Web)
+      );
+      // what MVC's required-member validation used to reject with a 400
+      return typed?.Data == null ? null : typed;
+    }
+    catch (JsonException)
+    {
+      return null;
+    }
+  }
+
+  private static string? RootString(JsonElement root, string key)
+  {
+    foreach (var prop in root.EnumerateObject())
+      if (prop.Name.Equals(key, StringComparison.OrdinalIgnoreCase) && prop.Value.ValueKind == JsonValueKind.String)
+        return prop.Value.GetString();
+    return null;
   }
 
   // True for payout (transfer.*) events, which resolve a Withdrawal instead
@@ -60,6 +110,14 @@ public class AirwallexEventAdapter
   ) ProcessRefundEvent(AirwallexEvent evt)
   {
     var requestId = evt.Data.Payload.RequestId ?? "";
+    if (WithdrawalLegRequestId.TryParse(requestId, out var legWithdrawalId, out _, out var legAttempt))
+    {
+      var legStatus = evt.Data.Payload.Status?.ToUpperInvariant() ?? "";
+      var legOutcome = AirwallexRefundStatuses.Settled.Contains(legStatus) ? TransferOutcome.Settled
+        : AirwallexRefundStatuses.Failed.Contains(legStatus) ? TransferOutcome.Failed : TransferOutcome.InFlight;
+      return (legWithdrawalId, requestId, evt.Data.Payload.Id, legAttempt, legOutcome,
+        string.IsNullOrWhiteSpace(evt.Data.Payload.AcquirerReferenceNumber) ? null : evt.Data.Payload.AcquirerReferenceNumber);
+    }
     Guid? withdrawalId = null;
     int? attempt = null;
     var parts = requestId.Split('-');
@@ -100,6 +158,13 @@ public class AirwallexEventAdapter
   ) ProcessTransferEvent(AirwallexEvent evt)
   {
     var requestId = evt.Data.Payload.RequestId ?? "";
+    if (WithdrawalLegRequestId.TryParse(requestId, out var legWithdrawalId, out _, out var legAttempt))
+    {
+      var legStatus = evt.Data.Payload.Status?.ToUpperInvariant() ?? "";
+      var legOutcome = SettledStatuses.Contains(legStatus) ? TransferOutcome.Settled
+        : FailedStatuses.Contains(legStatus) ? TransferOutcome.Failed : TransferOutcome.InFlight;
+      return (legWithdrawalId, evt.Data.Payload.Id, legAttempt, legOutcome);
+    }
     var cut = requestId.LastIndexOf('-');
     Guid? withdrawalId = null;
     int? attempt = null;

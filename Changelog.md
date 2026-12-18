@@ -1,3 +1,21 @@
+## [1.82.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.81.0...v1.82.0) (2026-12-18)
+
+
+### ✨ Features ✨
+
+* **withdrawals:** create and cancel quoted piece withdrawals ([00c99ae](https://github.com/AtomiCloud/nitroso.zinc/commit/00c99ae21eae3fd55f6ff80e48a317fc569130e8))
+* **withdrawals:** replay create requests and expose executable legs ([aa8a5b4](https://github.com/AtomiCloud/nitroso.zinc/commit/aa8a5b482ebb630a03ad171cf43bce96a88f0cbc))
+* **withdrawals:** scope staff PayNow detail updates ([9817634](https://github.com/AtomiCloud/nitroso.zinc/commit/98176345961cedd345f2c6f0929edc474c47b7a9))
+
+
+### 🐛 Bug Fixes 🐛
+
+* **withdrawals:** freeze attempted beneficiaries and expose create identity ([6022d1a](https://github.com/AtomiCloud/nitroso.zinc/commit/6022d1aef31ebd8ccc6394d37bc6da9ce5248084))
+* **withdrawals:** keep nested leg failure signals consistent ([a18cc13](https://github.com/AtomiCloud/nitroso.zinc/commit/a18cc13728278d5eb317a2071771795dc7707856))
+* **withdrawals:** match leg rail responses and reject zero net ([d8c45bf](https://github.com/AtomiCloud/nitroso.zinc/commit/d8c45bfa79aac99ddc1f9d2bda492e4d0a80ae82))
+* **withdrawals:** preserve accepted details across delivery failures ([4a5eacb](https://github.com/AtomiCloud/nitroso.zinc/commit/4a5eacb9577921996da5c9eed3af94f3e0965d1b))
+* **withdrawals:** validate retries and preserve customer error contracts ([cdfae10](https://github.com/AtomiCloud/nitroso.zinc/commit/cdfae10d2fac7fc70fec59fdc811b141f8d5ac6b))
+
 ## [1.81.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.80.0...v1.81.0) (2026-12-18)
 
 

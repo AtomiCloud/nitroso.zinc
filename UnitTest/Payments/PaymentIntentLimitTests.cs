@@ -67,10 +67,11 @@ public class PaymentIntentLimitTests
     public Task<Result<Payment?>> UpdateByRef(string reference, PaymentRecord record) => throw new NotSupportedException();
     public Task<Result<Unit?>> DeleteById(Guid id) => throw new NotSupportedException();
     public Task<Result<Unit?>> DeleteByRef(string reference) => throw new NotSupportedException();
+    public Task<Result<bool>> TryMarkCredited(Guid paymentId, Guid walletId, decimal amount) => throw new NotSupportedException();
   }
 
   private static PaymentService Service(IPaymentRepository repo, IPaymentGateway gateway, IPaymentIntentLimits? limits) =>
-    new(repo, gateway, null!, null!, null!, null!, null!, limits);
+    new(repo, gateway, null!, null!, null!, null!, null!, limits: limits);
 
   [Fact]
   public async Task Creates_up_to_the_cap_then_refuses_before_calling_the_gateway()

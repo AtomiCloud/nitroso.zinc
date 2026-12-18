@@ -71,9 +71,9 @@ public class PayoutPokeRepositoryTests(WalletPiecesLivePostgres postgres)
     var allRes = await repo.OpenPayoutIds(50);
     allRes.IsSuccess().Should().BeTrue();
     var all = allRes.SuccessOrDefault()!;
-    all.Should().Equal(oldest, middle, newest, cardOld, cardNew);
+    all.Should().Equal(oldest, cardOld, middle, cardNew, newest);
 
-    // bounded: card refunds take at most half of the cap, oldest first
+    // bounded: card refunds take at most half of the cap, oldest first, interleaved
     var cappedRes = await repo.OpenPayoutIds(2);
     cappedRes.IsSuccess().Should().BeTrue();
     var capped = cappedRes.SuccessOrDefault()!;
@@ -85,7 +85,12 @@ public class PayoutPokeRepositoryTests(WalletPiecesLivePostgres postgres)
       await stamp.Withdrawals.Where(x => x.Id == oldest).ExecuteUpdateAsync(s => s.SetProperty(x => x.GatewayCheckedAt, DateTime.UtcNow));
     var rotated = await repo.OpenPayoutIds(50);
     rotated.IsSuccess().Should().BeTrue();
-    rotated.SuccessOrDefault()!.Should().Equal(middle, newest, oldest, cardOld, cardNew);
+    rotated.SuccessOrDefault()!.Should().Equal(middle, cardOld, newest, cardNew, oldest);
+
+    // card refunds rotate by their own last look too
+    await using (var stamp = postgres.Context())
+      await stamp.Withdrawals.Where(x => x.Id == cardOld).ExecuteUpdateAsync(s => s.SetProperty(x => x.GatewayCheckedAt, DateTime.UtcNow));
+    (await repo.OpenPayoutIds(50)).SuccessOrDefault()!.Should().Equal(middle, cardNew, newest, cardOld, oldest);
   }
 
   [LocalPostgresFact]

@@ -126,6 +126,21 @@ public class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres) : ICla
 
     public Task Promo(decimal amount) => Credit(amount, Generator.Promotional(amount, "Synthetic promotional credit"), null);
 
+    // an admin outflow: the replay collects it from the OLDEST pieces first
+    public async Task Outflow(decimal amount)
+    {
+      var ledger = Generator.AdminOutflow(amount, "Synthetic outflow");
+      await using var db = pg.Context();
+      var done = await Manager(db).Start<TransactionPrincipal>(async () =>
+      {
+        var moved = await Wallets(db).Collect(Wallet, amount, new WalletMutation(ledger));
+        if (moved.IsFailure()) return moved.FailureOrDefault()!;
+        return await Txs(db).Create(Wallet, ledger);
+      });
+      done.IsSuccess().Should().BeTrue(done.FailureOrDefault()?.ToString());
+      await Task.Delay(5);
+    }
+
     public async Task<WithdrawalPrincipal> CreateCard(decimal amount) => Ok(await Run(s => s.Create(User,
       new WithdrawalRecord { Amount = amount, Method = WithdrawalMethod.CardRefund, PayNowNumber = null })));
 
@@ -337,10 +352,12 @@ public class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres) : ICla
     var a = Task.Run(() => rig.Run(s => s.Approve(w.Id)));
     await entered.Task.WaitAsync(TimeSpan.FromSeconds(30));
     var cancel = Task.Run(() => rig.Run(s => s.Cancel(w.Id, rig.User, "changed my mind")));
-    try { await BlockedOnAdvisoryLock(cancel); }
+    bool blocked;
+    try { blocked = await BlockedOnAdvisoryLock(cancel); }
     finally { release.TrySetResult(); }
     await Task.WhenAll(a, cancel).WaitAsync(TimeSpan.FromSeconds(30));
 
+    blocked.Should().BeTrue("the cancel must wait for the in-flight send");
     cancel.Result.IsFailure().Should().BeTrue();
     rig.Gateway.RefundCalls.Should().ContainSingle();
     (await rig.Read(w.Id)).Status.Status.Should().Be(WithdrawStatus.Processing);
@@ -619,10 +636,11 @@ public class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres) : ICla
     await using var db = postgres.Context();
     var repo = new WithdrawalRepository(db, NullLogger<WithdrawalRepository>.Instance);
 
-    // pieces off: no provenance, the ledger rule applies
-    var none = (await repo.LegacyFunding(rig.Wallet, id)).Get();
-    none.Should().Be(new LegacyFunding(10m, 40m, 20m, null));
-    LegacyPromoRule.CanApprove(none).Should().BeTrue();
+    // pieces off: the clean ledger replay attributes the reserve oldest-first (PayNow)
+    var replayed = (await repo.LegacyFunding(rig.Wallet, id)).Get();
+    (replayed.Promotional, replayed.Usable, replayed.WithdrawReserve, replayed.ReservedFromPromo).Should().Be((10m, 40m, 20m, 0m));
+    replayed.Replayed.Should().NotBeNull();
+    LegacyPromoRule.CanApprove(replayed).Should().BeTrue();
 
     // pieces recorded this reserve's lots: SGD 5 came from a promotional lot
     var promoLot = Guid.NewGuid();
@@ -639,5 +657,57 @@ public class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres) : ICla
     var known = (await repo.LegacyFunding(rig.Wallet, id)).Get();
     known.ReservedFromPromo.Should().Be(5m);
     LegacyPromoRule.CanApprove(known).Should().BeFalse();
+  }
+
+  [LocalPostgresFact]
+  public async Task Legacy_create_allows_cash_once_the_replay_shows_the_promo_was_spent()
+  {
+    var rig = await NewRig();
+    await rig.Promo(10);           // oldest piece
+    await rig.PayNowDeposit(50);
+    await rig.Outflow(10);         // collected oldest-first: the promo is gone
+    (await rig.Books()).Should().Be((50m, 0m));
+
+    Rig.Ok(await rig.CreatePayNow(50));
+    (await rig.Books()).Should().Be((0m, 50m));
+  }
+
+  [LocalPostgresFact]
+  public async Task Legacy_create_falls_back_to_the_conservative_rule_when_the_replay_does_not_match()
+  {
+    var rig = await NewRig();
+    await rig.Promo(10);
+    await rig.PayNowDeposit(50);
+    await rig.Outflow(10);
+    // drift: the wallet no longer equals its ledger, so provenance is unknown
+    await rig.Execute($"UPDATE \"Wallets\" SET \"Usable\" = 51 WHERE \"Id\" = {rig.Wallet}");
+
+    (await rig.CreatePayNow(41.01m)).IsFailure().Should().BeTrue("promo assumed still held: 51 - 10");
+    Rig.Ok(await rig.CreatePayNow(41));
+  }
+
+  [LocalPostgresFact]
+  public async Task A_webhook_poke_never_waits_for_an_in_flight_send()
+  {
+    var rig = await NewRig();
+    await rig.Card(50);
+    var w = await rig.CreateCard(40);
+    rig.UseListing();
+    rig.Gateway.RefundBehavior = LostResponse(rig);
+    (await rig.Run(s => s.Approve(w.Id))).IsFailure().Should().BeTrue();
+    rig.Gateway.RefundBehavior = null;
+
+    // another request holds the send lock: the poke skips instead of blocking
+    await using (var db = postgres.Context())
+    await using (await new WithdrawalPayoutDeliveryRepository(db).Lock(w.Id))
+    {
+      var poke = rig.Run(s => s.Reconcile(w.Id, countInconclusive: false, openPayoutSweep: true));
+      (await poke.WaitAsync(TimeSpan.FromSeconds(10))).IsSuccess().Should().BeTrue();
+      (await rig.Fragments(w.Id)).Single().AirwallexRefundId.Should().BeNull("nothing is bound without the lock");
+    }
+
+    Rig.Ok(await rig.Run(s => s.Reconcile(w.Id, countInconclusive: false, openPayoutSweep: true)));
+    (await rig.Fragments(w.Id)).Single().AirwallexRefundId.Should().Be(RefundId(w.Id, 1, 0));
+    (await rig.Read(w.Id)).Payout!.GatewayCheckedAt.Should().NotBeNull("the sweep rotates by the last look");
   }
 }

@@ -1434,13 +1434,25 @@ public class WithdrawalService(
 
     if (w.Principal.Record.Method == WithdrawalMethod.CardRefund)
     {
-      // under the send lock: a recovered refund id is never bound while an
+      // Under the send lock: a recovered refund id is never bound while an
       // approve of this withdrawal is mid-send (none of the transitions below
-      // takes the lock again)
+      // takes the lock again). A webhook poke never waits for it: when an
+      // approve is sending, the poke skips and the next sweep looks again.
       Result<WithdrawalPrincipal>? resolved;
       bool healthyWait;
-      await using (var held = await this.SendLock(id))
+      IAsyncDisposable? held = null;
+      if (payoutLock != null)
+      {
+        held = countInconclusive ? await payoutLock.Lock(id) : await payoutLock.TryLock(id);
+        if (held == null)
+          return w.Principal;
+      }
+      await using (held)
+      {
         (resolved, healthyWait) = await this.ReconcileCardRefund(id, payout);
+        if (resolved == null)
+          await this.StampCardCheck(id, payout.Attempt);
+      }
       if (resolved != null)
         return resolved.Value;
       // the gateway confirmed every pending refund is alive and on its way:
@@ -1971,6 +1983,10 @@ public class WithdrawalService(
   // claim transaction.
   private async Task<Result<int>> GuardLegacyPromoApprove(Withdrawal w)
   {
+    // only a FIRST approval: a re-drive resends a payout already approved, and
+    // refusing it (after ordinary spending moved Usable) would strand money in flight
+    if (w.Principal.Status.Status != WithdrawStatus.Pending)
+      return 0;
     var fundingR = await repo.LegacyFunding(w.Wallet.Id, w.Principal.Id);
     if (fundingR.IsFailure())
       return fundingR.FailureOrDefault();
@@ -2012,11 +2028,32 @@ public class WithdrawalService(
         .NullToError(id.ToString());
     });
 
+  // Best-effort: when the open-payout sweep last looked at this card
+  // withdrawal (it orders by it, so a row whose fragments cannot be looked up
+  // never hogs the head of the list). Fresh read, still this Processing
+  // attempt; a concurrent change wins and the stamp is skipped.
+  private async Task StampCardCheck(Guid id, int attempt)
+  {
+    await transactionManager.Start<int>(async () =>
+    {
+      var read = await repo.Get(id, null).NullToError(id.ToString());
+      if (read.IsFailure()) return read.FailureOrDefault();
+      var p = read.SuccessOrDefault().Principal;
+      if (p.Status.Status != WithdrawStatus.Processing || p.Payout is not { } payout || payout.Attempt != attempt)
+        return 0;
+      var saved = await repo.Update(null, id, null, null, null, payout with { GatewayCheckedAt = DateTime.UtcNow });
+      return saved.IsFailure() ? saved.FailureOrDefault() : 1;
+    });
+  }
+
   // The final send fence, re-read immediately before a refund POST: the
   // withdrawal must still be this Processing, unconfirmed attempt inside the
   // safe resend window, and the fragment must still be the same Created row
   // with no refund id. Returns null when the POST may go, else the status
-  // that stopped it.
+  // that stopped it. Webhook parks (FailRefundFragment) and the sweep's strike
+  // park do not take the send lock, so one POST may still leave in the gap
+  // after this read; that refund is live at the gateway, and Reject / Requeue /
+  // Complete wait on the lock and see it (GuardCardRelease) before deciding.
   private Task<Result<WithdrawStatus?>> StillSendable(Guid id, WithdrawalPayout claimed, WithdrawalRefundFragment fragment) =>
     transactionManager.Start<WithdrawStatus?>(async () =>
     {

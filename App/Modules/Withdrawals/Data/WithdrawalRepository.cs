@@ -319,19 +319,26 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
   }
 
   // Open automated payouts, capped at `limit`: PayNow payouts (Processing with
-  // payout bookkeeping) least-recently-checked first (oldest first within
-  // ties), then legacy card-refund withdrawals still Processing with payout
-  // bookkeeping — their refunds were never swept, so ones whose create
-  // response was lost sat unresolved. Card refunds take at most half of the
-  // cap (never-checked fragments first, then oldest), so they can never starve
-  // the PayNow payouts, nor the other way round.
+  // payout bookkeeping) and legacy card-refund withdrawals still Processing
+  // with payout bookkeeping — their refunds were never swept, so ones whose
+  // create response was lost sat unresolved. Each list is least-recently-
+  // checked first (every card re-check stamps the withdrawal's
+  // GatewayCheckedAt), oldest first within ties. Card refunds take at most
+  // half of the cap and the two lists are interleaved, so neither rail can
+  // starve the other in a capped, time-boxed sweep.
   public async Task<Result<IReadOnlyList<Guid>>> OpenPayoutIds(int limit)
   {
     try
     {
       var cards = await this.OpenLegacyCardRefundIds(limit / 2);
       var payNow = await this.OpenPayNowIds(limit - cards.Count);
-      return payNow.Concat(cards).ToList();
+      var merged = new List<Guid>(payNow.Count + cards.Count);
+      for (var i = 0; i < Math.Max(payNow.Count, cards.Count); i++)
+      {
+        if (i < payNow.Count) merged.Add(payNow[i]);
+        if (i < cards.Count) merged.Add(cards[i]);
+      }
+      return merged;
     }
     catch (Exception e)
     {
@@ -346,13 +353,11 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
     var processing = (byte)WithdrawStatus.Processing;
     var card = (byte)WithdrawalMethod.CardRefund;
     var legacy = (byte)WithdrawalFlow.Legacy;
-    var created = (byte)RefundFragmentStatus.Created;
     return await db
       .Withdrawals.AsNoTracking()
       .Where(x => x.Flow == legacy && x.Status == processing && x.Method == card && x.Fee != null)
-      .Select(x => new { x.Id, x.CreatedAt, Checked = x.Refunds.Where(f => f.Status == created).Min(f => f.GatewayCheckedAt) })
-      .OrderBy(x => x.Checked != null)
-      .ThenBy(x => x.Checked)
+      .OrderBy(x => x.GatewayCheckedAt != null)
+      .ThenBy(x => x.GatewayCheckedAt)
       .ThenBy(x => x.CreatedAt)
       .ThenBy(x => x.Id)
       .Take(limit)
@@ -395,7 +400,7 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
     {
       var promotional = (short)TransactionType.Promotional;
       var wallet = await db.Wallets.AsNoTracking().Where(w => w.Id == walletId)
-        .Select(w => new { w.Usable, w.WithdrawReserve }).SingleOrDefaultAsync();
+        .Select(w => new { w.Usable, w.BookingReserve, w.WithdrawReserve }).SingleOrDefaultAsync();
       if (wallet == null) return new EntityNotFound("Wallet not found", typeof(WalletPrincipal), walletId.ToString()).ToException();
       var promo = await db.Transactions.AsNoTracking()
         .Where(t => t.WalletId == walletId && t.TransactionType == promotional && t.To == Accounts.Usable.DisplayName)
@@ -412,7 +417,27 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
         if (slices.Count > 0)
           reservedFromPromo = slices.Where(s => s.Source == (short)Domain.Wallet.Lots.LotSource.Promo).Sum(s => s.Amount);
       }
-      return new LegacyFunding(promo, wallet.Usable, wallet.WithdrawReserve, reservedFromPromo);
+      // No recorded provenance (App:WalletPiecesEnabled off): replay the
+      // wallet's ledger with the same pure LedgerReplay the pieces cutover
+      // uses. Trusted only when the replay is clean (no failure, no ambiguous
+      // or amount-only match, no metadata issue) and its pieces equal the
+      // wallet's balances exactly; otherwise the caller falls back to the
+      // conservative rule.
+      Domain.Wallet.Lots.LotState? replayed = null;
+      if (reservedFromPromo == null)
+      {
+        var loaded = await App.Modules.Wallets.Data.Lots.WalletPiecesReplay.Load(db, walletId);
+        var balance = new WalletRecord { Usable = wallet.Usable, BookingReserve = wallet.BookingReserve, WithdrawReserve = wallet.WithdrawReserve };
+        if (App.Modules.Wallets.Data.Lots.WalletPiecesReplay.CanActivate(loaded)
+            && Domain.Wallet.Lots.LotEngine.Matches(loaded.Replay.State, balance))
+        {
+          replayed = loaded.Replay.State;
+          var promoLots = replayed.Lots.Where(l => l.Source == Domain.Wallet.Lots.LotSource.Promo).Select(l => l.Id).ToHashSet();
+          if (withdrawalId is { } wid && replayed.Withdrawals.TryGetValue(wid, out var held))
+            reservedFromPromo = held.Where(x => promoLots.Contains(x.LotId)).Sum(x => x.Amount);
+        }
+      }
+      return new LegacyFunding(promo, wallet.Usable, wallet.WithdrawReserve, reservedFromPromo, replayed);
     }
     catch (Exception e)
     {

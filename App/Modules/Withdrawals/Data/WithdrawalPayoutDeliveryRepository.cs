@@ -28,6 +28,21 @@ public class WithdrawalPayoutDeliveryRepository(MainDbContext db) : IWithdrawalP
     }
     catch { await db.Database.CloseConnectionAsync(); throw; }
   }
+  public async Task<IAsyncDisposable?> TryLock(Guid id)
+  {
+    await db.Database.OpenConnectionAsync();
+    try
+    {
+      var lockKey = id.ToString();
+      var taken = await db.Database
+        .SqlQuery<bool>($"SELECT pg_try_advisory_lock(hashtextextended({lockKey}, 0)) AS \"Value\"")
+        .SingleAsync();
+      if (taken) return new HeldLock(db, id);
+      await db.Database.CloseConnectionAsync();
+      return null;
+    }
+    catch { await db.Database.CloseConnectionAsync(); throw; }
+  }
   private sealed class HeldLock(MainDbContext db, Guid id) : IAsyncDisposable
   {
     public async ValueTask DisposeAsync()

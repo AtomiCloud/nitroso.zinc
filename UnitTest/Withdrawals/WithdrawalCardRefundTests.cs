@@ -51,6 +51,23 @@ public class WithdrawalCardRefundTests
     h.Repo.StatusWrites.Should().BeEmpty();
   }
 
+  // a re-drive resends a payout that was already approved: ordinary spending
+  // since then must not strand the money in flight
+  [Fact]
+  public async Task Card_refund_redrive_is_not_blocked_by_the_promo_gate()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Processing, WithdrawalMethod.CardRefund,
+      new WithdrawalPayout { ConfirmationNumber = null, Fee = Fee, Attempt = 1, RequestedAt = DateTime.UtcNow });
+    var h = Make(w);
+    h.Refunds.FundingPayments = [Payment(200m, 10, "int_A")];
+    h.Repo.Funding = new LegacyFunding(20m, 0m, Amount, null);
+
+    var result = await h.Service.Approve(w.Principal.Id, byMachine: true);
+
+    result.IsSuccess().Should().BeTrue(result.FailureOrDefault()?.ToString());
+    h.Gateway.Requests.Should().ContainSingle();
+  }
+
   [Fact]
   public void Legacy_promo_rule_without_provenance_assumes_promo_is_spent_last()
   {
@@ -1524,7 +1541,8 @@ public class WithdrawalCardRefundTests
 
     (await h.Service.Reconcile(w.Principal.Id)).IsSuccess().Should().BeTrue();
 
-    h.Repo.LastPayoutWritten.Should().BeSameAs(before);
+    // no strike: only the sweep's last-look stamp may change
+    h.Repo.LastPayoutWritten.Should().BeEquivalentTo(before, o => o.Excluding(p => p.GatewayCheckedAt));
   }
 
   [Fact]
@@ -1557,7 +1575,8 @@ public class WithdrawalCardRefundTests
 
     (await h.Service.Reconcile(id)).IsSuccess().Should().BeTrue();
 
-    h.Repo.LastPayoutWritten.Should().BeSameAs(before);
+    // no strike: only the sweep's last-look stamp may change
+    h.Repo.LastPayoutWritten.Should().BeEquivalentTo(before, o => o.Excluding(p => p.GatewayCheckedAt));
     h.Repo.StatusWrites.Should().NotContain(s => s.Status == WithdrawStatus.Completed);
     h.Refunds.Fragments[0].GatewayStatus.Should().BeNull("settled evidence is never rewritten");
   }

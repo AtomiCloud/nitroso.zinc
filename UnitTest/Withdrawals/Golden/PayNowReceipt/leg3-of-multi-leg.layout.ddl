@@ -2,7 +2,7 @@
 [
   Info
   {
-    Title = "BunnyBooker payout receipt PR-20261218-0C3F9E21"
+    Title = "BunnyBooker payout receipt PR-20261218-0C3F9E215A7B"
     Subject = "Withdrawal 22a4d164-ce43-47de-b54d-d64d4c648c8c; transfer 0c3f9e21-5a7b-4c1d-9e8f-112233445566"
     Author = "BunnyBooker"
   }
@@ -314,7 +314,7 @@
               Color = RGB(107,114,128)
               ]{Receipt no.  }\font[Size = 8.5
               Bold = true
-              ]{PR-20261218-0C3F9E21}
+              ]{PR-20261218-0C3F9E215A7B}
             }
             \paragraph
             [
@@ -739,7 +739,7 @@
               }
             ]
             {
-              Amount withdrawn
+              Amount withdrawn (this payout)
             }
           }
           \cell
@@ -785,7 +785,7 @@
               }
             ]
             {
-              Withdrawal fee (4% of whole withdrawal)
+              Withdrawal fee (4% of whole withdrawal, taken from this payout)
             }
           }
           \cell
@@ -965,7 +965,7 @@
           }
           \cell
           {
-            PR-20261218-0C3F9E21
+            PR-20261218-0C3F9E215A7B
           }
         }
         \row
@@ -1092,7 +1092,7 @@
               }
             ]
             {
-              Payment reference
+              Bank reference (as sent)
             }
           }
           \cell

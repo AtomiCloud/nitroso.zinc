@@ -404,9 +404,10 @@ public class WithdrawalLegEmailTests
     var t = Text(await RenderCompleted(W(), Card(20)));
     t.Should().Contain("Your withdrawal is paid").And.Contain("PAID")
       .And.Contain("Card refund · Visa •••• 4242").And.Contain(Statement)
-      .And.Contain("Amount withdrawn SGD 20.00").And.Contain("Withdrawal fee (0%) -SGD 0.00")
+      .And.Contain("Amount withdrawn SGD 20.00").And.Contain("Withdrawal fee (0%) SGD 0.00").And.NotContain("-SGD 0.00")
       .And.Contain("Total paid out SGD 20.00")
-      .And.NotContain("PayNow ·").And.NotContain("receipt PDF");
+      .And.NotContain("Join thousands of travelers", "a money email carries no promotional banner")
+      .And.NotContain("PayNow ·").And.NotContain("payout receipt (PDF) is attached");
   }
 
   [EmailTemplateFact]
@@ -415,7 +416,7 @@ public class WithdrawalLegEmailTests
     var t = Text(await RenderCompleted(W(), PayNow(24.85m, 1.15m)));
     t.Should().Contain("PayNow · TAN A. K. Mobile ending •••• 4567 SGD 24.85")
       .And.Contain("Amount withdrawn SGD 26.00").And.Contain("Withdrawal fee (4.42%) -SGD 1.15")
-      .And.Contain("Total paid out SGD 24.85").And.Contain("receipt PDF")
+      .And.Contain("Total paid out SGD 24.85").And.Contain("payout receipt (PDF) is attached")
       .And.NotContain("91234567").And.NotContain("AH KOW").And.NotContain(Statement);
   }
 
@@ -433,8 +434,8 @@ public class WithdrawalLegEmailTests
   public async Task Template_mentions_attached_receipts_only_when_there_are_attachments()
   {
     var byHand = Text(await RenderCompleted(W(), PayNow(10, paidByHand: true)));
-    byHand.Should().Contain("PayNow · TAN A. K.").And.NotContain("receipt PDF");
-    Text(await RenderCompleted(W(), PayNow(10))).Should().Contain("receipt PDF");
+    byHand.Should().Contain("PayNow · TAN A. K.").And.NotContain("payout receipt (PDF) is attached");
+    Text(await RenderCompleted(W(), PayNow(10))).Should().Contain("payout receipt (PDF) is attached");
   }
 
   [EmailTemplateFact]
@@ -444,6 +445,7 @@ public class WithdrawalLegEmailTests
     var t = Text(await RenderCompleted(W(), a));
     t.Should().Contain("Your withdrawal is complete").And.Contain("covered by the withdrawal fee, so nothing was paid out")
       .And.Contain("Withdrawal fee -SGD 0.40").And.Contain("Total paid out SGD 0.00")
+      .And.Contain("Completed on").And.NotContain("Paid on")
       .And.NotContain("Card refund").And.NotContain("Paid to").And.NotContain("Your withdrawal is paid");
   }
 
@@ -452,7 +454,8 @@ public class WithdrawalLegEmailTests
   {
     var t = Text(await RenderCompleted(W(), PayNow(24.85m, 1.15m), PayNow(10m, name: "LIM BEE", phone: "+65-81112222")));
     t.Should().Contain("PayNow · TAN A. K. Mobile ending •••• 4567 SGD 24.85")
-      .And.Contain("PayNow · LIM B. Mobile ending •••• 2222 SGD 10.00");
+      .And.Contain("PayNow · LIM B. Mobile ending •••• 2222 SGD 10.00")
+      .And.Contain("Your 2 PayNow payout receipts (PDFs) are attached");
   }
 
   [EmailTemplateFact]
@@ -474,7 +477,7 @@ public class WithdrawalLegEmailTests
     var t = Text(message.Body);
     t.Should().Contain("Your withdrawal is paid").And.Contain("PayNow · Jane A. T. Mobile ending •••• 4567 SGD 96.00")
       .And.Contain("Amount withdrawn SGD 100.00").And.Contain("Withdrawal fee (4%) -SGD 4.00")
-      .And.Contain("Total paid out SGD 96.00").And.Contain("receipt PDF").And.Contain("18 Dec 2026 02:30:00 SGT")
+      .And.Contain("Total paid out SGD 96.00").And.Contain("payout receipt (PDF) is attached").And.Contain("18 Dec 2026 02:30:00 SGT")
       .And.NotContain("Ann Tan").And.NotContain("91234567").And.NotContain(Statement);
     message.Attachments.Should().ContainSingle().Which.FileName.Should().EndWith(".pdf");
   }

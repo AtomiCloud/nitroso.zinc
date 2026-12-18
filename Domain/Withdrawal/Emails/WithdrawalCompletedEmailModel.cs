@@ -83,6 +83,13 @@ public record WithdrawalCompletedEmailModel
     };
   }
 
+  // amount-table fee cell: a deduction shows a minus, a zero fee does not
+  public static string FeeLine(string fee) => fee == "0.00" ? "SGD 0.00" : "-SGD " + fee;
+
+  public static string ReceiptsNote(int count) => count <= 1
+    ? "Your PayNow payout receipt (PDF) is attached. Keep it for your records."
+    : $"Your {count} PayNow payout receipts (PDFs) are attached, one per transfer. Keep them for your records.";
+
   public static string Money(decimal v) =>
     Math.Round(v, 2, MidpointRounding.ToEven).ToString("0.00", CultureInfo.InvariantCulture);
 

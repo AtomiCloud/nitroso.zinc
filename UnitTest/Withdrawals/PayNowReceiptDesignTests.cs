@@ -68,7 +68,13 @@ public class PayNowReceiptDesignTests
   public void A_multi_leg_receipt_names_the_whole_withdrawal_rate_not_a_misleading_leg_percentage()
   {
     var c = Receipt().Content(MultiLegPayNow(), "22a4d164-ce43-47de-b54d-d64d4c648c8c-L3-1");
-    c.FeeLabel.Should().Be("Withdrawal fee (4% of whole withdrawal)");
+    c.FeeLabel.Should().Be("Withdrawal fee (4% of whole withdrawal, taken from this payout)");
+    c.AmountWithdrawnLabel.Should().Be("Amount withdrawn (this payout)");
+    var capped = MultiLegPayNow();
+    capped = capped with { Principal = capped.Principal with { FeeSpec = new Domain.FeeSpec { Percentage = 4m, FlatAmount = 0m, Cap = 2m } } };
+    Receipt().Content(capped).FeeLabel.Should().Be("Withdrawal fee (whole withdrawal, taken from this payout)",
+      "a capped fee is not simply the quoted rate");
+    Receipt().Content(Sample(48m, 1.92m)).AmountWithdrawnLabel.Should().Be("Amount withdrawn");
     c.AmountWithdrawn.Should().Be("30.00");
     c.Fee.Should().Be("-2.40");
     c.AmountPaidOut.Should().Be("27.60");
@@ -118,7 +124,7 @@ public class PayNowReceiptDesignTests
     c.Fee.Should().Be("-1.92");
     c.AmountPaidOut.Should().Be("46.08");
     c.PaidAt.Should().Be("18 Dec 2026 02:30:00 SGT");
-    c.ReceiptNumber.Should().Be("PR-20261218-9B16D1D4");
+    c.ReceiptNumber.Should().Be("PR-20261218-9B16D1D4716C");
     c.AirwallexTransferId.Should().Be("9b16d1d4-716c-4c4e-87ac-aafc5a352720");
     c.AirwallexRequestId.Should().Be("22a4d164-ce43-47de-b54d-d64d4c648c8c-1");
     c.WithdrawalId.Should().Be("22a4d164-ce43-47de-b54d-d64d4c648c8c");
@@ -130,7 +136,10 @@ public class PayNowReceiptDesignTests
   [InlineData("Jane Ann Tan", "+65-91234567", "Jane A. T.", "•••• 4567")]
   [InlineData("  Muhammad   bin Abdullah ", "91234567", "Muhammad b. A.", "•••• 4567")]
   [InlineData("Ajay अजय", "+6588887777", "Ajay अ.", "•••• 7777")]
-  [InlineData("Madonna", "+65-81234567", "Madonna", "•••• 4567")]
+  [InlineData("Madonna", "+65-81234567", "M•••", "•••• 4567")]
+  [InlineData("陈伟明", "+65-81234567", "陈•••", "•••• 4567")]
+  [InlineData("陈 伟明", "+65-81234567", "陈 伟.", "•••• 4567")]
+  [InlineData("TAN,AH KOW", "+65-81234567", "TAN A. K.", "•••• 4567")]
   public void Phone_and_legal_name_are_masked_everywhere_on_the_receipt(string payee, string phone, string name, string mobile)
   {
     var w = Sample(100m, 4m, payee: payee, phone: phone);
@@ -143,12 +152,12 @@ public class PayNowReceiptDesignTests
     foreach (var text in new[] { ddl, json })
     {
       text.Should().NotContain(digits[^8..]).And.NotContain(digits[^5..], "only the last 4 digits may appear");
-      if (payee.Trim().Contains(' '))
-        text.Should().NotContain(PayNowTransferFields.NormalizePayeeName(payee)!, "the full legal name never appears");
+      text.Should().NotContain(PayNowTransferFields.NormalizePayeeName(payee)!, "the full legal name never appears");
     }
     var bytes = Receipt().Render(w, "BunnyBooker");
-    var raw = global::System.Text.Encoding.Latin1.GetString(bytes);
-    raw.Should().NotContain(digits[^8..]);
+    using var pdf = PdfReader.Open(new MemoryStream(bytes), PdfDocumentOpenMode.Import);
+    foreach (var meta in new[] { pdf.Info.Title, pdf.Info.Subject, pdf.Info.Author, pdf.Info.Keywords })
+      meta.Should().NotContain(digits[^5..]).And.NotContain(PayNowTransferFields.NormalizePayeeName(payee)!);
   }
 
   [Fact]
@@ -159,10 +168,13 @@ public class PayNowReceiptDesignTests
     // every label, value and DDL syntax character: all must be printable
     var text = Regex.Replace(ddl, "base64:[A-Za-z0-9+/=]+", "");
     text.Should().Contain("Withdrawal fee (4%)");
-    var font = new PdfSharp.Drawing.XFont("Receipt Sans", 10);
-    foreach (var rune in text.EnumerateRunes().Distinct().Where(r => !Rune.IsControl(r)))
-      PdfSharp.Fonts.GlyphHelper.GlyphIndexFromCodePoint(rune.Value, font).Should().NotBe((ushort)0,
-        $"U+{rune.Value:X4} '{rune}' would print as a missing-glyph box");
+    foreach (var style in new[] { PdfSharp.Drawing.XFontStyleEx.Regular, PdfSharp.Drawing.XFontStyleEx.Bold })
+    {
+      var font = new PdfSharp.Drawing.XFont("Receipt Sans", 10, style);
+      foreach (var rune in text.EnumerateRunes().Distinct().Where(r => !Rune.IsControl(r)))
+        PdfSharp.Fonts.GlyphHelper.GlyphIndexFromCodePoint(rune.Value, font).Should().NotBe((ushort)0,
+          $"U+{rune.Value:X4} '{rune}' would print as a missing-glyph box ({style})");
+    }
   }
 
   // ---- helpers ------------------------------------------------------------

@@ -2,7 +2,7 @@
 [
   Info
   {
-    Title = "BunnyBooker payout receipt PR-20261218-9B16D1D4"
+    Title = "BunnyBooker payout receipt PR-20261218-9B16D1D4716C"
     Subject = "Withdrawal 22a4d164-ce43-47de-b54d-d64d4c648c8c; transfer 9b16d1d4-716c-4c4e-87ac-aafc5a352720"
     Author = "BunnyBooker"
   }
@@ -314,7 +314,7 @@
               Color = RGB(107,114,128)
               ]{Receipt no.  }\font[Size = 8.5
               Bold = true
-              ]{PR-20261218-9B16D1D4}
+              ]{PR-20261218-9B16D1D4716C}
             }
             \paragraph
             [
@@ -965,7 +965,7 @@
           }
           \cell
           {
-            PR-20261218-9B16D1D4
+            PR-20261218-9B16D1D4716C
           }
         }
         \row
@@ -1092,7 +1092,7 @@
               }
             ]
             {
-              Payment reference
+              Bank reference (as sent)
             }
           }
           \cell

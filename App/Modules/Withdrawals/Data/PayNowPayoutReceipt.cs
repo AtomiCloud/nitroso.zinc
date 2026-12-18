@@ -31,6 +31,7 @@ public record PayoutReceiptContent
   public required string PaidAt { get; init; }
   public required string Status { get; init; }
   public required string Currency { get; init; }
+  public required string AmountWithdrawnLabel { get; init; }
   public required string AmountWithdrawn { get; init; }
   public required string FeeLabel { get; init; }
   public required string Fee { get; init; }
@@ -64,13 +65,13 @@ public class PayNowPayoutReceipt(IOptionsMonitor<DomainOptions>? domain = null) 
     .ToString("dd MMM yyyy HH:mm:ss 'SGT'", CultureInfo.InvariantCulture);
 
   // Stable per transfer, so a regenerated receipt keeps its number:
-  // "PR-" + SGT pay date + first 8 characters of the Airwallex transfer id.
+  // "PR-" + SGT pay date + first 12 characters of the Airwallex transfer id.
   public static string ReceiptNumber(Withdrawal withdrawal)
   {
     var w = withdrawal.Principal;
     var day = TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(w.Complete!.CompletedAt, DateTimeKind.Utc), Sgt);
     var source = w.Payout?.ConfirmationNumber is { Length: > 0 } transfer ? transfer : w.Id.ToString("N");
-    var tail = new string(source.Where(char.IsAsciiLetterOrDigit).Take(8).ToArray()).ToUpperInvariant();
+    var tail = new string(source.Where(char.IsAsciiLetterOrDigit).Take(12).ToArray()).ToUpperInvariant();
     return FormattableString.Invariant($"PR-{day:yyyyMMdd}-{tail}");
   }
 
@@ -94,6 +95,7 @@ public class PayNowPayoutReceipt(IOptionsMonitor<DomainOptions>? domain = null) 
       PaidAt = DateSgt(complete.CompletedAt),
       Status = "PAID",
       Currency = "SGD",
+      AmountWithdrawnLabel = w.Legs.Count > 1 ? "Amount withdrawn (this payout)" : "Amount withdrawn",
       AmountWithdrawn = Money(w.Record.Amount),
       FeeLabel = FeeLabel(w, p.Fee),
       Fee = p.Fee == 0 ? Money(0) : "-" + Money(p.Fee),
@@ -109,15 +111,17 @@ public class PayNowPayoutReceipt(IOptionsMonitor<DomainOptions>? domain = null) 
 
   // A single-transfer withdrawal states its fee as a share of this amount.
   // A pieces withdrawal with several legs takes the whole withdrawal's fee off
-  // one leg, so a per-leg percentage would mislead ("8%"): name the quoted
-  // rate of the whole withdrawal instead.
+  // one PayNow leg, so a per-leg percentage would mislead ("8%"). It says the
+  // fee belongs to the whole withdrawal and was taken from this payout, and
+  // names the quoted rate only when the rate alone defines the fee (no flat
+  // part, no cap).
   public static string FeeLabel(WithdrawalPrincipal w, decimal fee)
   {
     if (w.Legs.Count <= 1) return $"Withdrawal fee ({PayNowTransferFields.FeePercent(w.Record.Amount, fee)}%)";
     if (fee == 0) return "Withdrawal fee";
-    return w.FeeSpec is { FlatAmount: 0, Percentage: > 0 } spec
-      ? FormattableString.Invariant($"Withdrawal fee ({spec.Percentage:0.##}% of whole withdrawal)")
-      : "Withdrawal fee (whole withdrawal)";
+    return w.FeeSpec is { FlatAmount: 0, Percentage: > 0, Cap: null } spec
+      ? FormattableString.Invariant($"Withdrawal fee ({spec.Percentage:0.##}% of whole withdrawal, taken from this payout)")
+      : "Withdrawal fee (whole withdrawal, taken from this payout)";
   }
 
   public byte[] Render(Withdrawal withdrawal, string senderBusinessName, string? requestId = null)
@@ -280,7 +284,7 @@ public class PayNowPayoutReceipt(IOptionsMonitor<DomainOptions>? domain = null) 
     Eyebrow(amountHead);
     amountHead.Format.Alignment = ParagraphAlignment.Right;
 
-    MoneyRow(t, "Amount withdrawn", c.AmountWithdrawn, bold: false);
+    MoneyRow(t, c.AmountWithdrawnLabel, c.AmountWithdrawn, bold: false);
     MoneyRow(t, c.FeeLabel, c.Fee, bold: false);
     var total = MoneyRow(t, "Amount paid out", c.AmountPaidOut, bold: true);
     total.Shading.Color = BrandSoft;
@@ -315,7 +319,7 @@ public class PayNowPayoutReceipt(IOptionsMonitor<DomainOptions>? domain = null) 
       ("Withdrawal ID", c.WithdrawalId),
       ("Airwallex transfer ID", c.AirwallexTransferId),
       ("Airwallex request ID", c.AirwallexRequestId),
-      ("Payment reference", c.TransferReference),
+      ("Bank reference (as sent)", c.TransferReference),
       ("Currency", c.Currency == "SGD" ? "SGD (Singapore dollar)" : c.Currency),
     })
     {

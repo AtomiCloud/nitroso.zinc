@@ -46,6 +46,7 @@ public class WithdrawalLegReceiptTests(WalletPiecesLivePostgres postgres)
       view.Principal.Record.PayNowNumber.Should().Be(leg.PayNowPhone);
       leg.PayoutReceipt.Should().Be($"payout/{leg.Payout!.ConfirmationNumber}.pdf");
       leg.Receipt.Should().BeNull("a generated PDF does not attest a manual payment");
+      pdf.RequestIds[leg.Payout.ConfirmationNumber!].Should().Be(leg.GetRequestId(), "a leg receipt names its own Airwallex request id");
     }
     (await rig.Read(p.Id)).PayoutReceipt.Should().BeNull();
     notices.Deliveries.Should().HaveCount(2);
@@ -212,12 +213,13 @@ public class WithdrawalLegReceiptTests(WalletPiecesLivePostgres postgres)
     public bool Fail { get; init; }
     public string? FailTransfer { get; set; }
     public List<Withdrawal> Receipts { get; } = [];
+    public Dictionary<string, string?> RequestIds { get; } = [];
     public byte[] Render(Withdrawal withdrawal, string senderBusinessName, string? requestId = null)
     {
       if (Fail || withdrawal.Principal.Payout?.ConfirmationNumber == FailTransfer && FailTransfer != null)
         throw new InvalidOperationException("Synthetic PDF failure");
       senderBusinessName.Should().Be("Synthetic Business");
-      requestId.Should().MatchRegex(@"^[0-9a-f-]{36}-L[0-9]+-[0-9]+$", "a leg receipt names its own Airwallex request id");
+      RequestIds[withdrawal.Principal.Payout!.ConfirmationNumber!] = requestId;
       Receipts.Add(withdrawal);
       return "%PDF-synthetic-leg-receipt"u8.ToArray();
     }

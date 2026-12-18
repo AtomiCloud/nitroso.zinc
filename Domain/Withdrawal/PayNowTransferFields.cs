@@ -82,13 +82,21 @@ public static class PayNowTransferFields
   }
 
   // Customer-facing payee name: first word kept, every later word reduced to
-  // its initial, "Jane Ann Tan" -> "Jane A. T.". Initials are whole grapheme
-  // clusters so combining marks (Devanagari, Tamil) are never split.
+  // its initial, "Jane Ann Tan" -> "Jane A. T.". A single-word name (a
+  // mononym, or an unspaced name such as "陈伟明") would otherwise be shown in
+  // full, so it keeps only its first character: "陈•••". Words split on spaces
+  // and commas. Initials are whole grapheme clusters so combining marks
+  // (Devanagari, Tamil) are never split.
   public static string MaskPayeeName(string? name)
   {
     var words = (NormalizePayeeName(name) ?? string.Empty)
-      .Split(' ', StringSplitOptions.RemoveEmptyEntries);
+      .Split([' ', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
     if (words.Length == 0) return string.Empty;
+    if (words.Length == 1)
+    {
+      var first = StringInfo.GetNextTextElement(words[0]);
+      return first.Length == words[0].Length ? first : first + "•••";
+    }
     return string.Join(' ', words.Select((w, i) => i == 0 ? w : StringInfo.GetNextTextElement(w) + "."));
   }
 }

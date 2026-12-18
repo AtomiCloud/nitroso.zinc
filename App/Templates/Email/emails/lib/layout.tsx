@@ -11,6 +11,8 @@ export interface EmailLayoutProps {
   userEmail: string;
   subject: string;
   previewText: string;
+  // promotional trust banner; transactional money emails turn it off
+  showTrustBanner?: boolean;
   children: React.ReactNode;
 }
 
@@ -23,6 +25,7 @@ export const EmailLayout = ({
   previewText,
   userEmail,
   children,
+  showTrustBanner = true,
 }: EmailLayoutProps) => {
   return (
     <Html lang="en">
@@ -98,7 +101,7 @@ export const EmailLayout = ({
                     }}
                   >
                     {children}
-                    <TrustBanner />
+                    {showTrustBanner && <TrustBanner />}
                   </div>
                 </Column>
               </Row>

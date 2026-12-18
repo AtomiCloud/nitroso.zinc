@@ -38,8 +38,9 @@ export default function WithdrawalCompleted({
   supportEmail = '{{ supportEmail }}',
   whatsappUrl = '{{ whatsappUrl }}',
   telegramUrl = '{{ telegramUrl }}',
-  fee = '{{ fee }}',
   feeLabel = '{{ feeLabel }}',
+  feeLine = '{{ feeLine }}',
+  receiptsNote = '{{ receiptsNote }}',
   date = '{{ date }}',
   withdrawalId = '{{ withdrawalId }}',
   total = '{{ total }}',
@@ -52,6 +53,7 @@ export default function WithdrawalCompleted({
       supportEmail={supportEmail}
       whatsappUrl={whatsappUrl}
       telegramUrl={telegramUrl}
+      showTrustBanner={false}
       subject="Withdrawal completed"
       previewText={`Your withdrawal is complete: SGD ${total} paid out.`}
     >
@@ -80,7 +82,9 @@ export default function WithdrawalCompleted({
               <Text style={{ margin: '2px 0 0 0', fontSize: '30px', lineHeight: '36px', fontWeight: 700, color: ink }}>
                 <span style={{ fontSize: '16px', color: muted, fontWeight: 700 }}>SGD</span> {total}
               </Text>
-              <Text style={small}>Paid on {date}</Text>
+              <Text style={small}>
+                {'{{#if feeOnly}}'}Completed on{'{{else}}'}Paid on{'{{/if}}'} {date}
+              </Text>
             </Column>
             <Column align="right" style={{ verticalAlign: 'top', width: '90px' }}>
               <span
@@ -145,7 +149,7 @@ export default function WithdrawalCompleted({
               <Text style={{ ...cellText, color: muted }}>{feeLabel}</Text>
             </Column>
             <Column style={{ padding: '6px 0', width: '120px' }}>
-              <Text style={{ ...amountCell, color: muted }}>-SGD {fee}</Text>
+              <Text style={{ ...amountCell, color: muted }}>{feeLine}</Text>
             </Column>
           </Row>
           <Row style={{ borderTop: `1px solid ${ink}` }}>
@@ -168,9 +172,7 @@ export default function WithdrawalCompleted({
       </Section>
 
       {'{{#if hasReceipts}}'}
-      <Text style={{ margin: '20px 0 0 0', color: ink }}>
-        Your PayNow payout receipt PDF is attached. Keep it for your records.
-      </Text>
+      <Text style={{ margin: '20px 0 0 0', color: ink }}>{receiptsNote}</Text>
       {'{{/if}}'}
       <Text style={{ ...small, margin: '12px 0 0 0' }}>
         Questions? Email {supportEmail} and quote your withdrawal ID.

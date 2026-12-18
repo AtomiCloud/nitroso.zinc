@@ -510,6 +510,18 @@ public class WebhookIngressTests
     e.Losses.Recorded.Should().ContainSingle(o => o.GatewayObjectId == "rf_1" && o.PaymentIntentId == Intent);
   }
 
+  [Fact]
+  public async Task A_sparse_unowned_refund_is_recorded_with_the_gateways_intent_and_amount()
+  {
+    // e.g. a hand-made refund later reconciled under a synthetic request id: the loss row must carry the
+    // gateway's amount and intent so the reconciled-fragment exemption can match it
+    var e = NewEvidence(null, Good());
+    (await Deliver(e, RefundEvent("original-gateway-request", intent: null, amount: null, currency: null))).IsSuccess().Should().BeTrue();
+    e.Gateway.Lookups.Should().Be(1);
+    e.Spy.Calls.Should().BeEmpty();
+    e.Losses.Recorded.Should().ContainSingle(o => o.GatewayObjectId == "rf_1" && o.PaymentIntentId == Intent && o.Amount == 12.34m && o.Currency == "SGD");
+  }
+
   private static RefundStatus Good() =>
     new()
     {

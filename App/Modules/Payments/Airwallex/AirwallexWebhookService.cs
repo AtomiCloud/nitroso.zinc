@@ -467,6 +467,32 @@ public partial class AirwallexWebhookService(
   {
     var payload = evt.Data.Payload;
     var intent = string.IsNullOrWhiteSpace(intentOverride) ? payload.PaymentIntentId : intentOverride;
+    decimal? amount = amountOverride ?? (payload.Amount > 0m ? payload.Amount : null);
+    var currency = string.IsNullOrWhiteSpace(currencyOverride) ? NullIfBlank(payload.Currency) : currencyOverride;
+    // a refund notification may be sparse: complete it from the gateway (the canonical record) before it is
+    // recorded or acknowledged, so the loss lands on the right intent with the amount the reconciled-fragment
+    // exemption compares. A lookup that cannot be made or fails is retried; a refund the gateway does not
+    // know moved no money.
+    if (kind == FundingLossKind.Refund && !string.IsNullOrWhiteSpace(objectId)
+      && (string.IsNullOrWhiteSpace(intent) || amount == null || currency == null))
+    {
+      if (refundGateway == null)
+        return new InvalidOperationException("Refund evidence cannot be completed: no gateway lookup; retry this event.");
+      var lookup = await refundGateway.GetRefundStatus(objectId);
+      if (lookup.IsFailure())
+        return new PayoutPokeInfraException("refund evidence lookup failed: " + lookup.FailureOrDefault().GetType().Name);
+      var got = lookup.Get();
+      if (got.Outcome == PayoutOutcome.NotFound || !string.Equals(got.ConfirmationNumber, objectId, StringComparison.Ordinal))
+      {
+        logger.LogError(
+          "Ignoring Airwallex refund event '{Name}' (event '{EventId}'): the gateway does not know refund '{RefundId}'",
+          evt.Name, evt.Id, objectId);
+        return new Unit();
+      }
+      intent = string.IsNullOrWhiteSpace(got.PaymentIntentId) ? intent : got.PaymentIntentId;
+      amount = got.Amount ?? amount;
+      currency = NullIfBlank(got.Currency) ?? currency;
+    }
     if (string.IsNullOrWhiteSpace(objectId) || string.IsNullOrWhiteSpace(intent))
     {
       logger.LogError(
@@ -481,8 +507,8 @@ public partial class AirwallexWebhookService(
       Kind = kind,
       GatewayObjectId = objectId,
       PaymentIntentId = intent,
-      Amount = amountOverride ?? payload.Amount,
-      Currency = currencyOverride ?? payload.Currency ?? string.Empty,
+      Amount = amount ?? 0m,
+      Currency = currency ?? string.Empty,
       Status = RefundEventStatus(evt),
       EventName = evt.Name,
       EventId = string.IsNullOrWhiteSpace(evt.Id) ? null : evt.Id,

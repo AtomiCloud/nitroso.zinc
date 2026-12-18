@@ -31,9 +31,28 @@ public class FundingLossTests
   }
 
   // null legacy/payment handlers: an accidental fall-through to the deposit or legacy path throws
-  private static AirwallexWebhookService Handler(LegWorld w) =>
+  private static AirwallexWebhookService Handler(LegWorld w, IRefundGateway? refunds = null) =>
     new(null!, null!, new AirwallexEventAdapter(), Hmac, NullLogger<AirwallexWebhookService>.Instance,
-      legService: w.Svc, fundingLoss: w.Losses);
+      legService: w.Svc, refundGateway: refunds, fundingLoss: w.Losses);
+
+  // the gateway's canonical refund record, for sparse notifications
+  private sealed class RefundLookup(RefundStatus? status) : IRefundGateway
+  {
+    public int Calls;
+    public Task<Result<RefundStatus>> GetRefundStatus(string refundId)
+    {
+      Calls++;
+      return Task.FromResult<Result<RefundStatus>>(status is null ? new HttpRequestException("gateway down") : status);
+    }
+    public Task<Result<RefundConfirmation>> CreateRefund(RefundRequest request) => throw new NotSupportedException();
+    public Task<Result<List<GatewayRefund>>> ListRefunds(DateTime fromUtc, DateTime toUtc) => throw new NotSupportedException();
+    public Task<Result<List<GatewayRefund>>> ListRefundsByPaymentIntent(string paymentIntentId) => throw new NotSupportedException();
+  }
+
+  private static RefundStatus Known(string id, string? intent, decimal? amount) => new() {
+    Outcome = PayoutOutcome.InFlight, ConfirmationNumber = id, AcquirerReferenceNumber = null, GatewayStatus = "RECEIVED",
+    RequestId = "dashboard-9", PaymentIntentId = intent, Amount = amount, Currency = "SGD",
+  };
 
   private static AirwallexEvent Event(string name, string id, string intent, string? requestId, string status, decimal amount = 100m) => new() {
     Id = $"evt_{Guid.NewGuid():N}", Name = name,
@@ -109,11 +128,43 @@ public class FundingLossTests
   }
 
   [Fact]
-  public async Task A_foreign_refund_event_without_an_intent_is_acknowledged_but_never_freezes_blindly()
+  public async Task A_sparse_foreign_refund_event_is_completed_from_the_gateway_before_it_is_recorded()
+  {
+    // no intent and no amount in the notification: the gateway's record names both
+    var w = new LegWorld(x => x.Card(1, 10m));
+    var gw = new RefundLookup(Known("rfd_x", "int_1", 7m));
+    (await Deliver(Handler(w, gw), Event("refund.received", "rfd_x", "", "dashboard-9", "RECEIVED", amount: 0m))).IsSuccess().Should().BeTrue();
+    gw.Calls.Should().Be(1);
+    w.Losses.Recorded.Should().ContainSingle(o => o.PaymentIntentId == "int_1" && o.Amount == 7m && o.Currency == "SGD");
+    w.Frozen.Should().BeTrue();
+  }
+
+  [Fact]
+  public async Task A_sparse_foreign_refund_event_is_retried_when_the_gateway_cannot_complete_it()
   {
     var w = new LegWorld(x => x.Card(1, 10m));
-    (await Deliver(Handler(w), Event("refund.received", "rfd_x", "", "dashboard-9", "RECEIVED"))).IsSuccess().Should().BeTrue();
+    (await Deliver(Handler(w, new RefundLookup(null)), Event("refund.received", "rfd_x", "", "dashboard-9", "RECEIVED"))).IsFailure().Should().BeTrue("lookup failed");
+    (await Deliver(Handler(w), Event("refund.received", "rfd_x", "int_1", "dashboard-9", "RECEIVED", amount: 0m))).IsFailure().Should().BeTrue("no lookup wired");
     w.Losses.Recorded.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task A_sparse_refund_event_the_gateway_does_not_know_is_acknowledged_without_a_loss()
+  {
+    var w = new LegWorld(x => x.Card(1, 10m));
+    var gone = new RefundStatus { Outcome = PayoutOutcome.NotFound, ConfirmationNumber = null, AcquirerReferenceNumber = null };
+    (await Deliver(Handler(w, new RefundLookup(gone)), Event("refund.received", "rfd_x", "", "dashboard-9", "RECEIVED"))).IsSuccess().Should().BeTrue();
+    w.Losses.Recorded.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task A_complete_foreign_refund_event_needs_no_gateway_lookup()
+  {
+    var w = new LegWorld(x => x.Card(1, 10m));
+    var gw = new RefundLookup(null);
+    (await Deliver(Handler(w, gw), Event("refund.settled", "rfd_z", "int_1", "dashboard-3", "SETTLED", 4m))).IsSuccess().Should().BeTrue();
+    gw.Calls.Should().Be(0);
+    w.Losses.Recorded.Should().ContainSingle(o => o.Amount == 4m);
   }
 
   [Fact]

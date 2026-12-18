@@ -1,0 +1,210 @@
+using CSharp_Result;
+using Domain.Exceptions;
+using Domain.Payment;
+using Domain.Wallet.Lots;
+using Domain.Withdrawal;
+using Domain.Withdrawal.Pieces;
+using static UnitTest.Withdrawals.Pieces.PieceFixtures;
+using static UnitTest.Withdrawals.Pieces.PieceWorld;
+
+namespace UnitTest.Withdrawals.Pieces;
+
+public class WithdrawalPiecesServiceTests
+{
+  private static WalletLot CardLot(int n, decimal usable, DateTime? at = null) =>
+    new(Id(n), WalletId0, LotSource.Card, Id(1000 + n), at ?? Now.AddDays(-2), usable, usable, 0, 0);
+
+  private static WithdrawalPiecesException Problem<T>(Result<T> r)
+  {
+    r.IsFailure().Should().BeTrue();
+    return (WithdrawalPiecesException)r.FailureOrDefault()!;
+  }
+
+  [Fact]
+  public async Task Disabled_flag_answers_pieces_not_enabled_and_touches_nothing()
+  {
+    var repo = new FakePiecesRepo(Snapshot([CardLot(1, 10m)], Payment(1, 10m)));
+    var sync = new FakePiecesSync(Synced(true));
+    var svc = Service(null, sync, new FakePiecesConfig { Enabled = false }, repo: repo);
+
+    foreach (var e in new[]
+    {
+      Problem(await svc.Pieces("u")),
+      Problem(await svc.Quote("u", [new QuotePick(Id(1), 1m)])),
+      Problem(await svc.BuildQuoteInput("u", [new QuotePick(Id(1), 1m)])),
+      Problem(await svc.Quote("u", [])), // not even the amount_invalid shape error: disabled wins
+    })
+      (e.Code, e.Status).Should().Be(("pieces_not_enabled", 400));
+    repo.Loads.Should().Be(0);
+    sync.Calls.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task Refund_room_is_per_intent_never_pooled()
+  {
+    var snap = Snapshot([CardLot(1, 50m, Now.AddDays(-3)), CardLot(2, 50m, Now.AddDays(-2))], Payment(1, 50m), Payment(2, 50m));
+    var sync = new FakePiecesSync(Synced(true,
+      Fact("int_1", 50m, true, new GatewayRefundFact { Amount = 30m, Status = "SETTLED" }),
+      Fact("int_2", 50m)));
+    var view = (await Service(snap, sync).Pieces("u")).Get();
+
+    view.Pieces.Select(p => (p.CardAmount, p.PayNowAmount, p.PayNowReason)).Should().Equal(
+      (20m, 30m, "no_refund_room"), // intent 1 is 30 refunded: only 20 left on ITS card
+      (50m, 0m, null));
+    view.Totals.Should().Be(new PieceTotals(100m, 70m, 30m, 0m));
+    view.Verified.Should().BeTrue();
+    view.SyncedAt.Should().Be(Now.AddSeconds(-20));
+    sync.Calls.Should().ContainSingle().Which.Should().BeEquivalentTo("int_1", "int_2");
+  }
+
+  [Fact]
+  public async Task A_refund_the_gateway_lists_is_not_counted_twice_but_one_it_does_not_list_is()
+  {
+    var listed = Fragment(1, 10m, "wd-1-0", refundId: "rf_1");
+    var unlisted = Fragment(1, 5m, "wd-2-0");
+    var snap = Snapshot([CardLot(1, 50m)], Payment(1, 50m, listed, unlisted));
+    var sync = new FakePiecesSync(Synced(true,
+      Fact("int_1", 50m, true, new GatewayRefundFact { Amount = 10m, Status = "ACCEPTED", Id = "rf_1", RequestId = "wd-1-0" },
+        new GatewayRefundFact { Amount = 99m, Status = "FAILED", Id = "rf_x" })));
+    var p = (await Service(snap, sync).Pieces("u")).Get().Pieces.Single();
+    p.CardAmount.Should().Be(35m); // 50 - 10 (gateway, counted once) - 5 (zinc, unlisted); a FAILED gateway refund claims nothing
+  }
+
+  [Fact]
+  public async Task A_prior_failed_refund_on_the_intent_sends_the_piece_to_paynow()
+  {
+    var snap = Snapshot([CardLot(1, 20m)], Payment(1, 20m, Fragment(1, 20m, "wd-1-0", RefundFragmentStatus.Failed)));
+    var p = (await Service(snap, new FakePiecesSync(Synced(true, Fact("int_1", 20m)))).Pieces("u")).Get().Pieces.Single();
+    (p.CardAmount, p.PayNowAmount, p.PayNowReason).Should().Be((0m, 20m, "card_refund_failed"));
+  }
+
+  [Fact]
+  public async Task Money_the_gateway_does_not_show_has_no_card_room()
+  {
+    var snap = Snapshot([CardLot(1, 20m)], Payment(1, 20m));
+    var notPaid = new GatewayIntentFact { IntentId = "int_1", Status = "REQUIRES_PAYMENT_METHOD", CapturedAmount = 0m, Verified = true };
+    var p = (await Service(snap, new FakePiecesSync(Synced(true, notPaid))).Pieces("u")).Get().Pieces.Single();
+    (p.CardAmount, p.PayNowAmount).Should().Be((0m, 20m));
+  }
+
+  [Fact]
+  public async Task Unverified_or_unread_intents_make_the_view_and_quote_unverified()
+  {
+    var snap = Snapshot([CardLot(1, 20m, Now.AddDays(-3)), CardLot(2, 20m, Now.AddDays(-2))], Payment(1, 20m), Payment(2, 20m));
+    // int_1 last-known (unverified); int_2 never read: zinc's own books
+    var sync = new FakePiecesSync(Synced(false, Fact("int_1", 20m, verified: false)));
+    var svc = Service(snap, sync);
+    var view = (await svc.Pieces("u")).Get();
+    view.Verified.Should().BeFalse();
+    view.Pieces.Should().OnlyContain(p => !p.Verified && p.CardAmount == 20m);
+
+    var q = (await svc.Quote("u", [new QuotePick(Id(1), 20m)])).Get();
+    q.Verified.Should().BeFalse();
+    q.CardLegs.Single().Verified.Should().BeFalse();
+  }
+
+  [Fact]
+  public async Task Only_payments_behind_card_pieces_with_money_are_synced()
+  {
+    var lots = new[]
+    {
+      CardLot(1, 0m), CardLot(2, 5m),
+      Lot(3, LotSource.PayNow, 5m), Lot(4, LotSource.Promo, 5m),
+    };
+    var sync = new FakePiecesSync(Synced(true, Fact("int_2", 5m)));
+    await Service(Snapshot(lots, Payment(1, 5m), Payment(2, 5m)), sync).Pieces("u");
+    sync.Calls.Should().ContainSingle().Which.Should().Equal("int_2");
+
+    var none = new FakePiecesSync(Synced(false));
+    var view = (await Service(Snapshot([Lot(3, LotSource.PayNow, 5m)]), none).Pieces("u")).Get();
+    none.Calls.Should().BeEmpty();
+    view.Verified.Should().BeTrue(); // nothing needs the gateway
+  }
+
+  [Fact]
+  public async Task Pieces_with_nothing_available_are_omitted_and_order_is_oldest_first()
+  {
+    var lots = new[] { Lot(1, LotSource.PayNow, 0m), Lot(2, LotSource.PayNow, 3m, Now.AddDays(-1)), Lot(3, LotSource.Promo, 4m, Now.AddDays(-5)) };
+    var view = (await Service(Snapshot(lots), new FakePiecesSync(Synced(true))).Pieces("u")).Get();
+    view.Pieces.Select(p => p.LotId).Should().Equal(Id(3), Id(2));
+    view.Totals.Should().Be(new PieceTotals(7m, 0m, 3m, 4m));
+  }
+
+  [Fact]
+  public async Task Withdrawal_settings_shape_the_rails()
+  {
+    var snap = Snapshot([CardLot(1, 10m, Now.AddDays(-3)), Lot(2, LotSource.PayNow, 10m, Now.AddDays(-2))], Payment(1, 10m));
+    var sync = () => new FakePiecesSync(Synced(true, Fact("int_1", 10m)));
+
+    var noCard = (await Service(snap, sync(), settings: new() { CardRefundEnabled = false, PayNowMode = PayNowMode.Enabled, SweepEnabled = false }).Pieces("u")).Get();
+    noCard.Pieces[0].PayNowReason.Should().Be("card_refund_disabled");
+
+    var noPayNow = (await Service(snap, sync(), settings: new() { CardRefundEnabled = true, PayNowMode = PayNowMode.Disabled, SweepEnabled = false }).Pieces("u")).Get();
+    noPayNow.Pieces[1].Should().Match<WithdrawablePiece>(p => p.BlockedAmount == 10m && p.BlockedReason == "paynow_disabled");
+
+    // FallbackOnly (the default) behaves as Enabled in this flow
+    var fallback = (await Service(snap, sync()).Pieces("u")).Get();
+    fallback.Totals.Should().Be(new PieceTotals(20m, 10m, 10m, 0m));
+  }
+
+  [Fact]
+  public async Task Config_age_window_is_applied()
+  {
+    var snap = Snapshot([CardLot(1, 10m, Now.AddDays(-30))], Payment(1, 10m));
+    var cfg = new FakePiecesConfig { CardRefundMaxAgeDays = 40, CardRefundSafetyDays = 10 };
+    var p = (await Service(snap, new FakePiecesSync(Synced(true, Fact("int_1", 10m))), cfg).Pieces("u")).Get().Pieces.Single();
+    (p.CardAmount, p.PayNowReason).Should().Be((0m, "too_old"));
+  }
+
+  [Fact]
+  public async Task Quote_uses_the_fee_calculator_on_the_picked_total()
+  {
+    var snap = Snapshot([CardLot(1, 40m), Lot(2, LotSource.PayNow, 26m, Now.AddDays(-5))], Payment(1, 40m));
+    var svc = Service(snap, new FakePiecesSync(Synced(true, Fact("int_1", 40m))));
+    var q = (await svc.Quote("u", [new QuotePick(Id(1), 20m), new QuotePick(Id(2), 26m)])).Get();
+    q.FeeSpec.Should().Be(TwoAndHalf);
+    (q.TotalGross, q.TotalFee, q.TotalNet).Should().Be((46m, 1.15m, 44.85m));
+    q.PayNowLeg!.Fee.Should().Be(1.15m);
+    q.CardLegs.Single().Fee.Should().Be(0m);
+    q.IssuedAt.Should().Be(Now);
+    q.ExpiresAt.Should().Be(Now.AddMinutes(10));
+    q.SyncedAt.Should().Be(Now.AddSeconds(-20));
+
+    // the same inputs always give the same quoteHash
+    (await svc.Quote("u", [new QuotePick(Id(2), 26m), new QuotePick(Id(1), 20m)])).Get().QuoteHash.Should().Be(q.QuoteHash);
+  }
+
+  [Fact]
+  public async Task BuildQuoteInput_feeds_Check_for_a_later_create()
+  {
+    var snap = Snapshot([Lot(1, LotSource.PayNow, 26m)]);
+    var svc = Service(snap, new FakePiecesSync(Synced(true)));
+    var picks = new[] { new QuotePick(Id(1), 26m) };
+    var token = (await svc.Quote("u", picks)).Get().QuoteHash;
+    var input = (await svc.BuildQuoteInput("u", picks)).Get();
+    WithdrawalQuoter.Check(token, input, Now.AddMinutes(1), out _).Should().Be(QuoteTokenCheck.Valid);
+  }
+
+  [Fact]
+  public async Task Quote_problems_flow_through()
+  {
+    var svc = Service(Snapshot([Lot(1, LotSource.PayNow, 5m)]), new FakePiecesSync(Synced(true)));
+    Problem(await svc.Quote("u", [new QuotePick(Id(1), 5.01m)])).Code.Should().Be("amount_exceeds_available");
+    Problem(await svc.Quote("u", [new QuotePick(Id(7), 1m)])).Code.Should().Be("piece_not_found");
+    Problem(await svc.Quote("u", [new QuotePick(Id(1), 1.234m)])).Code.Should().Be("amount_invalid");
+
+    // no wallet: nothing to pick from
+    var empty = Service(null, new FakePiecesSync(Synced(true)));
+    (await empty.Pieces("u")).Get().Pieces.Should().BeEmpty();
+    Problem(await empty.Quote("u", [new QuotePick(Id(1), 1m)])).Code.Should().Be("piece_not_found");
+  }
+
+  [Fact]
+  public async Task Broken_pieces_surface_as_pieces_unavailable()
+  {
+    var failure = new WithdrawalPiecesException("pieces_unavailable", 409, "not ready");
+    var svc = Service(null, new FakePiecesSync(Synced(true)), repo: new FakePiecesRepo(null, failure));
+    var e = Problem(await svc.Pieces("u"));
+    (e.Code, e.Status).Should().Be(("pieces_unavailable", 409));
+  }
+}

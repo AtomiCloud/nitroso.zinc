@@ -60,8 +60,21 @@ public class WithdrawalPiecesService(
     CancellationToken ct = default
   )
   {
+    var input = await this.BuildQuoteInput(userId, picks, fresh, ct);
+    if (input.IsFailure())
+      return input.FailureOrDefault()!;
+    return WithdrawalQuoter.Quote(input.Get());
+  }
+
+  public async Task<Result<QuoteInput>> BuildQuoteInput(
+    string userId,
+    IEnumerable<QuotePick> picks,
+    bool fresh = false,
+    CancellationToken ct = default
+  )
+  {
     if (!config.Enabled)
-      return NotEnabled();
+      return NotEnabled<QuoteInput>();
     // shape errors are answered before anything is read
     var normalised = WithdrawalQuoter.NormalisePicks(picks);
     if (normalised.IsFailure())
@@ -76,24 +89,20 @@ public class WithdrawalPiecesService(
     if (fee.IsFailure())
       return fee.FailureOrDefault()!;
 
-    return WithdrawalQuoter.Quote(
-      new QuoteInput
-      {
-        UserId = userId,
-        Pieces = c.Pieces,
-        Picks = normalised.Get(),
-        FeeSpec = c.FeeSpec,
-        Fee = fee.Get(),
-        SyncedAt = c.SyncedAt,
-        IssuedAt = this.Clock.GetUtcNow().UtcDateTime,
-      }
-    );
+    return new QuoteInput
+    {
+      UserId = userId,
+      Pieces = c.Pieces,
+      Picks = normalised.Get(),
+      FeeSpec = c.FeeSpec,
+      Fee = fee.Get(),
+      SyncedAt = c.SyncedAt,
+      IssuedAt = this.Clock.GetUtcNow().UtcDateTime,
+    };
   }
 
   private static Result<T> NotEnabled<T>() =>
     new WithdrawalPiecesException(PiecesProblem.NotEnabled, 400, "Withdrawal by pieces is not enabled.");
-
-  private static Result<WithdrawalQuote> NotEnabled() => NotEnabled<WithdrawalQuote>();
 
   private async Task<Result<Context>> Build(string userId, bool fresh, CancellationToken ct)
   {

@@ -67,6 +67,7 @@ public interface IWithdrawalPiecesSync
     bool fresh,
     CancellationToken ct = default
   );
+
 }
 
 public interface IWithdrawalPiecesConfig
@@ -87,6 +88,16 @@ public interface IWithdrawalPiecesService
 
   // POST /Withdrawal/quote
   Task<Result<WithdrawalQuote>> Quote(
+    string userId,
+    IEnumerable<QuotePick> picks,
+    bool fresh = false,
+    CancellationToken ct = default
+  );
+
+  // The same re-sync + pieces + fee as Quote, but returns the pure quoter's
+  // input (IssuedAt = now). Z6 create: call this with the customer's picks and
+  // pass the result to WithdrawalQuoter.Check(quoteHash, input, now, out fresh).
+  Task<Result<QuoteInput>> BuildQuoteInput(
     string userId,
     IEnumerable<QuotePick> picks,
     bool fresh = false,

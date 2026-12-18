@@ -227,7 +227,9 @@ public partial class WithdrawalLegService
     // has not succeeded for ReturnStuckAfter is it parked for a human.
     var returning = ReturnPending(p, legs);
     var returnStuck = returning && ReturnStuck(p, legs);
-    var otherFailed = legs.Any(l => l.Status == WithdrawalLegStatus.Failed && !(p.Source is { Kind: WithdrawalSourceKind.Card } && ReturnableLeg(l)));
+    // Same conditions as ReturnPending: only a leg that WILL go back to the wallet is not
+    // a human's problem (yet).
+    var otherFailed = legs.Any(l => l.Status == WithdrawalLegStatus.Failed && !(ReturnsFailedCardLegs(p) && ReturnableLeg(l)));
     var status = allReturned ? WithdrawStatus.Rejected
       : postFailure || needsDetails || unknown || otherFailed || returnStuck
       ? WithdrawStatus.RequireManualIntervention

@@ -441,6 +441,43 @@ public class SingleSourceTests
     Exact(w);
   }
 
+  // Re-review: the park must not depend on WHY the return did not complete. Here the gateway
+  // proof succeeds every time but the money move is refused (slices do not add up to the leg,
+  // or name a piece this withdrawal never reserved): Processing inside the window, then
+  // RequireManualIntervention / card_refund_return_stuck, and no money ever moves.
+  [Theory]
+  [InlineData("slice_sum_mismatch")]
+  [InlineData("slice_not_reserved")]
+  public async Task A_proven_return_whose_money_move_keeps_failing_is_parked_after_the_window_and_moves_nothing(string corruption)
+  {
+    var w = new LegWorld(x => x.Card(1, 30m, ageDays: 4, fingerprint: "fp_A"));
+    var p = await w.CreateSource(Fp, 30m);
+    await w.Ok(w.Approve(p.Id));
+    var reserved = w.State;
+    var stored = w.Store[p.Id];
+    w.Store[p.Id] = stored with { Legs = stored.Legs.Select(l => l with { Slices = l.Slices.Select(s => corruption == "slice_sum_mismatch"
+      ? s with { Amount = s.Amount - 1m } : s with { LotId = Guid.NewGuid() }).ToArray() }).ToArray() };
+
+    await FailCard(w, p, 1, proven: true); // proof succeeds, the return is refused
+    var waiting = w.Now_(p.Id);
+    (waiting.Status.Status, waiting.ManualReason).Should().Be((WithdrawStatus.Processing, "card_refund_returning"));
+    waiting.Legs.Single().Status.Should().Be(WithdrawalLegStatus.Failed);
+    await w.Svc.Reconcile(p.Id); // sweep retry inside the window: still refused, still Processing
+    w.Now_(p.Id).Status.Status.Should().Be(WithdrawStatus.Processing);
+
+    var failed = w.Store[p.Id];
+    w.Store[p.Id] = failed with { Legs = failed.Legs.Select(l => l with {
+      Payout = l.Payout! with { GatewayCheckedAt = Now - WithdrawalLegService.ReturnStuckAfter } }).ToArray() };
+    await w.Svc.Reconcile(p.Id);
+    var parked = w.Now_(p.Id);
+    (parked.Status.Status, parked.ManualReason).Should().Be((WithdrawStatus.RequireManualIntervention, "card_refund_return_stuck"));
+    parked.Legs.Single().Status.Should().Be(WithdrawalLegStatus.Failed);
+    parked.ReserveCollectedAt.Should().BeNull();
+    Wallet(w).Should().Be((0m, 30m), "no money moved");
+    w.State.Should().BeEquivalentTo(reserved, "the pieces are exactly as reserved");
+    w.Ledger.Should().NotContain(t => t.Type == TransactionType.WithdrawReturned);
+  }
+
   [Fact]
   public async Task A_picks_body_is_refused_for_new_withdrawals()
   {

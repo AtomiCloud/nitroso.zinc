@@ -30,10 +30,14 @@ public partial class WithdrawalLegService
     l.Rail == WithdrawalLegRail.Card && l.Status == WithdrawalLegStatus.Failed && l.DefinitivelyFailed
     && !l.PostSettlementFailure && l.Payout?.PostSettlementFailure != true && l.Receipt == null;
 
-  // A returnable failed card leg that has not gone back yet: proof outstanding.
+  // Failed card legs of this withdrawal go back to the wallet (single-source card, reserve
+  // not yet collected) instead of waiting for a human.
+  private static bool ReturnsFailedCardLegs(WithdrawalPrincipal p) =>
+    p.Flow == WithdrawalFlow.Pieces && p.Source is { Kind: WithdrawalSourceKind.Card } && p.ReserveCollectedAt == null;
+
+  // A returnable failed card leg that has not gone back yet (proof or money move outstanding).
   private static bool ReturnPending(WithdrawalPrincipal p, IEnumerable<WithdrawalLeg> legs) =>
-    p.Flow == WithdrawalFlow.Pieces && p.Source is { Kind: WithdrawalSourceKind.Card } && p.ReserveCollectedAt == null
-    && legs.Any(ReturnableLeg);
+    ReturnsFailedCardLegs(p) && legs.Any(ReturnableLeg);
 
   // How long the periodic sweep keeps retrying a return before a human is asked.
   public static readonly TimeSpan ReturnStuckAfter = TimeSpan.FromDays(3);
@@ -41,9 +45,42 @@ public partial class WithdrawalLegService
   private bool ReturnStuck(WithdrawalPrincipal p, IEnumerable<WithdrawalLeg> legs) =>
     legs.Where(ReturnableLeg).Any(l => Now - (l.Payout?.GatewayCheckedAt ?? p.CreatedAt) >= ReturnStuckAfter);
 
-  // null = nothing to return. A failed gateway proof leaves the leg Failed; the next
-  // sync / reconcile retries.
+  // null = nothing to return. A return that does not complete (the gateway proof failed,
+  // the money move was refused or threw) leaves the leg Failed and the withdrawal
+  // Processing, so the next sync / reconcile retries; past ReturnStuckAfter it is parked
+  // for a human (card_refund_return_stuck), whatever the cause.
   private async Task<Result<WithdrawalPrincipal?>> ReturnFailedCardLegs(Guid id)
+  {
+    Result<WithdrawalPrincipal?> outcome;
+    try { outcome = await TryReturnFailedCardLegs(id); }
+    catch (Exception error) { outcome = error; }
+    if (outcome.IsSuccess() && (outcome.Get() is null || !ReturnPending(outcome.Get()!, outcome.Get()!.Legs)))
+      return outcome;
+    var parked = await ParkStuckReturn(id);
+    if (parked.IsFailure()) return parked.FailureOrDefault()!;
+    return outcome.IsSuccess() && parked.Get() is { } after ? after : outcome;
+  }
+
+  // Re-rolls the status of a withdrawal whose return is still pending past the window, so it
+  // leaves the Processing sweep (RequireManualIntervention, card_refund_return_stuck).
+  // Moves no money. null = not stuck (nothing changed).
+  private async Task<Result<WithdrawalPrincipal?>> ParkStuckReturn(Guid id)
+  {
+    var peek = await withdrawals.Get(id, null);
+    if (peek.IsFailure()) return peek.FailureOrDefault()!;
+    if (peek.Get() is not { } w0 || !StuckReturn(w0.Principal)) return (WithdrawalPrincipal?)null;
+    Result<WithdrawalPrincipal> parked;
+    await using (var held = payoutLock != null ? await payoutLock.Lock(id) : null)
+      parked = await Locked<WithdrawalPrincipal>(id, w0.Wallet.UserId, w => StuckReturn(w.Principal)
+        ? SaveAndRollup(w, w.Principal.Legs) : Task.FromResult<Result<WithdrawalPrincipal>>(w.Principal));
+    if (parked.IsFailure()) return parked.FailureOrDefault()!;
+    return parked.Get();
+  }
+
+  private bool StuckReturn(WithdrawalPrincipal p) =>
+    ReturnableWithdrawal(p) && p.Status.Status == WithdrawStatus.Processing && ReturnPending(p, p.Legs) && ReturnStuck(p, p.Legs);
+
+  private async Task<Result<WithdrawalPrincipal?>> TryReturnFailedCardLegs(Guid id)
   {
     var peek = await withdrawals.Get(id, null);
     if (peek.IsFailure()) return peek.FailureOrDefault()!;
@@ -59,19 +96,7 @@ public partial class WithdrawalLegService
       if (proof.IsSuccess()) proven.Add(leg);
       else unproven ??= proof.FailureOrDefault();
     }
-    if (proven.Count == 0)
-    {
-      // Past the retry window: re-roll the status so the withdrawal leaves the sweep for a human.
-      if (w0.Principal.Status.Status == WithdrawStatus.Processing && ReturnStuck(w0.Principal, w0.Principal.Legs))
-      {
-        Result<WithdrawalPrincipal> parked;
-        await using (var held = payoutLock != null ? await payoutLock.Lock(id) : null)
-          parked = await Locked<WithdrawalPrincipal>(id, w0.Wallet.UserId, w => ReturnableWithdrawal(w.Principal)
-            ? SaveAndRollup(w, w.Principal.Legs) : Task.FromResult<Result<WithdrawalPrincipal>>(w.Principal));
-        if (parked.IsFailure()) return parked.FailureOrDefault()!;
-      }
-      return unproven!;
-    }
+    if (proven.Count == 0) return unproven!;
 
     Result<WithdrawalPrincipal> done;
     await using (var held = payoutLock != null ? await payoutLock.Lock(id) : null)

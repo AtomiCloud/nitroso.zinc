@@ -1203,14 +1203,21 @@ public class WithdrawalService(
   // keeps counting toward the cap like any other inconclusive answer.
   private static readonly string[] ConfirmedInFlightStatuses = ["RECEIVED", "ACCEPTED"];
 
+  public Task<Result<Guid?>> FindIdByTransferId(string transferId) =>
+    repo.FindIdByTransferId(transferId);
+
+  public Task<Result<IReadOnlyList<Guid>>> OpenPayNowPayoutIds(int limit) =>
+    repo.OpenPayNowPayoutIds(limit);
+
   // Reconciliation: asks the gateway what actually happened to a Processing
   // withdrawal's payout — the PayNow transfer, or each still-pending refund
   // fragment of a card withdrawal. Settled/failed outcomes are delegated to
   // the same guarded transitions the webhooks use; anything inconclusive
   // (still in flight, not found, or the lookup itself failing) increments
-  // the attempt counter and parks the withdrawal at the cap. Never moves
-  // money itself.
-  public async Task<Result<WithdrawalPrincipal>> Reconcile(Guid id)
+  // the attempt counter and parks the withdrawal at the cap (unless
+  // countInconclusive is false: webhook pokes never count or park). Never
+  // moves money itself.
+  public async Task<Result<WithdrawalPrincipal>> Reconcile(Guid id, bool countInconclusive = true)
   {
     var read = await repo.Get(id, null).NullToError(id.ToString());
     if (read.IsFailure())
@@ -1271,9 +1278,15 @@ public class WithdrawalService(
             && new[] { "IN_APPROVAL", "SCHEDULED", "PROCESSING", "SENT" }.Contains(gateway.GatewayStatus?.ToUpperInvariant()))
           return observed;
       }
-      else
+      else if (countInconclusive)
+        // a webhook poke writes nothing when the lookup fails: no state change
         await this.RecordPayoutProgress(id, payout.Attempt, null, null, "Could not refresh Airwallex transfer status. Try reconcile again.");
     }
+
+    // A webhook poke is only a nudge to look: whatever it could not conclude
+    // is left exactly as it was (the 6-hourly sweep still counts and parks).
+    if (!countInconclusive)
+      return await repo.Get(id, null).NullToError(id.ToString()).Then(x => x.Principal, Errors.MapNone);
 
     // Inconclusive: count the sweep; at the cap, park for a human. The write
     // is conditional on the state being unchanged so a concurrent webhook or

@@ -1798,6 +1798,12 @@ public class WithdrawalCardRefundTests
 
     public int ClearCalls { get; private set; }
 
+    public Task<Result<Guid?>> FindIdByTransferId(string transferId) =>
+      throw new NotImplementedException();
+
+    public Task<Result<IReadOnlyList<Guid>>> OpenPayNowPayoutIds(int limit) =>
+      throw new NotImplementedException();
+
     // mirrors the real conditional single-column UPDATE
     public Task<Result<int>> ClearReconcileAttempts(Guid id, int attempt)
     {

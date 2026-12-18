@@ -280,6 +280,51 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
     }
   }
 
+  // Withdrawal whose payout carries this gateway transfer id (null = none).
+  // Webhook "poke" lookup only; the table is small so no index is needed.
+  public async Task<Result<Guid?>> FindIdByTransferId(string transferId)
+  {
+    try
+    {
+      return await db
+        .Withdrawals.AsNoTracking()
+        .Where(x => x.ConfirmationNumber == transferId)
+        .OrderBy(x => x.CreatedAt)
+        .Select(x => (Guid?)x.Id)
+        .FirstOrDefaultAsync();
+    }
+    catch (Exception e)
+    {
+      logger.LogError(e, "Failed looking up Withdrawal by transfer id");
+      return e;
+    }
+  }
+
+  // Open automated PayNow payouts (Processing with payout bookkeeping),
+  // oldest first, capped.
+  public async Task<Result<IReadOnlyList<Guid>>> OpenPayNowPayoutIds(int limit)
+  {
+    try
+    {
+      var processing = (byte)WithdrawStatus.Processing;
+      var payNow = (byte)WithdrawalMethod.PayNow;
+      var ids = await db
+        .Withdrawals.AsNoTracking()
+        .Where(x => x.Status == processing && x.Method == payNow && x.Fee != null)
+        .OrderBy(x => x.CreatedAt)
+        .ThenBy(x => x.Id)
+        .Take(limit)
+        .Select(x => x.Id)
+        .ToListAsync();
+      return ids;
+    }
+    catch (Exception e)
+    {
+      logger.LogError(e, "Failed listing open PayNow payouts");
+      return e;
+    }
+  }
+
   public async Task<Result<Unit?>> Delete(Guid id)
   {
     try

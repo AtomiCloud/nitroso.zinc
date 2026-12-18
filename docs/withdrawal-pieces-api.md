@@ -1,6 +1,6 @@
 # Withdrawal by pieces — API contract (Z5 / Z6 / Z7 / A1)
 
-Status: **contract v1.1** — the source of truth for the zinc implementation
+Status: **contract v1.2** — the source of truth for the zinc implementation
 (Z5 quote, Z6 mixed-leg withdrawals, Z7 emails) and the argon screens (A1).
 Change it only by PR, and bump the version line.
 
@@ -196,7 +196,7 @@ Runs a fresh sync, then:
 - each card leg → exactly one refund fragment on that leg's payment intent
   (request id `{withdrawalId}-card-{legId}-{attempt}`);
 - the PayNow leg → the existing PayNow transfer rail from #87 (request id
-  `{withdrawalId}-paynow-{attempt}`, reason `business_expenses`, the reference format already used by #87,
+  `{withdrawalId}-paynow-{legId}-{attempt}`, reason `business_expenses`, the reference format already used by #87,
   with the PayNow leg amounts), receipt PDF on PAID. The existing
   withdrawal-completed email from #87 is extended by Z7.
 
@@ -208,8 +208,13 @@ Re-syncs now (bypasses the 60 s cache). Returns `WithdrawalRes`.
 
 ### `POST /api/v1/Withdrawal/{id}/legs/{legId}/switch-to-paynow`
 
-Only for a card leg whose refund **definitively** failed. Moves its money to
-the PayNow leg (creating it if needed). If the withdrawal has no PayNow
+Only for a card leg whose refund **definitively** failed. If the PayNow leg
+is still `Pending` (no transfer created yet), the slices merge into it
+(no new fee). Otherwise (no PayNow leg, or it is Processing/Completed/Failed)
+a **new** PayNow leg is created for exactly those slices, fee 0. A submitted
+transfer is never changed. A withdrawal has at most one PayNow leg at create;
+failover can add more. Every PayNow leg uses request id
+`{withdrawalId}-paynow-{legId}-{attempt}` and gets its own receipt. If the withdrawal has no PayNow
 details → withdrawal goes `RequireManualIntervention` with reason
 `paynow_details_required` and the customer is emailed to add them.
 

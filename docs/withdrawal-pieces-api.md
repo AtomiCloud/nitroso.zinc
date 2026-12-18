@@ -1,6 +1,6 @@
 # Withdrawal by pieces — API contract (Z5 / Z6 / Z7 / A1)
 
-Status: **contract v1.6** — the source of truth for the zinc implementation
+Status: **contract v1.7** — the source of truth for the zinc implementation
 (Z5 quote, Z6 mixed-leg withdrawals, Z7 emails) and the argon screens (A1).
 Change it only by PR, and bump the version line.
 
@@ -323,4 +323,6 @@ special cases.
 - **withdrawal-cancelled-upgrade** (one-off, cut-over): "we've upgraded
   withdrawals; your request was cancelled and the money is back in your
   wallet; please request again — you can now choose where each part goes".
-- Respect the user's email opt-out like the existing templates.
+- Respect the user's email opt-out like the existing templates, EXCEPT
+  `withdrawal-cancelled-upgrade`: a transactional notice about a cancellation
+  of the user's own money that they did not request, sent regardless.

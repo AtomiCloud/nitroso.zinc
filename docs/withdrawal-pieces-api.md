@@ -1,6 +1,6 @@
 # Withdrawal by pieces — API contract (Z5 / Z6 / Z7 / A1)
 
-Status: **contract v1.5** — the source of truth for the zinc implementation
+Status: **contract v1.6** — the source of truth for the zinc implementation
 (Z5 quote, Z6 mixed-leg withdrawals, Z7 emails) and the argon screens (A1).
 Change it only by PR, and bump the version line.
 
@@ -157,7 +157,11 @@ Response `200`:
 { "picks": [ … same as quote … ], "quoteHash": "…", "payNowFullName": "TAN AH KOW", "payNowPhone": "+65 9123 4567" }
 ```
 
-- Re-syncs and re-quotes; if the hash differs → `409 quote_changed` with the
+- Re-syncs and re-quotes the original picks. If they can no longer be quoted
+  (amount above available, piece blocked or gone) → the documented 400
+  (`amount_exceeds_available` / `piece_not_withdrawable` / `piece_not_found`);
+  picks are never shrunk silently and nothing is reserved; the client reloads
+  pieces. If they still quote but the hash differs or expired → `409 quote_changed` with the
   fresh quote in `quote`.
 - `payNowFullName` (2–140 chars after trim, the legal name registered on
   PayNow) and `payNowPhone` are **required iff** `needsPayNowDetails`.

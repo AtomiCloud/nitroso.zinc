@@ -1377,7 +1377,7 @@ public class WithdrawalService(
   }
 
   // A lookup failure that is PERMANENT (every retry fails the same way) is not
-  // worth a redelivery: a deterministic 4xx (other than 408/429) or a
+  // worth a redelivery: a deterministic 4xx (other than 401/408/429) or a
   // gateway identity mismatch. Everything else — transport errors, timeouts,
   // 5xx, and failures on OUR side of the lookup (token cache, config) — may
   // clear on a retry, and losing a late RETURNED/PAID is worse than a bounded
@@ -1388,7 +1388,11 @@ public class WithdrawalService(
       PayoutIdentityMismatchException => true,
       HttpRequestException { StatusCode: { } code } =>
         (int)code is >= 400 and < 500
-        && code is not (System.Net.HttpStatusCode.RequestTimeout or System.Net.HttpStatusCode.TooManyRequests),
+        && code is not (
+          System.Net.HttpStatusCode.Unauthorized // expired bearer token: a retry mints a new one
+          or System.Net.HttpStatusCode.RequestTimeout
+          or System.Net.HttpStatusCode.TooManyRequests
+        ),
       _ => false,
     };
 

@@ -816,6 +816,7 @@ public class PayoutWebhookPokeTests
   [Theory]
   [InlineData(400, false)]
   [InlineData(404, false)]
+  [InlineData(401, true)]
   [InlineData(429, true)]
   [InlineData(503, true)]
   public async Task Only_transient_gateway_failures_are_redelivered_for_completed_payouts(int status, bool redelivered)

@@ -74,7 +74,9 @@ public class CreditedResyncRepositoryTests
       var repo = Repo(c);
 
       (await repo.CountCreditedCandidates()).Get().Should().Be(4);
-      var all = (await repo.CreditedCandidates(null, 100)).Get();
+      var allPage = (await repo.CreditedCandidates(null, 100)).Get();
+      allPage.Ids.Should().Equal(allPage.Rows.Select(x => x.Row.Payment.Reference.Id));
+      var all = allPage.Rows;
       all.Select(x => x.Row.Payment.Reference.Id).Should().BeEquivalentTo(credited);
       all.Should().OnlyContain(x => x.Row.DepositAmount == 40m);
       all.Should().OnlyContain(x => x.WalletId != Guid.Empty);
@@ -87,12 +89,12 @@ public class CreditedResyncRepositoryTests
       ordered.Should().Equal(pgOrder.Where(ordered.Contains));
 
       // paging: strictly after the cursor, no overlap, nothing lost
-      var first = (await repo.CreditedCandidates(null, 3)).Get();
+      var first = (await repo.CreditedCandidates(null, 3)).Get().Rows;
       first.Should().HaveCount(3);
-      var second = (await repo.CreditedCandidates(first[^1].Row.Payment.Reference.Id, 3)).Get();
+      var second = (await repo.CreditedCandidates(first[^1].Row.Payment.Reference.Id, 3)).Get().Rows;
       second.Should().ContainSingle();
       first.Concat(second).Select(x => x.Row.Payment.Reference.Id).Should().Equal(ordered);
-      (await repo.CreditedCandidates(second[^1].Row.Payment.Reference.Id, 3)).Get().Should().BeEmpty();
+      (await repo.CreditedCandidates(second[^1].Row.Payment.Reference.Id, 3)).Get().Ids.Should().BeEmpty();
     });
   }
 

@@ -205,4 +205,14 @@ public class GatewayRateLimitTests
     next.Get().Should().Be(1);
     pacer.Exhausted.Should().BeFalse();
   }
+
+  [Fact]
+  public async Task A_zero_retry_after_still_waits_the_spacing_and_a_longer_one_is_kept()
+  {
+    var (pacer, delays) = Make();
+    var r = await pacer.Call(Answers(() => TooMany(TimeSpan.Zero), () => TooMany(TimeSpan.FromSeconds(5)), () => 1));
+
+    r.Get().Should().Be(1);
+    delays.Waits.Should().Equal(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(5));
+  }
 }

@@ -100,18 +100,28 @@ public class PaymentSyncServiceTests
           Row = new SyncPaymentRow { Payment = x.Row, DepositAmount = x.Deposit },
         });
 
-    public Task<Result<IReadOnlyList<CreditedPaymentRow>>> CreditedCandidates(
+    // selected but deleted before the rows are read
+    public HashSet<Guid> VanishBeforeRowRead = [];
+
+    public Task<Result<CreditedCandidatePage>> CreditedCandidates(
       Guid? after,
       int take,
       CancellationToken ct = default
-    ) =>
-      Task.FromResult(
-        ((IReadOnlyList<CreditedPaymentRow>)this
-          .Credited()
-          .Where(x => after is null || x.Row.Payment.Reference.Id.CompareTo(after.Value) > 0)
-          .Take(take)
-          .ToArray()).ToResult()
+    )
+    {
+      var rows = this
+        .Credited()
+        .Where(x => after is null || x.Row.Payment.Reference.Id.CompareTo(after.Value) > 0)
+        .Take(take)
+        .ToArray();
+      return Task.FromResult(
+        new CreditedCandidatePage
+        {
+          Ids = rows.Select(x => x.Row.Payment.Reference.Id).ToArray(),
+          Rows = rows.Where(x => !this.VanishBeforeRowRead.Contains(x.Row.Payment.Reference.Id)).ToArray(),
+        }.ToResult()
       );
+    }
 
     public Task<Result<int>> CountCreditedCandidates(CancellationToken ct = default) =>
       Task.FromResult(this.Credited().Count().ToResult());
@@ -926,5 +936,47 @@ public class PaymentSyncServiceTests
     all.Repairs.Should().ContainSingle().Which.NeedsHumanLook.Should().BeFalse();
     var user = (await service.Resync("user-1", true, null)).Get();
     user.Repairs.Should().ContainSingle().Which.NeedsHumanLook.Should().BeFalse();
+  }
+
+  [Fact]
+  public async Task A_candidate_deleted_mid_read_does_not_shorten_the_page_or_skip_the_next_one()
+  {
+    var (service, store, source, _) = Make();
+    var ids = Enumerable.Range(0, 3)
+      .Select(i =>
+      {
+        source.Facts[$"int_{i}"] = Paid($"int_{i}");
+        return store.Add(WalletA, $"int_{i}", "REQUIRES_PAYMENT_METHOD", 0m, deposit: 30m);
+      })
+      .OrderBy(x => x)
+      .ToArray();
+    // the last id of the first page vanishes between the id read and the row read
+    store.VanishBeforeRowRead.Add(ids[1]);
+
+    var first = (await service.Resync("credited", true, null, pageSize: 2)).Get();
+    first.Repairs.Select(x => x.PaymentId).Should().Equal(ids[0]);
+    first.NextCursor.Should().Be(ResyncCursor.Encode(ids[1]), "the boundary is the selected id page");
+
+    var second = (await service.Resync("credited", true, null, first.NextCursor, 2)).Get();
+    second.Repairs.Select(x => x.PaymentId).Should().Equal(ids[2]);
+    second.NextCursor.Should().BeNull();
+  }
+
+  [Fact]
+  public async Task A_404_wins_over_a_cached_paid_fact_in_the_credited_scope()
+  {
+    var (service, store, source, _) = Make();
+    var id = store.Add(WalletA, "int_1", "REQUIRES_PAYMENT_METHOD", 0m, deposit: 30m);
+    // last-known paid (unverified), and the fresh GET is a 404
+    source.Facts["int_1"] = Paid("int_1", verified: false);
+    source.NotFound.Add("int_1");
+
+    var repair = (await service.Resync("credited", true, null)).Get().Repairs.Should().ContainSingle().Subject;
+
+    repair.PaymentId.Should().Be(id);
+    repair.Kind.Should().Be(PaymentRepairKind.GatewayNotFound);
+    repair.NewStatus.Should().Be("REQUIRES_PAYMENT_METHOD");
+    repair.Evidence.Should().Contain("404");
+    repair.HumanLookReason.Should().Be("gateway_not_found");
   }
 }

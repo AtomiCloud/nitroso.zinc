@@ -197,7 +197,7 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
   // selected id (so paging stays exact); a row that turned SUCCEEDED between
   // the two reads is filtered out by the plan's own not-SUCCEEDED rule, and
   // any write still re-checks everything under the row lock.
-  public async Task<Result<IReadOnlyList<CreditedPaymentRow>>> CreditedCandidates(
+  public async Task<Result<CreditedCandidatePage>> CreditedCandidates(
     Guid? after,
     int take,
     CancellationToken ct = default
@@ -229,7 +229,7 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
           )
           .ToArrayAsync(ct);
       if (ids.Length == 0)
-        return ((IReadOnlyList<CreditedPaymentRow>)[]).ToResult();
+        return new CreditedCandidatePage { Ids = [], Rows = [] }.ToResult();
 
       var rows = await db
         .Payments.AsNoTracking()
@@ -251,7 +251,7 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
           Row = new SyncPaymentRow { Payment = x.Data.ToPrincipal(), DepositAmount = x.DepositAmount },
         })
         .ToArray();
-      return ((IReadOnlyList<CreditedPaymentRow>)page).ToResult();
+      return new CreditedCandidatePage { Ids = ids, Rows = page }.ToResult();
     }
     catch (Exception e) when (e is not OperationCanceledException)
     {

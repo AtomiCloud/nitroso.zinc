@@ -51,6 +51,17 @@ public record CreditedPaymentRow
   public required SyncPaymentRow Row { get; init; }
 }
 
+// One read of "credited" candidates: Ids is the page boundary exactly as
+// selected (paging, nextCursor and the token's id set come from it); Rows
+// holds those of them still readable (a row deleted between the id read and
+// the row read is simply absent, it never shortens the boundary).
+public record CreditedCandidatePage
+{
+  public required IReadOnlyList<Guid> Ids { get; init; }
+
+  public required IReadOnlyList<CreditedPaymentRow> Rows { get; init; }
+}
+
 // a stored payment plus the Amount of its Deposit ledger row (null = none)
 public record SyncPaymentRow
 {
@@ -94,8 +105,8 @@ public interface IPaymentSyncRepository
   // is not SUCCEEDED (case-insensitive) AND that have a linked
   // TransactionType.Deposit ledger row, ascending by payment id in Postgres
   // uuid order, strictly after `after` (null = from the start), at most
-  // `take`. DepositAmount is always set.
-  Task<Result<IReadOnlyList<CreditedPaymentRow>>> CreditedCandidates(
+  // `take` ids (Ids), plus the rows of those ids (Rows).
+  Task<Result<CreditedCandidatePage>> CreditedCandidates(
     Guid? after,
     int take,
     CancellationToken ct = default
@@ -575,11 +586,13 @@ public class PaymentSyncService(
     var found = await syncRepo.CreditedCandidates(after, size + 1, ct);
     if (!found.IsSuccess())
       return found.FailureOrDefault()!;
-    var page = found.Get().Take(size).ToArray();
-    var nextCursor = found.Get().Count > size
-      ? ResyncCursor.Encode(page[^1].Row.Payment.Reference.Id)
-      : null;
-    var idsHash = CandidateSetHash(page.Select(x => x.Row.Payment.Reference.Id));
+    // the boundary is the SELECTED id page, never the hydrated rows, so a row
+    // deleted mid-read cannot shorten the page and skip what follows it
+    var pageIds = found.Get().Ids.Take(size).ToArray();
+    var nextCursor = found.Get().Ids.Count > size ? ResyncCursor.Encode(pageIds[^1]) : null;
+    var inPage = pageIds.ToHashSet();
+    var page = found.Get().Rows.Where(x => inPage.Contains(x.Row.Payment.Reference.Id)).ToArray();
+    var idsHash = CandidateSetHash(pageIds);
     if (!dryRun && !string.Equals(presentedIds, idsHash, StringComparison.Ordinal))
       return Mismatch(
         "Confirm token was issued for a different set of credited payments on this page: "
@@ -689,9 +702,11 @@ public class PaymentSyncService(
       var id = row.Payment.Reference.Id;
       var intent = row.Payment.Reference.ExternalReference;
       var notFound = work.NotFound.Contains(intent);
-      if (planned.TryGetValue(id, out var repair))
+      // a definitive 404 wins over any (last-known, unverified) cached fact
+      // the plan may still have built a repair from
+      if (!notFound && planned.TryGetValue(id, out var repair))
       {
-        yield return repair with { HumanLookReason = notFound ? HumanLookReasons.GatewayNotFound : ReasonFor(repair) };
+        yield return repair with { HumanLookReason = ReasonFor(repair) };
         continue;
       }
 

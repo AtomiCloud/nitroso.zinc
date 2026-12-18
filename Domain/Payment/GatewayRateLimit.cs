@@ -108,6 +108,10 @@ public class GatewayCallPacer(
       var wait =
         GatewayRateLimit.RetryAfterOf(failure)
         ?? TimeSpan.FromTicks(this.Pacing.BaseBackoff.Ticks * (1L << attempt));
+      // a retry is still a lookup: never sooner than the spacing (a
+      // Retry-After of 0 or an expired date must not mean "immediately")
+      if (wait < this.Pacing.Spacing)
+        wait = this.Pacing.Spacing;
       if (wait > this.Pacing.MaxRetryAfter)
       {
         // honouring it would park the run for too long: stop, next run retries

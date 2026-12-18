@@ -144,9 +144,7 @@ public class PayNowPayoutReceipt(IOptionsMonitor<DomainOptions>? domain = null) 
   private static readonly Color BrandSoft = new(0xff, 0xf4, 0xed);
   private static readonly Color PaidInk = new(0x04, 0x78, 0x57);
   private static readonly Color PaidSoft = new(0xd1, 0xfa, 0xe5);
-  private static readonly Color White = new(0xff, 0xff, 0xff);
 
-  private static readonly Unit ContentWidth = Unit.FromCentimeter(17);
 
   // Pure document model: deterministic for the same content, which is what
   // the golden test snapshots (as MigraDoc DDL).

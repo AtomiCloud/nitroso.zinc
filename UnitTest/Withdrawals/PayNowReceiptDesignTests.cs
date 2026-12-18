@@ -35,12 +35,17 @@ public class PayNowReceiptDesignTests
         Id = wid,
         CreatedAt = new DateTime(2026, 12, 17, 18, 0, 0, DateTimeKind.Utc),
         Status = new() { Status = WithdrawStatus.Completed },
-        Legs = legs ?? [], FeeSpec = feeSpec,
+        Legs = legs ?? [],
+        FeeSpec = feeSpec,
         Record = new() { Amount = gross, Method = WithdrawalMethod.PayNow, PayNowNumber = phone, PayeeName = payee },
         Payout = new()
         {
-          ConfirmationNumber = transfer, Attempt = 1, Fee = fee, GatewayStatus = "PAID",
-          Reference = reference, Remarks = remarks,
+          ConfirmationNumber = transfer,
+          Attempt = 1,
+          Fee = fee,
+          GatewayStatus = "PAID",
+          Reference = reference,
+          Remarks = remarks,
         },
         Complete = new() { CompletedAt = new DateTime(2026, 12, 17, 18, 30, 0, DateTimeKind.Utc), CompleterId = null, Note = "Paid", Receipt = null },
       },
@@ -55,8 +60,15 @@ public class PayNowReceiptDesignTests
     var wid = Guid.Parse("22a4d164-ce43-47de-b54d-d64d4c648c8c");
     WithdrawalLeg Leg(int no, WithdrawalLegRail rail, decimal gross, decimal fee) => new()
     {
-      Id = Guid.Empty, WithdrawalId = wid, LegNo = no, Rail = rail, Gross = gross, Fee = fee, Net = gross - fee,
-      Status = WithdrawalLegStatus.Completed, Attempt = 1,
+      Id = Guid.Empty,
+      WithdrawalId = wid,
+      LegNo = no,
+      Rail = rail,
+      Gross = gross,
+      Fee = fee,
+      Net = gross - fee,
+      Status = WithdrawalLegStatus.Completed,
+      Attempt = 1,
     };
     return Sample(30m, 2.40m, payee: "Tan Wei Ming", phone: "+65-87654321",
       transfer: "0c3f9e21-5a7b-4c1d-9e8f-112233445566",
@@ -83,7 +95,8 @@ public class PayNowReceiptDesignTests
 
   private static PayNowPayoutReceipt Receipt() => new(new Options(new DomainOptions
   {
-    BaseUrl = "https://bunnybooker.com", SupportEmail = "support@bunnybooker.com",
+    BaseUrl = "https://bunnybooker.com",
+    SupportEmail = "support@bunnybooker.com",
   }));
 
   public static IEnumerable<object[]> Cases() =>
@@ -131,6 +144,20 @@ public class PayNowReceiptDesignTests
     c.SupportEmail.Should().Be("support@bunnybooker.com");
     PayoutReceiptContent.Note.Should().Be("This receipt confirms the payout was sent via PayNow through Airwallex.");
   }
+
+  [Theory]
+  [InlineData("陈伟明 .", "陈•••")]
+  [InlineData("Tan .", "T•••")]
+  [InlineData(". Jane , Ann Tan", "Jane A. T.")]
+  [InlineData("A", "A•••")]
+  [InlineData("Zoe\u0308 Tan", "Zo\u00eb T.")] // NFC-normalised
+  [InlineData("Ajay अजय", "Ajay अ.")]
+  [InlineData("\U00020000\U00020001", "\U00020000•••")]
+  [InlineData("Jane \U00020000\U00020001", "Jane \U00020000.")]
+  [InlineData("", "")]
+  [InlineData(null, "")]
+  public void Legal_name_mask_edge_cases(string? name, string expected) =>
+    PayNowTransferFields.MaskPayeeName(name).Should().Be(expected);
 
   [Theory]
   [InlineData("Jane Ann Tan", "+65-91234567", "Jane A. T.", "•••• 4567")]

@@ -90,13 +90,13 @@ public static class PayNowTransferFields
   public static string MaskPayeeName(string? name)
   {
     var words = (NormalizePayeeName(name) ?? string.Empty)
-      .Split([' ', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+      .Split([' ', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+      // punctuation-only tokens ("Tan ." or "陈伟明 .") are not name words
+      .Where(w => w.EnumerateRunes().Any(System.Text.Rune.IsLetter))
+      .ToArray();
     if (words.Length == 0) return string.Empty;
-    if (words.Length == 1)
-    {
-      var first = StringInfo.GetNextTextElement(words[0]);
-      return first.Length == words[0].Length ? first : first + "•••";
-    }
+    // a single word is the whole legal name: never shown, even when one character long
+    if (words.Length == 1) return StringInfo.GetNextTextElement(words[0]) + "•••";
     return string.Join(' ', words.Select((w, i) => i == 0 ? w : StringInfo.GetNextTextElement(w) + "."));
   }
 }

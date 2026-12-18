@@ -1,9 +1,12 @@
 using System.Reflection;
 using App.Modules.Withdrawals.Data;
+using App.Modules.Wallets.Data;
 using App.StartUp.Database;
 using App.StartUp.Options;
 using CSharp_Result;
 using Domain.Wallet.Lots;
+using Domain.Wallet;
+using Domain.Transaction;
 using Domain.Withdrawal;
 using Domain.Withdrawal.Pieces;
 using FluentAssertions;
@@ -19,6 +22,17 @@ namespace UnitTest.Withdrawals;
 // connection. No application configuration, secrets or gateway is loaded.
 public class WithdrawalLegSchemaTests
 {
+  [Fact]
+  public void Manual_completion_retires_the_failure_signal_even_when_gateway_failure_evidence_is_retained()
+  {
+    var leg = Example().Legs.Single() with {
+      Rail = WithdrawalLegRail.PayNow, Status = WithdrawalLegStatus.Failed, PostSettlementFailure = false,
+      Payout = new WithdrawalPayout { ConfirmationNumber = "transfer-id", Fee = 1, Attempt = 1, GatewayStatus = "RETURNED" },
+    };
+    leg.DefinitivelyFailed.Should().BeTrue();
+    (leg with { Status = WithdrawalLegStatus.Completed, Receipt = "manual-proof" }).DefinitivelyFailed.Should().BeFalse();
+    (leg with { PostSettlementFailure = true }).DefinitivelyFailed.Should().BeFalse();
+  }
   [Fact]
   public void Pieces_audit_leg_money_lineage_beneficiaries_and_receipts_round_trip()
   {
@@ -37,7 +51,7 @@ public class WithdrawalLegSchemaTests
     var refund = new WithdrawalRefundFragment
     {
       Id = Guid.NewGuid(), WithdrawalId = p.Id, PaymentId = leg.Slices.Single().PaymentId!.Value,
-      PaymentIntentId = "intent-offline", RequestId = leg.RequestId, Amount = leg.Net,
+      PaymentIntentId = "intent-offline", RequestId = leg.GetRequestId(), Amount = leg.Net,
       AirwallexRefundId = "refund-id", AcquirerReferenceNumber = "arn", Status = RefundFragmentStatus.Settled,
       CreatedAt = p.CreatedAt, SettledAt = p.CreatedAt, LastError = null,
       GatewayStatus = "SETTLED", GatewayCheckedAt = p.CreatedAt,
@@ -74,6 +88,23 @@ public class WithdrawalLegSchemaTests
   }
 
   [Fact]
+  public async Task Exact_wallet_call_without_a_transaction_leaves_tracking_and_connection_untouched()
+  {
+    using var db = Context();
+    var wallet = new WalletData { Id = Guid.NewGuid(), UserId = "offline-wallet", Usable = 10 };
+    db.Attach(wallet);
+    var repo = new WalletRepository(db, NullLogger<WalletRepository>.Instance,
+      Options.Create(new AppOption { WalletPiecesEnabled = true }));
+    var record = new WithdrawalRecord { Amount = 5, Method = WithdrawalMethod.Pieces, PayNowNumber = null };
+    var ledger = new TransactionGenerator().CreateWithdrawalRequest(record) with { WithdrawalId = Guid.NewGuid() };
+    var call = () => repo.PrepareWithdraw(wallet.Id, 5, new WalletMutation(ledger) { Picks = [new(Guid.NewGuid(), 5)] });
+    await call.Should().ThrowAsync<Domain.Exceptions.WithdrawalPiecesException>().Where(e => e.Code == "pieces_unavailable");
+    wallet.Usable.Should().Be(10); wallet.WithdrawReserve.Should().Be(0); wallet.PiecesBroken.Should().BeFalse();
+    db.ChangeTracker.Entries().Should().ContainSingle().Which.State.Should().Be(EntityState.Unchanged);
+    db.Database.GetDbConnection().State.Should().Be(global::System.Data.ConnectionState.Closed);
+  }
+
+  [Fact]
   public void Writes_reject_legacy_duplicate_identity_and_inconsistent_money()
   {
     var p = Example();
@@ -103,13 +134,24 @@ public class WithdrawalLegSchemaTests
     var leg = p.Legs.Single();
     var slice = leg.Slices.Single();
     var switched = leg with { Status = WithdrawalLegStatus.SwitchedToPayNow, Slices = [slice with { Amount = slice.Fee }] };
-    Valid(p with { Legs = [switched] }).Should().BeTrue();
-    Valid(p with { Legs = [switched with { Fee = 0, Net = 10, Payout = null, Slices = [] }] }).Should().BeTrue();
+    Valid(p with { Legs = [switched] }).Should().BeFalse("the net must have a replacement leg");
+    Valid(p with { Legs = [switched with { Fee = 0, Net = 10, Payout = null, Slices = [] }] }).Should().BeFalse();
     Valid(p with { Legs = [switched with { Slices = [slice] }] }).Should().BeFalse();
     Valid(p with { Legs = [switched with { Rail = WithdrawalLegRail.PayNow }] }).Should().BeFalse();
     var netLeg = leg with { Id = Guid.NewGuid(), LegNo = 2, Rail = WithdrawalLegRail.PayNow,
       Gross = 9, Fee = 0, Net = 9, Payout = null, Slices = [slice with { Amount = 9, Fee = 0 }] };
     Valid(p with { Legs = [switched, netLeg] }).Should().BeTrue("service accounting owns aggregate totals after switching");
+  }
+
+  [Fact]
+  public void Pending_leg_has_no_gateway_request_key_until_an_attempt_is_allocated()
+  {
+    var leg = Example().Legs.Single() with { Attempt = 0 };
+    leg.RequestId.Should().BeNull();
+    var text = () => leg.ToString();
+    text.Should().NotThrow();
+    var key = () => leg.GetRequestId();
+    key.Should().Throw<ArgumentOutOfRangeException>();
   }
 
   [Fact]

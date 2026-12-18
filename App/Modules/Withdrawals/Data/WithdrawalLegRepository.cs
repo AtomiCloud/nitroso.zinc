@@ -78,6 +78,14 @@ public class WithdrawalLegRepository(MainDbContext db, ILogger<WithdrawalLegRepo
       if (walletId == Guid.Empty || await db.Withdrawals.AnyAsync(x => x.Id == principal.Id))
         throw new InvalidOperationException("Duplicate withdrawal or invalid wallet identity.");
       await ValidateReferences(walletId, principal);
+      var reserved = await db.LotMovements.AsNoTracking()
+        .Where(m => m.Transaction.WalletId == walletId && m.Transaction.WithdrawalId == principal.Id
+          && m.FromContainer == (short)Domain.Wallet.Lots.LotContainer.Usable
+          && m.ToContainer == (short)Domain.Wallet.Lots.LotContainer.WithdrawReserve)
+        .GroupBy(m => m.LotId).Select(g => new { LotId = g.Key, Amount = g.Sum(m => m.Amount) })
+        .ToDictionaryAsync(x => x.LotId, x => x.Amount);
+      if (!SameLots(reserved, SliceTotals(principal.Legs)))
+        throw new InvalidOperationException("Withdrawal legs must describe exactly their owned reserve movements.");
       var row = new WithdrawalData { Id = principal.Id, WalletId = walletId }.Update(principal);
       db.Withdrawals.Add(row);
       foreach (var leg in principal.Legs)
@@ -110,6 +118,9 @@ public class WithdrawalLegRepository(MainDbContext db, ILogger<WithdrawalLegRepo
         ?? throw new InvalidOperationException("Withdrawal does not exist.");
       if (fresh.Flow != (byte)WithdrawalFlow.Pieces || fresh.CreatedAt != principal.CreatedAt)
         throw new InvalidOperationException("Cannot replace legacy withdrawal or change withdrawal identity.");
+      if (principal.Record.Amount != fresh.Amount
+        || !SameLots(SliceTotals(fresh.Legs.Select(l => l.ToDomain())), SliceTotals(principal.Legs)))
+        throw new InvalidOperationException("A withdrawal must preserve its original gross and funding lots.");
       var supplied = principal.Legs.ToDictionary(x => x.Id);
       foreach (var existing in fresh.Legs)
         if (!supplied.TryGetValue(existing.Id, out var leg) || leg.LegNo != existing.LegNo || (byte)leg.Rail != existing.Rail)
@@ -166,6 +177,11 @@ public class WithdrawalLegRepository(MainDbContext db, ILogger<WithdrawalLegRepo
 
   private static bool Money(decimal value) => value >= 0 && value < 100_000_000m && decimal.Round(value, 8) == value;
 
+  private static Dictionary<Guid, decimal> SliceTotals(IEnumerable<WithdrawalLeg> legs) => legs.SelectMany(l => l.Slices)
+    .GroupBy(s => s.LotId).ToDictionary(g => g.Key, g => g.Sum(s => s.Amount));
+  private static bool SameLots(IReadOnlyDictionary<Guid, decimal> left, IReadOnlyDictionary<Guid, decimal> right) =>
+    left.Count == right.Count && left.All(l => right.TryGetValue(l.Key, out var amount) && amount == l.Value);
+
   private static void Validate(WithdrawalPrincipal principal)
   {
     if (principal.Id == Guid.Empty || principal.Flow != WithdrawalFlow.Pieces
@@ -175,6 +191,8 @@ public class WithdrawalLegRepository(MainDbContext db, ILogger<WithdrawalLegRepo
     if (principal.Legs.Select(x => x.Id).Distinct().Count() != principal.Legs.Count
       || principal.Legs.Select(x => x.LegNo).Distinct().Count() != principal.Legs.Count)
       throw new InvalidOperationException("Duplicate withdrawal leg identity or number.");
+    if (principal.Legs.SelectMany(l => l.Slices).Sum(s => s.Amount) != principal.Record.Amount)
+      throw new InvalidOperationException("Withdrawal slices must preserve the entire reserved gross amount.");
     var refundIds = principal.Legs.Where(x => x.RefundFragmentId != null).Select(x => x.RefundFragmentId).ToArray();
     if (refundIds.Distinct().Count() != refundIds.Length)
       throw new InvalidOperationException("A refund fragment may belong to only one leg.");
@@ -207,8 +225,20 @@ public class WithdrawalLegRepository(MainDbContext db, ILogger<WithdrawalLegRepo
     if (await db.WithdrawalLegs.AnyAsync(x => legIds.Contains(x.Id) && x.WithdrawalId != principal.Id))
       throw new InvalidOperationException("Leg belongs to another withdrawal.");
     var lotIds = principal.Legs.SelectMany(x => x.Slices).Select(x => x.LotId).Distinct().ToArray();
-    if (await db.WalletLots.CountAsync(x => lotIds.Contains(x.Id) && x.WalletId == walletId) != lotIds.Length)
+    var lots = await db.WalletLots.AsNoTracking().Where(x => lotIds.Contains(x.Id) && x.WalletId == walletId).ToDictionaryAsync(x => x.Id);
+    if (lots.Count != lotIds.Length)
       throw new InvalidOperationException("Every withdrawal slice must reference a lot in the same wallet.");
+    var paymentIds = lots.Values.Where(l => l.PaymentId != null).Select(l => l.PaymentId!.Value).Distinct().ToArray();
+    var payments = await db.Payments.AsNoTracking().Where(p => paymentIds.Contains(p.Id) && p.WalletId == walletId).ToDictionaryAsync(p => p.Id);
+    foreach (var slice in principal.Legs.SelectMany(l => l.Slices))
+    {
+      var lot = lots[slice.LotId];
+      var intent = lot.PaymentId is Guid payment && payments.TryGetValue(payment, out var stored) ? stored.ExternalReference : null;
+      if (slice.Source != (Domain.Wallet.Lots.LotSource)lot.Source || slice.PaymentId != lot.PaymentId
+        || slice.PieceCreatedAt != lot.CreatedAt || slice.PaymentIntentId != intent
+        || lot.PaymentId != null && !payments.ContainsKey(lot.PaymentId.Value))
+        throw new InvalidOperationException("Withdrawal slice provenance must match its persisted funding lot and payment.");
+    }
     foreach (var leg in principal.Legs.Where(x => x.RefundFragmentId != null))
     {
       var refund = await db.WithdrawalRefunds.AsNoTracking().SingleOrDefaultAsync(x => x.Id == leg.RefundFragmentId);

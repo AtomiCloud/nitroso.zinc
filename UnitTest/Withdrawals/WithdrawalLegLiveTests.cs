@@ -238,6 +238,75 @@ public class WithdrawalLegLiveTests(WalletPiecesLivePostgres postgres) : IClassF
   private static LegLiveKit.Line PayNow(LegLiveKit.Fund piece, decimal amount, decimal fee = 0) => new(piece, amount, fee, WithdrawalLegRail.PayNow);
 
   [LocalPostgresFact]
+  public async Task Slice_provenance_and_existing_per_lot_ownership_cannot_be_substituted_with_another_card()
+  {
+    var (wallet, user) = await kit.NewWallet();
+    var a = await kit.Deposit(wallet, 20, LotSource.Card);
+    var b = await kit.Deposit(wallet, 20, LotSource.Card);
+    var original = await kit.Principal(wallet, null, Card(a, 10));
+    var other = await kit.Principal(wallet, original.Id, Card(b, 10));
+    var leg = original.Legs.Single();
+    var provenanceSwap = original with { Legs = [leg with { Slices = [leg.Slices.Single() with {
+      PaymentId = b.Payment, PaymentIntentId = b.Intent,
+    }] }] };
+    await using (var db = postgres.Context())
+      (await kit.Reserve(db, user, provenanceSwap)).IsFailure().Should().BeTrue();
+    await using (var db = postgres.Context())
+    {
+      var saved = await kit.Reserve(db, user, original);
+      saved.IsSuccess().Should().BeTrue(saved.FailureOrDefault()?.ToString());
+      original = saved.Get();
+      leg = original.Legs.Single();
+    }
+    var substituted = original with { Legs = [leg with { Slices = other.Legs.Single().Slices }] };
+    await using (var db = postgres.Context())
+    {
+      var refused = await kit.Manager.Start(async () => await kit.Legs(db).Save(substituted));
+      refused.FailureOrDefault().Should().BeOfType<InvalidOperationException>()
+        .Which.Message.Should().Contain("funding lots");
+    }
+    await using var verify = postgres.Context();
+    var stored = await new WithdrawalRepository(verify, NullLogger<WithdrawalRepository>.Instance).Get(original.Id, null);
+    stored.Get()!.Principal.Legs.Single().Slices.Single().LotId.Should().Be(a.Lot);
+    (await verify.WalletLots.SingleAsync(l => l.Id == a.Lot)).WithdrawReserve.Should().Be(10);
+    (await verify.WalletLots.SingleAsync(l => l.Id == b.Lot)).WithdrawReserve.Should().Be(0);
+    await kit.AssertInvariant(wallet);
+  }
+
+  [LocalPostgresFact]
+  public async Task Failed_strict_backfill_is_cleared_before_a_successful_retry_in_the_same_context()
+  {
+    var (wallet, _) = await kit.NewWallet();
+    await kit.Deposit(wallet, 10, LotSource.Card);
+    await using (var seed = postgres.Context())
+    {
+      await seed.WalletLots.Where(l => l.WalletId == wallet).ExecuteDeleteAsync();
+      await seed.Wallets.Where(w => w.Id == wallet).ExecuteUpdateAsync(s => s.SetProperty(w => w.PiecesVersion, 0));
+    }
+    await using var db = postgres.Context();
+    var manager = new TransactionManager(NullLogger<TransactionManager>.Instance, db,
+      Options.Create(new AppOption { WalletPiecesEnabled = true }));
+    var record = new WithdrawalRecord { Amount = 5, Method = WithdrawalMethod.Pieces, PayNowNumber = null };
+    var failedLedger = LegLiveKit.Generator.CreateWithdrawalRequest(record) with { WithdrawalId = Guid.NewGuid() };
+    var call = () => manager.Start(async () => await kit.Wallets(db).PrepareWithdraw(wallet, 5,
+      new WalletMutation(failedLedger) { Picks = [new(Guid.NewGuid(), 5)] }));
+    await call.Should().ThrowAsync<Domain.Exceptions.WithdrawalPiecesException>();
+    db.ChangeTracker.Entries().Should().BeEmpty("aborted backfill rows and dirty wallet values must not survive rollback");
+    (await db.WalletLots.CountAsync(l => l.WalletId == wallet)).Should().Be(0);
+    var credit = LegLiveKit.Generator.AdminInflow(1, "Synthetic retry");
+    var retry = await manager.Start<TransactionPrincipal>(async () => {
+      var deposit = await kit.Wallets(db).Deposit(wallet, 1, new WalletMutation(credit, LotSource.AdminCredit));
+      if (deposit.IsFailure()) return deposit.FailureOrDefault();
+      return await kit.Txs(db).Create(wallet, credit);
+    });
+    retry.IsSuccess().Should().BeTrue(retry.FailureOrDefault()?.ToString());
+    var books = await kit.Books(wallet);
+    books.Wallet.Usable.Should().Be(11); books.Wallet.WithdrawReserve.Should().Be(0);
+    books.Rows.Should().NotContain(t => t.WithdrawalId == failedLedger.WithdrawalId);
+    await kit.AssertInvariant(wallet);
+  }
+
+  [LocalPostgresFact]
   public async Task Exact_money_intent_fails_closed_when_the_pieces_feature_is_off()
   {
     var (wallet, user) = await kit.NewWallet();

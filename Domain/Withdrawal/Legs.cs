@@ -42,20 +42,27 @@ public record WithdrawalLeg
   public string? PayNowFullName { get; init; }
   public string? PayNowPhone { get; init; }
   public bool PostSettlementFailure { get; init; }
-  public bool DefinitivelyFailed => !PostSettlementFailure && (Rail == WithdrawalLegRail.Card
-    ? Status == WithdrawalLegStatus.Failed && Refund?.Status == RefundFragmentStatus.Failed
+  public bool DefinitivelyFailed => Status == WithdrawalLegStatus.Failed && !PostSettlementFailure && (Rail == WithdrawalLegRail.Card
+    ? Refund?.Status == RefundFragmentStatus.Failed
     : Payout is { PostSettlementFailure: false } p && p.GatewayStatus?.ToUpperInvariant() is "FAILED" or "CANCELLED" or "REJECTED" or "RETURNED");
-  public string RequestId => WithdrawalLegRequestId.Format(WithdrawalId, LegNo, Attempt);
+  public string? RequestId => LegNo > 0 && Attempt > 0 ? GetRequestId() : null;
+  public string GetRequestId() => WithdrawalLegRequestId.Format(WithdrawalId, LegNo, Attempt);
 }
 
 public static class WithdrawalLegRequestId
 {
-  public static string Format(Guid id, int legNo, int attempt) => $"{id:D}-L{legNo}-{attempt}";
+  public static string Format(Guid id, int legNo, int attempt)
+  {
+    if (id == Guid.Empty) throw new ArgumentException("A withdrawal identity is required.", nameof(id));
+    if (legNo <= 0) throw new ArgumentOutOfRangeException(nameof(legNo));
+    if (attempt <= 0) throw new ArgumentOutOfRangeException(nameof(attempt));
+    return $"{id:D}-L{legNo}-{attempt}";
+  }
   public static bool TryParse(string? value, out Guid id, out int legNo, out int attempt)
   {
     id = default; legNo = default; attempt = default;
     if (value == null || value.Length < 41 || value[36] != '-' || value[37] != 'L'
-      || !Guid.TryParseExact(value[..36], "D", out id)) return false;
+      || !Guid.TryParseExact(value[..36], "D", out id) || id == Guid.Empty) return false;
     var separator = value.IndexOf('-', 38);
     return separator > 38 && int.TryParse(value[38..separator], out legNo) && legNo > 0
       && int.TryParse(value[(separator + 1)..], out attempt) && attempt > 0

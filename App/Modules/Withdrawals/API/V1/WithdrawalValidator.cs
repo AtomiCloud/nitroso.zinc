@@ -117,6 +117,12 @@ public class CancelWithdrawalReqValidator : AbstractValidator<CancelWithdrawalRe
   public CancelWithdrawalReqValidator()
   {
     this.RuleFor(x => x.Note).NotEmpty().MaximumLength(4096);
+    // the upgrade cancel tool recognises its own cancellations by this note and
+    // sends an opt-out-exempt notice for them: customers must not be able to forge it
+    this.RuleFor(x => x.Note)
+      .Must(n => !(n ?? string.Empty).Trim().StartsWith(
+        Domain.Withdrawal.WithdrawalUpgradeCancelService.Note, StringComparison.OrdinalIgnoreCase))
+      .WithMessage("This note is reserved for the system");
   }
 }
 

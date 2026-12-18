@@ -629,6 +629,72 @@ public class WalletPiecesLiveTests(WalletPiecesLivePostgres postgres)
   }
 
   [LocalPostgresFact]
+  public async Task Strict_mode_cancel_restores_exact_pieces_or_rolls_everything_back()
+  {
+    // healthy wallet: the strict cancel succeeds and the invariant holds
+    var healthy = await NewWallet();
+    await Fund(healthy, 10, LotSource.Card);
+    var withdrawalA = Guid.NewGuid();
+    var reserveA = Ledger(TransactionType.WithdrawRequest, 4, withdrawal: withdrawalA);
+    await Apply(healthy, reserveA);
+    using (PiecesStrictMode.Enter())
+      await Apply(healthy, Ledger(TransactionType.WithdrawCancelled, 4, withdrawal: withdrawalA, reverses: reserveA.Id));
+    await AssertInvariant(healthy);
+    await using (var db = postgres.Context())
+    {
+      var row = await db.Wallets.SingleAsync(w => w.Id == healthy);
+      (row.Usable, row.WithdrawReserve, row.PiecesBroken).Should().Be((10m, 0m, false));
+    }
+
+    // corrupted pieces: the strict cancel throws and NOTHING is committed
+    var corrupt = await NewWallet();
+    var funding = await Fund(corrupt, 10, LotSource.Card);
+    var withdrawalB = Guid.NewGuid();
+    var reserveB = Ledger(TransactionType.WithdrawRequest, 4, withdrawal: withdrawalB);
+    await Apply(corrupt, reserveB);
+    await using (var db = postgres.Context())
+      await db.WalletLots.Where(l => l.Id == funding.Id).ExecuteUpdateAsync(l => l.SetProperty(x => x.Usable, x => x.Usable + 1));
+    var cancelB = Ledger(TransactionType.WithdrawCancelled, 4, withdrawal: withdrawalB, reverses: reserveB.Id);
+    using (PiecesStrictMode.Enter())
+    {
+      Func<Task> strictCancel = () => TryApply(corrupt, cancelB);
+      await strictCancel.Should().ThrowAsync<PiecesStrictViolationException>();
+    }
+    await using (var db = postgres.Context())
+    {
+      var row = await db.Wallets.SingleAsync(w => w.Id == corrupt);
+      (row.Usable, row.WithdrawReserve, row.PiecesBroken).Should().Be((6m, 4m, false), "the failed cancel rolled back, the wallet is not even flagged");
+      (await db.Transactions.AnyAsync(t => t.Id == cancelB.Id)).Should().BeFalse();
+    }
+
+    // already-broken wallet: strict refuses; the ordinary (non-strict) path keeps its fail-soft behaviour
+    await using (var db = postgres.Context())
+      await db.Wallets.Where(w => w.Id == corrupt).ExecuteUpdateAsync(w => w.SetProperty(x => x.PiecesBroken, true));
+    using (PiecesStrictMode.Enter())
+    {
+      Func<Task> strictCancel = () => TryApply(corrupt, cancelB);
+      await strictCancel.Should().ThrowAsync<PiecesStrictViolationException>();
+    }
+
+    // pieces switched off: strict refuses too
+    using (PiecesStrictMode.Enter())
+    {
+      Func<Task> strictCancel = () => TryApply(healthy, Ledger(TransactionType.Transfer, 1), enabled: false);
+      await strictCancel.Should().ThrowAsync<PiecesStrictViolationException>();
+    }
+
+    // a rolled-back failure on one wallet does not affect the next wallet's strict cancel
+    var next = await NewWallet();
+    await Fund(next, 10, LotSource.Card);
+    var withdrawalC = Guid.NewGuid();
+    var reserveC = Ledger(TransactionType.WithdrawRequest, 3, withdrawal: withdrawalC);
+    await Apply(next, reserveC);
+    using (PiecesStrictMode.Enter())
+      await Apply(next, Ledger(TransactionType.WithdrawCancelled, 3, withdrawal: withdrawalC, reverses: reserveC.Id));
+    await AssertInvariant(next);
+  }
+
+  [LocalPostgresFact]
   public async Task Wallet_ledger_and_piece_changes_roll_back_together_when_request_fails()
   {
     var wallet = await NewWallet();

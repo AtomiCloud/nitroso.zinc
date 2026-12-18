@@ -154,6 +154,12 @@ public static class DomainServices
     s.AddScoped<IWithdrawalPayoutLock>(sp => sp.GetRequiredService<WithdrawalPayoutDeliveryRepository>());
     s.AddSingleton<IPayNowPayoutReceipt, PayNowPayoutReceipt>();
     s.AddScoped<WithdrawalCompletedEmail>();
+    s.AddScoped<IWithdrawalEmailClaimRepository, WithdrawalEmailClaimRepository>();
+    s.AddScoped<IWithdrawalEmailService, WithdrawalEmailService>();
+    s.AddSingleton<IUpgradeCancelGate, UpgradeCancelGate>();
+    s.AddSingleton<IWithdrawalFlowProbe, AlwaysLegacyFlowProbe>();
+    s.AddSingleton<IUpgradeCancelScope, ServiceScopeUpgradeCancelScope>();
+    s.AddScoped<IWithdrawalUpgradeCancelService, WithdrawalUpgradeCancelService>();
     s.AddScoped<WithdrawalSettlementEffects>();
     s.AddScoped<IWithdrawalSettlementEffects>(sp => sp.GetRequiredService<WithdrawalSettlementEffects>());
     s.AddScoped<IWithdrawalService, WithdrawalService>().AutoTrace<IWithdrawalService>();

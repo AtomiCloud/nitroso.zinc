@@ -200,6 +200,63 @@ public class WithdrawalPiecesServiceTests
   }
 
   [Fact]
+  public async Task Lots_hanging_off_one_intent_share_its_room_never_one_budget_each()
+  {
+    var snap = Snapshot([
+      new WalletLot(Id(1), WalletId0, LotSource.Card, Id(1001), Now.AddDays(-3), 30m, 30m, 0, 0),
+      new WalletLot(Id(2), WalletId0, LotSource.Card, Id(1001), Now.AddDays(-2), 30m, 30m, 0, 0),
+    ], Payment(1, 60m));
+    var sync = new FakePiecesSync(Synced(true, Fact("int_1", 60m, true, new GatewayRefundFact { Amount = 30m, Status = "SETTLED" })));
+    var view = (await Service(snap, sync).Pieces("u")).Get();
+    view.Pieces.Sum(p => p.CardAmount).Should().Be(30m); // the intent has 30 left, in total
+    view.Pieces.Select(p => p.CardAmount).Should().Equal(30m, 0m);
+  }
+
+  [Fact]
+  public async Task Gateway_capture_is_capped_by_the_stored_one_and_an_ambiguous_one_is_unverified()
+  {
+    var snap = Snapshot([CardLot(1, 50m)], Payment(1, 40m));
+    var p = (await Service(snap, new FakePiecesSync(Synced(true, Fact("int_1", 50m)))).Pieces("u")).Get().Pieces.Single();
+    p.CardAmount.Should().Be(40m); // never more than the stored (credited) capture
+
+    // two attempts took money: the gateway's own figure is ambiguous
+    var doubled = new GatewayIntentFact
+    {
+      IntentId = "int_1", Status = "SUCCEEDED", CapturedAmount = 0m, Verified = true,
+      Attempts = [new() { Status = "PAID", CapturedAmount = 40m }, new() { Status = "PAID", CapturedAmount = 40m }],
+    };
+    var view = (await Service(snap, new FakePiecesSync(Synced(true, doubled))).Pieces("u")).Get();
+    view.Verified.Should().BeFalse();
+    view.Pieces.Single().Verified.Should().BeFalse();
+  }
+
+  [Fact]
+  public async Task A_failed_gateway_refund_that_is_ours_flags_the_intent_before_zinc_records_it()
+  {
+    var ours = Fragment(1, 20m, "wd-1-0"); // still Created in zinc
+    var snap = Snapshot([CardLot(1, 40m)], Payment(1, 40m, ours));
+    var sync = new FakePiecesSync(Synced(true, Fact("int_1", 40m, true,
+      new GatewayRefundFact { Amount = 20m, Status = "FAILED", Id = "rf_1", RequestId = "wd-1-0" })));
+    var p = (await Service(snap, sync).Pieces("u")).Get().Pieces.Single();
+    (p.CardAmount, p.PayNowAmount, p.PayNowReason).Should().Be((0m, 40m, "card_refund_failed"));
+
+    // a failed refund that is NOT ours (someone's dashboard attempt) does not flag it
+    var other = new FakePiecesSync(Synced(true, Fact("int_1", 40m, true,
+      new GatewayRefundFact { Amount = 20m, Status = "FAILED", Id = "rf_9", RequestId = "manual" })));
+    (await Service(Snapshot([CardLot(1, 40m)], Payment(1, 40m)), other).Pieces("u")).Get().Pieces.Single().CardAmount.Should().Be(40m);
+  }
+
+  [Fact]
+  public async Task Quote_fee_and_fee_spec_come_from_one_read()
+  {
+    var spec = new Domain.FeeSpec { Percentage = 2.5m, FlatAmount = 0.30m, Cap = 1m };
+    var svc = Service(Snapshot([Lot(1, LotSource.PayNow, 100m)]), new FakePiecesSync(Synced(true)), fee: spec);
+    var q = (await svc.Quote("u", [new QuotePick(Id(1), 100m)])).Get();
+    q.FeeSpec.Should().Be(spec);
+    q.TotalFee.Should().Be(spec.Fee(100m)).And.Be(1m);
+  }
+
+  [Fact]
   public async Task Broken_pieces_surface_as_pieces_unavailable()
   {
     var failure = new WithdrawalPiecesException("pieces_unavailable", 409, "not ready");

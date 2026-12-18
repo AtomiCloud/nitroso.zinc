@@ -19,6 +19,7 @@ internal sealed class FakePiecesConfig : IWithdrawalPiecesConfig
   public int CardRefundMaxAgeDays { get; set; } = 180;
   public int CardRefundSafetyDays { get; set; } = 3;
   public TimeSpan SyncTimeout { get; set; } = TimeSpan.FromSeconds(5);
+  public byte[] QuoteKey { get; set; } = PieceFixtures.Key;
 }
 
 internal sealed class FakePiecesRepo(PiecesSnapshot? snapshot, Exception? failure = null) : IWithdrawalPiecesRepository

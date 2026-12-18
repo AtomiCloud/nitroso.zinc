@@ -55,7 +55,7 @@ public class WithdrawalPiecesSyncTests
 
     await sync.Sync(WalletId0, "u", One, true);
     source.Calls.Should().Be(2);
-    source.Fresh.Should().Equal(false, true);
+    source.Fresh.Should().OnlyContain(f => f); // the source's own cache is never stacked under this one
   }
 
   [Fact]
@@ -116,6 +116,58 @@ public class WithdrawalPiecesSyncTests
     r.Verified.Should().BeFalse();
     await sync.Sync(WalletId0, "u", ["int_1", "int_2"], false);
     source.Calls.Should().Be(2); // never serve an unverified read as a cache hit
+  }
+
+  [Fact]
+  public async Task A_timeout_after_a_new_intent_still_uses_what_is_known_about_the_old_ones_with_their_own_time()
+  {
+    var (sync, source, clock) = Make(TimeSpan.FromMilliseconds(50));
+    await sync.Sync(WalletId0, "u", ["int_1"], false); // int_1 read at Now
+    clock[0] = Now.AddSeconds(40);
+    source.Behave = async (_, ct) => { await Task.Delay(TimeSpan.FromSeconds(30), ct); return null!; };
+
+    var r = await sync.Sync(WalletId0, "u", ["int_1", "int_2"], false); // a new card deposit appeared
+    r.Verified.Should().BeFalse();
+    r.Facts.Keys.Should().BeEquivalentTo("int_1"); // int_2 was never read
+    r.Facts["int_1"].Verified.Should().BeFalse();
+    r.SyncedAt.Should().Be(Now);
+  }
+
+  [Fact]
+  public async Task A_partly_failed_read_keeps_the_verified_facts_and_falls_back_for_the_rest()
+  {
+    var (sync, source, clock) = Make();
+    await sync.Sync(WalletId0, "u", ["int_1", "int_2"], false); // both verified at Now
+    clock[0] = Now.AddSeconds(90);
+    source.Behave = (_, _) => Task.FromResult<IReadOnlyDictionary<string, GatewayIntentFact>>(new Dictionary<string, GatewayIntentFact>
+    {
+      ["int_1"] = Fact("int_1", 11m),
+      ["int_2"] = Fact("int_2", 99m, verified: false),
+    });
+    var r = await sync.Sync(WalletId0, "u", ["int_1", "int_2"], true);
+    r.Verified.Should().BeFalse();
+    r.Facts["int_1"].Should().Match<GatewayIntentFact>(f => f.Verified && f.CapturedAmount == 11m);
+    r.Facts["int_2"].Should().Match<GatewayIntentFact>(f => !f.Verified && f.CapturedAmount == 10m); // OUR last-known, not the source's
+    r.SyncedAt.Should().Be(Now); // the oldest fact used
+  }
+
+  [Fact]
+  public void The_quote_key_is_derived_from_the_encryption_secret_and_differs_from_it()
+  {
+    WithdrawalPiecesConfig Make(string secret) => new(
+      Microsoft.Extensions.Options.Options.Create(new App.StartUp.Options.AppOption()),
+      new Snap(new App.StartUp.Options.WithdrawalOption()),
+      Microsoft.Extensions.Options.Options.Create(new App.StartUp.Options.EncryptionOption { Secret = secret }));
+    var a = Make("secret-one-secret-one-secret-one!").QuoteKey;
+    a.Should().HaveCount(32).And.Equal(Make("secret-one-secret-one-secret-one!").QuoteKey);
+    a.Should().NotEqual(Make("secret-two-secret-two-secret-two!").QuoteKey);
+    a.Should().NotEqual(System.Text.Encoding.UTF8.GetBytes("secret-one-secret-one-secret-one!"));
+  }
+
+  private sealed class Snap(App.StartUp.Options.WithdrawalOption v) : Microsoft.Extensions.Options.IOptionsSnapshot<App.StartUp.Options.WithdrawalOption>
+  {
+    public App.StartUp.Options.WithdrawalOption Value => v;
+    public App.StartUp.Options.WithdrawalOption Get(string? name) => v;
   }
 
   [Fact]

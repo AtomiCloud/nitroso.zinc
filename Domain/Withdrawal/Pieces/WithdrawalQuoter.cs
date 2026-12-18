@@ -55,7 +55,12 @@ public static class WithdrawalQuoter
   public static WithdrawablePiece Piece(PieceInput input, PieceSettings settings, DateTime now)
   {
     var lot = input.Lot;
-    var available = lot.Usable;
+    // Pieces keep up to 8 decimals internally, but only whole cents can be
+    // withdrawn: availability and room are ROUNDED DOWN to cents, so every
+    // amount on the wire is exact (no rounding that could show more than the
+    // piece holds) and a displayed amount can always be picked.
+    var available = Cents(lot.Usable);
+    var room = Cents(Math.Max(0m, input.RefundRoom));
     decimal card = 0m,
       payNow = 0m,
       blocked = 0m;
@@ -93,7 +98,7 @@ public static class WithdrawalQuoter
         }
         else
         {
-          card = Math.Min(available, Math.Max(0m, input.RefundRoom));
+          card = Math.Min(available, room);
           payNow = available - card;
           payNowReason = payNow > 0 ? PieceReason.NoRefundRoom : null;
         }
@@ -130,6 +135,12 @@ public static class WithdrawalQuoter
     };
   }
 
+  // round DOWN to whole cents
+  public static decimal Cents(decimal amount) => Math.Floor(amount * 100m) / 100m;
+
+  // no wallet can hold this much (Wallets are Precision(16, 8)): bounds the sums
+  public const decimal MaxPick = 99_999_999.99m;
+
   // ----------------------------------------------------------------- picks
 
   // amount_invalid (400): no picks, a pick <= 0, more than 2 decimals, or the
@@ -146,6 +157,13 @@ public static class WithdrawalQuoter
           400,
           $"Pick amount for piece {p.LotId} must be greater than 0 with at most 2 decimal places."
         );
+    var huge = list.FirstOrDefault(p => p.Amount > MaxPick);
+    if (huge != null)
+      return Problem<ImmutableArray<QuotePick>>(
+        PiecesProblem.AmountExceedsAvailable,
+        400,
+        $"Pick {huge.Amount} exceeds the {huge.LotId} piece's available money."
+      );
     var dup = list.GroupBy(p => p.LotId).FirstOrDefault(g => g.Count() > 1);
     if (dup != null)
       return Problem<ImmutableArray<QuotePick>>(
@@ -176,6 +194,8 @@ public static class WithdrawalQuoter
       return normalised.FailureOrDefault()!;
     var picks = normalised.Get();
     var totalGross = TotalGross(picks);
+    if (input.Key.Length < 16)
+      return new InvalidOperationException("The quote signing key is missing or too short.");
     if (input.Fee < 0m || input.Fee > totalGross)
       return Problem<WithdrawalQuote>(PiecesProblem.AmountInvalid, 400, "The fee cannot be negative or exceed the amount.");
 
@@ -270,7 +290,7 @@ public static class WithdrawalQuoter
       NeedsPayNowDetails = payNowLeg is { AbsorbedByFee: false },
     };
     var pickedPieces = picks.Select(p => byId[p.LotId]).ToArray();
-    var hash = Hash(input.UserId, picks, pickedPieces, quote);
+    var hash = Hash(input.Key, input.UserId, picks, pickedPieces, quote);
     return quote with { QuoteHash = QuoteToken.Encode(issuedAt, hash) };
   }
 
@@ -298,12 +318,13 @@ public static class WithdrawalQuoter
 
   // ------------------------------------------------------------------ hash
 
-  // SHA-256 over a canonical, culture-free text form of: the user, the issue
+  // HMAC-SHA-256 (server key) over a canonical, culture-free text form of: the user, the issue
   // time, the normalised picks (by lot id), each picked piece's available /
   // rails / reasons / verified flag, every computed leg and the totals, and the
   // fee spec. NOT in it: syncedAt (a re-sync of identical data must not change
   // the quote) and the response's rounding.
   private static string Hash(
+    byte[] key,
     string userId,
     ImmutableArray<QuotePick> picks,
     IEnumerable<WithdrawablePiece> pieces,
@@ -331,7 +352,7 @@ public static class WithdrawalQuoter
     }
     Line("total", q.TotalGross, q.TotalFee, q.TotalNet, q.NeedsPayNowDetails);
 
-    return Base64UrlOf(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())));
+    return Base64UrlOf(HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(sb.ToString())));
   }
 
   private static string Canon(object? v) =>

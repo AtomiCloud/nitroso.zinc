@@ -108,6 +108,12 @@ public record QuoteInput
   public required decimal Fee { get; init; }
   public required DateTime SyncedAt { get; init; }
   public required DateTime IssuedAt { get; init; }
+
+  // server secret the quoteHash is signed with (HMAC-SHA-256, >= 16 bytes):
+  // without it nobody can mint a token, so a client cannot re-date an expired
+  // quote or forge one. Derived from the app's encryption secret, so every
+  // replica signs and verifies alike.
+  public required byte[] Key { get; init; }
 }
 
 public record QuoteCardLeg

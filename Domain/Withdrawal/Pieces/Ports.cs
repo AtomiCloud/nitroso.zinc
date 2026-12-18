@@ -79,6 +79,9 @@ public interface IWithdrawalPiecesConfig
 
   // overall budget of one gateway sync (SyncTimeoutSeconds, default 5)
   TimeSpan SyncTimeout { get; }
+
+  // secret the quoteHash is signed with (QuoteInput.Key)
+  byte[] QuoteKey { get; }
 }
 
 public interface IWithdrawalPiecesService

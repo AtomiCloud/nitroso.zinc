@@ -12,14 +12,20 @@ namespace App.Modules.Withdrawals.Data;
 
 // Read-only snapshot of a user's pieces and the payments behind them. One
 // RepeatableRead transaction, so the wallet numbers, the pieces and the refund
-// fragments are coherent while a customer operation commits elsewhere.
+// fragments are coherent while a customer operation commits elsewhere. When the
+// caller already runs inside a transaction (Z6 create holds the wallet lock in
+// one) that transaction's snapshot is reused: no nested transaction is started,
+// and none is committed here.
 // Takes no lock and writes nothing (the money paths own FOR UPDATE).
 public class WithdrawalPiecesRepository(MainDbContext db, ILogger<WithdrawalPiecesRepository> logger)
   : IWithdrawalPiecesRepository
 {
   public async Task<Result<PiecesSnapshot?>> Load(string userId, CancellationToken ct = default)
   {
-    await using var tx = await db.Database.BeginTransactionAsync(global::System.Data.IsolationLevel.RepeatableRead, ct);
+    var ambient = db.Database.CurrentTransaction != null || global::System.Transactions.Transaction.Current != null;
+    await using var tx = ambient
+      ? null
+      : await db.Database.BeginTransactionAsync(global::System.Data.IsolationLevel.RepeatableRead, ct);
     var wallet = await db.Wallets.AsNoTracking().SingleOrDefaultAsync(w => w.UserId == userId, ct);
     if (wallet == null)
       return (PiecesSnapshot?)null;
@@ -39,14 +45,17 @@ public class WithdrawalPiecesRepository(MainDbContext db, ILogger<WithdrawalPiec
     }
 
     var paymentIds = lots.Where(l => l.PaymentId != null).Select(l => l.PaymentId!.Value).Distinct().ToArray();
-    var payments = await db.Payments.AsNoTracking().Where(p => paymentIds.Contains(p.Id))
+    // only THIS wallet's payments: a lot pointing at someone else's payment
+    // must never borrow that payment's card details or refund room
+    var payments = await db.Payments.AsNoTracking().Where(p => p.WalletId == wallet.Id && paymentIds.Contains(p.Id))
       .Select(p => new
       {
         p.Id, p.ExternalReference, p.Gateway, p.Status, p.CapturedAmount, p.CardBrand, p.CardLast4,
       }).ToArrayAsync(ct);
     var fragments = await db.WithdrawalRefunds.AsNoTracking().Where(f => paymentIds.Contains(f.PaymentId))
       .ToArrayAsync(ct);
-    await tx.CommitAsync(ct);
+    if (tx != null)
+      await tx.CommitAsync(ct);
 
     var fragmentsByPayment = fragments.Select(f => f.ToDomain()).ToLookup(f => f.PaymentId);
     return new PiecesSnapshot

@@ -1116,7 +1116,7 @@ public class WalletPiecesLiveTests(WalletPiecesLivePostgres postgres)
 
     // the whole read path, with the gateway answering a 30 refund already issued
     var config = new App.Modules.Withdrawals.Data.WithdrawalPiecesConfig(Options.Create(new AppOption { WalletPiecesEnabled = true }),
-      new LiveSnapshot(new WithdrawalOption()));
+      new LiveSnapshot(new WithdrawalOption()), Options.Create(new EncryptionOption { Secret = Convert.ToHexString(global::System.Security.Cryptography.RandomNumberGenerator.GetBytes(16)) }));
     var sync = new LiveSync(new GatewayIntentFact
     {
       IntentId = "int_live", Status = "SUCCEEDED", CapturedAmount = 50m,
@@ -1133,6 +1133,23 @@ public class WalletPiecesLiveTests(WalletPiecesLivePostgres postgres)
     quote.CardLegs.Single().Gross.Should().Be(20m);
     quote.PayNowLeg!.Parts.Single().Amount.Should().Be(5m);
     (await repo.Load("nobody-" + wallet)).Get().Should().BeNull();
+
+    // inside a caller's transaction (Z6 create) the snapshot is reused, no nested transaction
+    await using (var caller = await db.Database.BeginTransactionAsync(global::System.Data.IsolationLevel.RepeatableRead))
+    {
+      (await repo.Load(user)).Get()!.Lots.Should().HaveCount(3);
+      await caller.RollbackAsync();
+    }
+
+    // a lot pointing at ANOTHER wallet's payment never borrows its card or room
+    var stranger = await NewWallet();
+    await Fund(stranger, 5, LotSource.Card);
+    var foreign = await db.WalletLots.Where(l => l.WalletId == stranger).Select(l => l.PaymentId!.Value).SingleAsync();
+    await db.WalletLots.Where(l => l.WalletId == wallet && l.PaymentId == cardPayment)
+      .ExecuteUpdateAsync(s => s.SetProperty(l => l.PaymentId, foreign));
+    (await repo.Load(user)).Get()!.Payments.Should().NotContainKey(foreign);
+    await db.WalletLots.Where(l => l.WalletId == wallet && l.PaymentId == foreign)
+      .ExecuteUpdateAsync(s => s.SetProperty(l => l.PaymentId, cardPayment));
 
     // pieces that do not add up to the wallet are never offered
     await db.WalletLots.Where(l => l.WalletId == wallet && l.Source == (short)LotSource.PayNow)

@@ -12,6 +12,8 @@ internal static class PieceFixtures
   public static readonly PieceSettings Defaults = new();
   public static readonly FeeSpec TwoAndHalf = new() { Percentage = 2.5m, FlatAmount = 0m };
 
+  public static readonly byte[] Key = System.Text.Encoding.UTF8.GetBytes("test-quote-signing-key-0123456789");
+
   public static Guid Id(int n) => Guid.Parse($"00000000-0000-0000-0000-{n:D12}");
 
   public static WalletLot Lot(int n, LotSource source, decimal usable, DateTime? createdAt = null, decimal? original = null) =>
@@ -45,5 +47,6 @@ internal static class PieceFixtures
       Fee = fee,
       SyncedAt = Now,
       IssuedAt = Now,
+      Key = Key,
     };
 }

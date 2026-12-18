@@ -85,9 +85,8 @@ public class WithdrawalPiecesService(
       return ctx.FailureOrDefault()!;
     var c = ctx.Get();
 
-    var fee = await feeCalculator.Compute(FeeType.Withdrawal, WithdrawalQuoter.TotalGross(normalised.Get()));
-    if (fee.IsFailure())
-      return fee.FailureOrDefault()!;
+    // ONE read of the fee spec: the spec shown and the fee charged cannot differ
+    var fee = c.FeeSpec.Fee(WithdrawalQuoter.TotalGross(normalised.Get()));
 
     return new QuoteInput
     {
@@ -95,9 +94,10 @@ public class WithdrawalPiecesService(
       Pieces = c.Pieces,
       Picks = normalised.Get(),
       FeeSpec = c.FeeSpec,
-      Fee = fee.Get(),
+      Fee = fee,
       SyncedAt = c.SyncedAt,
       IssuedAt = this.Clock.GetUtcNow().UtcDateTime,
+      Key = config.QuoteKey,
     };
   }
 
@@ -151,8 +151,13 @@ public class WithdrawalPiecesService(
       ? new PiecesSyncResult { SyncedAt = now, Verified = true, Facts = new Dictionary<string, GatewayIntentFact>() }
       : await sync.Sync(snapshot.WalletId, userId, intentIds, fresh, ct);
 
+    // One intent's refund room is ONE budget: when several lots hang off the
+    // same payment they share it (oldest lot first), never one budget each.
+    var roomLeft = new Dictionary<Guid, decimal>();
     var inputs = snapshot
-      .Lots.Select(l =>
+      .Lots.OrderBy(l => l.CreatedAt)
+      .ThenBy(l => l.Id)
+      .Select(l =>
       {
         if (l.Source != LotSource.Card)
           return new PieceInput { Lot = l };
@@ -160,14 +165,18 @@ public class WithdrawalPiecesService(
         var card = new PieceCard(payment?.CardBrand, payment?.CardLast4);
         if (l.Usable <= 0m || payment is not { Gateway: Airwallex })
           return new PieceInput { Lot = l, Card = card, RefundRoom = 0m, Verified = true };
-        var (room, verified) = Room(payment, synced);
+        var (room, verified, gatewayFailed) = Room(payment, synced);
+        if (!roomLeft.TryGetValue(payment.PaymentId, out var left))
+          left = room;
+        var mine = Math.Min(left, WithdrawalQuoter.Cents(l.Usable));
+        roomLeft[payment.PaymentId] = left - mine;
         return new PieceInput
         {
           Lot = l,
           Card = card,
-          RefundRoom = room,
+          RefundRoom = left,
           Verified = verified,
-          PriorCardLegFailed = payment.Fragments.Any(f => f.Status == RefundFragmentStatus.Failed),
+          PriorCardLegFailed = gatewayFailed || payment.Fragments.Any(f => f.Status == RefundFragmentStatus.Failed),
         };
       })
       .ToArray();
@@ -177,26 +186,39 @@ public class WithdrawalPiecesService(
     return new Context(pieces, synced.SyncedAt, verifiedAll, specR.Get());
   }
 
-  // The refund room of ONE intent, and whether it was read fresh.
+  // The refund room of ONE intent, whether it was read fresh, and whether the
+  // gateway shows a FAILED refund that is one of ours (a card refund on this
+  // intent has definitively failed, even if zinc has not recorded it yet).
   //   - the gateway says the money did not arrive: no room
-  //   - a gateway fact (fresh or last-known): its captured amount and refund
-  //     list, plus the active zinc fragments it does not list yet (RefundPool.Room)
+  //   - a gateway fact (fresh or last-known): its refund list plus the active
+  //     zinc fragments it does not list yet (RefundPool.Room). The captured
+  //     amount is the SMALLER of the stored and the gateway's figure; when the
+  //     gateway's figure is ambiguous (e.g. two attempts took money) the stored
+  //     one is used and the piece is NOT verified
   //   - no fact at all (never read): zinc's own books only, captured minus the
   //     active fragments, flagged unverified. A refund an admin issued by hand
   //     on the dashboard is invisible here, which is why Approve refuses an
   //     unverified quote.
-  private static (decimal Room, bool Verified) Room(PiecePayment payment, PiecesSyncResult synced)
+  private static (decimal Room, bool Verified, bool GatewayFailed) Room(PiecePayment payment, PiecesSyncResult synced)
   {
     if (!synced.Facts.TryGetValue(payment.IntentId, out var fact))
-      return (Math.Max(0m, RefundPool.Room(payment.CapturedAmount, payment.Fragments, [])), false);
+      return (Math.Max(0m, RefundPool.Room(payment.CapturedAmount, payment.Fragments, [])), false, false);
 
     if (!PaymentSync.GatewayShowsMoneyArrived(fact))
-      return (0m, fact.Verified);
-    var captured = PaymentSync.AuthoritativeCaptured(fact) ?? payment.CapturedAmount;
+      return (0m, fact.Verified, false);
+    var authoritative = PaymentSync.AuthoritativeCaptured(fact);
+    var captured = authoritative == null ? payment.CapturedAmount : Math.Min(payment.CapturedAmount, authoritative.Value);
     var live = fact
-      .Refunds.Where(r => !string.Equals(r.Status, PaymentSync.FailedRefund, StringComparison.OrdinalIgnoreCase))
+      .Refunds.Where(r => !IsFailed(r))
       .Select(r => new LiveRefund(r.Id, r.RequestId, r.Amount))
       .ToArray();
-    return (Math.Max(0m, RefundPool.Room(captured, payment.Fragments, live)), fact.Verified);
+    var ours = payment.Fragments.Select(f => f.RequestId).ToHashSet(StringComparer.Ordinal);
+    var ourRefundIds = payment.Fragments.Where(f => f.AirwallexRefundId != null).Select(f => f.AirwallexRefundId!).ToHashSet(StringComparer.Ordinal);
+    var gatewayFailed = fact.Refunds.Any(r =>
+      IsFailed(r) && ((r.RequestId != null && ours.Contains(r.RequestId)) || (r.Id != null && ourRefundIds.Contains(r.Id))));
+    return (Math.Max(0m, RefundPool.Room(captured, payment.Fragments, live)), fact.Verified && authoritative != null, gatewayFailed);
   }
+
+  private static bool IsFailed(GatewayRefundFact r) =>
+    string.Equals(r.Status, PaymentSync.FailedRefund, StringComparison.OrdinalIgnoreCase);
 }

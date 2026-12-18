@@ -367,6 +367,70 @@ public class WithdrawalQuoterTests
     H(withExtra, 1.15m, picks: picks).Should().Be(baseline);
   }
 
+  // ------------------------------------------------ whole cents, bounds, key
+
+  [Fact]
+  public void Availability_is_rounded_down_to_cents_so_the_wire_is_exact_and_always_pickable()
+  {
+    var lots = new[]
+    {
+      new PieceInput { Lot = Lot(1, LotSource.PayNow, 0.015m) },
+      new PieceInput { Lot = Lot(2, LotSource.PayNow, 0.015m, Now.AddDays(-2)) },
+      new PieceInput { Lot = Lot(3, LotSource.PayNow, 0.009m) },
+    };
+    var pieces = WithdrawalQuoter.Pieces(lots, Defaults, Now);
+    pieces.Select(p => p.Available).Should().Equal(0.01m, 0.01m, 0m);
+    pieces.Should().OnlyContain(p => p.CardAmount + p.PayNowAmount + p.BlockedAmount == p.Available);
+    // the picks the customer can see are exactly the picks that quote
+    WithdrawalQuoter.Quote(Input(pieces, 0m, new QuotePick(Id(1), 0.01m), new QuotePick(Id(2), 0.01m))).Get().TotalGross.Should().Be(0.02m);
+    Problem(WithdrawalQuoter.Quote(Input(pieces, 0m, new QuotePick(Id(1), 0.02m)))).Code.Should().Be("amount_exceeds_available");
+  }
+
+  [Fact]
+  public void Card_room_is_floored_too()
+  {
+    var p = Build(null, Card(1, 10m, room: 4.999m)).Single();
+    (p.CardAmount, p.PayNowAmount).Should().Be((4.99m, 5.01m));
+  }
+
+  [Fact]
+  public void An_absurd_pick_is_exceeds_available_never_an_overflow()
+  {
+    var pieces = Build(null, Plain(1, LotSource.PayNow, 10m), Plain(2, LotSource.PayNow, 10m));
+    var big = decimal.MaxValue;
+    var e = Problem(WithdrawalQuoter.Quote(Input(pieces, 0m, new QuotePick(Id(1), big), new QuotePick(Id(2), big))));
+    (e.Code, e.Status).Should().Be(("amount_exceeds_available", 400));
+    Problem(WithdrawalQuoter.NormalisePicks([new QuotePick(Id(1), WithdrawalQuoter.MaxPick + 0.01m)])).Code.Should().Be("amount_exceeds_available");
+    WithdrawalQuoter.NormalisePicks([new QuotePick(Id(1), WithdrawalQuoter.MaxPick)]).IsSuccess().Should().BeTrue();
+  }
+
+  [Fact]
+  public void The_hash_is_keyed_a_token_from_another_key_never_verifies()
+  {
+    var pieces = Build(null, Card(1, 20m, 20m));
+    var input = Input(pieces, 0.5m, new QuotePick(Id(1), 20m));
+    var token = WithdrawalQuoter.Quote(input).Get().QuoteHash;
+    var other = input with { Key = System.Text.Encoding.UTF8.GetBytes("another-quote-signing-key-xxxxxxxxx") };
+    WithdrawalQuoter.Quote(other).Get().QuoteHash.Should().NotBe(token);
+    WithdrawalQuoter.Check(token, other, Now, out _).Should().Be(QuoteTokenCheck.Changed);
+    WithdrawalQuoter.Check(token, input, Now, out _).Should().Be(QuoteTokenCheck.Valid);
+    // no key, no quote
+    WithdrawalQuoter.Quote(input with { Key = [] }).IsFailure().Should().BeTrue();
+  }
+
+  [Fact]
+  public void An_expired_token_cannot_be_re_dated_without_the_key()
+  {
+    var pieces = Build(null, Card(1, 20m, 20m));
+    var input = Input(pieces, 0.5m, new QuotePick(Id(1), 20m));
+    var token = WithdrawalQuoter.Quote(input).Get().QuoteHash;
+    QuoteToken.TryParse(token, out _, out var mac).Should().BeTrue();
+    var later = Now.AddMinutes(20);
+    var redated = QuoteToken.Encode(later, mac);
+    WithdrawalQuoter.Check(redated, input, later, out _).Should().Be(QuoteTokenCheck.Changed);
+    WithdrawalQuoter.Check(token, input, later, out _).Should().Be(QuoteTokenCheck.Expired);
+  }
+
   // -------------------------------------------------------- expiry / token
 
   [Fact]

@@ -21,21 +21,22 @@ public enum QuoteTokenCheck
 
 // The opaque `quoteHash` of a quote:
 //
-//   quoteHash = base64url( issuedAtUnix | base64url(SHA-256(canonical quote)) )
+//   quoteHash = base64url( issuedAtUnix | base64url(HMAC-SHA-256(key, canonical quote)) )
 //
 // The canonical serialisation (WithdrawalQuoter) covers the user, the issue
 // time, the normalised picks, every computed leg, the fee spec and each picked
 // piece's available / rails / verified flag. Because the issue time is both
 // readable here AND hashed, a client cannot extend a quote's life: moving the
-// time changes the hash a re-quote produces.
+// time changes the MAC a re-quote produces. The MAC is keyed with a server
+// secret (QuoteInput.Key), so a token can only be produced by this server.
 //
 // To verify a quote (Z6 create): parse the token for its issue time, check it
 // is fresh, re-quote the same picks with QuoteInput.IssuedAt = that time and
 // compare hashes — WithdrawalQuoter.Check does exactly that.
 //
-// This is integrity + freshness, not authentication: the token is not secret
-// or signed, anyone can mint one, but one only verifies against a quote that
-// really has the same content (which is recomputed server side).
+// A token is integrity + freshness protected: it verifies only against a
+// quote with exactly the same content and issue time, which is recomputed
+// server side and can only be matched by someone holding the key.
 public static class QuoteToken
 {
   public static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(10);

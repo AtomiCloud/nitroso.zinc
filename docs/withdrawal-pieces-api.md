@@ -1,6 +1,6 @@
 # Withdrawal by pieces — API contract (Z5 / Z6 / Z7 / A1)
 
-Status: **contract v1.7** — the source of truth for the zinc implementation
+Status: **contract v1.8** — the source of truth for the zinc implementation
 (Z5 quote, Z6 mixed-leg withdrawals, Z7 emails) and the argon screens (A1).
 Change it only by PR, and bump the version line.
 
@@ -194,7 +194,11 @@ slices return to the **same pieces**.
 ### `POST /api/v1/Withdrawal/{id}/approve`
 
 Body `{ "payeeName": null }` (optional override of `payNowFullName`, as today).
-Executes only the legs that are still `Pending`. Allowed when the withdrawal is
+Executes legs that are still `Pending` (new attempt), and re-drives legs that
+are `Processing` with no gateway confirmation (no transfer/refund id) using the
+SAME attempt, request id and payload, only within 6 days of that attempt
+(Airwallex dedups request ids for 7 days); every other unknown is left to
+reconcile/manual. Allowed when the withdrawal is
 `Pending`, or `Processing`/`RequireManualIntervention` with at least one
 Pending non-absorbed leg (e.g. the new PayNow leg after failover; nothing pays
 automatically). Runs a fresh sync, then:

@@ -72,11 +72,23 @@ public static class PaymentMapper
     data.Status = record.Status;
     data.AdditionalData = record.AdditionalData;
     // Events that omit attempt details must preserve previously synced metadata.
-    data.Method = record.Method ?? data.Method;
-    data.CardFingerprint = record.CardFingerprint ?? data.CardFingerprint;
-    data.CardBrand = record.CardBrand ?? data.CardBrand;
-    data.CardLast4 = record.CardLast4 ?? data.CardLast4;
+    // A recorded method is never overwritten with a different one: it decided
+    // the Deposit lot source, which must not silently change. In that case the
+    // card details of the new method are dropped too (they belong to it).
+    if (data.Method is null || !MethodConflicts(data, record))
+    {
+      data.Method ??= record.Method;
+      data.CardFingerprint ??= record.CardFingerprint;
+      data.CardBrand ??= record.CardBrand;
+      data.CardLast4 ??= record.CardLast4;
+    }
 
     return data;
   }
+
+  // true when the row already has a Method and the record states a different one
+  public static bool MethodConflicts(PaymentData data, PaymentRecord record) =>
+    data.Method is not null
+    && record.Method is not null
+    && !string.Equals(data.Method, record.Method, StringComparison.OrdinalIgnoreCase);
 }

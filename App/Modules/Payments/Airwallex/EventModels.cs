@@ -89,4 +89,11 @@ public record AirwallexEventDataObject
 
   [JsonPropertyName("updated_at")]
   public string UpdatedAt { get; set; } = string.Empty;
+
+  // payment_intent.* events: the attempt that paid (status, payment_method
+  // type + card details). Kept as raw JSON and parsed defensively by
+  // AirwallexMethodExtractor: an unexpected shape must never fail the whole
+  // event, because that would block crediting the money.
+  [JsonPropertyName("latest_payment_attempt")]
+  public global::System.Text.Json.JsonElement? LatestPaymentAttempt { get; set; }
 }

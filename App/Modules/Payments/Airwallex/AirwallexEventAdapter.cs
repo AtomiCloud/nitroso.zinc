@@ -31,6 +31,15 @@ public class AirwallexEventAdapter
       AdditionalData = JsonDocument.Parse("{}"),
     };
     var complete = record.Status == PaymentStatusGuard.Succeeded;
+    // The method is recorded ONLY from the event that captured the money: an
+    // earlier event's latest attempt may be a failed try with another method,
+    // and a recorded method is never overwritten (it fixes the lot source).
+    if (complete)
+    {
+      var method = AirwallexMethodExtractor.FromEventAttempt(evt.Data.Payload.LatestPaymentAttempt);
+      if (method is not null)
+        record = record.WithMethod(method);
+    }
     return (id, record, complete);
   }
 

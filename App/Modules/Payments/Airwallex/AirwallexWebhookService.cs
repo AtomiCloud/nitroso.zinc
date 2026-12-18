@@ -16,7 +16,8 @@ public class AirwallexWebhookService(
   AirwallexEventAdapter adapter,
   AirwallexHmacCalculator airwallexHmacCalculator,
   ILogger<AirwallexWebhookService> logger,
-  IServiceScopeFactory? scopeFactory = null
+  IServiceScopeFactory? scopeFactory = null,
+  IPaymentMethodLookup? methodLookup = null
 )
 {
   public Task<Result<Unit>> ProcessEvent(
@@ -56,12 +57,51 @@ public class AirwallexWebhookService(
   }
 
   // Deposits: payment_intent.* events resolve a Payment
-  private Task<Result<Unit>> ProcessPayment(AirwallexEvent evt)
+  private async Task<Result<Unit>> ProcessPayment(AirwallexEvent evt)
   {
     var (guid, record, complete) = adapter.ProcessEvent(evt);
-    return complete
+    // the method must be known BEFORE the credit: it decides the Deposit
+    // piece's lot source
+    if (complete && record.Method is null)
+      record = await this.WithLookedUpMethod(evt, guid, record);
+    return await (complete
       ? paymentService.CompleteById(guid, record).Then(_ => new Unit(), Errors.MapNone)
-      : paymentService.UpdateById(guid, record).Then(_ => new Unit(), Errors.MapNone);
+      : paymentService.UpdateById(guid, record).Then(_ => new Unit(), Errors.MapNone));
+  }
+
+  // The event carried no usable latest_payment_attempt: ONE extra GET of the
+  // intent. Never blocks the credit: any failure is logged and the payment is
+  // credited with Method null, left for the payment-method backfill.
+  private async Task<PaymentRecord> WithLookedUpMethod(
+    AirwallexEvent evt,
+    Guid paymentId,
+    PaymentRecord record
+  )
+  {
+    var intentId = evt.Data.Payload.Id;
+    if (methodLookup is null || string.IsNullOrWhiteSpace(intentId))
+      return record;
+    try
+    {
+      var method = await methodLookup.ForIntent(intentId);
+      if (method is not null)
+        return record.WithMethod(method);
+      logger.LogWarning(
+        "Payment '{PaymentId}' (intent '{IntentId}') is being credited without a payment method: the lookup found none; the payment-method backfill will fill it",
+        paymentId,
+        intentId
+      );
+    }
+    catch (Exception e)
+    {
+      logger.LogWarning(
+        "Payment '{PaymentId}' (intent '{IntentId}') is being credited without a payment method: the lookup failed ({ErrorType}); the payment-method backfill will fill it",
+        paymentId,
+        intentId,
+        e.GetType().Name
+      );
+    }
+    return record;
   }
 
   // Payouts: payout.transfer.* / transfer.* events are a POKE. The body is

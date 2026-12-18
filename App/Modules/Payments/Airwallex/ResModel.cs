@@ -101,10 +101,26 @@ public static class AirwallexTransferStatuses
 // (latest_payment_attempt.id), not the intent id we store, so the fee source
 // resolves intent -> attempt before querying the fee ledger. A missing
 // attempt just means "nothing to query yet".
+public record AirwallexCardRes
+{
+  [JsonPropertyName("brand")]
+  public string? Brand { get; set; }
+
+  [JsonPropertyName("last4")]
+  public string? Last4 { get; set; }
+
+  [JsonPropertyName("fingerprint")]
+  public string? Fingerprint { get; set; }
+}
+
 public record AirwallexPaymentMethodRes
 {
   [JsonPropertyName("type")]
   public string? Type { get; set; }
+
+  // present when the attempt paid by card (card / googlepay / applepay)
+  [JsonPropertyName("card")]
+  public AirwallexCardRes? Card { get; set; }
 }
 
 public record AirwallexPaymentAttemptRes

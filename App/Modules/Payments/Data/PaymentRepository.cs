@@ -11,7 +11,8 @@ namespace App.Modules.Payments.Data;
 
 public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logger)
   : IPaymentRepository,
-    IPaymentSyncRepository
+    IPaymentSyncRepository,
+    IPaymentMethodBackfillRepository
 {
   public async Task<Result<IEnumerable<PaymentPrincipal>>> Search(PaymentSearch search)
   {
@@ -301,6 +302,102 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
     }
   }
 
+  // Backfill candidates: Method null AND a linked Deposit ledger row. Raw SQL
+  // so uuid ordering is Postgres's own and the cursor is a stable "after".
+  public async Task<Result<IReadOnlyList<Guid>>> WalletIdsWithMethodCandidates(
+    Guid? after,
+    int take,
+    CancellationToken ct = default
+  )
+  {
+    try
+    {
+      var deposit = (short)global::Domain.Transaction.TransactionType.Deposit;
+      var ids = after is null
+        ? await db
+          .Database.SqlQuery<Guid>(
+            $"SELECT DISTINCT p.\"WalletId\" AS \"Value\" FROM \"Payments\" p JOIN \"Transactions\" t ON t.\"PaymentId\" = p.\"Id\" WHERE p.\"Method\" IS NULL AND t.\"TransactionType\" = {deposit} ORDER BY 1 LIMIT {take}"
+          )
+          .ToArrayAsync(ct)
+        : await db
+          .Database.SqlQuery<Guid>(
+            $"SELECT DISTINCT p.\"WalletId\" AS \"Value\" FROM \"Payments\" p JOIN \"Transactions\" t ON t.\"PaymentId\" = p.\"Id\" WHERE p.\"Method\" IS NULL AND t.\"TransactionType\" = {deposit} AND p.\"WalletId\" > {after.Value} ORDER BY 1 LIMIT {take}"
+          )
+          .ToArrayAsync(ct);
+      return ((IReadOnlyList<Guid>)ids).ToResult();
+    }
+    catch (Exception e) when (e is not OperationCanceledException)
+    {
+      logger.LogError(e, "Failed listing wallets with payment-method backfill candidates");
+      return e;
+    }
+  }
+
+  public async Task<Result<IReadOnlyList<MethodBackfillRow>>> ListMethodCandidates(
+    Guid walletId,
+    CancellationToken ct = default
+  )
+  {
+    try
+    {
+      var deposit = (short)global::Domain.Transaction.TransactionType.Deposit;
+      var rows = await db
+        .Payments.AsNoTracking()
+        .Where(x =>
+          x.WalletId == walletId
+          && x.Method == null
+          && x.Transaction != null
+          && x.Transaction.TransactionType == deposit
+        )
+        .OrderBy(x => x.CreatedAt)
+        .ThenBy(x => x.Id)
+        .Select(x => new MethodBackfillRow { PaymentId = x.Id, IntentId = x.ExternalReference })
+        .ToArrayAsync(ct);
+      return ((IReadOnlyList<MethodBackfillRow>)rows).ToResult();
+    }
+    catch (Exception e) when (e is not OperationCanceledException)
+    {
+      logger.LogError(e, "Failed listing payment-method candidates of wallet '{WalletId}'", walletId);
+      return e;
+    }
+  }
+
+  // One atomic conditional UPDATE: Postgres re-evaluates the WHERE against the
+  // committed row after waiting for a concurrent writer, so a webhook that
+  // filled Method first makes this a no-op. Existing card values are kept
+  // (COALESCE). Status, amounts, LastUpdated, wallets and the ledger are never
+  // touched.
+  public async Task<Result<MethodBackfillWriteResult>> WriteMethodIfNull(
+    Guid paymentId,
+    CapturedMethod method,
+    CancellationToken ct = default
+  )
+  {
+    try
+    {
+      var deposit = (short)global::Domain.Transaction.TransactionType.Deposit;
+      var changed = await db.Database.ExecuteSqlInterpolatedAsync(
+        $@"UPDATE ""Payments"" p SET
+             ""Method"" = {method.Method},
+             ""CardBrand"" = COALESCE(p.""CardBrand"", {method.CardBrand}),
+             ""CardLast4"" = COALESCE(p.""CardLast4"", {method.CardLast4}),
+             ""CardFingerprint"" = COALESCE(p.""CardFingerprint"", {method.CardFingerprint})
+           WHERE p.""Id"" = {paymentId}
+             AND p.""Method"" IS NULL
+             AND EXISTS (SELECT 1 FROM ""Transactions"" t WHERE t.""PaymentId"" = p.""Id"" AND t.""TransactionType"" = {deposit})",
+        ct
+      );
+      return changed == 1
+        ? MethodBackfillWriteResult.Done()
+        : MethodBackfillWriteResult.Skip();
+    }
+    catch (Exception e) when (e is not OperationCanceledException)
+    {
+      logger.LogError(e, "Failed to backfill the payment method of Payment '{Id}'", paymentId);
+      return e;
+    }
+  }
+
   private static bool IsSerializationFailure(Exception? e)
   {
     for (; e is not null; e = e.InnerException)
@@ -452,6 +549,13 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
         return v1.ToDomain();
       }
 
+      if (PaymentMapper.MethodConflicts(v1, v2))
+        logger.LogWarning(
+          "Payment '{Id}' already has method '{Method}'; the incoming '{IncomingMethod}' is ignored (the lot source must not change)",
+          v1.Id,
+          v1.Method,
+          v2.Method
+        );
       v1 = v1.UpdateData(v2);
       v1.Statuses.Statuses.Add(
         new PaymentStatusEntryData { Status = v2.Status, Updated = v2.LastUpdated }
@@ -546,6 +650,13 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
         return v1.ToDomain();
       }
 
+      if (PaymentMapper.MethodConflicts(v1, v2))
+        logger.LogWarning(
+          "Payment '{Id}' already has method '{Method}'; the incoming '{IncomingMethod}' is ignored (the lot source must not change)",
+          v1.Id,
+          v1.Method,
+          v2.Method
+        );
       v1 = v1.UpdateData(v2);
       v1.Statuses.Statuses.Add(
         new PaymentStatusEntryData { Status = v2.Status, Updated = v2.LastUpdated }

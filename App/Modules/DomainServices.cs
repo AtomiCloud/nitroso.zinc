@@ -219,6 +219,12 @@ public static class DomainServices
     s.AddScoped<IPaymentSyncSource, AirwallexPaymentSyncSource>();
     s.AddScoped<IPaymentSyncService, PaymentSyncService>().AutoTrace<IPaymentSyncService>();
 
+    // payment-method capture: webhook fallback lookup + admin backfill
+    s.AddScoped<IPaymentMethodLookup, AirwallexPaymentMethodLookup>();
+    s.AddScoped<IPaymentMethodBackfillRepository, PaymentRepository>();
+    s.AddScoped<IPaymentMethodBackfillService, PaymentMethodBackfillService>()
+      .AutoTrace<IPaymentMethodBackfillService>();
+
     s.AddScoped<IEncryptor, Encryptor>().AutoTrace<IEncryptor>();
 
     // airwallex

@@ -61,9 +61,22 @@ public partial class WithdrawalLegService(
 
   private async Task<Result<T>> Money<T>(Func<Task<Result<T>>> body)
   {
-    try { return await transactionManager.Start(body); }
-    catch (WithdrawalPiecesException problem) { return problem; }
+    for (var attempt = 0; ; attempt++)
+    {
+      try
+      {
+        var result = await transactionManager.Start(body);
+        if (!RetryableMoney(result.FailureOrDefault())) return result;
+      }
+      catch (WithdrawalPiecesException problem) { return problem; }
+      catch (Exception e) when (RetryableMoney(e)) { }
+      if (attempt >= 2) return Problem(PiecesProblem.PiecesUnavailable, 409, "The wallet changed concurrently. Reload and retry.");
+    }
   }
+
+  private static bool RetryableMoney(Exception? e) => e != null &&
+    (e is System.Data.Common.DbException { SqlState: "40001" or "40P01" }
+      || RetryableMoney(e.InnerException));
 
   private async Task<Result<WithdrawalPrincipal>> AfterCommit(Result<WithdrawalPrincipal> result)
   {
@@ -79,28 +92,7 @@ public partial class WithdrawalLegService(
   public async Task<Result<WithdrawalPrincipal>> Create(string userId, CreatePiecesWithdrawal request, CancellationToken ct = default) =>
     (await CreateWithOutcome(userId, request, ct)).Then(p => p.Principal, Errors.MapNone);
 
-  public async Task<Result<CreatedPiecesWithdrawal>> CreateWithOutcome(string userId, CreatePiecesWithdrawal request, CancellationToken ct = default)
-  {
-    // Waiting on the wallet row can invalidate a repeatable-read snapshot.
-    // A fresh transaction then sees the winner's idempotency key. This path
-    // makes no gateway writes and transaction rollback discards every reserve.
-    for (var attempt = 0; ; attempt++)
-    {
-      try
-      {
-        var result = await CreateAttempt(userId, request, ct);
-        if (attempt < 2 && RetryableCreate(result.FailureOrDefault())) continue;
-        return result;
-      }
-      catch (Exception e) when (attempt < 2 && RetryableCreate(e)) { }
-    }
-  }
-
-  private static bool RetryableCreate(Exception? e) => e != null &&
-    (e is System.Data.Common.DbException { SqlState: "40001" or "40P01" }
-      || RetryableCreate(e.InnerException));
-
-  private Task<Result<CreatedPiecesWithdrawal>> CreateAttempt(string userId, CreatePiecesWithdrawal request, CancellationToken ct)
+  public Task<Result<CreatedPiecesWithdrawal>> CreateWithOutcome(string userId, CreatePiecesWithdrawal request, CancellationToken ct = default)
   {
     if (!config.Enabled)
       return Task.FromResult<Result<CreatedPiecesWithdrawal>>(Problem(PiecesProblem.NotEnabled, 400, "Withdrawal by pieces is not enabled."));
@@ -110,11 +102,15 @@ public partial class WithdrawalLegService(
     {
       var locked = await legsRepo.LockWallet(userId).NullToError(userId);
       if (locked.IsFailure()) return locked.FailureOrDefault();
-      var detailsR = Details(request.PayNowFullName, request.PayNowPhone, false);
-      if (detailsR.IsFailure()) return detailsR.FailureOrDefault();
-      var bodyHash = CreateBodyHash(request.Picks, detailsR.Get().Name, detailsR.Get().Phone);
       var existing = await legsRepo.FindByClientRequestId(locked.Get().Id, request.ClientRequestId.Value);
       if (existing.IsFailure()) return existing.FailureOrDefault();
+      var detailsR = Details(request.PayNowFullName, request.PayNowPhone, false);
+      if (detailsR.IsFailure())
+        return existing.Get() is { Principal: var saved }
+          ? new WithdrawalPiecesException("idempotency_conflict", 409,
+            "This clientRequestId was already used with a different withdrawal request.", withdrawalId: saved.Id)
+          : detailsR.FailureOrDefault();
+      var bodyHash = CreateBodyHash(request.Picks, detailsR.Get().Name, detailsR.Get().Phone);
       if (existing.Get() is { Principal: var original })
       {
         if (original.ClientRequestHash != bodyHash)
@@ -127,8 +123,6 @@ public partial class WithdrawalLegService(
       var inputR = await piecesService.BuildQuoteInput(userId, request.Picks, true, ct);
       if (inputR.IsFailure()) return inputR.FailureOrDefault();
       var input = inputR.Get();
-      if (input.Fee >= WithdrawalQuoter.TotalGross(input.Picks))
-        return Problem("amount_below_fee", 400, "The withdrawal fee leaves no money to pay out. Choose a larger amount.");
       var check = WithdrawalQuoter.Check(request.QuoteHash, input, Now, out var quote);
       if (check != QuoteTokenCheck.Valid)
       {
@@ -211,7 +205,7 @@ public partial class WithdrawalLegService(
       return Problem("payee_name_invalid", 400, "The PayNow name must contain 2–140 valid name characters.");
     // Accept only the four documented formats; never silently discard
     // arbitrary punctuation or country prefixes from a beneficiary number.
-    var match = Regex.Match(phone, @"\A(?:\+65[ -]?)?([89]\d{3}) ?(\d{4})\z");
+    var match = Regex.Match(phone, @"\A(?:\+65[ -]?)?([89][0-9]{3}) ?([0-9]{4})\z");
     if (!match.Success)
       return Problem("paynow_phone_invalid", 400, "Use a Singapore mobile number starting with 8 or 9.");
     return (name, $"+65-{match.Groups[1].Value}{match.Groups[2].Value}");

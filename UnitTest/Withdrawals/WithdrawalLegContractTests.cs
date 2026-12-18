@@ -29,6 +29,8 @@ public class WithdrawalLegContractTests
   [InlineData("9a1234567")]
   [InlineData("+65-9-1234567")]
   [InlineData("(65)91234567")]
+  [InlineData("9١234567")]
+  [InlineData("9１２34567")]
   public void Invalid_beneficiaries_are_rejected_instead_of_rewritten(string phone)
   {
     var details = WithdrawalLegService.Details("TAN AH KOW", phone, true);

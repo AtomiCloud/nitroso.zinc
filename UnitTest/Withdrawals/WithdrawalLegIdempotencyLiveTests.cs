@@ -4,6 +4,7 @@ using Domain.Transaction;
 using Domain.Withdrawal;
 using Domain.Withdrawal.Pieces;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using UnitTest.Wallets;
 
 namespace UnitTest.Withdrawals;
@@ -43,6 +44,38 @@ public class WithdrawalLegIdempotencyLiveTests(WalletPiecesLivePostgres postgres
     books.Rows.Count(t => t.TransactionType == (short)TransactionType.WithdrawRequest).Should().Be(1);
     await using var verify = postgres.Context();
     (await verify.Withdrawals.CountAsync(w => w.WalletId == rig.Wallet)).Should().Be(1);
+    await kit.AssertInvariant(rig.Wallet);
+  }
+
+  [LocalPostgresFact]
+  public async Task Concurrent_cancel_and_reject_retry_a_changed_wallet_and_return_one_domain_conflict()
+  {
+    var rig = await NewRig(); var card = await rig.Card(20);
+    var p = await rig.Create((card, 20));
+    await using var hold = postgres.Context();
+    await using var tx = await hold.Database.BeginTransactionAsync();
+    await hold.Database.ExecuteSqlInterpolatedAsync($"UPDATE \"Wallets\" SET \"Usable\" = \"Usable\" WHERE \"Id\" = {rig.Wallet}");
+    var cancel = Task.Run(() => rig.Run(s => s.Cancel(p.Id, rig.User, "cancel")));
+    var reject = Task.Run(() => rig.Run(s => s.Reject(p.Id, rig.User, "reject")));
+    await using var monitor = new NpgsqlConnection(hold.Database.GetConnectionString());
+    await monitor.OpenAsync();
+    var blocked = 0;
+    for (var i = 0; i < 200; i++)
+    {
+      await using var cmd = new NpgsqlCommand("SELECT count(*)::int FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() AND wait_event_type='Lock'", monitor);
+      blocked = (int)(await cmd.ExecuteScalarAsync())!;
+      if (blocked >= 2) break;
+      await Task.Delay(50);
+    }
+    await tx.CommitAsync();
+    blocked.Should().BeGreaterThanOrEqualTo(2, "both operations read their snapshot before the held wallet row changes");
+    var results = await Task.WhenAll(cancel, reject).WaitAsync(TimeSpan.FromSeconds(30));
+    results.Count(r => r.IsSuccess()).Should().Be(1);
+    results.Single(r => r.IsFailure()).FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>()
+      .Which.Code.Should().Be("withdrawal_in_flight");
+    var books = await kit.Books(rig.Wallet);
+    (books.Wallet.Usable, books.Wallet.WithdrawReserve).Should().Be((20m, 0m));
+    books.Rows.Count(t => t.TransactionType is (short)TransactionType.WithdrawCancelled or (short)TransactionType.WithdrawRejected).Should().Be(1);
     await kit.AssertInvariant(rig.Wallet);
   }
 

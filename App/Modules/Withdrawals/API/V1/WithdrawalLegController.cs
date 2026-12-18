@@ -29,6 +29,10 @@ public partial class WithdrawalController
         created = await createWithdrawalReqValidator.ValidateAsyncResult(req, "Invalid CreateWithdrawalReq")
           .ThenAwait(r => service.Create(user, r.ToDomain(), this.RefundWindowDays));
     }
+    else if (!config.Enabled)
+      created = new WithdrawalPiecesException(PiecesProblem.NotEnabled, 400, "Withdrawal by pieces is not enabled.");
+    else if (req.Picks.Any(p => p == null))
+      created = new WithdrawalPiecesException(PiecesProblem.AmountInvalid, 400, "Every pick must name a piece and amount.");
     else
     {
       var outcome = await legs.CreateWithOutcome(user, new CreatePiecesWithdrawal(
@@ -40,7 +44,7 @@ public partial class WithdrawalController
     var response = await FullLegResponse(created);
     if (response.IsFailure()) return this.ReturnResult(response);
     if (replayed) return this.Ok(response.Get());
-    return this.CreatedAtAction(nameof(Get), new { id = response.Get().Principal.Id }, response.Get());
+    return this.CreatedAtAction(nameof(Get), new { id = response.Get().Principal.Id, userId = user }, response.Get());
   }
 
   [Authorize, HttpPost("{id:guid}/cancel")]

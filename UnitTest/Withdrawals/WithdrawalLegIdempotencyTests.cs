@@ -38,6 +38,8 @@ public class WithdrawalLegIdempotencyTests
     foreach (var changed in new[] {
       request with { Picks = LegWorld.Picks((1, 21)) }, request with { PayNowPhone = "81234567" },
       request with { PayNowFullName = "OTHER PERSON" },
+      request with { PayNowFullName = null }, request with { PayNowPhone = "invalid" },
+      request with { PayNowFullName = "x" },
     })
     {
       var result = await w.Svc.Create(LegWorld.UserId, changed);
@@ -62,6 +64,21 @@ public class WithdrawalLegIdempotencyTests
       result.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Which.Status.Should().Be(400);
     }
     w.Store.Should().BeEmpty(); w.Ledger.Should().BeEmpty();
+  }
+
+  [Theory]
+  [InlineData(999, 1, "piece_not_found")]
+  [InlineData(2, 1, "piece_not_withdrawable")]
+  [InlineData(1, 2, "amount_exceeds_available")]
+  [InlineData(1, 1, "amount_below_fee")]
+  public async Task Piece_eligibility_errors_precede_the_fee_only_check(int lot, decimal amount, string code)
+  {
+    var w = new LegWorld(x => { x.PayNow(1, 1).Other(2, Domain.Wallet.Lots.LotSource.Promo, 1);
+      x.Fees = new Domain.FeeSpec { Percentage = 0, FlatAmount = 5 }; });
+    var result = await w.Svc.Create(LegWorld.UserId,
+      new(LegWorld.Picks((lot, amount)), "unquotable", null, null, Guid.NewGuid()));
+    result.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Which.Code.Should().Be(code);
+    w.Ledger.Should().BeEmpty(); w.Store.Should().BeEmpty(); w.AssertPieces();
   }
 
   [Fact]

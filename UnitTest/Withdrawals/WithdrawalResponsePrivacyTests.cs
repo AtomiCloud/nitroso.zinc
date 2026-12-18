@@ -21,6 +21,42 @@ public class WithdrawalResponsePrivacyTests
   private const string RawError = "provider-body-with-private-payout-details";
 
   [Theory]
+  [InlineData(false)]
+  [InlineData(true)]
+  public async Task Root_create_returns_201_with_an_authorized_location_and_200_on_replay(bool replayed)
+  {
+    var withdrawal = Example();
+    var service = DispatchProxy.Create<IWithdrawalService, ServiceProxy>();
+    ((ServiceProxy)(object)service).Withdrawal = withdrawal;
+    var legs = DispatchProxy.Create<IWithdrawalLegService, CreateProxy>();
+    ((CreateProxy)(object)legs).Created = new(withdrawal.Principal, replayed);
+    var controller = new WithdrawalController(service, new(), new(), new(), new(), new(), new(),
+      new WithdrawalImageEnricher(new NoFilesStorage()), null!, null!, new Snapshot<WithdrawalOption>(new()), new Auth("customer")) {
+      ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext {
+        User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, UserId)], "test")),
+      } },
+    };
+    var result = await controller.CreatePieces(new(Picks: [], ClientRequestId: Guid.NewGuid()), legs,
+      new Pieces.FakePiecesConfig { Enabled = true });
+    if (replayed) result.Result.Should().BeOfType<OkObjectResult>();
+    else
+    {
+      var created = result.Result.Should().BeOfType<CreatedAtActionResult>().Subject;
+      created.RouteValues!["userId"].Should().Be(UserId);
+      created.RouteValues["id"].Should().Be(withdrawal.Principal.Id);
+      (await controller.Get(withdrawal.Principal.Id, (string)created.RouteValues["userId"]!)).Result.Should().BeOfType<OkObjectResult>();
+    }
+  }
+
+  public class CreateProxy : DispatchProxy
+  {
+    public CreatedPiecesWithdrawal Created { get; set; } = null!;
+    protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) =>
+      targetMethod!.Name == nameof(IWithdrawalLegService.CreateWithOutcome)
+        ? Task.FromResult<Result<CreatedPiecesWithdrawal>>(Created) : throw new InvalidOperationException("Unexpected call");
+  }
+
+  [Theory]
   [InlineData("cancel", "customer")]
   [InlineData("cancel", "admin")]
   [InlineData("cancel", "owner")]

@@ -44,6 +44,19 @@ public partial class WithdrawalController(
     .Any(role => role.Equals(AuthRoles.Admin, StringComparison.OrdinalIgnoreCase)
       || role.Equals(AuthRoles.Owner, StringComparison.OrdinalIgnoreCase));
 
+  // The machine identity (tin's M2M token carries the tin role) — or anything
+  // that is not plainly an admin. Fails closed: only an admin without the tin
+  // role counts as a human approver.
+  private bool IsMachineCaller
+  {
+    get
+    {
+      var roles = h.FieldToScope(this.User, AuthRoles.Field).ToArray();
+      return roles.Any(r => r.Equals(AuthRoles.Tin, StringComparison.OrdinalIgnoreCase))
+        || !roles.Any(r => r.Equals(AuthRoles.Admin, StringComparison.OrdinalIgnoreCase));
+    }
+  }
+
   // DEPRECATED: kept only so already-deployed frontends keep working during
   // rollout — use GET Fee/{type} instead, which also carries the flat
   // component. Returns the percentage as a rate, e.g. 0.04 = 4%.
@@ -308,9 +321,8 @@ public partial class WithdrawalController(
   // gateway webhooks complete (or fail/park) the withdrawal. PayNow creates
   // a transfer; CardRefund creates refunds against the payments that funded
   // the wallet. Callable by admins (argon Approve button) and by tin's
-  // withdrawer sweep — no caller is assumed, the flow is fully interactive-
-  // safe (the tin nightly sweep is being disabled by config; approve then
-  // happens on an admin click and behaves identically).
+  // withdrawer sweep — but tin may approve CARD REFUNDS only: a PayNow
+  // payout needs a human admin (403 paynow_requires_admin for tin).
   [Authorize(Policy = AuthPolicies.AdminOrTin), HttpPost("{id:guid}/approve")]
   public async Task<ActionResult<WithdrawalPrincipalRes>> Approve(
     Guid id,
@@ -330,7 +342,7 @@ public partial class WithdrawalController(
     var x = await service
       .Approve(id, this.RefundWindowDays, req?.PayeeName, req?.ExpectedLegs?.Select(l => new ExpectedWithdrawalLeg(
         l.LegId, Enum.TryParse<WithdrawalLegStatus>(l.Status, out var status) && Enum.IsDefined(status) ? status : (WithdrawalLegStatus)(-1),
-        l.Gross, l.Net, l.PayNow is { } beneficiary ? new ExpectedPayNow(beneficiary.FullName, beneficiary.Phone) : null)).ToArray());
+        l.Gross, l.Net, l.PayNow is { } beneficiary ? new ExpectedPayNow(beneficiary.FullName, beneficiary.Phone) : null)).ToArray(), this.IsMachineCaller);
     return await OperationResponse(x);
   }
 

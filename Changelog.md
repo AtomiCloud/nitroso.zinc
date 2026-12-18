@@ -1,3 +1,74 @@
+## [1.81.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.80.0...v1.81.0) (2026-12-18)
+
+
+### ✨ Features ✨
+
+* **withdrawals:** BuildQuoteInput, service tests ([76f0092](https://github.com/AtomiCloud/nitroso.zinc/commit/76f00921750ad490d997fabdd73c7cc27fda4fe0))
+* **withdrawals:** exhaustive per-intent sync for approve (4 at a time, per-intent freshness and fetchedAt) ([2317fec](https://github.com/AtomiCloud/nitroso.zinc/commit/2317fecf577bd0b74837950d563fc71117007965))
+* **withdrawals:** persist money legs and exact slices ([f862dbd](https://github.com/AtomiCloud/nitroso.zinc/commit/f862dbd607f494da45fdb5cc43700143c0ed72cc))
+* **withdrawals:** persist wallet-scoped create request identities ([a19d362](https://github.com/AtomiCloud/nitroso.zinc/commit/a19d362156c7300aa990dd00cfcc6eb361e22bbb))
+* **withdrawals:** withdrawable pieces quoter and quote API (wip) ([b379df2](https://github.com/AtomiCloud/nitroso.zinc/commit/b379df26360522ba960b3dd291e7d82233993af3))
+
+
+### 🐛 Bug Fixes 🐛
+
+* **withdrawals:** batch reads are aged from the batch start at answer time ([2b11795](https://github.com/AtomiCloud/nitroso.zinc/commit/2b117955278d43e0045ff274075a21ce62aca844))
+* **withdrawals:** customer sync deadline is soft, an in-flight chunk keeps its sibling reads ([9126e98](https://github.com/AtomiCloud/nitroso.zinc/commit/9126e9826ec4b35eab3e3841c1308d0aca6d5008))
+* **withdrawals:** every gateway-stated capture figure bounds the refund room ([e0626a2](https://github.com/AtomiCloud/nitroso.zinc/commit/e0626a2be7e29d461e1c2ad2a6b2bdccb7b470ce))
+* **wallets:** fail closed for exact mutations while disabled ([1ab3e6c](https://github.com/AtomiCloud/nitroso.zinc/commit/1ab3e6c8f9df58a3b7387e60796f3ad771c8a756))
+* **withdrawals:** invalidate stale wallet claim snapshots ([bfa6182](https://github.com/AtomiCloud/nitroso.zinc/commit/bfa6182b31c32a4844fa23ae20908d9c0317089b))
+* **withdrawals:** keep completed intent reads on timeout, cancelled refunds hold no room ([c8ecb10](https://github.com/AtomiCloud/nitroso.zinc/commit/c8ecb10876442c5ad8c60edc07eb1a48367f88ce))
+* **withdrawals:** monotonic cache age, bounded ambiguous capture, amount_below_fee, card window cap ([94e0746](https://github.com/AtomiCloud/nitroso.zinc/commit/94e07462390cfd46e6165c2a91a168bf08891e9e))
+* **withdrawals:** per-intent room and sync cache, no card room without gateway history ([dd2797f](https://github.com/AtomiCloud/nitroso.zinc/commit/dd2797fcd0ab5d1074e75d0a4d7ae1638d350caa))
+* **withdrawals:** preserve reserve provenance and rollback state ([67e0b03](https://github.com/AtomiCloud/nitroso.zinc/commit/67e0b03a6187c3a49904a99bc670fa1fa2b5a320))
+* **withdrawals:** read the fee in force after the gateway sync ([d7f638e](https://github.com/AtomiCloud/nitroso.zinc/commit/d7f638e1047c9996ca5d5f83a1a24e110ea90190))
+* **withdrawals:** remember reads as they complete, rotate through stale intents, replacement quotes issued now ([89f21d6](https://github.com/AtomiCloud/nitroso.zinc/commit/89f21d69c9cfcbdb6e9840071ce1497cd968d329))
+* **withdrawals:** review fixes for pieces quote (signed quoteHash, whole cents, shared intent room, sync cache, ambient tx) ([3f631f6](https://github.com/AtomiCloud/nitroso.zinc/commit/3f631f66c41666dc56a3ae8a34cfacbbf4e5d733))
+* **withdrawals:** separate wait and read budgets, sample age after the snapshot ([1ed5742](https://github.com/AtomiCloud/nitroso.zinc/commit/1ed57428360b4aa73df50c18a45eaa1251411b14))
+* **withdrawals:** sequence-ordered sync facts, cancelled refresh marks stale, ignore uncaptured duplicate rows ([ab9812d](https://github.com/AtomiCloud/nitroso.zinc/commit/ab9812df31352666372ba9654eea17e5875525e2))
+* **withdrawals:** serialise gateway reads per wallet so sequence order is observation order ([00b6bb3](https://github.com/AtomiCloud/nitroso.zinc/commit/00b6bb3c92ced989fbe50c6219e4d1ccf27dc702))
+* **withdrawals:** skipped-fresh facts re-aged at answer time, rotate by last attempt ([4b27ab3](https://github.com/AtomiCloud/nitroso.zinc/commit/4b27ab3e68d694b836d1aee0232b71d090ec22a5))
+* **withdrawals:** sync cache ordering and suspect entries, sibling fragments on one intent ([35c639d](https://github.com/AtomiCloud/nitroso.zinc/commit/35c639deaafda202aa661ce5507ac47fd0f67593))
+* **withdrawals:** sync failure markers, lot-less sibling payments on an intent ([cdae541](https://github.com/AtomiCloud/nitroso.zinc/commit/cdae541871fd7a4cf0fc2c69fd415d6e85b66597))
+* **withdrawals:** validate absorbed leg accounting ([112896f](https://github.com/AtomiCloud/nitroso.zinc/commit/112896f415765f4d311eac46e936dbac8cfafd4e))
+
+
+### 🧪 Tests 🧪
+
+* **withdrawals:** cover leg persistence and wallet races ([6895b82](https://github.com/AtomiCloud/nitroso.zinc/commit/6895b82753a27b168c416cff833c670763a628a2))
+* **withdrawals:** make the sync tests independent of machine load ([b3c530d](https://github.com/AtomiCloud/nitroso.zinc/commit/b3c530df485142d2f97128e220b759c19cc1325c))
+* **withdrawals:** sync, API shape and live repository tests for pieces ([509bd4f](https://github.com/AtomiCloud/nitroso.zinc/commit/509bd4f026b245fb42e844dce8ea1273270afc25))
+* **withdrawals:** verify strict leg persistence in Postgres ([3a96d94](https://github.com/AtomiCloud/nitroso.zinc/commit/3a96d94d8b42ea502897a6d4dc375163da16ac14))
+
+## [1.80.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.79.2...v1.80.0) (2026-12-18)
+
+
+### ✨ Features ✨
+
+* **withdrawals:** collect the PayNow payee's full legal name on withdrawal requests ([#102](https://github.com/AtomiCloud/nitroso.zinc/issues/102)) ([c8c62fb](https://github.com/AtomiCloud/nitroso.zinc/commit/c8c62fb7f58dd72f675e1397ca616ce9004b5b1d))
+
+## [1.79.2](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.79.1...v1.79.2) (2026-12-18)
+
+
+### 🐛 Bug Fixes 🐛
+
+* **withdrawals:** pin the Airwallex API version on PayNow transfer calls ([#101](https://github.com/AtomiCloud/nitroso.zinc/issues/101)) ([e69ae08](https://github.com/AtomiCloud/nitroso.zinc/commit/e69ae08a87f69e91ec0dfda2dce8b70bd54982b2))
+
+## [1.79.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.79.0...v1.79.1) (2026-12-18)
+
+
+### 🐛 Bug Fixes 🐛
+
+* **db:** prune idle pooled connections before Neon suspends the compute ([#99](https://github.com/AtomiCloud/nitroso.zinc/issues/99)) ([02dfaab](https://github.com/AtomiCloud/nitroso.zinc/commit/02dfaabb183e3f40691e5af6954ec896101b12f1))
+* **payments:** run Airwallex background syncs on one pod with jitter and 429 backoff; targeted credited-payment resync ([#98](https://github.com/AtomiCloud/nitroso.zinc/issues/98)) ([3ec244e](https://github.com/AtomiCloud/nitroso.zinc/commit/3ec244e93e7d98067dbad563a69e3a2dc1138cd9))
+
+## [1.79.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.78.1...v1.79.0) (2026-12-18)
+
+
+### ✨ Features ✨
+
+* **payments:** record the payment method and card on every payment ([#89](https://github.com/AtomiCloud/nitroso.zinc/issues/89)) ([69d3609](https://github.com/AtomiCloud/nitroso.zinc/commit/69d36098ca4eabb04681672587da198a675209ae))
+
 ## [1.78.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.78.0...v1.78.1) (2026-12-18)
 
 

@@ -1,3 +1,10 @@
+## [1.80.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.79.2...v1.80.0) (2026-12-18)
+
+
+### ✨ Features ✨
+
+* **withdrawals:** collect the PayNow payee's full legal name on withdrawal requests ([#102](https://github.com/AtomiCloud/nitroso.zinc/issues/102)) ([c8c62fb](https://github.com/AtomiCloud/nitroso.zinc/commit/c8c62fb7f58dd72f675e1397ca616ce9004b5b1d))
+
 ## [1.79.2](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.79.1...v1.79.2) (2026-12-18)
 
 

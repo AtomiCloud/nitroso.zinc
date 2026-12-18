@@ -35,9 +35,8 @@ public record CreateWithdrawalReq(decimal Amount = 0, string? PayNowNumber = nul
   IReadOnlyList<QuotePickReq>? Picks = null, string? QuoteHash = null,
   string? PayNowFullName = null, string? PayNowPhone = null, Guid? ClientRequestId = null);
 
-public record ApproveWithdrawalReq(string? PayeeName, IReadOnlyList<ExpectedWithdrawalLegReq>? ExpectedLegs = null,
-  ExpectedPayNowReq? ExpectedPayNow = null);
-public record ExpectedWithdrawalLegReq(Guid LegId, string Status, decimal Gross, decimal Net);
+public record ApproveWithdrawalReq(string? PayeeName, IReadOnlyList<ExpectedWithdrawalLegReq>? ExpectedLegs = null);
+public record ExpectedWithdrawalLegReq(Guid LegId, string Status, decimal Gross, decimal Net, ExpectedPayNowReq? PayNow = null);
 public record ExpectedPayNowReq(string FullName, string Phone);
 
 public record CancelWithdrawalReq(string Note);

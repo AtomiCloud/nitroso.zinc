@@ -8,7 +8,8 @@ public class WithdrawalLegSnapshotTests
 {
   // the approver reviews the EXECUTABLE legs only (here every leg is unsubmitted, hence all of them)
   private static ExpectedWithdrawalLeg[] Snapshot(WithdrawalPrincipal p) =>
-    p.Legs.Where(l => l.Status == WithdrawalLegStatus.Pending && !l.AbsorbedByFee).Select(l => new ExpectedWithdrawalLeg(l.Id, l.Status, l.Gross, l.Net)).ToArray();
+    p.Legs.Where(l => l.Status == WithdrawalLegStatus.Pending && !l.AbsorbedByFee).Select(l => new ExpectedWithdrawalLeg(l.Id, l.Status, l.Gross, l.Net,
+      l.Rail == WithdrawalLegRail.PayNow ? new ExpectedPayNow(l.PayNowFullName ?? p.Record.PayeeName!, l.PayNowPhone ?? p.Record.PayNowNumber!) : null)).ToArray();
 
   [Fact]
   public async Task Any_expected_leg_set_or_money_mismatch_refuses_before_any_claim_or_gateway_submission()

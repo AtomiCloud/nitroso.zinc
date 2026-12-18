@@ -416,13 +416,10 @@ public class WithdrawalService(
     );
   }
 
-  public Task<Result<WithdrawalPrincipal>> Approve(Guid id, int refundWindowDays, string? payeeName,
-    IReadOnlyList<ExpectedWithdrawalLeg>? expectedLegs) => Approve(id, refundWindowDays, payeeName, expectedLegs, null);
-
   public async Task<Result<WithdrawalPrincipal>> Approve(Guid id, int refundWindowDays, string? payeeName,
-    IReadOnlyList<ExpectedWithdrawalLeg>? expectedLegs, ExpectedPayNow? expectedPayNow)
+    IReadOnlyList<ExpectedWithdrawalLeg>? expectedLegs)
   {
-    var routed = await RouteLegs(id, s => s.Approve(id, payeeName, expectedLegs, expectedPayNow));
+    var routed = await RouteLegs(id, s => s.Approve(id, payeeName, expectedLegs));
     if (routed != null) return routed.Value;
     return await Approve(id, refundWindowDays, payeeName);
   }

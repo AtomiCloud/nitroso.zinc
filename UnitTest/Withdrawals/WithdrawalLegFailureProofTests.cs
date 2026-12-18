@@ -60,7 +60,7 @@ public class WithdrawalLegFailureProofTests
     w.Gateway.ConfirmFailedRefund(card.Refund!.AirwallexRefundId!);
     await w.Ok(w.Svc.SwitchToPayNow(p.Id, card.Id));
     var result = await w.Svc.Approve(p.Id, "OTHER PERSON");
-    result.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Which.Code.Should().Be("paynow_details_locked");
+    result.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Which.Status.Should().Be(400);
     w.Gateway.PayoutCalls.Should().ContainSingle();
   }
 

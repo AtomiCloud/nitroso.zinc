@@ -318,7 +318,7 @@ public partial class WithdrawalController(
     var x = await service
       .Approve(id, this.RefundWindowDays, req?.PayeeName, req?.ExpectedLegs?.Select(l => new ExpectedWithdrawalLeg(
         l.LegId, Enum.TryParse<WithdrawalLegStatus>(l.Status, out var status) && Enum.IsDefined(status) ? status : (WithdrawalLegStatus)(-1),
-        l.Gross, l.Net)).ToArray(), req?.ExpectedPayNow is { } beneficiary ? new ExpectedPayNow(beneficiary.FullName, beneficiary.Phone) : null);
+        l.Gross, l.Net, l.PayNow is { } beneficiary ? new ExpectedPayNow(beneficiary.FullName, beneficiary.Phone) : null)).ToArray());
     return await OperationResponse(x);
   }
 

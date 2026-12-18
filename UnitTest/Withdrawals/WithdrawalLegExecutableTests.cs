@@ -16,7 +16,8 @@ public class WithdrawalLegExecutableTests
   private static string Code(Result<WithdrawalPrincipal> r) =>
     r.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Subject.Code;
 
-  private static ExpectedWithdrawalLeg Expect(WithdrawalLeg l) => new(l.Id, l.Status, l.Gross, l.Net);
+  private static ExpectedWithdrawalLeg Expect(WithdrawalLeg l) => new(l.Id, l.Status, l.Gross, l.Net,
+    l.Rail == WithdrawalLegRail.PayNow ? new ExpectedPayNow(l.PayNowFullName ?? LegWorld.Name, l.PayNowPhone ?? LegWorld.StoredPhone) : null);
 
   // A PayNow leg that was submitted `age` ago and never got a confirmation.
   private static void Submitted(LegWorld w, WithdrawalPrincipal p, int legNo, TimeSpan age, bool card = false)
@@ -128,7 +129,7 @@ public class WithdrawalLegExecutableTests
       w.Store[p.Id] = w.Store[p.Id] with { Record = w.Store[p.Id].Record with { PayNowNumber = "+65-81112222" } };
       return sync!(intents);
     };
-    var refused = await Concrete(w).Approve(p.Id, null, null, new ExpectedPayNow(LegWorld.Name, LegWorld.Phone));
+    var refused = await Concrete(w).Approve(p.Id, null, p.Legs.Select(Expect).ToArray());
     Code(refused).Should().Be("beneficiary_changed");
     NothingSent(w, p);
     w.Now_(p.Id).Verified.Should().Be(p.Verified, "no marker was written by a refused approval");
@@ -142,7 +143,7 @@ public class WithdrawalLegExecutableTests
   {
     var w = new LegWorld().PayNow(1, 10);
     var p = await w.Create(LegWorld.Picks((1, 10)));
-    Code(await Concrete(w).Approve(p.Id, null, null, new ExpectedPayNow(name, phone))).Should().Be("beneficiary_changed");
+    Code(await Concrete(w).Approve(p.Id, null, [Expect(p.Legs.Single()) with { PayNow = new ExpectedPayNow(name, phone) }])).Should().Be("beneficiary_changed");
     NothingSent(w, p);
   }
 
@@ -152,15 +153,41 @@ public class WithdrawalLegExecutableTests
     var w = new LegWorld().PayNow(1, 10);
     var p = await w.Create(LegWorld.Picks((1, 10)));
     var leg = p.Legs.Single();
-    await w.Ok(Concrete(w).Approve(p.Id, null, [Expect(leg)], new ExpectedPayNow(" " + LegWorld.Name + " ", "91234567")));
+    await w.Ok(Concrete(w).Approve(p.Id, null, [Expect(leg) with { PayNow = new ExpectedPayNow(" " + LegWorld.Name + " ", "91234567") }]));
     w.Gateway.PayoutCalls.Should().ContainSingle().Which.PayNowNumber.Should().Be(LegWorld.StoredPhone);
     // a withdrawal with no PayNow leg has nothing to check
     var cardOnly = new LegWorld().Card(1, 10);
     var c = await cardOnly.Create(LegWorld.Picks((1, 10)));
-    await cardOnly.Ok(Concrete(cardOnly).Approve(c.Id, null, null, new ExpectedPayNow("ANYONE", "81112222")));
+    await cardOnly.Ok(Concrete(cardOnly).Approve(c.Id, null, [Expect(c.Legs.Single())]));
   }
 
   // ---------------------------------------------------------------- refund room under the wallet lock
+
+  [Fact]
+  public async Task Each_redriven_paynow_leg_compares_its_own_frozen_beneficiary()
+  {
+    var w = new LegWorld().PayNow(1, 20);
+    var p = await w.Create(LegWorld.Picks((1, 20)));
+    var original = p.Legs.Single();
+    WithdrawalLeg Part(int n, decimal fee, string name, string phone) => original with {
+      Id = Guid.NewGuid(), LegNo = n, Gross = 10, Fee = fee, Net = 10 - fee,
+      Status = WithdrawalLegStatus.Processing, Attempt = 1, PayNowFullName = name, PayNowPhone = phone,
+      Slices = [original.Slices.Single() with { Amount = 10, Fee = fee }],
+      Payout = new WithdrawalPayout { Attempt = 1, Fee = fee, ConfirmationNumber = null, RequestedAt = Now,
+        Reference = $"synthetic-{n}", Remarks = "same payload" },
+    };
+    var first = Part(1, original.Fee, "FIRST PERSON", "+65-91234567");
+    var second = Part(2, 0, "SECOND PERSON", "+65-81112222");
+    w.Store[p.Id] = p with { Legs = [first, second], Status = new WithdrawalStatus { Status = WithdrawStatus.Processing } };
+    var reviewed = new[] { Expect(first), Expect(second) };
+    Code(await w.Svc.Approve(p.Id, null, [reviewed[0] with { PayNow = reviewed[1].PayNow }, reviewed[1]]))
+      .Should().Be("beneficiary_changed");
+    w.Gateway.PayoutCalls.Should().BeEmpty();
+    await w.Ok(w.Svc.Approve(p.Id, null, reviewed));
+    w.Gateway.PayoutCalls.Select(r => (r.PayeeName, r.PayNowNumber, r.Amount)).Should().BeEquivalentTo(new[] {
+      ("FIRST PERSON", "+65-91234567", first.Net), ("SECOND PERSON", "+65-81112222", second.Net),
+    });
+  }
 
   [Fact]
   public async Task A_sibling_payment_row_on_the_intent_with_an_active_fragment_takes_the_room_even_with_no_lot()

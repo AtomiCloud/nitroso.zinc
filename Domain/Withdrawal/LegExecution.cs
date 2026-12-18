@@ -161,14 +161,15 @@ public partial class WithdrawalLegService
 
   // ---------------------------------------------------------------- approve
 
-  private async Task<Result<WithdrawalPrincipal>> ApproveCore(Guid id, string? payeeName, IReadOnlyList<ExpectedWithdrawalLeg>? expectedLegs, ExpectedPayNow? expectedPayNow)
+  private async Task<Result<WithdrawalPrincipal>> ApproveCore(Guid id, string? payeeName, IReadOnlyList<ExpectedWithdrawalLeg>? expectedLegs)
   {
     if (!config.Enabled) return Problem(PiecesProblem.NotEnabled, 400, "Withdrawal by pieces is not enabled.");
+    if (payeeName != null) return Problem("payee_name_invalid", 400, "Update PayNow details before approval; pieces withdrawals do not accept a payeeName override.");
     var peek = await PeekPieces(id);
     if (peek.IsFailure()) return peek.FailureOrDefault();
     var before = peek.Get();
     if (!MatchesExpected(before.Principal, expectedLegs)) return LegsChanged();
-    if (BeneficiaryChanged(before.Principal, payeeName, expectedPayNow)) return BeneficiaryMoved();
+    if (BeneficiaryChanged(before.Principal, expectedLegs)) return BeneficiaryMoved();
     if (before.Principal.Status.Status is WithdrawStatus.Completed or WithdrawStatus.Rejected or WithdrawStatus.Cancel
       || before.Principal.ReserveCollectedAt != null)
       return new InvalidWithdrawalOperationException(
@@ -190,7 +191,7 @@ public partial class WithdrawalLegService
       facts = freshR.Get();
     }
 
-    var claimed = await Locked<Claim>(id, before.Wallet.UserId, w => ClaimLegs(w, facts, payeeName, expectedLegs, expectedPayNow));
+    var claimed = await Locked<Claim>(id, before.Wallet.UserId, w => ClaimLegs(w, facts, expectedLegs));
     if (claimed.IsFailure()) return claimed.FailureOrDefault();
     var claim = claimed.Get();
     // Markers were committed above; refuse only now, and never with any leg claimed.
@@ -229,34 +230,31 @@ public partial class WithdrawalLegService
     "The withdrawal legs changed. Reload and review the current legs before approving.");
 
   // The beneficiary every executable PayNow leg would be paid to must still be the one the approver reviewed.
-  private bool BeneficiaryChanged(WithdrawalPrincipal p, string? payeeName, ExpectedPayNow? expected)
+  private bool BeneficiaryChanged(WithdrawalPrincipal p, IReadOnlyList<ExpectedWithdrawalLeg>? expected)
   {
     if (expected == null) return false;
-    var reviewed = Details(expected.FullName, expected.Phone, true);
-    if (reviewed.IsFailure()) return true;
-    var (reviewedName, reviewedPhone) = reviewed.Get();
-    var name = payeeName?.Trim().Normalize();
-    return p.Legs.Where(l => l.Rail == WithdrawalLegRail.PayNow && Executable(p, l)).Any(l =>
-      (name ?? l.PayNowFullName ?? LockedPayNow(p)?.PayNowFullName ?? p.Record.PayeeName) != reviewedName
-        || (l.PayNowPhone ?? LockedPayNow(p)?.PayNowPhone ?? p.Record.PayNowNumber) != reviewedPhone);
+    foreach (var leg in p.Legs.Where(l => l.Rail == WithdrawalLegRail.PayNow && Executable(p, l)))
+    {
+      var snapshot = expected.Single(e => e.LegId == leg.Id).PayNow;
+      if (snapshot == null) return true;
+      var reviewed = Details(snapshot.FullName, snapshot.Phone, true);
+      if (reviewed.IsFailure()) return true;
+      var (name, phone) = reviewed.Get();
+      if ((leg.PayNowFullName ?? p.Record.PayeeName) != name || (leg.PayNowPhone ?? p.Record.PayNowNumber) != phone) return true;
+    }
+    return false;
   }
-
-  private static WithdrawalLeg? LockedPayNow(WithdrawalPrincipal p) => p.Legs.FirstOrDefault(l =>
-    l.Rail == WithdrawalLegRail.PayNow && l.Payout?.ConfirmationNumber != null);
 
   private static WithdrawalPiecesException BeneficiaryMoved() => Problem("beneficiary_changed", 409,
     "The PayNow beneficiary changed. Review the current name and number before approving.");
 
-  private async Task<Result<Claim>> ClaimLegs(Withdrawal w, LegFacts? facts, string? payeeName, IReadOnlyList<ExpectedWithdrawalLeg>? expectedLegs,
-    ExpectedPayNow? expectedPayNow)
+  private async Task<Result<Claim>> ClaimLegs(Withdrawal w, LegFacts? facts, IReadOnlyList<ExpectedWithdrawalLeg>? expectedLegs)
   {
     var p = w.Principal;
     var now = Now;
     if (!MatchesExpected(p, expectedLegs)) return LegsChanged();
-    if (payeeName != null && LockedPayNow(p) is { } submitted && payeeName.Trim().Normalize() != submitted.PayNowFullName)
-      return Problem("paynow_details_locked", 409, "PayNow details cannot change after a transfer was created.");
     // The beneficiary is re-read under the lock: a concurrent change moves no money.
-    if (BeneficiaryChanged(p, payeeName, expectedPayNow)) return BeneficiaryMoved();
+    if (BeneficiaryChanged(p, expectedLegs)) return BeneficiaryMoved();
     if (p.ReserveCollectedAt != null || p.Status.Status is WithdrawStatus.Completed or WithdrawStatus.Rejected or WithdrawStatus.Cancel
       || p.Legs.Any(l => l.PostSettlementFailure || l.Payout?.PostSettlementFailure == true))
       return new InvalidWithdrawalOperationException("Approve is not allowed in the current state.", p.Status.Status, WithdrawalOperations.Approve);
@@ -308,12 +306,11 @@ public partial class WithdrawalLegService
     }
 
     // Validate every PayNow submission BEFORE any leg is claimed or any fragment planned.
-    var name = payeeName?.Trim().Normalize();
     var paynow = new Dictionary<Guid, (string Name, string Phone)>();
     foreach (var leg in pending.Concat(redrive).Where(l => l.Rail == WithdrawalLegRail.PayNow))
     {
-      var legName = name ?? leg.PayNowFullName ?? LockedPayNow(p)?.PayNowFullName ?? p.Record.PayeeName;
-      var phone = leg.PayNowPhone ?? LockedPayNow(p)?.PayNowPhone ?? p.Record.PayNowNumber;
+      var legName = leg.PayNowFullName ?? p.Record.PayeeName;
+      var phone = leg.PayNowPhone ?? p.Record.PayNowNumber;
       if (string.IsNullOrWhiteSpace(legName) || string.IsNullOrWhiteSpace(phone))
         return Problem("paynow_details_required", 400, "The legal PayNow name and mobile number are required.");
       if (!PayNowTransferFields.ValidPayeeName(legName))
@@ -328,11 +325,6 @@ public partial class WithdrawalLegService
           return new InvalidWithdrawalOperationException("This attempt is too old to safely resend. Reconcile the transfer or resolve it manually.", p.Status.Status, WithdrawalOperations.Approve);
       }
       paynow[leg.Id] = (legName, phone);
-    }
-    if (name != null && paynow.Count > 0 && LockedPayNow(p) == null)
-    {
-      p = p with { Record = p.Record with { PayeeName = name } };
-      w = w with { Principal = p };
     }
 
     var changed = new List<WithdrawalLeg>();
@@ -482,13 +474,8 @@ public partial class WithdrawalLegService
 
   public Task<Result<WithdrawalPrincipal>> Approve(Guid id, string? payeeName = null) => Approve(id, payeeName, null);
 
-  public Task<Result<WithdrawalPrincipal>> Approve(Guid id, string? payeeName, IReadOnlyList<ExpectedWithdrawalLeg>? expectedLegs) =>
-    Approve(id, payeeName, expectedLegs, null);
-
-  // expectedPayNow: the beneficiary the approver reviewed; checked under the claim lock before anything changes.
-  public async Task<Result<WithdrawalPrincipal>> Approve(Guid id, string? payeeName, IReadOnlyList<ExpectedWithdrawalLeg>? expectedLegs,
-    ExpectedPayNow? expectedPayNow) =>
-    await AfterCommit(await ApproveCore(id, payeeName, expectedLegs, expectedPayNow));
+  public async Task<Result<WithdrawalPrincipal>> Approve(Guid id, string? payeeName, IReadOnlyList<ExpectedWithdrawalLeg>? expectedLegs) =>
+    await AfterCommit(await ApproveCore(id, payeeName, expectedLegs));
 
   public async Task<Result<WithdrawalPrincipal>> Sync(Guid id) => await AfterCommit(await SyncCore(id));
 

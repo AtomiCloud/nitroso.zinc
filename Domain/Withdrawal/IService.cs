@@ -60,8 +60,6 @@ public interface IWithdrawalService
 
   Task<Result<WithdrawalPrincipal>> Approve(Guid id, int refundWindowDays, string? payeeName,
     IReadOnlyList<ExpectedWithdrawalLeg>? expectedLegs) => Approve(id, refundWindowDays, payeeName);
-  Task<Result<WithdrawalPrincipal>> Approve(Guid id, int refundWindowDays, string? payeeName,
-    IReadOnlyList<ExpectedWithdrawalLeg>? expectedLegs, ExpectedPayNow? expectedPayNow) => Approve(id, refundWindowDays, payeeName, expectedLegs);
 
   Task<Result<WithdrawalPrincipal>> RecordPayoutProgress(Guid id, int? attempt, string? transferId,
     string? gatewayStatus, string? lastError = null) => throw new NotImplementedException();

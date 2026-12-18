@@ -121,11 +121,12 @@ public class WithdrawalServiceGuardTests
   }
 
   [Theory]
-  [InlineData("")]
   [InlineData("J")]
   [InlineData("Jane123")]
-  [InlineData("Jane\nTan")]
   [InlineData("<script>")]
+  [InlineData("\u3164\u3164")]
+  [InlineData("Jane\uFE0FTan")]
+  [InlineData("\u0301Jane")]
   public async Task Approve_validates_provided_names_without_sending(string name)
   {
     var w = WithdrawalWith(WithdrawStatus.Pending);
@@ -147,6 +148,99 @@ public class WithdrawalServiceGuardTests
     gateway.Requests.Single().PayeeName.Should().Be("Jane Ann Tan");
     gateway.Requests.Single().Reference.Should().Contain(w.Principal.Id.ToString());
     repo.LastPayoutWritten!.Remarks.Should().Be(gateway.Requests.Single().Remarks);
+  }
+
+  [Theory]
+  [InlineData("")]
+  [InlineData("   ")]
+  [InlineData(" \t\n ")]
+  public async Task Approve_blank_override_falls_back_to_the_stored_name(string blank)
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    var (service, repo, _, _, gateway) = Make(w);
+    (await service.Approve(w.Principal.Id, payeeName: blank)).IsSuccess().Should().BeTrue();
+    gateway.Requests.Single().PayeeName.Should().Be("Jane Tan");
+    (await repo.Get(w.Principal.Id, null)).SuccessOrDefault()!.Principal.Record.PayeeName.Should().Be("Jane Tan");
+  }
+
+  [Fact]
+  public async Task Approve_blank_override_with_no_stored_name_is_payee_name_required()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    w = w with { Principal = w.Principal with { Record = w.Principal.Record with { PayeeName = null } } };
+    var (service, repo, _, _, gateway) = Make(w);
+    var result = await service.Approve(w.Principal.Id, payeeName: "  ");
+    result.FailureOrDefault().Should().BeOfType<PayeeNameException>().Which.Code.Should().Be("payee_name_required");
+    gateway.Requests.Should().BeEmpty();
+    repo.StatusWrites.Should().BeEmpty();
+  }
+
+  [Theory]
+  [InlineData("  Jane \n Ann\t\tTan ", "Jane Ann Tan")]
+  [InlineData("Jose\u0301 Tan", "Jos\u00E9 Tan")]
+  public async Task Approve_override_is_cleaned_up_like_the_customer_name(string given, string sent)
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    var (service, repo, _, _, gateway) = Make(w);
+    (await service.Approve(w.Principal.Id, payeeName: given)).IsSuccess().Should().BeTrue();
+    gateway.Requests.Single().PayeeName.Should().Be(sent);
+    (await repo.Get(w.Principal.Id, null)).SuccessOrDefault()!.Principal.Record.PayeeName.Should().Be(sent);
+  }
+
+  [Fact]
+  public async Task Approve_old_row_without_a_stored_name_takes_the_admin_name()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    w = w with { Principal = w.Principal with { Record = w.Principal.Record with { PayeeName = null } } };
+    var (service, repo, _, _, gateway) = Make(w);
+    (await service.Approve(w.Principal.Id, payeeName: "Jane Ann Tan")).IsSuccess().Should().BeTrue();
+    gateway.Requests.Single().PayeeName.Should().Be("Jane Ann Tan");
+    (await repo.Get(w.Principal.Id, null)).SuccessOrDefault()!.Principal.Record.PayeeName.Should().Be("Jane Ann Tan");
+  }
+
+  [Fact]
+  public async Task Machine_caller_cannot_approve_a_paynow_withdrawal()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    var (service, repo, _, _, gateway) = Make(w);
+    var result = await service.Approve(w.Principal.Id, byMachine: true);
+    result.FailureOrDefault().Should().BeOfType<PayNowApprovalRequiresAdminException>();
+    gateway.Requests.Should().BeEmpty();
+    repo.StatusWrites.Should().BeEmpty();
+    repo.LastPayoutWritten.Should().BeNull();
+  }
+
+  [Fact]
+  public async Task Machine_caller_cannot_redrive_a_paynow_withdrawal()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Processing,
+      new WithdrawalPayout { Attempt = 1, Fee = Fee, ConfirmationNumber = null, ReconcileAttempts = 0, RequestedAt = DateTime.UtcNow });
+    var (service, repo, _, _, gateway) = Make(w);
+    var result = await service.Approve(w.Principal.Id, byMachine: true);
+    result.FailureOrDefault().Should().BeOfType<PayNowApprovalRequiresAdminException>();
+    gateway.Requests.Should().BeEmpty();
+    repo.StatusWrites.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task Approve_without_override_pays_the_name_the_customer_stored()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    w = w with { Principal = w.Principal with { Record = w.Principal.Record with { PayeeName = "Nguyễn Văn An" } } };
+    var (service, repo, _, _, gateway) = Make(w);
+    (await service.Approve(w.Principal.Id)).IsSuccess().Should().BeTrue();
+    gateway.Requests.Single().PayeeName.Should().Be("Nguyễn Văn An");
+    (await repo.Get(w.Principal.Id, null)).SuccessOrDefault()!.Principal.Record.PayeeName.Should().Be("Nguyễn Văn An");
+  }
+
+  [Fact]
+  public async Task Approve_override_replaces_the_stored_name()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    var (service, repo, _, _, gateway) = Make(w);
+    (await service.Approve(w.Principal.Id, payeeName: "Tan Jane Ann (Mrs)")).IsSuccess().Should().BeTrue();
+    gateway.Requests.Single().PayeeName.Should().Be("Tan Jane Ann (Mrs)");
+    (await repo.Get(w.Principal.Id, null)).SuccessOrDefault()!.Principal.Record.PayeeName.Should().Be("Tan Jane Ann (Mrs)");
   }
 
   [Fact]

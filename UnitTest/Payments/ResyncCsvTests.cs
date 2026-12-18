@@ -123,4 +123,92 @@ public class ResyncCsvTests
       .Should()
       .Equal("applied", "skipped: changed since plan", "report-only");
   }
+
+  private static ResyncReport CreditedReport()
+  {
+    PaymentRepair R(PaymentRepairKind kind, string? reason) =>
+      new()
+      {
+        Kind = kind,
+        PaymentId = Guid.Parse(kind == PaymentRepairKind.RestoreSucceeded
+          ? "11111111-1111-1111-1111-111111111111"
+          : "22222222-2222-2222-2222-222222222222"),
+        IntentId = "int",
+        OldStatus = "REQUIRES_PAYMENT_METHOD",
+        OldCaptured = 0m,
+        NewStatus = kind == PaymentRepairKind.RestoreSucceeded ? "SUCCEEDED" : "REQUIRES_PAYMENT_METHOD",
+        NewCaptured = kind == PaymentRepairKind.RestoreSucceeded ? 30m : 0m,
+        Evidence = "e",
+        Verified = true,
+        HumanLookReason = reason,
+      };
+    return new()
+    {
+      Scope = "credited",
+      DryRun = true,
+      SyncedAt = DateTime.UtcNow,
+      Verified = true,
+      WalletsScanned = 1,
+      Repairs = [R(PaymentRepairKind.RestoreSucceeded, null), R(PaymentRepairKind.GatewayNotFound, "gateway_not_found")],
+      Applied = 0,
+      ConfirmToken = "t",
+      PageSize = 200,
+    };
+  }
+
+  [Fact]
+  public void Credited_rows_carry_needs_human_look_and_its_reason()
+  {
+    var res = CreditedReport().ToRes();
+
+    res.Repairs[0].NeedsHumanLook.Should().BeFalse();
+    res.Repairs[0].NeedsHumanLookReason.Should().BeNull();
+    res.Repairs[0].Disposition.Should().Be("planned");
+    res.Repairs[1].NeedsHumanLook.Should().BeTrue();
+    res.Repairs[1].NeedsHumanLookReason.Should().Be("gateway_not_found");
+    res.Repairs[1].Kind.Should().Be("gateway-not-found");
+    res.Repairs[1].Disposition.Should().Be("report-only");
+  }
+
+  [Fact]
+  public void Credited_csv_appends_the_two_human_look_columns()
+  {
+    var lines = CreditedReport().ToRes().ToCsv().Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+
+    lines[0].Should().EndWith(",\"disposition\",\"needsHumanLook\",\"needsHumanLookReason\"");
+    lines[1].Should().EndWith(",\"planned\",\"false\",\"\"");
+    lines[2].Should().EndWith(",\"report-only\",\"true\",\"gateway_not_found\"");
+  }
+
+  [Fact]
+  public void The_wire_names_are_camel_case()
+  {
+    var json = System.Text.Json.JsonSerializer.Serialize(
+      CreditedReport().ToRes(),
+      new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)
+    );
+    json.Should().Contain("\"needsHumanLook\":true").And.Contain("\"needsHumanLookReason\":\"gateway_not_found\"");
+    System.Text.Json.JsonSerializer.Serialize(
+        new ResyncCreditedCountRes(137),
+        new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)
+      )
+      .Should()
+      .Be("{\"count\":137}");
+  }
+
+  [Fact]
+  public void The_credited_count_endpoint_is_an_admin_only_GET()
+  {
+    var action = typeof(AdminController).GetMethod(nameof(AdminController.CountCreditedResync))!;
+    action.GetCustomAttributes(typeof(Microsoft.AspNetCore.Authorization.AuthorizeAttribute), false)
+      .Cast<Microsoft.AspNetCore.Authorization.AuthorizeAttribute>()
+      .Single()
+      .Policy.Should()
+      .Be(App.StartUp.Registry.AuthPolicies.OnlyAdmin);
+    action.GetCustomAttributes(typeof(Microsoft.AspNetCore.Mvc.HttpGetAttribute), false)
+      .Cast<Microsoft.AspNetCore.Mvc.HttpGetAttribute>()
+      .Single()
+      .Template.Should()
+      .Be("payments/resync/credited/count");
+  }
 }

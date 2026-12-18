@@ -38,6 +38,7 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
     public Dictionary<string, decimal> Captured { get; } = [];
     public WithdrawalSettingsRecord? Settings { get; set; } = new() { CardRefundEnabled = true, PayNowMode = PayNowMode.Enabled, SweepEnabled = false };
     public Func<Task>? BeforeSettings { get; set; }
+    public Func<MainDbContext, IWithdrawalLegEffects>? EffectsFactory { get; set; }
 
     public async Task<LegLiveKit.Fund> Card(decimal amount)
     {
@@ -75,10 +76,12 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
       var settings = new HookSettings(this);
       var fees = new App.Modules.Withdrawals.FeeCalculator(new FakeFees(PieceFixtures.TwoAndHalf));
       var pieces = new WithdrawalPiecesService(piecesRepo, sync, settings, fees, Config);
+      var manager = new App.Modules.System.TransactionManager(NullLogger<App.Modules.System.TransactionManager>.Instance,
+        db, Microsoft.Extensions.Options.Options.Create(new App.StartUp.Options.AppOption { WalletPiecesEnabled = Config.Enabled }));
       var svc = new WithdrawalLegService(t.kit.Legs(db), pieces, piecesRepo, sync, Config, t.kit.Wallets(db), t.kit.Txs(db),
-        LegLiveKit.Generator, t.kit.Manager, new WithdrawalRefundRepository(db, NullLogger<WithdrawalRefundRepository>.Instance),
+        LegLiveKit.Generator, manager, new WithdrawalRefundRepository(db, NullLogger<WithdrawalRefundRepository>.Instance),
         Gateway, Gateway, Gateway, new LegSettings(Settings),
-        new WithdrawalRepository(db, NullLogger<WithdrawalRepository>.Instance));
+        new WithdrawalRepository(db, NullLogger<WithdrawalRepository>.Instance), effects: EffectsFactory?.Invoke(db), payoutLock: new WithdrawalPayoutDeliveryRepository(db));
       return (svc, pieces, db);
     }
     public bool Verified { get; set; } = true;
@@ -105,6 +108,12 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
     }
 
     public async Task<WithdrawalPrincipal> Do(Func<IWithdrawalLegService, Task<Result<WithdrawalPrincipal>>> call) => Ok(await Run(call));
+    public async Task<Result<WithdrawalPrincipal>> Approve(Guid id, string? name = null)
+    {
+      var reviewed = (await Read(id)).Review(DateTime.UtcNow);
+      return await Run(s => s.Approve(id, name, reviewed));
+    }
+    public async Task<WithdrawalPrincipal> ApproveOk(Guid id) => Ok(await Approve(id));
 
     public static WithdrawalPrincipal Ok(Result<WithdrawalPrincipal> r)
     {

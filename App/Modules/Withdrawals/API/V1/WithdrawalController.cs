@@ -315,6 +315,14 @@ public partial class WithdrawalController(
     Guid id,
     [FromBody(EmptyBodyBehavior = Microsoft.AspNetCore.Mvc.ModelBinding.EmptyBodyBehavior.Allow)] ApproveWithdrawalReq? req = null)
   {
+    if (!this.CanSeePayoutDiagnostics)
+    {
+      var current = await service.Get(id, null);
+      if (current.IsFailure()) return await OperationResponse(current.FailureOrDefault()!);
+      if (current.Get()?.Principal.Flow == WithdrawalFlow.Pieces)
+        return this.ReturnUnitResult((Result<Unit>)new App.Error.V1.Unauthorized(
+          "Pieces withdrawals require a human administrator to approve.", [], [new App.Error.Common.Scope(AuthRoles.Field, AuthRoles.Admin)]).ToException());
+    }
     var x = await service
       .Approve(id, this.RefundWindowDays, req?.PayeeName, req?.ExpectedLegs?.Select(l => new ExpectedWithdrawalLeg(
         l.LegId, Enum.TryParse<WithdrawalLegStatus>(l.Status, out var status) && Enum.IsDefined(status) ? status : (WithdrawalLegStatus)(-1),

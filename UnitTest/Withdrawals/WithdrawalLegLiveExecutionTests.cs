@@ -39,7 +39,7 @@ public class WithdrawalLegLiveExecutionTests(WalletPiecesLivePostgres postgres)
     p.Record.PayeeName.Should().Be("TAN AH KOW");
     (await kit.Books(rig.Wallet)).Wallet.WithdrawReserve.Should().Be(56);
 
-    await rig.Do(s => s.Approve(p.Id));
+    await rig.ApproveOk(p.Id);
     await kit.AssertInvariant(rig.Wallet);
     rig.Gateway.RefundCalls.Should().ContainSingle().Which.Should().Match<RefundRequest>(r =>
       r.RequestId == $"{p.Id}-L1-1" && r.PaymentIntentId == card.Intent && r.Amount == 30);
@@ -72,9 +72,9 @@ public class WithdrawalLegLiveExecutionTests(WalletPiecesLivePostgres postgres)
     var payNow = await rig.PayNow(26);
     var p = await rig.Create((card, 30), (payNow, 26));
 
-    await rig.Do(s => s.Approve(p.Id));
-    await Task.WhenAll(Enumerable.Range(0, 3).Select(_ => rig.Run(s => s.Approve(p.Id)))); // concurrent re-clicks
-    await rig.Run(s => s.Approve(p.Id));
+    await rig.ApproveOk(p.Id);
+    await Task.WhenAll(Enumerable.Range(0, 3).Select(_ => rig.Approve(p.Id))); // concurrent re-clicks
+    await rig.Approve(p.Id);
     rig.Gateway.RefundCalls.Select(c => c.RequestId).Distinct().Should().HaveCount(1);
     rig.Gateway.PayoutCalls.Select(c => c.RequestId).Distinct().Should().HaveCount(1);
     await using (var db = postgres.Context())
@@ -103,7 +103,7 @@ public class WithdrawalLegLiveExecutionTests(WalletPiecesLivePostgres postgres)
     var card = await rig.Card(30);
     var p = await rig.Create((card, 30));
     p.Record.PayNowNumber.Should().BeNull();
-    await rig.Do(s => s.Approve(p.Id));
+    await rig.ApproveOk(p.Id);
     await rig.Do(s => s.ObserveRefund(p.Id, 1, 1, LegGateway.RefundId($"{p.Id}-L1-1"), PayoutOutcome.Failed, "FAILED"));
     var failed = await rig.Read(p.Id);
     failed.Status.Status.Should().Be(WithdrawStatus.RequireManualIntervention);
@@ -119,7 +119,7 @@ public class WithdrawalLegLiveExecutionTests(WalletPiecesLivePostgres postgres)
 
     var detailed = await rig.Do(s => s.SetPayNowDetails(p.Id, rig.User, "TAN AH KOW", "91234567"));
     detailed.Status.Status.Should().Be(WithdrawStatus.Pending);
-    await rig.Do(s => s.Approve(p.Id));
+    await rig.ApproveOk(p.Id);
     rig.Gateway.PayoutCalls.Should().ContainSingle().Which.Should().Match<PayoutRequest>(r =>
       r.RequestId == $"{p.Id}-L2-1" && r.Amount == 29.25m && r.PayNowNumber == "+65-91234567" && r.PayeeName == "TAN AH KOW");
     rig.Gateway.RefundCalls.Should().HaveCount(1);
@@ -170,7 +170,7 @@ public class WithdrawalLegLiveExecutionTests(WalletPiecesLivePostgres postgres)
     merged.Legs.Should().HaveCount(2);
     merged.Legs.Single(l => l.Id == cardLeg.Id).Status.Should().Be(WithdrawalLegStatus.SwitchedToPayNow);
     await kit.AssertInvariant(rig.Wallet);
-    await rig.Do(s => s.Approve(p.Id));
+    await rig.ApproveOk(p.Id);
     rig.Gateway.PayoutCalls.Should().ContainSingle().Which.Amount.Should().Be(54.6m);
     await rig.Settle(p.Id, 2);
     (await Ledger(rig.Wallet)).Should().Be((54.6m, 1.4m, 1, 1));
@@ -181,7 +181,7 @@ public class WithdrawalLegLiveExecutionTests(WalletPiecesLivePostgres postgres)
     var card2 = await rig2.Card(30);
     var payNow2 = await rig2.PayNow(26);
     var p2 = await rig2.Create((card2, 30), (payNow2, 26));
-    await rig2.Do(s => s.Approve(p2.Id));
+    await rig2.ApproveOk(p2.Id);
     await rig2.Do(s => s.ObserveRefund(p2.Id, 1, 1, LegGateway.RefundId($"{p2.Id}-L1-1"), PayoutOutcome.Failed, "FAILED"));
     var failedCard = (await rig2.Read(p2.Id)).Legs.Single(l => l.Rail == WithdrawalLegRail.Card);
     rig2.Gateway.ConfirmFailedRefund(LegGateway.RefundId($"{p2.Id}-L1-1"));
@@ -190,7 +190,7 @@ public class WithdrawalLegLiveExecutionTests(WalletPiecesLivePostgres postgres)
     legs.Should().HaveCount(3);
     (legs[1].Status, legs[1].Net).Should().Be((WithdrawalLegStatus.Processing, 24.6m));
     (legs[2].LegNo, legs[2].Gross, legs[2].Fee).Should().Be((3, 30m, 0m));
-    await rig2.Do(s => s.Approve(p2.Id));
+    await rig2.ApproveOk(p2.Id);
     rig2.Gateway.PayoutCalls.Select(c => (c.RequestId, c.Amount)).Should()
       .BeEquivalentTo(new[] { ($"{p2.Id}-L2-1", 24.6m), ($"{p2.Id}-L3-1", 30m) });
     await rig2.Settle(p2.Id, 2);
@@ -207,7 +207,7 @@ public class WithdrawalLegLiveExecutionTests(WalletPiecesLivePostgres postgres)
     var card = await rig.Card(30);
     var p = await rig.Create((card, 30));
     rig.Gateway.RefundBehavior = _ => new TimeoutException("synthetic timeout");
-    await rig.Run(s => s.Approve(p.Id));
+    await rig.Approve(p.Id);
     (await rig.Run(s => s.Cancel(p.Id, rig.User, "x"))).IsFailure().Should().BeTrue();
     (await rig.Run(s => s.Reject(p.Id, rig.User, "x"))).IsFailure().Should().BeTrue();
     var books = await kit.Books(rig.Wallet);
@@ -220,7 +220,7 @@ public class WithdrawalLegLiveExecutionTests(WalletPiecesLivePostgres postgres)
     var rig2 = await NewRig();
     var payNow = await rig2.PayNow(26);
     var q = await rig2.Create((payNow, 26));
-    await rig2.Do(s => s.Approve(q.Id));
+    await rig2.ApproveOk(q.Id);
     await rig2.Settle(q.Id, 1);
     var done = await Ledger(rig2.Wallet);
     var rows = (await kit.Books(rig2.Wallet)).Rows.Length;
@@ -240,7 +240,7 @@ public class WithdrawalLegLiveExecutionTests(WalletPiecesLivePostgres postgres)
     var card = await rig.Card(30);
     var payNow = await rig.PayNow(26);
     var p = await rig.Create((card, 30), (payNow, 26));
-    await rig.Do(s => s.Approve(p.Id));
+    await rig.ApproveOk(p.Id);
     var rows = (await kit.Books(rig.Wallet)).Rows.Length;
 
     await rig.Run(s => s.ObserveRefund(p.Id, 9, 1, "rfd_x", PayoutOutcome.Settled, "SETTLED"));
@@ -271,12 +271,12 @@ public class WithdrawalLegLiveExecutionTests(WalletPiecesLivePostgres postgres)
     p.Legs.Single(l => l.Slices.Single().LotId == oldCard.Lot).Fee.Should().Be(0m);
 
     rig.Verified = false;
-    Code(await rig.Run(s => s.Approve(p.Id))).Should().Be("sync_unverified");
+    Code(await rig.Approve(p.Id)).Should().Be("sync_unverified");
     rig.Gateway.RefundCalls.Should().BeEmpty();
     (await kit.Books(rig.Wallet)).Wallet.WithdrawReserve.Should().Be(56);
 
     rig.Verified = true;
-    await rig.Do(s => s.Approve(p.Id));
+    await rig.ApproveOk(p.Id);
     rig.Gateway.PayoutCalls.Should().BeEmpty();
     rig.Gateway.RefundCalls.Should().HaveCount(2);
     await rig.Settle(p.Id, 1);

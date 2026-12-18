@@ -75,7 +75,7 @@ public class WithdrawalLegExecutableTests
     var w = new LegWorld().PayNow(1, 10);
     var p = await w.Create(LegWorld.Picks((1, 10)));
     Submitted(w, p, 1, TimeSpan.FromDays(6));   // exactly at the window: no longer executable
-    (await Concrete(w).Approve(p.Id, null, null)).FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>();
+    (await w.Approve(p.Id)).FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>();
     w.Gateway.PayoutCalls.Should().BeEmpty();
     w.State.Balance.WithdrawReserve.Should().Be(10);
     w.AssertPieces();
@@ -90,10 +90,10 @@ public class WithdrawalLegExecutableTests
     var p = await w.Create(LegWorld.Picks((1, 10)));
     if (card) w.Gateway.RefundBehavior = _ => new TimeoutException("Synthetic lost refund response");
     else w.Gateway.PayoutBehavior = _ => new TimeoutException("Synthetic lost transfer response");
-    (await w.Svc.Approve(p.Id)).IsFailure().Should().BeTrue();
+    (await w.Approve(p.Id)).IsFailure().Should().BeTrue();
     w.Gateway.RefundBehavior = null; w.Gateway.PayoutBehavior = null;
 
-    await w.Ok(w.Svc.Approve(p.Id));
+    await w.Ok(w.Approve(p.Id));
     var requests = card ? w.Gateway.RefundCalls.Select(r => (r.RequestId, r.Amount)).ToArray()
       : w.Gateway.PayoutCalls.Select(r => (r.RequestId, r.Amount)).ToArray();
     requests.Should().HaveCount(2);
@@ -105,12 +105,12 @@ public class WithdrawalLegExecutableTests
     var again = new LegWorld(x => { if (card) x.Card(1, 10); else x.PayNow(1, 10); });
     var q = await again.Create(LegWorld.Picks((1, 10)));
     if (card) again.Gateway.RefundBehavior = _ => new TimeoutException("lost"); else again.Gateway.PayoutBehavior = _ => new TimeoutException("lost");
-    (await again.Svc.Approve(q.Id)).IsFailure().Should().BeTrue();
+    (await again.Approve(q.Id)).IsFailure().Should().BeTrue();
     var stored = again.Store[q.Id];
     again.Store[q.Id] = stored with { Legs = stored.Legs.Select(l => l with { Payout = l.Payout! with { RequestedAt = Now.AddDays(-6) } }).ToArray() };
     again.Gateway.RefundBehavior = null; again.Gateway.PayoutBehavior = null;
     var calls = again.Gateway.RefundCalls.Count + again.Gateway.PayoutCalls.Count;
-    (await again.Svc.Approve(q.Id)).FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>();
+    (await again.Approve(q.Id)).FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>();
     (again.Gateway.RefundCalls.Count + again.Gateway.PayoutCalls.Count).Should().Be(calls, "nothing is re-sent after the window");
     again.Now_(q.Id).Legs.Single().Attempt.Should().Be(1);
     again.AssertPieces();
@@ -204,7 +204,7 @@ public class WithdrawalLegExecutableTests
     };
     w.Fragments[claim.Id] = claim;
     GatewayFacts(w, 20);
-    Code(await w.Svc.Approve(p.Id)).Should().Be("leg_rail_changed");
+    Code(await w.Approve(p.Id)).Should().Be("leg_rail_changed");
     w.Gateway.RefundCalls.Should().BeEmpty();
     var leg = w.Now_(p.Id).Legs.Single();
     leg.RailChanged.Should().BeTrue();
@@ -224,7 +224,7 @@ public class WithdrawalLegExecutableTests
       PaymentId = Id(2001), IntentId = "int_1", Gateway = "Airwallex", Status = "REQUIRES_PAYMENT_METHOD", CapturedAmount = 0, Fragments = [],
     };
     GatewayFacts(w, 20);
-    await w.Ok(w.Svc.Approve(p.Id));
+    await w.Ok(w.Approve(p.Id));
     w.Gateway.RefundCalls.Should().ContainSingle().Which.Amount.Should().Be(p.Legs.Single().Net);
   }
 
@@ -237,7 +237,7 @@ public class WithdrawalLegExecutableTests
       PaymentId = Id(2001), IntentId = "int_1", Gateway = "Airwallex", Status = "SUCCEEDED", CapturedAmount = 12, Fragments = [],
     };
     GatewayFacts(w, 20);
-    Code(await w.Svc.Approve(p.Id)).Should().Be("leg_rail_changed");
+    Code(await w.Approve(p.Id)).Should().Be("leg_rail_changed");
     w.Now_(p.Id).Legs.Single().RailChangedReason.Should().Be(PieceReason.NoRefundRoom);
     w.Gateway.RefundCalls.Should().BeEmpty();
   }
@@ -257,7 +257,7 @@ public class WithdrawalLegExecutableTests
     GatewayFacts(w, 25, new GatewayRefundFact { Amount = w.ExternalRefunded, Status = "SUCCEEDED", Id = "rfd_manual", RequestId = null });
     cards.Should().OnlyContain(l => l.Net <= total - 0.01m);
 
-    Code(await w.Svc.Approve(p.Id)).Should().Be("leg_rail_changed");
+    Code(await w.Approve(p.Id)).Should().Be("leg_rail_changed");
     var after = w.Now_(p.Id).Legs.Where(l => l.Rail == WithdrawalLegRail.Card).OrderBy(l => l.LegNo).ToArray();
     after[0].RailChanged.Should().BeFalse();
     after[1].RailChanged.Should().BeTrue();
@@ -272,7 +272,7 @@ public class WithdrawalLegExecutableTests
     w.Payments[Id(1001)] = w.Payments[Id(1001)] with { CapturedAmount = 25 };
     w.State = Domain.Wallet.Lots.LotEngine.Deposit(w.State, Id(2), Now.AddDays(-1), 10, Domain.Wallet.Lots.LotSource.Card, Id(1001)).Get().State;
     var p = await w.Create(LegWorld.Picks((1, 15), (2, 10)));
-    await w.Ok(w.Svc.Approve(p.Id));
+    await w.Ok(w.Approve(p.Id));
     w.Gateway.RefundCalls.Should().HaveCount(2);
     w.Gateway.RefundCalls.Sum(r => r.Amount).Should().Be(p.Legs.Where(l => l.Rail == WithdrawalLegRail.Card).Sum(l => l.Net));
     w.Fragments.Values.Select(f => f.PaymentIntentId).Should().OnlyContain(i => i == "int_1");
@@ -293,7 +293,7 @@ public class WithdrawalLegExecutableTests
     w.Fragments[earlier.Id] = earlier;
     if (how == "gateway-only")   // zinc has not recorded the failure yet; the fresh gateway list shows it
       GatewayFacts(w, 20, new GatewayRefundFact { Amount = 1, Status = "FAILED", Id = "rfd_earlier", RequestId = earlier.RequestId });
-    Code(await w.Svc.Approve(p.Id)).Should().Be("leg_rail_changed");
+    Code(await w.Approve(p.Id)).Should().Be("leg_rail_changed");
     var leg = w.Now_(p.Id).Legs.Single();
     leg.RailChangedReason.Should().Be(PieceReason.CardRefundFailed);
     leg.Status.Should().Be(WithdrawalLegStatus.Pending);

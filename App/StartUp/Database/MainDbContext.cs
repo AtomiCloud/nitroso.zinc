@@ -286,6 +286,7 @@ public class MainDbContext(
       .HasFilter("\"ClientRequestId\" IS NOT NULL");
     withdrawal.Property(x => x.SyncDiff).HasColumnType("jsonb").HasDefaultValueSql("'[]'::jsonb");
     var leg = modelBuilder.Entity<WithdrawalLegData>();
+    leg.Property(x => x.CreateRefused).HasDefaultValue(false);
     leg.HasOne(x => x.Withdrawal).WithMany(x => x.Legs).HasForeignKey(x => x.WithdrawalId).OnDelete(DeleteBehavior.Cascade);
     leg.HasIndex(x => new { x.WithdrawalId, x.LegNo }).IsUnique();
     leg.HasOne(x => x.Refund).WithOne().HasForeignKey<WithdrawalLegData>(x => x.RefundFragmentId).OnDelete(DeleteBehavior.Restrict);

@@ -35,6 +35,7 @@ public partial class WithdrawalLegService
       var p = w.Principal;
       if (p.Flow != WithdrawalFlow.Pieces || p.ReserveCollectedAt != null
         || proven.Any(old => !SameFailedAttempt(old, p.Legs.SingleOrDefault(l => l.Id == old.Id)))
+        || p.Legs.Where(l => l.DefinitivelyFailed).Any(current => !proven.Any(old => old.Id == current.Id && SameFailedAttempt(old, current)))
         || (reject ? p.Status.Status is not (WithdrawStatus.Pending or WithdrawStatus.RequireManualIntervention) : p.Status.Status != WithdrawStatus.Pending)
         || p.Legs.Any(l => l.PostSettlementFailure || l.Status is WithdrawalLegStatus.Processing or WithdrawalLegStatus.Completed
           || (l.Attempt > 0 && !l.DefinitivelyFailed && l.Status != WithdrawalLegStatus.SwitchedToPayNow)))
@@ -101,6 +102,10 @@ public partial class WithdrawalLegService
         || !(leg.DefinitivelyFailed && before != null && SameFailedAttempt(before, leg)
           || leg.RailChanged && leg.Status == WithdrawalLegStatus.Pending && leg.Attempt == 0))
         return Problem("leg_not_failed", 409, "Only a definitively failed card leg or an unsubmitted leg whose rail changed may switch to PayNow.");
+      var settings = await settingsRepo.GetCurrent();
+      if (settings.IsFailure()) return settings.FailureOrDefault();
+      if ((settings.Get()?.Record ?? WithdrawalSettingsRecord.Default).PayNowMode == PayNowMode.Disabled)
+        return Problem("piece_not_withdrawable", 400, "PayNow withdrawals are disabled.");
       var netSlices = leg.Slices.Where(s => s.Amount > s.Fee).Select(s => s with { Amount = s.Amount - s.Fee, Fee = 0 }).ToArray();
       if (netSlices.Sum(s => s.Amount) != leg.Net)
         return Problem("pieces_unavailable", 409, "The failed card leg does not match its reserved net slices.");
@@ -148,13 +153,14 @@ public partial class WithdrawalLegService
       var saved = await storage.Save(receipt);
       if (saved.IsFailure()) return saved.FailureOrDefault();
       return await SaveAndRollup(w, p.Legs.Select(l => l.Id != legId ? l : l with {
-        Status = WithdrawalLegStatus.Completed, CompletedAt = Now, Receipt = saved.Get(),
+        Status = WithdrawalLegStatus.Completed, CompletedAt = Now, Receipt = saved.Get(), CompleterId = completerId,
       }).ToArray());
     }));
   }
 
   private static bool SameFailedAttempt(WithdrawalLeg before, WithdrawalLeg? current) =>
     current?.DefinitivelyFailed == true && current.Attempt == before.Attempt
+      && current.CreateRefused == before.CreateRefused
       && current.RefundFragmentId == before.RefundFragmentId && current.Refund?.AirwallexRefundId == before.Refund?.AirwallexRefundId
       && current.Payout?.ConfirmationNumber == before.Payout?.ConfirmationNumber;
 
@@ -167,6 +173,7 @@ public partial class WithdrawalLegService
       var proof = await payoutGateway.GetPayoutStatus(leg.GetRequestId(), leg.Payout?.ConfirmationNumber);
       return proof.IsSuccess() && proof.Get().Outcome == PayoutOutcome.Failed
         && (leg.Payout?.ConfirmationNumber == null || proof.Get().ConfirmationNumber == leg.Payout.ConfirmationNumber)
+        || proof.IsSuccess() && proof.Get().Outcome == PayoutOutcome.NotFound && leg.CreateRefused && leg.DispatchStartedAt != null && leg.Payout?.ConfirmationNumber == null
         ? new Unit() : refuse;
     }
     if (leg.Refund is not { Status: RefundFragmentStatus.Failed } fragment) return refuse;
@@ -179,7 +186,10 @@ public partial class WithdrawalLegService
     // A definitively refused create may never have obtained a refund id. A
     // fresh intent listing must still rule out a delayed accepted request.
     var listed = await refundGateway.ListRefundsByPaymentIntent(fragment.PaymentIntentId);
-    if (listed.IsFailure() || listed.Get().Any(r => r.RequestId == fragment.RequestId && r.Outcome != PayoutOutcome.Failed)) return refuse;
+    if (listed.IsFailure()) return refuse;
+    var matches = listed.Get().Where(r => r.RequestId == fragment.RequestId).ToArray();
+    if (matches.Length > 1 || matches.Any(r => r.PaymentIntentId != fragment.PaymentIntentId
+      || r.Amount != fragment.Amount || r.Outcome != PayoutOutcome.Failed)) return refuse;
     return new Unit();
   }
 

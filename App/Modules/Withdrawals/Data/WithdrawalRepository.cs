@@ -295,9 +295,10 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
       return await db
         .Withdrawals.AsNoTracking()
         .Where(x =>
-          x.ConfirmationNumber == transferId
+          (x.ConfirmationNumber == transferId
           && x.Method == (byte)WithdrawalMethod.PayNow
-          && x.Fee != null
+          && x.Fee != null)
+          || x.Flow == (byte)WithdrawalFlow.Pieces && x.Legs.Any(l => l.Rail == (byte)WithdrawalLegRail.PayNow && l.ConfirmationNumber == transferId)
         )
         .OrderBy(x => x.CreatedAt)
         .Select(x => (Guid?)x.Id)
@@ -318,14 +319,22 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
     {
       var processing = (byte)WithdrawStatus.Processing;
       var payNow = (byte)WithdrawalMethod.PayNow;
+      var pieces = (byte)WithdrawalFlow.Pieces;
+      var legProcessing = (byte)WithdrawalLegStatus.Processing;
+      var payNowRail = (byte)WithdrawalLegRail.PayNow;
       var ids = await db
         .Withdrawals.AsNoTracking()
-        .Where(x => x.Status == processing && x.Method == payNow && x.Fee != null)
+        .Where(x => x.Status == processing && x.Method == payNow && x.Fee != null
+          || x.Flow == pieces && (x.Status == processing || x.Status == (byte)WithdrawStatus.RequireManualIntervention)
+            && x.Legs.Any(l => l.Rail == payNowRail && l.Status == legProcessing && l.Attempt > 0))
+        .Select(x => new { x.Id, x.CreatedAt, Checked = x.Flow == pieces
+          ? x.Legs.Where(l => l.Rail == payNowRail && l.Status == legProcessing).Min(l => l.GatewayCheckedAt)
+          : x.GatewayCheckedAt })
         // never-checked first, then least recently checked (each re-check
         // stamps GatewayCheckedAt), oldest first within ties: a few stuck
         // old payouts can never starve the rest of a capped, time-boxed sweep
-        .OrderBy(x => x.GatewayCheckedAt != null)
-        .ThenBy(x => x.GatewayCheckedAt)
+        .OrderBy(x => x.Checked != null)
+        .ThenBy(x => x.Checked)
         .ThenBy(x => x.CreatedAt)
         .ThenBy(x => x.Id)
         .Take(limit)

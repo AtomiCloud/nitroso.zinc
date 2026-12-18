@@ -27,10 +27,10 @@ public partial class WithdrawalLegService
   private static Result<T> StaleEvent<T>(string message) => new StalePayoutEventException(message);
 
   // What one fresh gateway read taught us about the payments behind the card slices.
-  private sealed record LegFacts(IReadOnlyDictionary<Guid, PiecePayment> Payments, PiecesSyncResult Sync);
+  private sealed record LegFacts(IReadOnlyDictionary<Guid, PiecePayment> Payments, PiecesSyncResult Sync, IReadOnlySet<string> Requested);
 
   // One gateway submission to run after the claim transaction committed.
-  private sealed record LegWork(WithdrawalLeg Leg, bool Redrive);
+  private sealed record LegWork(WithdrawalLeg Leg);
 
   private sealed record Claim(WithdrawalPrincipal Principal, Exception? Refusal, IReadOnlyList<LegWork> Work);
 
@@ -69,20 +69,38 @@ public partial class WithdrawalLegService
 
   // ---------------------------------------------------------------- facts / markers
 
-  private async Task<Result<LegFacts>> FreshFacts(Withdrawal w, IEnumerable<WithdrawalLeg> legs, CancellationToken ct = default)
+  private TimeSpan CardWindow => new PieceSettings { CardRefundMaxAgeDays = config.CardRefundMaxAgeDays, CardRefundSafetyDays = config.CardRefundSafetyDays }.CardRailWindow;
+
+  // The gateway intents whose fresh room the given legs actually depend on: every card leg's own intent. An intent that only an
+  // expired, failed or completed leg touches is never read, so it can never block an unrelated leg.
+  private IReadOnlyList<string> RoomIntents(IEnumerable<WithdrawalLeg> legs)
   {
-    var intents = legs.SelectMany(l => l.Slices)
-      .Where(s => s.Source == LotSource.Card && s.PaymentIntentId != null)
-      .Select(s => s.PaymentIntentId!).Distinct(StringComparer.Ordinal).ToArray();
-    if (intents.Length == 0)
-      return new LegFacts(new Dictionary<Guid, PiecePayment>(),
-        new PiecesSyncResult { SyncedAt = Now, Verified = true, Facts = new Dictionary<string, GatewayIntentFact>() });
+    // Contract: only executable CARD legs need a fresh room read; a PayNow leg needs no gateway fact at all.
+    return legs.Where(l => l.Rail == WithdrawalLegRail.Card)
+      .SelectMany(l => l.Slices.Where(s => s.Source == LotSource.Card && s.PaymentIntentId != null).Select(s => s.PaymentIntentId!))
+      .Distinct(StringComparer.Ordinal).ToArray();
+  }
+
+  private LegFacts NoFacts(bool verified) => new(new Dictionary<Guid, PiecePayment>(),
+    new PiecesSyncResult { SyncedAt = Now, Verified = verified, Facts = new Dictionary<string, GatewayIntentFact>() },
+    new HashSet<string>(StringComparer.Ordinal));
+
+  // Requested = the intents this read was ASKED for. Verification is judged per intent from its own fact,
+  // never from the whole batch's flag, and only for legs whose intents were requested.
+  private async Task<Result<LegFacts>> FreshFacts(Withdrawal w, IEnumerable<WithdrawalLeg> legs, bool force = false, CancellationToken ct = default)
+  {
+    var intents = RoomIntents(legs);
+    if (intents.Count == 0) return NoFacts(true);
     var snapshot = await piecesRepo.Load(w.Wallet.UserId, ct);
     if (snapshot.IsFailure()) return snapshot.FailureOrDefault();
     if (snapshot.Get() == null) return Problem(PiecesProblem.PiecesUnavailable, 409, "The wallet has no pieces.");
-    var sync = await piecesSync.Sync(w.Wallet.Id, w.Wallet.UserId, intents, true, ct);
-    return new LegFacts(snapshot.Get()!.Payments, sync);
+    var sync = await piecesSync.Sync(w.Wallet.Id, w.Wallet.UserId, intents.ToArray(), fresh: force, ct: ct, exhaustive: true);
+    return new LegFacts(snapshot.Get()!.Payments, sync, intents.ToHashSet(StringComparer.Ordinal));
   }
+
+  private bool IntentVerified(LegFacts facts, string intent) =>
+    facts.Sync.Facts.TryGetValue(intent, out var f) && f.Verified
+      && facts.Sync.FetchedAt.TryGetValue(intent, out var fetched) && fetched <= Now && Now - fetched < TimeSpan.FromSeconds(60);
 
   // Recomputes Verified / RailChanged of every unsubmitted leg from fresh facts. Reads settings and the
   // DB fragment claims inside the caller's lock; never claims or submits anything.
@@ -92,7 +110,7 @@ public partial class WithdrawalLegService
     var settingsR = await settingsRepo.GetCurrent();
     if (settingsR.IsFailure()) return settingsR.FailureOrDefault();
     var settings = settingsR.Get()?.Record ?? WithdrawalSettingsRecord.Default;
-    var window = new PieceSettings { CardRefundMaxAgeDays = config.CardRefundMaxAgeDays, CardRefundSafetyDays = config.CardRefundSafetyDays }.CardRailWindow;
+    var window = CardWindow;
     var now = Now;
     var pending = p.Legs.Where(l => l.Status == WithdrawalLegStatus.Pending && !l.AbsorbedByFee).ToArray();
     // The room belongs to the gateway INTENT. Re-read every payment row of the wallet on it (lot or not) with
@@ -124,7 +142,7 @@ public partial class WithdrawalLegService
         else
         {
           var eval = IntentRoom.Evaluate(slice.PaymentIntentId, rows, facts.Sync);
-          verified = facts.Sync.Verified && eval.Verified;
+          verified = eval.Verified && IntentVerified(facts, slice.PaymentIntentId); // re-age after the wallet lock
           if (!roomLeft.TryGetValue(slice.PaymentIntentId, out var left)) left = eval.Room;
           // the same whole-piece rules as the quote: policy, age, then a failed card refund on the intent
           reason = !settings.CardRefundEnabled ? PieceReason.CardRefundDisabled
@@ -137,23 +155,25 @@ public partial class WithdrawalLegService
       else
       {
         // Only a card-sourced slice still on the card rail depends on a fresh room read.
-        verified = leg.Slices.Where(s => s.Source == LotSource.Card && s.PaymentIntentId != null && s.PieceCreatedAt + window > now)
-          .All(s => facts.Sync.Verified && facts.Sync.Facts.TryGetValue(s.PaymentIntentId!, out var f) && f.Verified);
+        verified = true;   // a PayNow leg depends on no gateway room fact
       }
-      var next = leg with
-      {
-        Verified = verified,
-        RailChanged = leg.RailChanged || reason != null,
-        RailChangedReason = leg.RailChangedReason ?? reason,
-      };
+      // The marker describes CURRENT eligibility: a reason sets it, a fresh verified read with no reason clears it
+      // (policy disabled then re-enabled), and an unverified read keeps what was known rather than falsely clearing.
+      var next = reason != null
+        ? leg with { Verified = verified, RailChanged = true, RailChangedReason = reason }
+        : verified
+          ? leg with { Verified = true, RailChanged = false, RailChangedReason = null }
+          : leg with { Verified = false };
       if (next != leg) changed.Add(next);
     }
     var pendingIds = pending.Select(l => l.Id).ToHashSet();
     foreach (var leg in p.Legs.Where(l => !l.AbsorbedByFee && !pendingIds.Contains(l.Id)
       && l.Status is not (WithdrawalLegStatus.SwitchedToPayNow or WithdrawalLegStatus.Cancelled)))
     {
-      var verified = leg.Slices.Where(s => s.Source == LotSource.Card && s.PaymentIntentId != null)
-        .All(s => facts.Sync.Verified && facts.Sync.Facts.TryGetValue(s.PaymentIntentId!, out var f) && f.Verified);
+      // only a leg whose intents this read was asked for is re-judged; an unread (expired / failed / completed) one is left alone
+      var intents = RoomIntents([leg]);
+      if (intents.Count == 0 || !intents.All(facts.Requested.Contains)) continue;
+      var verified = intents.All(i => IntentVerified(facts, i));
       if (verified != leg.Verified) changed.Add(leg with { Verified = verified });
     }
     return Replace(p.Legs, changed.ToArray()).ToArray();
@@ -181,8 +201,8 @@ public partial class WithdrawalLegService
         before.Principal.Status.Status, WithdrawalOperations.Approve);
 
     // Fresh gateway read OUTSIDE the claim transaction.
-    var unsubmitted = before.Principal.Legs.Where(l => !l.AbsorbedByFee
-      && l.Status is not (WithdrawalLegStatus.SwitchedToPayNow or WithdrawalLegStatus.Cancelled)).ToArray();
+    // Only the executable legs' intents are read: nothing else may block them.
+    var unsubmitted = before.Principal.Legs.Where(l => Executable(before.Principal, l)).ToArray();
     LegFacts? facts = null;
     if (unsubmitted.Length > 0)
     {
@@ -201,9 +221,15 @@ public partial class WithdrawalLegService
     var userId = before.Wallet.UserId;
     foreach (var work in claim.Work.OrderBy(x => x.Leg.LegNo))
     {
-      var failure = work.Leg.Rail == WithdrawalLegRail.Card
-        ? await SubmitRefund(id, userId, work.Leg)
-        : await SubmitPayout(id, userId, work.Leg, work.Redrive);
+      // One outbound send per withdrawal at a time, OUTSIDE every money transaction (payout lock first, then the
+      // wallet lock inside the short transactions): a concurrent first send and re-drive cannot race, and the lock
+      // is released before any follow-up or effect.
+      Sent sent;
+      await using (var held = payoutLock != null ? await payoutLock.Lock(id) : null)
+        sent = work.Leg.Rail == WithdrawalLegRail.Card
+          ? await SubmitRefund(id, userId, work.Leg)
+          : await SubmitPayout(id, userId, work.Leg);
+      var failure = sent.Failure ?? (sent.After == null ? null : await sent.After());
       firstFailure ??= failure;
     }
     if (firstFailure != null) return firstFailure;
@@ -219,7 +245,8 @@ public partial class WithdrawalLegService
 
   private bool MatchesExpected(WithdrawalPrincipal p, IReadOnlyList<ExpectedWithdrawalLeg>? expected)
   {
-    if (expected == null) return true;
+    // Explicit review is mandatory: no snapshot, no approval (an empty list means "no executable leg").
+    if (expected == null) return false;
     var current = p.Legs.Where(l => Executable(p, l)).ToArray();
     return expected.Count == current.Length
       && expected.Select(e => e.LegId).Distinct().Count() == expected.Count
@@ -272,10 +299,18 @@ public partial class WithdrawalLegService
         return new InvalidWithdrawalOperationException("This attempt is too old to safely resend. Reconcile the leg or resolve it manually.", p.Status.Status, WithdrawalOperations.Approve);
       return new Claim(p, null, []);
     }
+    // PayNow switched off: no PayNow attempt or re-drive, and nothing else is claimed either.
+    if (pending.Concat(redrive).Any(l => l.Rail == WithdrawalLegRail.PayNow))
+    {
+      var policy = await settingsRepo.GetCurrent();
+      if (policy.IsFailure()) return policy.FailureOrDefault();
+      if ((policy.Get()?.Record ?? WithdrawalSettingsRecord.Default).PayNowMode == PayNowMode.Disabled)
+        return Problem(PiecesProblem.PieceNotWithdrawable, 400, "PayNow withdrawals are currently disabled.");
+    }
 
     if (pending.Length > 0 || redrive.Length > 0)
     {
-      var marked = await Markers(w, facts ?? new LegFacts(new Dictionary<Guid, PiecePayment>(), new PiecesSyncResult { SyncedAt = Now, Verified = false, Facts = new Dictionary<string, GatewayIntentFact>() }));
+      var marked = await Markers(w, facts ?? NoFacts(false));
       if (marked.IsFailure()) return marked.FailureOrDefault();
       var markedLegs = marked.Get();
       var pendingIds = pending.Select(l => l.Id).ToHashSet();
@@ -288,7 +323,8 @@ public partial class WithdrawalLegService
         refusal = Problem("leg_rail_changed", 409,
           "A leg can no longer use its card rail: " + string.Join(", ", now1.Where(l => l.RailChanged).Select(l => $"leg {l.LegNo} ({l.RailChangedReason})")) + ".");
       else if (markedLegs.Any(l => Executable(p, l) && !l.Verified))
-        refusal = Problem("sync_unverified", 409, "Airwallex could not be read fresh for every leg. Try again.");
+        refusal = Problem("sync_unverified", 409, "Fresh gateway data is missing for legs "
+          + string.Join(", ", markedLegs.Where(l => Executable(p, l) && !l.Verified).Select(l => l.LegNo)) + ". Re-sync and try again.");
       if (refusal != null)
       {
         if (!changedMarkers) return new Claim(p, refusal, []);
@@ -346,7 +382,7 @@ public partial class WithdrawalLegService
         var next = leg with { Status = WithdrawalLegStatus.Processing, Attempt = attempt, RefundFragmentId = fragment.Id,
           Refund = fragment, Payout = NewPayout(leg, attempt, now) };
         changed.Add(next);
-        work.Add(new LegWork(next, false));
+        work.Add(new LegWork(next));
       }
       else
       {
@@ -355,7 +391,7 @@ public partial class WithdrawalLegService
         var next = leg with { Status = WithdrawalLegStatus.Processing, Attempt = attempt, PayNowFullName = legName, PayNowPhone = phone,
           Payout = NewPayout(leg, attempt, now, reference, remarks) };
         changed.Add(next);
-        work.Add(new LegWork(next, false));
+        work.Add(new LegWork(next));
       }
     }
     foreach (var leg in redrive)
@@ -368,7 +404,7 @@ public partial class WithdrawalLegService
       }
       if (next.Payout is { ReconcileAttempts: > 0 } payout) next = next with { Payout = payout with { ReconcileAttempts = 0 } };
       if (next != leg) changed.Add(next);
-      work.Add(new LegWork(next, true));
+      work.Add(new LegWork(next));
     }
     // Rows are committed with the claim, BEFORE any gateway call: no row means no refund exists.
     if (fragments.Count > 0)
@@ -381,15 +417,49 @@ public partial class WithdrawalLegService
     return new Claim(saved2.Get(), null, work);
   }
 
-  // Gateway call for one card leg. Returns a failure to surface; ANY create failure leaves the leg Processing.
-  private async Task<Exception?> SubmitRefund(Guid id, string userId, WithdrawalLeg leg)
+  // The outcome of one outbound send: a failure to surface, and follow-up processing of what the gateway
+  // answered synchronously. The follow-up runs AFTER the per-withdrawal send lock is released, because a
+  // FAILED observation takes that same lock.
+  private sealed record Sent(Exception? Failure, Func<Task<Exception?>>? After = null);
+
+  // Immediately before an outbound POST: the exact leg, attempt and request id must STILL be an unconfirmed
+  // Processing leg inside its six day idempotency window. A callback that landed while this send was queued,
+  // or earlier slow work that pushed this send past the cutoff, skips the POST (leg == null, no failure).
+  private sealed record Dispatch(WithdrawalLeg Leg, bool First);
+
+  private async Task<(WithdrawalLeg? Leg, Exception? Failure, bool First)> StillSendable(Guid id, string userId, WithdrawalLeg sent)
   {
+    var ready = await Locked<Dispatch?>(id, userId, async w => {
+      var principal = w.Principal;
+      if (principal.ReserveCollectedAt != null || principal.Legs.Any(l => l.PostSettlementFailure || l.Payout?.PostSettlementFailure == true))
+        return (Dispatch?)null;
+      var leg = principal.Legs.SingleOrDefault(l => l.LegNo == sent.LegNo);
+      if (leg == null || leg.Id != sent.Id || leg.Attempt != sent.Attempt || leg.Status != WithdrawalLegStatus.Processing
+        || principal.Status.Status is WithdrawStatus.Completed or WithdrawStatus.Rejected or WithdrawStatus.Cancel
+        || !leg.IsExecutable(Now) || leg.GetRequestId() != sent.GetRequestId()) return (Dispatch?)null;
+      if (leg.DispatchStartedAt != null) return new Dispatch(leg, false);
+      // Persist BEFORE the network under the send mutex. A newer approval may
+      // dispatch before older queued work; claim order is not proof of first send.
+      var marked = leg with { DispatchStartedAt = Now };
+      var saved = await legsRepo.Save(principal with { Legs = Replace(principal.Legs, marked) });
+      return saved.IsFailure() ? saved.FailureOrDefault() : new Dispatch(saved.Get().Legs.Single(l => l.Id == leg.Id), true);
+    });
+    return ready.IsFailure() ? (null, ready.FailureOrDefault(), false) : (ready.Get()?.Leg, null, ready.Get()?.First == true);
+  }
+
+  // Gateway call for one card leg. ANY create failure leaves the leg Processing (never classified as definitive).
+  private async Task<Sent> SubmitRefund(Guid id, string userId, WithdrawalLeg queued)
+  {
+    var (leg, stale, _) = await StillSendable(id, userId, queued);
+    if (leg == null) return new Sent(stale);
     var read = await refunds.GetByRequestId(leg.GetRequestId());
-    if (read.IsFailure()) return read.FailureOrDefault();
+    if (read.IsFailure()) return new Sent(read.FailureOrDefault());
     var fragment = read.Get();
-    if (fragment == null || fragment.WithdrawalId != id)
-      return new InvalidOperationException($"Leg {leg.LegNo} has no persisted refund fragment.");
-    if (fragment.AirwallexRefundId != null || fragment.Status == RefundFragmentStatus.Failed) return null;
+    if (fragment == null || fragment.WithdrawalId != id || fragment.Amount != leg.Net
+      || (leg.RefundFragmentId != null && leg.RefundFragmentId != fragment.Id))
+      return new Sent(new InvalidOperationException($"Leg {leg.LegNo} has no matching persisted refund fragment."));
+    if (fragment.AirwallexRefundId != null || fragment.Status != RefundFragmentStatus.Created) return new Sent(null);
+    if (!leg.IsExecutable(Now)) return new Sent(null);
     var created = await refundGateway.CreateRefund(new RefundRequest
     {
       RequestId = fragment.RequestId, PaymentIntentId = fragment.PaymentIntentId, Amount = fragment.Amount,
@@ -398,22 +468,64 @@ public partial class WithdrawalLegService
     {
       var failure = created.FailureOrDefault()!;
       var diagnostic = failure is RefundCreateFailedException rcfe ? rcfe.Diagnostic : "Airwallex refund creation failed (see API logs)";
-      await refunds.RecordCreateError(fragment.Id, diagnostic);
-      return failure;
+      // Fenced: a callback may have bound an id or decided the refund while this response was lost.
+      var noted = await Locked<WithdrawalPrincipal>(id, userId, async w =>
+      {
+        var l = w.Principal.Legs.SingleOrDefault(x => x.LegNo == leg.LegNo);
+        if (l == null || l.Id != leg.Id || l.Attempt != leg.Attempt || l.Status != WithdrawalLegStatus.Processing || HasConfirmation(l))
+          return w.Principal;
+        var current = await refunds.GetByRequestId(l.GetRequestId());
+        if (current.IsFailure()) return current.FailureOrDefault();
+        if (current.Get() is { Status: RefundFragmentStatus.Created, AirwallexRefundId: null } f)
+        {
+          var recorded = await refunds.RecordCreateError(f.Id, diagnostic);
+          if (recorded.IsFailure()) return recorded.FailureOrDefault();
+        }
+        return w.Principal;
+      });
+      return new Sent(failure);
     }
-    var refundId = created.Get().Id;
-    var stored = await refunds.Update(fragment.Id, null, refundId, null, null);
-    if (stored.IsFailure()) return stored.FailureOrDefault();
-    var saved = await ConditionalLeg(id, userId, leg.LegNo, leg.Attempt, l =>
-      l.Status != WithdrawalLegStatus.Processing || HasConfirmation(l) ? null
-        : l with { Refund = (stored.Get() ?? fragment) with { AirwallexRefundId = refundId },
-            Payout = (l.Payout ?? NewPayout(l, l.Attempt, Now)) with { ConfirmationNumber = refundId, GatewayCheckedAt = Now } });
-    return saved.IsFailure() ? saved.FailureOrDefault() : null;
+    var confirmation = created.Get();
+    // Bind the refund id atomically with the leg, under wallet + withdrawal lock, and only to the exact
+    // unconfirmed attempt. A callback that already bound or decided it wins.
+    var bound = await Locked<WithdrawalPrincipal>(id, userId, async w =>
+    {
+      var l = w.Principal.Legs.SingleOrDefault(x => x.LegNo == leg.LegNo);
+      if (l == null || l.Id != leg.Id || l.Attempt != leg.Attempt || l.Status != WithdrawalLegStatus.Processing
+        || l.PostSettlementFailure || HasConfirmation(l))
+        return w.Principal;
+      var current = await refunds.GetByRequestId(l.GetRequestId());
+      if (current.IsFailure()) return current.FailureOrDefault();
+      var f = current.Get();
+      if (f == null || f.WithdrawalId != id || f.Status != RefundFragmentStatus.Created || f.AirwallexRefundId != null)
+        return w.Principal;
+      var stored = await refunds.Update(f.Id, null, confirmation.Id, null, null);
+      if (stored.IsFailure()) return stored.FailureOrDefault();
+      var next = l with
+      {
+        Refund = (stored.Get() ?? f) with { AirwallexRefundId = confirmation.Id },
+        Payout = (l.Payout ?? NewPayout(l, l.Attempt, Now)) with { ConfirmationNumber = confirmation.Id, GatewayStatus = confirmation.GatewayStatus, GatewayCheckedAt = Now },
+      };
+      return await SaveAndRollup(w, Replace(w.Principal.Legs, next));
+    });
+    if (bound.IsFailure()) return new Sent(bound.FailureOrDefault());
+    // A synchronous terminal answer is handled at once, exactly like the callback that would carry it.
+    if (confirmation.Outcome is PayoutOutcome.Settled or PayoutOutcome.Failed)
+      return new Sent(null, async () =>
+      {
+        var observed = await ObserveRefundGuarded(id, leg.LegNo, leg.Attempt, confirmation.Id, confirmation.Outcome,
+          confirmation.GatewayStatus, confirmation.AcquirerReferenceNumber);
+        return observed.IsFailure() ? observed.FailureOrDefault() : null;
+      });
+    return new Sent(null);
   }
 
   // Gateway call for one PayNow leg: own snapshotted beneficiary, reference, net and request id.
-  private async Task<Exception?> SubmitPayout(Guid id, string userId, WithdrawalLeg leg, bool redrive)
+  private async Task<Sent> SubmitPayout(Guid id, string userId, WithdrawalLeg queued)
   {
+    var (leg, stale, firstDispatch) = await StillSendable(id, userId, queued);
+    if (leg == null) return new Sent(stale);
+    if (!leg.IsExecutable(Now)) return new Sent(null);
     var created = await payoutGateway.CreatePayout(new PayoutRequest
     {
       PayeeName = leg.PayNowFullName!, Reference = leg.Payout!.Reference ?? "", Remarks = leg.Payout.Remarks ?? "",
@@ -424,37 +536,40 @@ public partial class WithdrawalLegService
       var failure = created.FailureOrDefault()!;
       var message = Clip("Airwallex could not confirm this payout. " + failure.Message);
       // Only a definitive rejection of a FIRST send proves no transfer exists; everything else is ambiguous.
-      var definitive = !redrive && failure is PayoutRejectedException;
+      // CreateRefused is the durable proof that ProveFailure accepts (with a fresh NotFound on the request key).
+      var definitive = firstDispatch && failure is PayoutRejectedException;
       await ConditionalLeg(id, userId, leg.LegNo, leg.Attempt, l =>
         l.Status != WithdrawalLegStatus.Processing || HasConfirmation(l) || l.Payout == null ? null
           : definitive
-            ? l with { Status = WithdrawalLegStatus.Failed, Payout = l.Payout with { GatewayStatus = "REJECTED", GatewayCheckedAt = Now, LastError = message } }
+            ? l with { Status = WithdrawalLegStatus.Failed, CreateRefused = true, Payout = l.Payout with { GatewayStatus = "REJECTED", GatewayCheckedAt = Now, LastError = message } }
             : l with { Payout = l.Payout with { LastError = message } });
-      return failure is PayoutRejectedException ? failure : new PayoutUnconfirmedException(failure);
+      return new Sent(failure is PayoutRejectedException ? failure : new PayoutUnconfirmedException(failure));
     }
     var confirmation = created.Get();
     var saved = await ConditionalLeg(id, userId, leg.LegNo, leg.Attempt, l =>
       l.Status != WithdrawalLegStatus.Processing || HasConfirmation(l) || l.Payout == null ? null
         : l with { Payout = l.Payout with { ConfirmationNumber = confirmation.Id, GatewayStatus = confirmation.GatewayStatus,
             GatewayCheckedAt = Now, LastError = confirmation.LastError } });
-    if (saved.IsFailure()) return saved.FailureOrDefault();
+    if (saved.IsFailure()) return new Sent(saved.FailureOrDefault());
     var raw = confirmation.GatewayStatus?.ToUpperInvariant();
     if (raw is "PAID" or "SETTLED")
-    {
-      var settled = await ObservePayoutGuarded(id, leg.LegNo, leg.Attempt, confirmation.Id, PayoutOutcome.Settled, raw);
-      return settled.IsFailure() ? settled.FailureOrDefault() : null;
-    }
+      return new Sent(null, async () =>
+      {
+        var settled = await ObservePayoutGuarded(id, leg.LegNo, leg.Attempt, confirmation.Id, PayoutOutcome.Settled, raw);
+        return settled.IsFailure() ? settled.FailureOrDefault() : null;
+      });
     if (FailedWord(raw))
-    {
-      var failed = await ObservePayoutGuarded(id, leg.LegNo, leg.Attempt, confirmation.Id, PayoutOutcome.Failed, raw, confirmation.LastError);
-      return failed.IsFailure() ? failed.FailureOrDefault() : null;
-    }
-    return null;
+      return new Sent(null, async () =>
+      {
+        var failed = await ObservePayoutGuarded(id, leg.LegNo, leg.Attempt, confirmation.Id, PayoutOutcome.Failed, raw, confirmation.LastError);
+        return failed.IsFailure() ? failed.FailureOrDefault() : null;
+      });
+    return new Sent(null);
   }
 
   // Conditional write: same exact leg and attempt, otherwise a harmless no-op. update returns null to skip.
   private async Task<Result<WithdrawalPrincipal>> ConditionalLeg(Guid id, string userId, int legNo, int attempt,
-    Func<WithdrawalLeg, WithdrawalLeg?> update) =>
+    Func<WithdrawalLeg, WithdrawalLeg?> update, bool parkAtCap = true) =>
     await Locked<WithdrawalPrincipal>(id, userId, async w =>
     {
       var leg = w.Principal.Legs.SingleOrDefault(l => l.LegNo == legNo);
@@ -464,7 +579,7 @@ public partial class WithdrawalLegService
       var principal = w.Principal;
       var legs = Replace(principal.Legs, next);
       // The strike cap parks the withdrawal for a human; SaveAndRollup keeps RMI while it holds.
-      if (next.Status == WithdrawalLegStatus.Processing && next.Payout?.ReconcileAttempts >= MaxLegReconcileAttempts)
+      if (parkAtCap && next.Status == WithdrawalLegStatus.Processing && next.Payout?.ReconcileAttempts >= MaxLegReconcileAttempts)
         principal = principal with { ManualReason = "payout_unknown" };
       return await SaveAndRollup(w with { Principal = principal }, legs);
     });
@@ -472,36 +587,45 @@ public partial class WithdrawalLegService
   // ---------------------------------------------------------------- public entry points
   // Effects (receipt PDF / email) run only after the money transaction committed, outside every lock.
 
+  private async Task<Result<WithdrawalPrincipal>> RunWithEffects(Guid id, Func<Task<Result<WithdrawalPrincipal>>> run)
+  {
+    Result<WithdrawalPrincipal> result;
+    try { result = await run(); } catch (Exception error) { result = error; }
+    return await AfterCommit(result, id);
+  }
+
   public Task<Result<WithdrawalPrincipal>> Approve(Guid id, string? payeeName = null) => Approve(id, payeeName, null);
 
   public async Task<Result<WithdrawalPrincipal>> Approve(Guid id, string? payeeName, IReadOnlyList<ExpectedWithdrawalLeg>? expectedLegs) =>
-    await AfterCommit(await ApproveCore(id, payeeName, expectedLegs));
+    await RunWithEffects(id, () => ApproveCore(id, payeeName, expectedLegs));
 
-  public async Task<Result<WithdrawalPrincipal>> Sync(Guid id) => await AfterCommit(await SyncCore(id));
+  public async Task<Result<WithdrawalPrincipal>> Sync(Guid id) => await RunWithEffects(id, () => SyncCore(id));
 
-  public async Task<Result<WithdrawalPrincipal>> Reconcile(Guid id) => await AfterCommit(await ReconcileCore(id));
+  public Task<Result<WithdrawalPrincipal>> Reconcile(Guid id) => Reconcile(id, true);
+  public async Task<Result<WithdrawalPrincipal>> Reconcile(Guid id, bool countInconclusive) => await RunWithEffects(id, () => ReconcileCore(id, countInconclusive));
 
   public async Task<Result<WithdrawalPrincipal>> ObserveRefund(Guid id, int legNo, int attempt, string refundId,
     PayoutOutcome outcome, string? status, string? arn = null) =>
-    await AfterCommit(await ObserveRefundGuarded(id, legNo, attempt, refundId, outcome, status, arn));
+    await RunWithEffects(id, () => ObserveRefundGuarded(id, legNo, attempt, refundId, outcome, status, arn));
 
   public async Task<Result<WithdrawalPrincipal>> ObservePayout(Guid id, int legNo, int attempt, string transferId,
     PayoutOutcome outcome, string? status, string? reason = null) =>
-    await AfterCommit(await ObservePayoutGuarded(id, legNo, attempt, transferId, outcome, status, reason));
+    await RunWithEffects(id, () => ObservePayoutGuarded(id, legNo, attempt, transferId, outcome, status, reason));
 
-  // A FAILED callback holds the payout lock for the whole transaction (and releases it BEFORE the effects),
-  // so receipt delivery can never race a post-settlement failure.
+  // EVERY observation (in-flight, settled, failed, and any id binding) shares the per-withdrawal send lock: a
+  // binding can never race an outbound send or a re-drive, and a FAILED one cannot race receipt delivery. The
+  // lock is released BEFORE any follow-up or effect, so nothing here is re-entrant.
   private async Task<Result<WithdrawalPrincipal>> ObserveRefundGuarded(Guid id, int legNo, int attempt, string refundId,
     PayoutOutcome outcome, string? status, string? arn)
   {
-    await using var held = payoutLock != null && outcome == PayoutOutcome.Failed ? await payoutLock.Lock(id) : null;
+    await using var held = payoutLock != null ? await payoutLock.Lock(id) : null;
     return await ObserveRefundPlain(id, legNo, attempt, refundId, outcome, status, arn);
   }
 
   private async Task<Result<WithdrawalPrincipal>> ObservePayoutGuarded(Guid id, int legNo, int attempt, string transferId,
     PayoutOutcome outcome, string? status, string? reason = null)
   {
-    await using var held = payoutLock != null && outcome == PayoutOutcome.Failed ? await payoutLock.Lock(id) : null;
+    await using var held = payoutLock != null ? await payoutLock.Lock(id) : null;
     return await ObservePayoutPlain(id, legNo, attempt, transferId, outcome, status, reason);
   }
 
@@ -519,7 +643,7 @@ public partial class WithdrawalLegService
       && l.Status is not (WithdrawalLegStatus.SwitchedToPayNow or WithdrawalLegStatus.Cancelled)).ToArray();
     if (unsubmitted.Length > 0)
     {
-      var freshR = await FreshFacts(before, unsubmitted);
+      var freshR = await FreshFacts(before, unsubmitted, force: true);
       if (freshR.IsFailure()) return freshR.FailureOrDefault();
       var facts = freshR.Get();
       var saved = await Locked<WithdrawalPrincipal>(id, before.Wallet.UserId, async w =>
@@ -541,7 +665,7 @@ public partial class WithdrawalLegService
 
   // ---------------------------------------------------------------- reconcile
 
-  private async Task<Result<WithdrawalPrincipal>> ReconcileCore(Guid id)
+  private async Task<Result<WithdrawalPrincipal>> ReconcileCore(Guid id, bool countInconclusive = true)
   {
     var peek = await PeekPieces(id);
     if (peek.IsFailure()) return peek.FailureOrDefault();
@@ -551,15 +675,22 @@ public partial class WithdrawalLegService
     Result<WithdrawalPrincipal> last = w0.Principal;
 
     // Gateway reads happen outside any lock; every state change goes through the guarded observers.
-    foreach (var leg in w0.Principal.Legs.Where(l => l.Attempt > 0 && l.Receipt == null && !l.PostSettlementFailure).OrderBy(l => l.LegNo))
+    var candidates = w0.Principal.Legs.Where(l => l.Attempt > 0 && l.Receipt == null && !l.PostSettlementFailure
+      && (countInconclusive || l.Rail == WithdrawalLegRail.PayNow));
+    var ordered = countInconclusive ? candidates.OrderBy(l => l.LegNo)
+      : candidates.OrderBy(l => l.Payout?.GatewayCheckedAt != null).ThenBy(l => l.Payout?.GatewayCheckedAt).ThenBy(l => l.LegNo);
+    var budget = global::System.Diagnostics.Stopwatch.StartNew(); var checkedLegs = 0;
+    foreach (var leg in ordered)
     {
+      if (!countInconclusive && checkedLegs > 0 && budget.Elapsed >= TimeSpan.FromSeconds(8)) break;
+      checkedLegs++;
       var processing = leg.Status == WithdrawalLegStatus.Processing;
       var failed = leg.Status == WithdrawalLegStatus.Failed;
       var completed = leg.Status == WithdrawalLegStatus.Completed && HasConfirmation(leg);
       if (!processing && !failed && !completed) continue;
       Result<WithdrawalPrincipal> step = leg.Rail == WithdrawalLegRail.Card
-        ? await ReconcileCard(id, userId, leg, processing, failed)
-        : await ReconcilePayNow(id, userId, leg, processing, failed);
+        ? await ReconcileCard(id, userId, leg, processing, failed, countInconclusive)
+        : await ReconcilePayNow(id, userId, leg, processing, failed, countInconclusive);
       if (step.IsFailure() && !(step.FailureOrDefault() is StalePayoutEventException)) return step;
       if (step.IsSuccess()) last = step;
     }
@@ -572,16 +703,15 @@ public partial class WithdrawalLegService
     return last;
   }
 
-  private async Task<Result<WithdrawalPrincipal>> Strike(Guid id, string userId, WithdrawalLeg leg) =>
+  private async Task<Result<WithdrawalPrincipal>> Strike(Guid id, string userId, WithdrawalLeg leg, bool countInconclusive) =>
     await ConditionalLeg(id, userId, leg.LegNo, leg.Attempt, l =>
       l.Status != WithdrawalLegStatus.Processing || l.Payout == null ? null
-        : l with { Payout = l.Payout with { ReconcileAttempts = l.Payout.ReconcileAttempts + 1 } });
+        : l with { Payout = l.Payout with { ReconcileAttempts = countInconclusive ? l.Payout.ReconcileAttempts + 1 : l.Payout.ReconcileAttempts, GatewayCheckedAt = Now } }, parkAtCap: countInconclusive);
 
   private async Task<Result<WithdrawalPrincipal>> ClearStrikes(Guid id, string userId, WithdrawalLeg leg) =>
-    leg.Payout is not { ReconcileAttempts: > 0 } ? await Current(id)
-      : await ConditionalLeg(id, userId, leg.LegNo, leg.Attempt, l =>
-          l.Status != WithdrawalLegStatus.Processing || l.Payout == null ? null
-            : l with { Payout = l.Payout with { ReconcileAttempts = 0 } });
+    await ConditionalLeg(id, userId, leg.LegNo, leg.Attempt, l =>
+      l.Status != WithdrawalLegStatus.Processing || l.Payout == null ? null
+        : l with { Payout = l.Payout with { ReconcileAttempts = 0, GatewayCheckedAt = Now } });
 
   private async Task<Result<WithdrawalPrincipal>> Current(Guid id)
   {
@@ -590,18 +720,46 @@ public partial class WithdrawalLegService
     return read.Get().Principal;
   }
 
-  private async Task<Result<WithdrawalPrincipal>> ReconcileCard(Guid id, string userId, WithdrawalLeg leg, bool processing, bool failed)
+  // A refund whose create response was lost holds no id. The COMPLETE fresh list of the payment intent is
+  // matched on the exact request key, intent and amount; only a unique match is bound (and its outcome
+  // processed like a callback). No match is never a failure; several or a mismatching one parks the leg.
+  private async Task<Result<WithdrawalPrincipal>> RecoverLostRefundId(Guid id, string userId, WithdrawalLeg leg, WithdrawalRefundFragment? fragment, bool countInconclusive)
+  {
+    if (fragment == null || fragment.WithdrawalId != id) return await Strike(id, userId, leg, countInconclusive);
+    var listed = await refundGateway.ListRefundsByPaymentIntent(fragment.PaymentIntentId);
+    if (listed.IsFailure()) return await Strike(id, userId, leg, countInconclusive);
+    var key = leg.GetRequestId();
+    var matches = listed.Get().Where(r => string.Equals(r.RequestId, key, StringComparison.Ordinal)).ToArray();
+    if (matches.Length == 0) return await Strike(id, userId, leg, countInconclusive);   // never a failure
+    if (matches.Length > 1 || string.IsNullOrWhiteSpace(matches[0].Id) || matches[0].PaymentIntentId != fragment.PaymentIntentId
+      || matches[0].Amount != fragment.Amount)
+      return await Park(id, userId, leg, countInconclusive);
+    var match = matches[0];
+    return await ObserveRefundGuarded(id, leg.LegNo, leg.Attempt, match.Id, match.Outcome,
+      match.Outcome == PayoutOutcome.InFlight ? "IN_FLIGHT" : null, match.AcquirerReferenceNumber);
+  }
+
+  // Ambiguous gateway evidence: stop automatic handling and hand the leg to a human (the strike cap).
+  private async Task<Result<WithdrawalPrincipal>> Park(Guid id, string userId, WithdrawalLeg leg, bool countInconclusive) =>
+    await ConditionalLeg(id, userId, leg.LegNo, leg.Attempt, l =>
+      l.Status != WithdrawalLegStatus.Processing || l.Payout == null ? null
+        : l with { Payout = l.Payout with { ReconcileAttempts = countInconclusive ? MaxLegReconcileAttempts : l.Payout.ReconcileAttempts, GatewayCheckedAt = Now } }, parkAtCap: countInconclusive);
+
+  private async Task<Result<WithdrawalPrincipal>> ReconcileCard(Guid id, string userId, WithdrawalLeg leg, bool processing, bool failed, bool countInconclusive)
   {
     var fragmentR = await refunds.GetByRequestId(leg.GetRequestId());
     if (fragmentR.IsFailure()) return fragmentR.FailureOrDefault();
     var fragment = fragmentR.Get();
     var refundId = fragment?.AirwallexRefundId ?? leg.Refund?.AirwallexRefundId ?? leg.Payout?.ConfirmationNumber;
-    // A fragment without a refund id was never confirmed: the approve re-drive owns it.
-    if (refundId == null) return processing ? await Strike(id, userId, leg) : await Current(id);
+    // No refund id (the create response was lost): look the refund up by its exact request key.
+    if (refundId == null) return processing ? await RecoverLostRefundId(id, userId, leg, fragment, countInconclusive) : await Current(id);
     var lookup = await refundGateway.GetRefundStatus(refundId);
-    if (lookup.IsFailure()) return processing ? await Strike(id, userId, leg) : await Current(id);
+    if (lookup.IsFailure()) return processing ? await Strike(id, userId, leg, countInconclusive) : await Current(id);
     var status = lookup.Get();
-    var seen = status.ConfirmationNumber ?? refundId;
+    // A response about a DIFFERENT refund (or one that names none) is never applied or bound: unresolved.
+    if (status.Outcome != PayoutOutcome.NotFound && !string.Equals(status.ConfirmationNumber, refundId, StringComparison.Ordinal))
+      return processing ? await Strike(id, userId, leg, countInconclusive) : await Current(id);
+    var seen = refundId;
     switch (status.Outcome)
     {
       case PayoutOutcome.Settled when failed:
@@ -616,20 +774,24 @@ public partial class WithdrawalLegService
         if (observed.IsFailure()) return observed;
         var healthy = status.GatewayStatus != null && CardInFlightWords.Contains(status.GatewayStatus.ToUpperInvariant())
           && Now - (fragment?.CreatedAt ?? leg.Payout?.RequestedAt ?? Now) <= MaxLegCardRefundInFlight;
-        return healthy ? await ClearStrikes(id, userId, leg) : await Strike(id, userId, leg);
+        return healthy ? await ClearStrikes(id, userId, leg) : await Strike(id, userId, leg, countInconclusive);
       case PayoutOutcome.NotFound when processing:
-        return await Strike(id, userId, leg);   // NotFound is never a failure
+        return await Strike(id, userId, leg, countInconclusive);   // NotFound is never a failure
       default:
         return await Current(id);
     }
   }
 
-  private async Task<Result<WithdrawalPrincipal>> ReconcilePayNow(Guid id, string userId, WithdrawalLeg leg, bool processing, bool failed)
+  private async Task<Result<WithdrawalPrincipal>> ReconcilePayNow(Guid id, string userId, WithdrawalLeg leg, bool processing, bool failed, bool countInconclusive)
   {
     var lookup = await payoutGateway.GetPayoutStatus(leg.GetRequestId(), leg.Payout?.ConfirmationNumber);
-    if (lookup.IsFailure()) return processing ? await Strike(id, userId, leg) : await Current(id);
+    if (lookup.IsFailure()) return processing ? await Strike(id, userId, leg, countInconclusive) : await Current(id);
     var status = lookup.Get();
-    var transferId = status.ConfirmationNumber ?? leg.Payout?.ConfirmationNumber;
+    // Once a transfer id is held, only that exact transfer may be applied; a foreign or unnamed answer is unresolved.
+    var known = leg.Payout?.ConfirmationNumber;
+    if (status.Outcome != PayoutOutcome.NotFound && known != null && !string.Equals(status.ConfirmationNumber, known, StringComparison.Ordinal))
+      return processing ? await Strike(id, userId, leg, countInconclusive) : await Current(id);
+    var transferId = status.ConfirmationNumber ?? known;
     switch (status.Outcome)
     {
       case PayoutOutcome.Settled when failed && transferId != null:
@@ -643,11 +805,11 @@ public partial class WithdrawalLegService
         var observed = await ObservePayoutGuarded(id, leg.LegNo, leg.Attempt, transferId, PayoutOutcome.InFlight, status.GatewayStatus);
         if (observed.IsFailure()) return observed;
         var healthy = status.GatewayStatus != null && PayNowInFlightWords.Contains(status.GatewayStatus.ToUpperInvariant());
-        return healthy ? await ClearStrikes(id, userId, leg) : await Strike(id, userId, leg);
+        return healthy ? await ClearStrikes(id, userId, leg) : await Strike(id, userId, leg, countInconclusive);
       case PayoutOutcome.Settled:
       case PayoutOutcome.InFlight:
       case PayoutOutcome.NotFound when processing:
-        return await Strike(id, userId, leg);
+        return await Strike(id, userId, leg, countInconclusive);
       default:
         return await Current(id);
     }
@@ -656,12 +818,21 @@ public partial class WithdrawalLegService
   // A Failed leg whose gateway object turned out to be live: Settled completes it, InFlight reopens it as
   // Processing. Either way SwitchToPayNow / MarkPaid no longer see a definitive failure.
   private async Task<Result<WithdrawalPrincipal>> Revive(Guid id, string userId, WithdrawalLeg leg, PayoutOutcome outcome,
+    string? gatewayStatus, string? arn, string? lastError, string gatewayId)
+  {
+    await using var held = payoutLock != null ? await payoutLock.Lock(id) : null;
+    return await ReviveLocked(id, userId, leg, outcome, gatewayStatus, arn, lastError, gatewayId);
+  }
+
+  private async Task<Result<WithdrawalPrincipal>> ReviveLocked(Guid id, string userId, WithdrawalLeg leg, PayoutOutcome outcome,
     string? gatewayStatus, string? arn, string? lastError, string gatewayId) =>
     await Locked<WithdrawalPrincipal>(id, userId, async w =>
     {
       var current = w.Principal.Legs.SingleOrDefault(l => l.LegNo == leg.LegNo);
       if (current == null || current.Attempt != leg.Attempt || current.Status != WithdrawalLegStatus.Failed
-        || current.PostSettlementFailure || current.Receipt != null)
+        || current.PostSettlementFailure || current.Receipt != null
+        || current.Payout?.ConfirmationNumber is { } confirmed && confirmed != gatewayId
+        || current.Refund?.AirwallexRefundId is { } refunded && refunded != gatewayId)
         return w.Principal;
       var now = Now;
       var word = gatewayStatus?.ToUpperInvariant();
@@ -671,7 +842,7 @@ public partial class WithdrawalLegService
         var fragmentR = await refunds.GetByRequestId(current.RequestId);
         if (fragmentR.IsFailure()) return fragmentR.FailureOrDefault();
         var fragment = fragmentR.Get();
-        if (fragment == null || fragment.WithdrawalId != id) return w.Principal;
+        if (fragment == null || fragment.WithdrawalId != id || fragment.AirwallexRefundId is { } known && known != gatewayId) return w.Principal;
         var updated = await refunds.Update(fragment.Id,
           outcome == PayoutOutcome.Settled ? RefundFragmentStatus.Settled : RefundFragmentStatus.Created,
           gatewayId, outcome == PayoutOutcome.Settled ? now : null, arn);
@@ -690,6 +861,7 @@ public partial class WithdrawalLegService
         {
           Status = outcome == PayoutOutcome.Settled ? WithdrawalLegStatus.Completed : WithdrawalLegStatus.Processing,
           CompletedAt = outcome == PayoutOutcome.Settled ? now : null,
+          CreateRefused = false,
           Payout = (current.Payout ?? NewPayout(current, current.Attempt, now)) with { ConfirmationNumber = gatewayId,
             GatewayStatus = outcome == PayoutOutcome.Settled && word is not ("PAID" or "SETTLED") ? "PAID" : word,
             GatewayCheckedAt = now, LastError = lastError, ReconcileAttempts = 0 },

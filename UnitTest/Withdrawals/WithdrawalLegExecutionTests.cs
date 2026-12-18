@@ -31,7 +31,7 @@ public class WithdrawalLegExecutionTests
   {
     var w = new LegWorld().Card(1, 20, ageDays: 10).Card(2, 35, ageDays: 1).PayNow(3, 1);
     var p = await w.Create(LegWorld.Picks((1, 20), (2, 35), (3, 1)), null, null);
-    await w.Ok(w.Svc.Approve(p.Id));
+    await w.Ok(w.Approve(p.Id));
     w.Gateway.PayoutCalls.Should().BeEmpty();
     w.Gateway.RefundCalls.Select(r => (r.PaymentIntentId, r.Amount)).Should()
       .BeEquivalentTo(new[] { ("int_1", 20m), ("int_2", 34.6m) });
@@ -53,7 +53,7 @@ public class WithdrawalLegExecutionTests
     var p = await w.Create(OwnerPicks);
     w.SyncVerified = false;
 
-    var refused = await w.Svc.Approve(p.Id);
+    var refused = await w.Approve(p.Id);
     Code(refused).Should().Be("sync_unverified");
     w.Gateway.RefundCalls.Should().BeEmpty();
     w.Gateway.PayoutCalls.Should().BeEmpty();
@@ -62,7 +62,7 @@ public class WithdrawalLegExecutionTests
     w.State.Balance.WithdrawReserve.Should().Be(56);
 
     w.SyncVerified = true;
-    await w.Ok(w.Svc.Approve(p.Id));
+    await w.Ok(w.Approve(p.Id));
     w.Gateway.RefundCalls.Should().HaveCount(1);
     w.Gateway.PayoutCalls.Should().HaveCount(1);
   }
@@ -72,7 +72,7 @@ public class WithdrawalLegExecutionTests
   {
     var w = new LegWorld().Card(1, 20, ageDays: 10).Card(2, 30, ageDays: 1).PayNow(3, 10);
     var p = await w.Create(LegWorld.Picks((1, 20), (2, 30), (3, 10)));
-    await w.Ok(w.Svc.Approve(p.Id));
+    await w.Ok(w.Approve(p.Id));
 
     // fee 1.5 comes off PayNow first (10 of it), then 0.5 off the newest card piece
     var cards = w.Now_(p.Id).Legs.Where(l => l.Rail == WithdrawalLegRail.Card).OrderBy(l => l.LegNo).ToArray();
@@ -104,9 +104,9 @@ public class WithdrawalLegExecutionTests
   {
     var w = Owner();
     var p = await w.Create(OwnerPicks);
-    var first = await w.Ok(w.Svc.Approve(p.Id));
-    await w.Svc.Approve(p.Id);
-    await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => w.Svc.Approve(p.Id)));
+    var first = await w.Ok(w.Approve(p.Id));
+    await w.Approve(p.Id);
+    await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => w.Approve(p.Id)));
 
     w.Gateway.RefundCalls.Select(c => c.RequestId).Distinct().Should().HaveCount(1);
     w.Gateway.PayoutCalls.Select(c => c.RequestId).Distinct().Should().HaveCount(1);
@@ -126,7 +126,7 @@ public class WithdrawalLegExecutionTests
     var p = await w.Create(OwnerPicks);
     w.State.Balance.Should().Be(new WalletRecord { Usable = 0, BookingReserve = 0, WithdrawReserve = 56 });
 
-    await w.Ok(w.Svc.Approve(p.Id));
+    await w.Ok(w.Approve(p.Id));
     w.AssertPieces();
     w.State.Balance.WithdrawReserve.Should().Be(56);
 
@@ -155,7 +155,7 @@ public class WithdrawalLegExecutionTests
   {
     var w = Owner();
     var p = await w.Create(OwnerPicks);
-    await w.Ok(w.Svc.Approve(p.Id));
+    await w.Ok(w.Approve(p.Id));
     await w.Settle(p, 1);
     await w.Settle(p, 1); // replay of the card event before the PayNow one
     w.Count(TransactionType.WithdrawComplete).Should().Be(0);
@@ -182,7 +182,7 @@ public class WithdrawalLegExecutionTests
   {
     var w = Owner();
     var p = await w.Create(OwnerPicks);
-    await w.Ok(w.Svc.Approve(p.Id));
+    await w.Ok(w.Approve(p.Id));
     var before = w.Now_(p.Id);
     var ledger = w.Ledger.Count;
 
@@ -212,7 +212,7 @@ public class WithdrawalLegExecutionTests
   {
     var w = new LegWorld().PayNow(1, 26);
     var p = await w.Create(LegWorld.Picks((1, 26)));
-    await w.Ok(w.Svc.Approve(p.Id));
+    await w.Ok(w.Approve(p.Id));
     await w.Settle(p, 1);
     var ledger = w.Ledger.ToList();
     var balance = w.State.Balance;
@@ -234,7 +234,7 @@ public class WithdrawalLegExecutionTests
   {
     var w = new LegWorld().Card(1, 30);
     var p = await w.Create(LegWorld.Picks((1, 30)), null, null);
-    await w.Ok(w.Svc.Approve(p.Id));
+    await w.Ok(w.Approve(p.Id));
     var leg = w.Now_(p.Id).Legs.Single();
     leg.Net.Should().Be(29.25m);
     await w.Ok(w.Svc.ObserveRefund(p.Id, 1, 1, LegGateway.RefundId($"{p.Id}-L1-1"), PayoutOutcome.Failed, "FAILED"));
@@ -264,7 +264,7 @@ public class WithdrawalLegExecutionTests
     detailed.Status.Status.Should().Be(WithdrawStatus.Pending);
     detailed.Record.PayNowNumber.Should().Be(LegWorld.StoredPhone);
 
-    await w.Ok(w.Svc.Approve(p.Id));
+    await w.Ok(w.Approve(p.Id));
     var payout = w.Gateway.PayoutCalls.Should().ContainSingle().Subject;
     (payout.RequestId, payout.Amount, payout.PayNowNumber).Should().Be(($"{p.Id}-L2-1", 29.25m, LegWorld.StoredPhone));
     w.Gateway.RefundCalls.Should().HaveCount(1, "the failed card leg is never re-sent");
@@ -284,7 +284,7 @@ public class WithdrawalLegExecutionTests
     var p = await w.Create(LegWorld.Picks((1, 30)), null, null);
     var pendingLeg = p.Legs.Single().Id;
     Code(await w.Svc.SwitchToPayNow(p.Id, pendingLeg)).Should().Be("leg_not_failed");
-    await w.Ok(w.Svc.Approve(p.Id));
+    await w.Ok(w.Approve(p.Id));
     Code(await w.Svc.SwitchToPayNow(p.Id, pendingLeg)).Should().Be("leg_not_failed", "in flight is not failed");
     Code(await w.Svc.SwitchToPayNow(p.Id, Guid.NewGuid())).Should().Be("leg_not_failed");
     w.Now_(p.Id).Legs.Should().ContainSingle();
@@ -318,7 +318,7 @@ public class WithdrawalLegExecutionTests
     merged.Legs.Single(l => l.Id == card.Id).Status.Should().Be(WithdrawalLegStatus.SwitchedToPayNow);
     merged.Legs.Should().HaveCount(2);
 
-    await w.Ok(w.Svc.Approve(p.Id));
+    await w.Ok(w.Approve(p.Id));
     var payout = w.Gateway.PayoutCalls.Should().ContainSingle().Subject;
     (payout.RequestId, payout.Amount).Should().Be(($"{p.Id}-L2-1", 54.6m));
     await w.Settle(p, 2);
@@ -332,7 +332,7 @@ public class WithdrawalLegExecutionTests
   {
     var w = Owner();
     var p = await w.Create(OwnerPicks);
-    await w.Ok(w.Svc.Approve(p.Id)); // both legs are now in flight
+    await w.Ok(w.Approve(p.Id)); // both legs are now in flight
     var cardLeg = w.Now_(p.Id).Legs.Single(l => l.Rail == WithdrawalLegRail.Card);
     await w.Ok(w.Svc.ObserveRefund(p.Id, 1, 1, LegGateway.RefundId($"{p.Id}-L1-1"), PayoutOutcome.Failed, "FAILED"));
 
@@ -345,7 +345,7 @@ public class WithdrawalLegExecutionTests
     var added = legs[2];
     (added.LegNo, added.Rail, added.Gross, added.Fee, added.Net).Should().Be((3, WithdrawalLegRail.PayNow, 30m, 0m, 30m));
 
-    await w.Ok(w.Svc.Approve(p.Id));
+    await w.Ok(w.Approve(p.Id));
     w.Gateway.PayoutCalls.Select(c => (c.RequestId, c.Amount)).Should()
       .BeEquivalentTo(new[] { ($"{p.Id}-L2-1", 24.6m), ($"{p.Id}-L3-1", 30m) });
     await w.Settle(p, 2);
@@ -388,7 +388,7 @@ public class WithdrawalLegExecutionTests
   {
     var w = Owner();
     var p = await w.Create(OwnerPicks);
-    await w.Ok(w.Svc.Approve(p.Id));
+    await w.Ok(w.Approve(p.Id));
     await w.Settle(p, 1);
     await w.Ok(w.Svc.ObservePayout(p.Id, 2, 1, LegGateway.TransferId($"{p.Id}-L2-1"), PayoutOutcome.Failed, "FAILED", "rejected"));
     var pn = w.Now_(p.Id).Legs.Single(l => l.LegNo == 2);
@@ -418,7 +418,7 @@ public class WithdrawalLegExecutionTests
     // the request timed out: we cannot know whether the gateway moved money
     w.Gateway.RefundBehavior = _ => new TimeoutException("synthetic timeout");
     w.Gateway.PayoutBehavior = _ => new TimeoutException("synthetic timeout");
-    await w.Svc.Approve(p.Id);
+    await w.Approve(p.Id);
 
     (await w.Svc.Reject(p.Id, "admin", "x")).IsFailure().Should().BeTrue("a request that may have landed cannot be rejected");
     (await w.Svc.Cancel(p.Id, LegWorld.UserId, "x")).IsFailure().Should().BeTrue();
@@ -452,7 +452,7 @@ public class WithdrawalLegExecutionTests
 
     foreach (var result in new[] {
       await w.Svc.SwitchToPayNow(p.Id, legId), await w.Svc.MarkPaid(p.Id, legId, "admin", new MemoryStream([1])),
-      await w.Svc.Approve(p.Id), await w.Svc.Sync(p.Id),
+      await w.Approve(p.Id), await w.Svc.Sync(p.Id),
     })
       result.IsFailure().Should().BeTrue();
 

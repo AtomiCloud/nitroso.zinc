@@ -31,6 +31,7 @@ public interface IWithdrawalLegService
   Task<Result<WithdrawalPrincipal>> SwitchToPayNow(Guid id, Guid legId);
   Task<Result<WithdrawalPrincipal>> MarkPaid(Guid id, Guid legId, string completerId, Stream receipt);
   Task<Result<WithdrawalPrincipal>> Reconcile(Guid id);
+  Task<Result<WithdrawalPrincipal>> Reconcile(Guid id, bool countInconclusive) => Reconcile(id);
   Task<Result<WithdrawalPrincipal>> ObserveRefund(Guid id, int legNo, int attempt, string refundId,
     PayoutOutcome outcome, string? status, string? arn = null);
   Task<Result<WithdrawalPrincipal>> ObservePayout(Guid id, int legNo, int attempt, string transferId,

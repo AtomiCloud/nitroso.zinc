@@ -1260,7 +1260,7 @@ public class WithdrawalService(
   // moves money itself.
   public async Task<Result<WithdrawalPrincipal>> Reconcile(Guid id, bool countInconclusive = true)
   {
-    var routed = await RouteLegs(id, s => s.Reconcile(id));
+    var routed = await RouteLegs(id, s => s.Reconcile(id, countInconclusive));
     if (routed != null) return routed.Value;
     var read = await repo.Get(id, null).NullToError(id.ToString());
     if (read.IsFailure())

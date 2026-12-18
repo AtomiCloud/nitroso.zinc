@@ -14,12 +14,12 @@ public class WithdrawalLegRedriveTests
     var w = World(card);
     var created = await w.Create(LegWorld.Picks((1, 10)));
     FailCreate(w, card);
-    (await w.Svc.Approve(created.Id)).IsFailure().Should().BeTrue();
+    (await w.Approve(created.Id)).IsFailure().Should().BeTrue();
     var first = w.Now_(created.Id).Legs.Single();
     first.Status.Should().Be(WithdrawalLegStatus.Processing);
     first.Attempt.Should().Be(1);
     RecoverCreate(w);
-    (await w.Svc.Approve(created.Id)).IsSuccess().Should().BeTrue();
+    (await w.Approve(created.Id)).IsSuccess().Should().BeTrue();
     var current = w.Now_(created.Id).Legs.Single();
     current.Attempt.Should().Be(first.Attempt);
     current.RequestId.Should().Be(first.RequestId);
@@ -46,13 +46,13 @@ public class WithdrawalLegRedriveTests
     var w = World(card);
     var created = await w.Create(LegWorld.Picks((1, 10)));
     FailCreate(w, card);
-    (await w.Svc.Approve(created.Id)).IsFailure().Should().BeTrue();
+    (await w.Approve(created.Id)).IsFailure().Should().BeTrue();
     var p = w.Store[created.Id];
     w.Store[created.Id] = p with { Legs = p.Legs.Select(l => l with {
       Payout = l.Payout! with { RequestedAt = Now.AddDays(-6) },
     }).ToArray() };
     RecoverCreate(w);
-    (await w.Svc.Approve(created.Id)).IsFailure().Should().BeTrue();
+    (await w.Approve(created.Id)).IsFailure().Should().BeTrue();
     (w.Gateway.RefundCalls.Count + w.Gateway.PayoutCalls.Count).Should().Be(1);
     w.State.Balance.WithdrawReserve.Should().Be(10);
     w.Now_(created.Id).Legs.Single().Attempt.Should().Be(1);
@@ -65,10 +65,10 @@ public class WithdrawalLegRedriveTests
     var w = World(true);
     var p = await w.Create(LegWorld.Picks((1, 10)));
     FailCreate(w, true);
-    (await w.Svc.Approve(p.Id)).IsFailure().Should().BeTrue();
+    (await w.Approve(p.Id)).IsFailure().Should().BeTrue();
     RecoverCreate(w);
     w.SyncVerified = false;
-    var refused = await w.Svc.Approve(p.Id);
+    var refused = await w.Approve(p.Id);
     refused.FailureOrDefault().Should().BeOfType<Domain.Exceptions.WithdrawalPiecesException>()
       .Which.Code.Should().Be("sync_unverified");
     w.Gateway.RefundCalls.Should().ContainSingle();

@@ -49,7 +49,7 @@ public class WithdrawalLegSnapshotTests
     var sync = w.Sync.Answer;
     w.Sync.Answer = intents => {
       w.Sync.Answer = sync;
-      var concurrent = w.Svc.Approve(p.Id).GetAwaiter().GetResult();
+      var concurrent = w.Approve(p.Id).GetAwaiter().GetResult();
       concurrent.IsSuccess().Should().BeTrue(concurrent.FailureOrDefault()?.ToString());
       return sync!(intents);
     };

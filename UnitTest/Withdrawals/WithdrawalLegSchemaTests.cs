@@ -23,6 +23,40 @@ namespace UnitTest.Withdrawals;
 public class WithdrawalLegSchemaTests
 {
   [Fact]
+  public void Refusal_and_dispatch_audit_model_matches_the_migration_snapshot_without_connecting()
+  {
+    using var db = Context(); db.Database.HasPendingModelChanges().Should().BeFalse();
+  }
+  [Theory]
+  [InlineData(null, false)]
+  [InlineData("former-manual-paying-admin", true)]
+  public void Leg_completion_audit_and_create_refusal_round_trip(string? completerId, bool createRefused)
+  {
+    var leg = Example().Legs.Single() with { CompleterId = completerId, CreateRefused = createRefused };
+    var data = new WithdrawalLegData { Id = leg.Id }.Update(leg);
+    var mapped = data.ToDomain();
+    mapped.CompleterId.Should().Be(completerId);
+    mapped.CreateRefused.Should().Be(createRefused);
+    mapped.PostSettlementFailure.Should().Be(leg.PostSettlementFailure);
+  }
+
+  [Fact]
+  public void Leg_completion_audit_is_nullable_text_without_a_user_fk_and_refusal_defaults_false()
+  {
+    using var db = Context();
+    var leg = db.GetService<IDesignTimeModel>().Model.FindEntityType(typeof(WithdrawalLegData))!;
+    leg.FindProperty("CompleterId")!.IsNullable.Should().BeTrue();
+    leg.FindProperty("CompleterId")!.GetColumnType().Should().Be("text");
+    leg.FindProperty("CompleterId")!.GetMaxLength().Should().BeNull();
+    leg.GetForeignKeys().Should().NotContain(x => x.Properties.Any(p => p.Name == "CompleterId"));
+    leg.FindProperty("CreateRefused")!.IsNullable.Should().BeFalse();
+    leg.FindProperty("CreateRefused")!.GetDefaultValue().Should().Be(false);
+    new WithdrawalLegData().CreateRefused.Should().BeFalse();
+    Example().Legs.Single().CreateRefused.Should().BeFalse();
+    db.Database.GetDbConnection().State.Should().Be(global::System.Data.ConnectionState.Closed);
+  }
+
+  [Fact]
   public void Manual_completion_retires_the_failure_signal_even_when_gateway_failure_evidence_is_retained()
   {
     var leg = Example().Legs.Single() with {

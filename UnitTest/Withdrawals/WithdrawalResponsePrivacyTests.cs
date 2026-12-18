@@ -21,6 +21,26 @@ public class WithdrawalResponsePrivacyTests
   private const string RawError = "provider-body-with-private-payout-details";
 
   [Theory]
+  [InlineData(WithdrawalFlow.Legacy, 200)]
+  [InlineData(WithdrawalFlow.Pieces, 403)]
+  public async Task Tin_can_approve_legacy_but_pieces_requires_a_human_admin(WithdrawalFlow flow, int status)
+  {
+    var withdrawal = Example(); withdrawal = withdrawal with { Principal = withdrawal.Principal with { Flow = flow } };
+    var service = DispatchProxy.Create<IWithdrawalService, ServiceProxy>(); var proxy = (ServiceProxy)(object)service;
+    proxy.Withdrawal = withdrawal;
+    var c = new WithdrawalController(service, new(), new(), new(), new(), new(), new(),
+      new WithdrawalImageEnricher(new NoFilesStorage()), null!, null!, new Snapshot<WithdrawalOption>(new()), new Auth("tin")) {
+      ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext {
+        User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, "tin")], "test")),
+      } },
+    };
+    var result = await c.Approve(withdrawal.Principal.Id, new(null, []));
+    var actual = result.Result is ObjectResult body ? body.StatusCode : ((StatusCodeResult)result.Result!).StatusCode;
+    actual.Should().Be(status);
+    proxy.Calls.Count(x => x == nameof(IWithdrawalService.Approve)).Should().Be(flow == WithdrawalFlow.Legacy ? 1 : 0);
+  }
+
+  [Theory]
   [InlineData(false)]
   [InlineData(true)]
   public async Task Root_create_returns_201_with_an_authorized_location_and_200_on_replay(bool replayed)
@@ -167,7 +187,7 @@ public class WithdrawalResponsePrivacyTests
       var method = targetMethod!.Name;
       Calls.Add(method);
       return method switch {
-        nameof(IWithdrawalService.Cancel) or nameof(IWithdrawalService.Create) =>
+        nameof(IWithdrawalService.Cancel) or nameof(IWithdrawalService.Create) or nameof(IWithdrawalService.Approve) =>
           Task.FromResult<Result<WithdrawalPrincipal>>(Withdrawal.Principal),
         nameof(IWithdrawalService.Get) => Task.FromResult<Result<Withdrawal?>>(Withdrawal),
         nameof(IWithdrawalService.Search) => Task.FromResult<Result<IEnumerable<WithdrawalPrincipal>>>(new[] { Withdrawal.Principal }),

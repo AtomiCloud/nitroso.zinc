@@ -466,6 +466,16 @@ public class WithdrawalQuoterTests
 
     WithdrawalQuoter.Check(token, input, Now.AddMinutes(9), out var fresh).Should().Be(QuoteTokenCheck.Valid);
     fresh!.QuoteHash.Should().Be(token);
+    // a replacement for a changed/expired quote is issued NOW, never with the old token's time
+    var later = Now.AddMinutes(11);
+    WithdrawalQuoter.Check(token, input, later, out var replacement).Should().Be(QuoteTokenCheck.Expired);
+    replacement!.IssuedAt.Should().Be(later);
+    replacement.ExpiresAt.Should().Be(later.AddMinutes(10));
+    var changedInput = Input(Build(null, Card(1, 20m, 10m)), 0.5m, new QuotePick(Id(1), 20m));
+    WithdrawalQuoter.Check(token, changedInput, Now.AddMinutes(1), out var changedQuote).Should().Be(QuoteTokenCheck.Changed);
+    changedQuote!.IssuedAt.Should().Be(Now.AddMinutes(1));
+    WithdrawalQuoter.Check("junk", input, Now, out var none).Should().Be(QuoteTokenCheck.Malformed);
+    none.Should().BeNull();
     WithdrawalQuoter.Check(token, input with { IssuedAt = Now.AddMinutes(9) }, Now.AddMinutes(9), out _)
       .Should().Be(QuoteTokenCheck.Valid); // the token's issue time wins, not the request's
     WithdrawalQuoter.Check(token, input, Now.AddMinutes(10).AddSeconds(1), out _).Should().Be(QuoteTokenCheck.Expired);

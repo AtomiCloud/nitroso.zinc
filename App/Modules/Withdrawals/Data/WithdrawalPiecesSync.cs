@@ -165,16 +165,31 @@ public class WithdrawalPiecesSync(
       var stamp = this.Clock.GetTimestamp();
       seq = Interlocked.Increment(ref sequence);
       // One intent at a time (the source serialises per wallet anyway), each on
-      // its own: when the budget runs out, the intents already read are KEPT
-      // instead of being thrown away with the one that timed out.
+      // its own and REMEMBERED the moment it is read: when the budget runs out or
+      // the caller leaves, the intents already read are kept, not thrown away.
+      // Oldest knowledge first (never-read, then least recently read), and a
+      // non-forced sync skips what is still fresh: repeated requests therefore
+      // always make progress through a long list instead of re-reading its head.
+      var before = this.Snapshot(walletId, intentIds);
+      var stillFresh = fresh
+        ? new HashSet<string>()
+        : intentIds.Where(id => before.TryGetValue(id, out var k) && k.Vouched && this.Age(k.Stamp, stamp) is { } age && age >= TimeSpan.Zero && age < FreshFor).ToHashSet();
+      var order = intentIds
+        .Where(id => !stillFresh.Contains(id))
+        .OrderBy(id => before.TryGetValue(id, out var k) ? k.Stamp : long.MinValue)
+        .ToArray();
       var facts = new Dictionary<string, GatewayIntentFact>(StringComparer.Ordinal);
-      foreach (var id in intentIds)
+      foreach (var id in order)
       {
         try
         {
           var one = await source.Fetch(walletId, [id], true, budget.Token);
           if (one.TryGetValue(id, out var f))
+          {
             facts[id] = f;
+            if (f.Verified)
+              this.Remember(walletId, id, f, start, stamp, seq); // when the read began, not when it ended
+          }
         }
         catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
         {
@@ -184,10 +199,8 @@ public class WithdrawalPiecesSync(
         }
       }
       var now = this.Clock.GetUtcNow().UtcDateTime;
-      foreach (var id in intentIds)
-        if (facts.TryGetValue(id, out var fact) && fact.Verified)
-          this.Remember(walletId, id, fact, start, stamp, seq); // when the read began, not when it ended
-        else
+      foreach (var id in order)
+        if (!(facts.TryGetValue(id, out var fact) && fact.Verified))
           this.Fail(walletId, id, seq);
       ct.ThrowIfCancellationRequested(); // the caller gave up: what was read is kept, nothing is answered
       // every intent we hold a fact for: just read (verified) or last-known (flagged)
@@ -195,7 +208,7 @@ public class WithdrawalPiecesSync(
         this.Snapshot(walletId, intentIds),
         intentIds,
         now,
-        id => facts.TryGetValue(id, out var f) && f.Verified
+        id => stillFresh.Contains(id) || (facts.TryGetValue(id, out var f) && f.Verified)
       );
     }
     catch (Exception e) when (e is OperationCanceledException && ct.IsCancellationRequested)

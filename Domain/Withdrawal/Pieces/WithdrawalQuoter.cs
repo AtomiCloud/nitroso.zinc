@@ -311,20 +311,30 @@ public static class WithdrawalQuoter
   // CURRENT state produces? `input` is a fresh quote request for the same picks
   // (its IssuedAt is ignored: the token's own issue time is used, so the hash
   // is comparable). Valid / Malformed / Expired / Changed.
+  //
+  // `fresh`: the quote to answer with. For Valid it is the same quote. For
+  // Changed (and Expired) it is the quote the CURRENT state produces, issued NOW
+  // (never with the old token's time, so its life is a full ten minutes and no
+  // longer); null when the picks cannot be quoted at all or the token is malformed.
   public static QuoteTokenCheck Check(string? token, QuoteInput input, DateTime now, out WithdrawalQuote? fresh)
   {
     fresh = null;
     if (!QuoteToken.TryParse(token, out var issuedAt, out _))
       return QuoteTokenCheck.Malformed;
+    var replacement = Quote(input with { IssuedAt = now });
+    if (replacement.IsSuccess())
+      fresh = replacement.Get();
     if (!QuoteToken.IsFresh(issuedAt, now))
       return QuoteTokenCheck.Expired;
     var q = Quote(input with { IssuedAt = issuedAt });
     if (q.IsFailure())
       return QuoteTokenCheck.Changed;
-    fresh = q.Get();
-    return string.Equals(q.Get().QuoteHash, Truncated(token), StringComparison.Ordinal)
-      ? QuoteTokenCheck.Valid
-      : QuoteTokenCheck.Changed;
+    if (string.Equals(q.Get().QuoteHash, Truncated(token), StringComparison.Ordinal))
+    {
+      fresh = q.Get();
+      return QuoteTokenCheck.Valid;
+    }
+    return QuoteTokenCheck.Changed;
   }
 
   private static string? Truncated(string? token) => token?.Trim();

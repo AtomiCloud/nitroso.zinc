@@ -85,7 +85,7 @@ public class WithdrawalPiecesSyncTests
     clock[0] = Now.AddSeconds(30);
     source.Behave = (ids, _) => Task.FromResult<IReadOnlyDictionary<string, GatewayIntentFact>>(
       ids.ToDictionary(i => i, i => Fact(i, i == "int_A" ? 4m : 10m))); // a dashboard refund on A shows up
-    await sync.Sync(WalletId0, "u", ["int_A", "int_B"], false);
+    await sync.Sync(WalletId0, "u", ["int_A", "int_B"], true);
     clock[0] = Now.AddSeconds(40);
     var back = await sync.Sync(WalletId0, "u", ["int_A"], false); // back to {A} inside the 60 s
     back.Facts["int_A"].CapturedAmount.Should().Be(4m); // the newest read, not the stale {A} answer
@@ -198,6 +198,48 @@ public class WithdrawalPiecesSyncTests
   }
 
   [Fact]
+  public async Task A_caller_cancelling_keeps_what_was_already_read()
+  {
+    var (sync, source, clock) = Make();
+    using var cts = new CancellationTokenSource();
+    source.Behave = async (ids, ct) =>
+    {
+      if (ids.Single() == "int_B")
+      {
+        cts.Cancel(); // the caller leaves while B is in flight
+        await Task.Delay(TimeSpan.FromSeconds(30), ct);
+      }
+      return ids.ToDictionary(i => i, i => Fact(i, 4m)); // A: a reduced room
+    };
+    var act = () => sync.Sync(WalletId0, "u", ["int_A", "int_B"], true, cts.Token);
+    await act.Should().ThrowAsync<OperationCanceledException>();
+    source.Behave = (_, _) => throw new InvalidOperationException("down");
+    clock[0] = Now.AddSeconds(100);
+    var r = await sync.Sync(WalletId0, "u", ["int_A"], false); // refresh fails: falls back to what A reported
+    (r.Verified, r.Facts["int_A"].CapturedAmount).Should().Be((false, 4m));
+  }
+
+  [Fact]
+  public async Task Repeated_requests_make_progress_through_a_long_list_instead_of_rereading_its_head()
+  {
+    var (sync, source, clock) = Make(TimeSpan.FromMilliseconds(250));
+    var read = new List<string>();
+    source.Behave = async (ids, ct) =>
+    {
+      read.Add(ids.Single());
+      await Task.Delay(100, ct); // three intents cannot all fit in the 250 ms budget
+      return ids.ToDictionary(i => i, i => Fact(i, 5m));
+    };
+    string[] all = ["int_A", "int_B", "int_C"];
+    var first = await sync.Sync(WalletId0, "u", all, false);
+    first.Verified.Should().BeFalse(); // C ran out of time
+    clock[0] = Now.AddSeconds(1);
+    var second = await sync.Sync(WalletId0, "u", all, false);
+    second.Verified.Should().BeTrue(); // A and B are still fresh and skipped: C got its turn
+    second.Facts.Keys.Should().BeEquivalentTo(all);
+  }
+
+  [Fact]
   public async Task A_caller_cancelling_mid_refresh_still_stops_the_old_fact_being_served_as_fresh()
   {
     var (sync, source, clock) = Make();
@@ -246,7 +288,7 @@ public class WithdrawalPiecesSyncTests
     var (sync, source, _) = Make();
     await sync.Sync(WalletId0, "u", One, false);
     var two = await sync.Sync(WalletId0, "u", ["int_1", "int_2"], false);
-    source.Calls.Should().Be(3); // 1, then both of the new set
+    source.Calls.Should().Be(2); // int_1 is still fresh and is not re-read: only the new intent is
     two.Facts.Keys.Should().BeEquivalentTo("int_1", "int_2");
   }
 
@@ -305,7 +347,7 @@ public class WithdrawalPiecesSyncTests
   {
     var (sync, source, clock) = Make(TimeSpan.FromMilliseconds(50));
     await sync.Sync(WalletId0, "u", ["int_1"], false); // int_1 read at Now
-    clock[0] = Now.AddSeconds(40);
+    clock[0] = Now.AddSeconds(100);
     source.Behave = async (_, ct) => { await Task.Delay(TimeSpan.FromSeconds(30), ct); return null!; };
 
     var r = await sync.Sync(WalletId0, "u", ["int_1", "int_2"], false); // a new card deposit appeared

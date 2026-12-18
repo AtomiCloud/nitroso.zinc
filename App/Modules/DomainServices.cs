@@ -263,10 +263,13 @@ public static class DomainServices
     // recurring sync so fee data accrues without the manual endpoint
     s.AddHostedService<GatewayFeeSyncWorker>();
 
-    // Airwallex background jobs: one pod per tick (advisory lock), and one
-    // pacer per scope (= per tick, or per admin request) for spacing + 429
-    // backoff. Only background syncs take the pacer; deposits, payouts and
-    // webhooks call the client directly and are unchanged.
+    // Airwallex background jobs: one pod per tick (advisory lock + shared
+    // last-run time), and one pacer per scope for spacing + 429 backoff. The
+    // pacer is taken by the gateway-fee sync service (so BOTH the hourly
+    // worker and the admin POST payment/gateway-fees/sync endpoint are paced,
+    // per request), the account-fee and KTMB top-up sweeps, and the refund ARN
+    // backfill. Deposits, payouts and webhooks call the client directly and
+    // are unchanged.
     s.AddScoped<IBackgroundJobLock, PostgresBackgroundJobLock>();
     s.AddScoped(sp => new GatewayCallPacer(
       sp.GetRequiredService<IOptions<BackgroundSyncOption>>().Value.ToPacing()

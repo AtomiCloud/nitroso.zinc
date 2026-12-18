@@ -14,6 +14,11 @@ public static class BackgroundJitter
     return min + TimeSpan.FromTicks((long)(random.NextDouble() * (max - min).Ticks));
   }
 
+  // the shortest gap between two runs of a job across the fleet: the
+  // shortest jittered interval, so one pod's own schedule is never refused
+  public static TimeSpan MinGap(TimeSpan interval, double fraction) =>
+    TimeSpan.FromTicks((long)(interval.Ticks * (1d - Math.Clamp(fraction, 0d, 0.99d))));
+
   // the interval scaled by a uniformly random factor in [1 - p, 1 + p]
   public static TimeSpan NextInterval(Random random, TimeSpan interval, double fraction)
   {
@@ -28,6 +33,10 @@ public static class BackgroundJitter
 //     all fire at once), then runs every Interval +/- jitter
 //   - runs each tick under a per-job advisory lock: a pod that cannot take it
 //     skips the tick, so only ONE pod talks to the gateway at a time
+//   - and, under that lock, only when the job's shared last start (database
+//     clock) is at least Interval x (1 - jitter) ago: every pod keeps its own
+//     timer, but the job runs about once per interval across the fleet, not
+//     once per pod
 //   - runs each tick in a fresh DI scope (DbContext, pacer) and never lets a
 //     failure escape: it is logged and the next tick retries
 public abstract class SingleRunnerJob(
@@ -78,8 +87,8 @@ public abstract class SingleRunnerJob(
     }
   }
 
-  // One tick. true = this pod ran it; false = another pod holds the lock or
-  // the tick failed (logged).
+  // One tick. true = this pod ran it; false = another pod holds the lock,
+  // another pod ran the job less than MinGap ago, or the tick failed (logged).
   public async Task<bool> TickOnce(CancellationToken ct)
   {
     try
@@ -96,7 +105,22 @@ public abstract class SingleRunnerJob(
         return false;
       }
       await using (held)
+      {
+        var minGap = BackgroundJitter.MinGap(
+          this.Interval,
+          options.CurrentValue.IntervalJitterPercent / 100d
+        );
+        if (!await held.TryClaimRun(minGap, ct))
+        {
+          logger.LogInformation(
+            "Background job '{Job}' skipped this tick: it already ran less than {MinGap} ago",
+            this.JobKey,
+            minGap
+          );
+          return false;
+        }
         await this.Run(scope.ServiceProvider, ct);
+      }
       return true;
     }
     catch (OperationCanceledException) when (ct.IsCancellationRequested)

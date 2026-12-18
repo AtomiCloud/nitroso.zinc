@@ -27,22 +27,36 @@ public class BackgroundJobTests
   internal static Options NoDelay() =>
     new(new BackgroundSyncOption { InitialDelayMinSeconds = 0, InitialDelayMaxSeconds = 0 });
 
-  // in-memory stand-in for the advisory lock: one holder per key
+  // in-memory stand-in for the advisory lock + the shared last-run table:
+  // one holder per key, and a "database clock" the test moves by hand
   internal sealed class FakeLock : IBackgroundJobLock
   {
     private readonly HashSet<string> held = [];
+    public Dictionary<string, DateTime> LastStarted { get; } = [];
+    public DateTime DbNow = new(2026, 12, 18, 10, 0, 0, DateTimeKind.Utc);
     public List<string> Released { get; } = [];
 
-    public Task<IAsyncDisposable?> TryAcquire(string jobKey, CancellationToken ct = default)
+    public Task<IBackgroundJobLease?> TryAcquire(string jobKey, CancellationToken ct = default)
     {
       lock (this.held)
         if (!this.held.Add(jobKey))
-          return Task.FromResult<IAsyncDisposable?>(null);
-      return Task.FromResult<IAsyncDisposable?>(new Handle(this, jobKey));
+          return Task.FromResult<IBackgroundJobLease?>(null);
+      return Task.FromResult<IBackgroundJobLease?>(new Handle(this, jobKey));
     }
 
-    private sealed class Handle(FakeLock owner, string key) : IAsyncDisposable
+    private sealed class Handle(FakeLock owner, string key) : IBackgroundJobLease
     {
+      public Task<bool> TryClaimRun(TimeSpan minGap, CancellationToken ct = default)
+      {
+        lock (owner.held)
+        {
+          if (owner.LastStarted.TryGetValue(key, out var last) && last > owner.DbNow - minGap)
+            return Task.FromResult(false);
+          owner.LastStarted[key] = owner.DbNow;
+          return Task.FromResult(true);
+        }
+      }
+
       public ValueTask DisposeAsync()
       {
         lock (owner.held)
@@ -153,8 +167,37 @@ public class BackgroundJobTests
 
     gate.SetResult();
     (await running).Should().BeTrue();
-    (await podB.TickOnce(CancellationToken.None)).Should().BeTrue("the lock is free again");
+    jobLock.Released.Should().Equal("test-job");
+  }
+
+  [Fact]
+  public async Task Right_after_one_pods_run_another_pods_tick_is_skipped_until_the_interval_passed()
+  {
+    var jobLock = new FakeLock();
+    var podA = new TestJob(Scopes(jobLock), NoDelay());
+    var podB = new TestJob(Scopes(jobLock), NoDelay());
+
+    (await podA.TickOnce(CancellationToken.None)).Should().BeTrue();
+    jobLock.DbNow += TimeSpan.FromMinutes(1);
+    (await podB.TickOnce(CancellationToken.None)).Should().BeFalse("pod A ran a minute ago");
+
+    // min gap = 1 h x (1 - 10%) = 54 min, on the database clock
+    jobLock.DbNow += TimeSpan.FromMinutes(52);
+    (await podB.TickOnce(CancellationToken.None)).Should().BeFalse("53 min < 54 min");
+    jobLock.DbNow += TimeSpan.FromMinutes(1);
+    (await podB.TickOnce(CancellationToken.None)).Should().BeTrue("54 min have passed");
+    (await podA.TickOnce(CancellationToken.None)).Should().BeFalse("pod B just ran");
+
+    podA.Runs.Should().Be(1);
     podB.Runs.Should().Be(1);
+    jobLock.Released.Should().HaveCount(5, "every tick released the lock, skipped or not");
+  }
+
+  [Fact]
+  public void The_minimum_gap_is_the_shortest_jittered_interval()
+  {
+    BackgroundJitter.MinGap(TimeSpan.FromHours(1), 0.10).Should().Be(TimeSpan.FromMinutes(54));
+    BackgroundJitter.MinGap(TimeSpan.FromHours(1), 0).Should().Be(TimeSpan.FromHours(1));
   }
 
   [Fact]
@@ -165,6 +208,9 @@ public class BackgroundJobTests
 
     (await job.TickOnce(CancellationToken.None)).Should().BeFalse();
     jobLock.Released.Should().Equal("test-job");
+    // the crashed run still counts as the hour's run; the lock is free
+    (await new TestJob(Scopes(jobLock), NoDelay()).TickOnce(CancellationToken.None)).Should().BeFalse();
+    jobLock.DbNow += TimeSpan.FromHours(1);
     (await new TestJob(Scopes(jobLock), NoDelay()).TickOnce(CancellationToken.None)).Should().BeTrue();
   }
 
@@ -228,8 +274,53 @@ public class BackgroundJobLockPostgresTests(WalletPiecesLivePostgres postgres)
 
     gate.SetResult();
     (await running).Should().BeTrue();
+    (await podB.TickOnce(CancellationToken.None)).Should().BeFalse("pod A's run started moments ago");
+    podB.Runs.Should().Be(0);
+
+    // once the shared last start is an interval old, pod B runs
+    await using (var db = postgres.Context())
+      await db.Database.ExecuteSqlRawAsync(
+        "UPDATE \"BackgroundJobRuns\" SET \"LastStartedAt\" = now() - interval '61 minutes' WHERE \"JobKey\" = 'pg-contention'"
+      );
     (await podB.TickOnce(CancellationToken.None)).Should().BeTrue();
     podB.Runs.Should().Be(1);
+  }
+
+  [LocalPostgresFact]
+  public async Task The_last_run_claim_uses_the_database_clock_and_the_min_gap()
+  {
+    await using var scope = Pod().CreateAsyncScope();
+    var jobLock = scope.ServiceProvider.GetRequiredService<IBackgroundJobLock>();
+    await using var db = postgres.Context();
+
+    await using (var lease = await jobLock.TryAcquire("pg-claim"))
+    {
+      (await lease!.TryClaimRun(TimeSpan.FromMinutes(54))).Should().BeTrue("never ran");
+      (await lease.TryClaimRun(TimeSpan.FromMinutes(54))).Should().BeFalse("just ran");
+    }
+    var first = await db.BackgroundJobRuns.AsNoTracking().SingleAsync(x => x.JobKey == "pg-claim");
+    var dbNow = (await db.Database.SqlQuery<DateTime>($"SELECT now() AS \"Value\"").ToListAsync()).Single();
+    first.LastStartedAt.Should().BeCloseTo(dbNow, TimeSpan.FromMinutes(1));
+
+    // 53 minutes ago: still too recent for a 54 minute gap
+    await db.Database.ExecuteSqlRawAsync(
+      "UPDATE \"BackgroundJobRuns\" SET \"LastStartedAt\" = now() - interval '53 minutes' WHERE \"JobKey\" = 'pg-claim'"
+    );
+    await using (var lease = await jobLock.TryAcquire("pg-claim"))
+      (await lease!.TryClaimRun(TimeSpan.FromMinutes(54))).Should().BeFalse();
+
+    // 55 minutes ago: claimable, and the claim moves the stamp to now()
+    await db.Database.ExecuteSqlRawAsync(
+      "UPDATE \"BackgroundJobRuns\" SET \"LastStartedAt\" = now() - interval '55 minutes' WHERE \"JobKey\" = 'pg-claim'"
+    );
+    await using (var lease = await jobLock.TryAcquire("pg-claim"))
+      (await lease!.TryClaimRun(TimeSpan.FromMinutes(54))).Should().BeTrue();
+    var claimed = await db.BackgroundJobRuns.AsNoTracking().SingleAsync(x => x.JobKey == "pg-claim");
+    claimed.LastStartedAt.Should().BeAfter(dbNow.AddMinutes(-1));
+
+    // other jobs keep their own row
+    await using (var lease = await jobLock.TryAcquire("pg-claim-other"))
+      (await lease!.TryClaimRun(TimeSpan.FromMinutes(54))).Should().BeTrue();
   }
 
   [LocalPostgresFact]
@@ -253,6 +344,7 @@ public class BackgroundJobLockPostgresTests(WalletPiecesLivePostgres postgres)
       Body = () => throw new InvalidOperationException("boom"),
     };
     (await crash.TickOnce(CancellationToken.None)).Should().BeFalse();
+    crash.Runs.Should().Be(1, "it did get to run, then crashed");
 
     await using var scope = Pod().CreateAsyncScope();
     var again = await scope.ServiceProvider.GetRequiredService<IBackgroundJobLock>().TryAcquire("pg-crash");

@@ -4,14 +4,27 @@ using Npgsql;
 
 namespace App.Modules.Common;
 
-// "Only one pod runs this job tick": a Postgres session-level advisory lock
-// with a fixed key per job, taken with pg_try_advisory_lock so a pod that
-// finds it held simply skips its tick instead of waiting.
+// "Only one pod runs this job, about once per interval across the fleet":
+//   - a Postgres session-level advisory lock with a fixed key per job, taken
+//     with pg_try_advisory_lock, so a pod that finds it held simply skips its
+//     tick instead of waiting (no overlap), and
+//   - while holding it, a shared "last run started at" per job key
+//     (BackgroundJobRuns), stamped with the DATABASE clock, so a pod whose
+//     tick comes round shortly after another pod's run skips too (no N runs
+//     an hour with N pods).
 public interface IBackgroundJobLock
 {
   // null = another runner holds it (skip the tick); otherwise dispose the
-  // handle to release the lock
-  Task<IAsyncDisposable?> TryAcquire(string jobKey, CancellationToken ct = default);
+  // lease to release the lock
+  Task<IBackgroundJobLease?> TryAcquire(string jobKey, CancellationToken ct = default);
+}
+
+public interface IBackgroundJobLease : IAsyncDisposable
+{
+  // Atomically: when the job's last run started at least minGap ago (or it
+  // never ran), record now() as its new start and return true; otherwise
+  // change nothing and return false (skip the tick). Database clock only.
+  Task<bool> TryClaimRun(TimeSpan minGap, CancellationToken ct = default);
 }
 
 // The lock lives on its OWN short-lived, NON-POOLED connection (same
@@ -24,13 +37,14 @@ public interface IBackgroundJobLock
 //     the lock in Postgres even when the unlock failed or the pod died
 //   - a non-pooled connection can never hand a still-held lock back to the
 //     pool for some unrelated request to inherit
+// The last-run claim is one autocommit statement on that same connection.
 // Same key derivation as the withdrawal payout lock (hashtextextended).
 public class PostgresBackgroundJobLock(MainDbContext db, ILogger<PostgresBackgroundJobLock> logger)
   : IBackgroundJobLock
 {
   public const string KeyPrefix = "zinc:background-job:";
 
-  public async Task<IAsyncDisposable?> TryAcquire(string jobKey, CancellationToken ct = default)
+  public async Task<IBackgroundJobLease?> TryAcquire(string jobKey, CancellationToken ct = default)
   {
     var builder = new NpgsqlConnectionStringBuilder(db.Database.GetConnectionString())
     {
@@ -58,9 +72,27 @@ public class PostgresBackgroundJobLock(MainDbContext db, ILogger<PostgresBackgro
     }
   }
 
-  private sealed class Held(NpgsqlConnection conn, string jobKey, ILogger logger) : IAsyncDisposable
+  private sealed class Held(NpgsqlConnection conn, string jobKey, ILogger logger) : IBackgroundJobLease
   {
     private bool released;
+
+    public async Task<bool> TryClaimRun(TimeSpan minGap, CancellationToken ct = default)
+    {
+      // the conditional upsert writes only when the stored start is old
+      // enough; RETURNING yields a row only when it wrote
+      await using var cmd = new NpgsqlCommand(
+        """
+        INSERT INTO "BackgroundJobRuns" ("JobKey", "LastStartedAt") VALUES (@job, now())
+        ON CONFLICT ("JobKey") DO UPDATE SET "LastStartedAt" = EXCLUDED."LastStartedAt"
+        WHERE "BackgroundJobRuns"."LastStartedAt" <= now() - @gap
+        RETURNING 1
+        """,
+        conn
+      );
+      cmd.Parameters.AddWithValue("job", jobKey);
+      cmd.Parameters.AddWithValue("gap", minGap < TimeSpan.Zero ? TimeSpan.Zero : minGap);
+      return await cmd.ExecuteScalarAsync(ct) is not null;
+    }
 
     public async ValueTask DisposeAsync()
     {

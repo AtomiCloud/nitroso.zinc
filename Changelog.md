@@ -1,3 +1,18 @@
+## [1.83.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.82.0...v1.83.0) (2026-12-18)
+
+
+### ✨ Features ✨
+
+* **withdrawals:** execute mixed legs with fenced callbacks and failover ([4fa2a36](https://github.com/AtomiCloud/nitroso.zinc/commit/4fa2a36ca6a0c8d8d89439ddf86d7dbca3450244))
+
+
+### 🐛 Bug Fixes 🐛
+
+* **withdrawals:** fence dispatches and recover authoritative leg outcomes ([5cd2716](https://github.com/AtomiCloud/nitroso.zinc/commit/5cd2716c561d9a867a2cabe87df6fc3d2a3e6be9))
+* **withdrawals:** fence each executable leg beneficiary on approval ([e3d85a1](https://github.com/AtomiCloud/nitroso.zinc/commit/e3d85a1017a4a6c3c6385d8aa5c3434b1449e35e))
+* **withdrawals:** refuse pieces approval to any token carrying tin ([37ac36f](https://github.com/AtomiCloud/nitroso.zinc/commit/37ac36f73c7429601bf2560a701fcf5e6a86a594))
+* **withdrawals:** reject null approval snapshot entries ([75a5caf](https://github.com/AtomiCloud/nitroso.zinc/commit/75a5cafcdaa9bd899fe6e7bf3b1c1d70ca48a505))
+
 ## [1.82.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.81.0...v1.82.0) (2026-12-18)
 
 

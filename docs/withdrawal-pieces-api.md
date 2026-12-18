@@ -1,6 +1,6 @@
 # Withdrawal by pieces — API contract (Z5 / Z6 / Z7 / A1)
 
-Status: **contract v1.2** — the source of truth for the zinc implementation
+Status: **contract v1.3** — the source of truth for the zinc implementation
 (Z5 quote, Z6 mixed-leg withdrawals, Z7 emails) and the argon screens (A1).
 Change it only by PR, and bump the version line.
 
@@ -193,10 +193,15 @@ Body `{ "payeeName": null }` (optional override of `payNowFullName`, as today).
 Runs a fresh sync, then:
 
 - refuses `409 sync_unverified` if any non-absorbed leg is unverified;
+- refuses `409 leg_rail_changed` if a Pending card leg no longer qualifies for
+  the card rail (age, refund room, card rail disabled); the leg shows
+  `railChanged: true` + reason and the admin may switch it to PayNow;
 - each card leg → exactly one refund fragment on that leg's payment intent
-  (request id `{withdrawalId}-card-{legId}-{attempt}`);
+  (request id `{withdrawalId}-L{legNo}-{attempt}`; `legNo` 1..n is assigned at
+  create, failover legs take the next number; legacy rows keep their old
+  format; Airwallex request ids are max 64 chars);
 - the PayNow leg → the existing PayNow transfer rail from #87 (request id
-  `{withdrawalId}-paynow-{legId}-{attempt}`, reason `business_expenses`, the reference format already used by #87,
+  `{withdrawalId}-L{legNo}-{attempt}`, reason `business_expenses`, the reference format already used by #87,
   with the PayNow leg amounts), receipt PDF on PAID. The existing
   withdrawal-completed email from #87 is extended by Z7.
 
@@ -208,13 +213,14 @@ Re-syncs now (bypasses the 60 s cache). Returns `WithdrawalRes`.
 
 ### `POST /api/v1/Withdrawal/{id}/legs/{legId}/switch-to-paynow`
 
-Only for a card leg whose refund **definitively** failed. If the PayNow leg
+Only for a card leg whose refund **definitively** failed, or a Pending card
+leg with `railChanged: true`. If the PayNow leg
 is still `Pending` (no transfer created yet), the slices merge into it
 (no new fee). Otherwise (no PayNow leg, or it is Processing/Completed/Failed)
 a **new** PayNow leg is created for exactly those slices, fee 0. A submitted
 transfer is never changed. A withdrawal has at most one PayNow leg at create;
 failover can add more. Every PayNow leg uses request id
-`{withdrawalId}-paynow-{legId}-{attempt}` and gets its own receipt. If the withdrawal has no PayNow
+`{withdrawalId}-L{legNo}-{attempt}` and gets its own receipt. If the withdrawal has no PayNow
 details → withdrawal goes `RequireManualIntervention` with reason
 `paynow_details_required` and the customer is emailed to add them.
 
@@ -258,6 +264,7 @@ the admin paid by hand.
       "refund": { …WithdrawalRefundRes… },             // card legs once created, else null
       "payout": { …WithdrawalPayoutRes… },             // PayNow leg once created, else null (lastError admin-only)
       "definitivelyFailed": false,
+      "railChanged": false, "railChangedReason": null,   // too_old | no_refund_room | card_refund_disabled
       "completedAt": null
     }
   ],
@@ -276,20 +283,22 @@ Create is customer-only (no `userId`).
 Errors use the existing problem JSON; clients match on `code`. `quote_changed`
 adds one top-level field `quote` (a full quote response).
 
-| code                       | status | when                                                                                                        |
-| -------------------------- | ------ | ----------------------------------------------------------------------------------------------------------- |
-| `piece_not_found`          | 404    | a pick's lotId is not this user's piece                                                                     |
-| `piece_not_withdrawable`   | 400    | the pick hits a blocked part (promo, paynow_disabled)                                                       |
-| `amount_invalid`           | 400    | ≤ 0, more than 2 dp, or duplicate lotId in picks                                                            |
-| `amount_exceeds_available` | 400    | pick > piece available (detail names the lotId)                                                             |
-| `quote_changed`            | 409    | create: hash mismatch or expired; body has `quote`                                                          |
-| `paynow_details_required`  | 400    | PayNow part present but name/phone missing                                                                  |
-| `paynow_phone_invalid`     | 400    | phone not an SG mobile                                                                                      |
-| `payee_name_invalid`       | 400    | name length/characters                                                                                      |
-| `withdrawal_flow_upgraded` | 400    | legacy create body while pieces are on                                                                      |
-| `sync_unverified`          | 409    | approve while a leg is unverified                                                                           |
-| `pieces_not_enabled`       | 400    | pieces/quote/new create while `WalletPiecesEnabled = false` (argon then shows the legacy form; also on 404) |
-| `leg_not_failed`           | 409    | switch/mark-paid on a leg not definitively failed                                                           |
+| code                       | status | when                                                                                                                          |
+| -------------------------- | ------ | ----------------------------------------------------------------------------------------------------------------------------- |
+| `piece_not_found`          | 404    | a pick's lotId is not this user's piece                                                                                       |
+| `piece_not_withdrawable`   | 400    | the pick hits a blocked part (promo, paynow_disabled)                                                                         |
+| `amount_invalid`           | 400    | ≤ 0, more than 2 dp, or duplicate lotId in picks                                                                              |
+| `amount_exceeds_available` | 400    | pick > piece available (detail names the lotId)                                                                               |
+| `quote_changed`            | 409    | create: hash mismatch or expired; body has `quote`                                                                            |
+| `paynow_details_required`  | 400    | PayNow part present but name/phone missing                                                                                    |
+| `paynow_phone_invalid`     | 400    | phone not an SG mobile                                                                                                        |
+| `payee_name_invalid`       | 400    | name length/characters                                                                                                        |
+| `withdrawal_flow_upgraded` | 400    | legacy create body while pieces are on                                                                                        |
+| `sync_unverified`          | 409    | approve while a leg is unverified                                                                                             |
+| `pieces_not_enabled`       | 400    | pieces/quote/new create while `WalletPiecesEnabled = false` (argon then shows the legacy form; also on 404)                   |
+| `leg_not_failed`           | 409    | switch/mark-paid on a leg not definitively failed                                                                             |
+| `leg_rail_changed`         | 409    | approve while a Pending card leg no longer qualifies for the card rail (switch-to-paynow is allowed for it)                   |
+| `pieces_unavailable`       | 409    | the wallet's pieces are broken or do not match the wallet; withdrawals by pieces are blocked for it until an admin repairs it |
 
 ## Emails (Z7)
 

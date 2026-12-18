@@ -42,6 +42,9 @@ internal sealed class LegGateway : IRefundGateway, IPayoutGateway, IWithdrawalSt
   public Dictionary<string, RefundRequest> Refunds { get; } = [];
   public int Saved { get; private set; }
 
+  // what the gateway refund listing states for a refund: FAILED once the gateway proved it failed
+  public string ListedStatus(string refundId) =>
+    RefundStatuses.TryGetValue(refundId, out var s) && s.Outcome == PayoutOutcome.Failed ? "FAILED" : "ACCEPTED";
   public static string RefundId(string requestId) => $"rfd_{requestId}";
   public static string TransferId(string requestId) => $"trf_{requestId}";
   public void ConfirmFailedRefund(string refundId) => RefundStatuses[refundId] = new RefundStatus {
@@ -119,6 +122,11 @@ internal sealed class LegWorld
   public FakePiecesConfig Config { get; } = new();
   public FakePiecesSync Sync { get; } = new();
   public bool SyncVerified { get; set; } = true;
+  // intents the gateway sync cannot read right now (timeout, outage, budget): no fact at all
+  public HashSet<string> Unread { get; } = new(StringComparer.Ordinal);
+  // review #3: an unresolved refund / dispute zinc did not make is recorded on this wallet
+  public bool Frozen { get => Losses.Frozen; set => Losses.Frozen = value; }
+  public FakeFundingLosses Losses { get; } = new();
   public decimal ExternalRefunded { get; set; }
   public string? ExternalRefundIntent { get; set; }
   public WithdrawalSettingsRecord? Settings { get; set; }
@@ -137,16 +145,16 @@ internal sealed class LegWorld
     var piecesRepo = new WorldPiecesRepo(this);
     Sync.Answer = intents => new PiecesSyncResult {
       SyncedAt = Now.AddSeconds(-20), Verified = SyncVerified,
-      Facts = intents.ToDictionary(i => i, i => new GatewayIntentFact {
+      Facts = intents.Where(i => !Unread.Contains(i)).ToDictionary(i => i, i => new GatewayIntentFact {
         IntentId = i, Status = "SUCCEEDED", Verified = SyncVerified,
         CapturedAmount = Payments.Values.Single(p => p.IntentId == i).CapturedAmount,
         Refunds = Gateway.Refunds.Where(r => r.Value.PaymentIntentId == i)
-          .Select(r => new GatewayRefundFact { Amount = r.Value.Amount, Status = "ACCEPTED", Id = r.Key, RequestId = r.Value.RequestId })
+          .Select(r => new GatewayRefundFact { Amount = r.Value.Amount, Status = Gateway.ListedStatus(r.Key), Id = r.Key, RequestId = r.Value.RequestId })
           .Concat(i == ExternalRefundIntent && ExternalRefunded > 0
             ? [new GatewayRefundFact { Amount = ExternalRefunded, Status = "SUCCEEDED", Id = "rfd_manual", RequestId = null }] : []).ToArray(),
       }),
     };
-    Pieces = new WithdrawalPiecesService(piecesRepo, Sync, new LegSettings(() => Settings), fees, Config, new FixedClock(Now));
+    Pieces = new WithdrawalPiecesService(piecesRepo, Sync, new LegSettings(() => Settings), fees, Config, new FixedClock(Now), Losses);
     Svc = Build(fees, piecesRepo);
   }
 
@@ -155,7 +163,7 @@ internal sealed class LegWorld
     var repo = new WorldLegRepo(this);
     return new WithdrawalLegService(repo, Pieces, piecesRepo, Sync, Config, new WorldWallet(this),
       new WorldTransactions(this), new TransactionGenerator(), new WorldManager(this), new WorldRefunds(this),
-      Gateway, Gateway, Gateway, new LegSettings(() => Settings), new WorldWithdrawals(this), new FixedClock(Now), effects: Effects, payoutLock: SendLock);
+      Gateway, Gateway, Gateway, new LegSettings(() => Settings), new WorldWithdrawals(this), new FixedClock(Now), effects: Effects, payoutLock: SendLock, fundingLoss: Losses);
   }
 
   // ----- funding
@@ -446,4 +454,32 @@ internal sealed class LegWorld
         }),
       });
   }
+}
+
+// review #3: the funding-loss ledger as the services see it (the real one is FundingLossRepository)
+internal sealed class FakeFundingLosses : IFundingLossRepository
+{
+  public bool Frozen { get; set; }
+  public List<FundingLossObservation> Recorded { get; } = [];
+  public int FrozenReads { get; private set; }
+
+  public Task<Result<FundingLoss>> Record(FundingLossObservation o, CancellationToken ct = default)
+  {
+    Recorded.Add(o);
+    Frozen |= FundingLossRules.Freezes(o.Kind, o.Status);
+    return Task.FromResult<Result<FundingLoss>>(new FundingLoss {
+      Id = Guid.NewGuid(), Kind = o.Kind, GatewayObjectId = o.GatewayObjectId, PaymentIntentId = o.PaymentIntentId,
+      Amount = o.Amount, Currency = o.Currency, Status = FundingLossRules.Normalise(o.Status), LastEventName = o.EventName,
+      FirstSeenAt = o.ObservedAt, LastSeenAt = o.ObservedAt, Freezes = FundingLossRules.Freezes(o.Kind, o.Status),
+    });
+  }
+
+  public Task<Result<bool>> IsWalletFrozen(Guid walletId, CancellationToken ct = default)
+  {
+    FrozenReads++;
+    return Task.FromResult<Result<bool>>(Frozen);
+  }
+
+  public Task<Result<IReadOnlyList<FundingLoss>>> List(bool unresolvedOnly, int limit, CancellationToken ct = default) => throw new NotSupportedException();
+  public Task<Result<FundingLoss?>> Resolve(Guid id, string resolverId, string note, CancellationToken ct = default) => throw new NotSupportedException();
 }

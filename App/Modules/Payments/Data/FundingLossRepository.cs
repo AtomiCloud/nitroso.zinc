@@ -1,0 +1,108 @@
+using App.StartUp.Database;
+using CSharp_Result;
+using Domain.Payment;
+using Microsoft.EntityFrameworkCore;
+
+namespace App.Modules.Payments.Data;
+
+public class FundingLossRepository(MainDbContext db, ILogger<FundingLossRepository> logger) : IFundingLossRepository
+{
+  private const string Gateway = "Airwallex";
+
+  public async Task<Result<FundingLoss>> Record(FundingLossObservation o, CancellationToken ct = default)
+  {
+    try
+    {
+      var ambient = db.Database.CurrentTransaction != null || global::System.Transactions.Transaction.Current != null;
+      await using var tx = ambient ? null : await db.Database.BeginTransactionAsync(global::System.Data.IsolationLevel.ReadCommitted, ct);
+
+      // the deposit payment behind the intent (oldest row; a duplicate row on the same intent is the same wallet)
+      var owner = await db.Payments.AsNoTracking()
+        .Where(p => p.ExternalReference == o.PaymentIntentId && p.Gateway == Gateway)
+        .OrderBy(p => p.CreatedAt).ThenBy(p => p.Id)
+        .Select(p => new { p.Id, p.WalletId })
+        .FirstOrDefaultAsync(ct);
+      var kind = (short)o.Kind;
+      var status = FundingLossRules.Normalise(o.Status);
+      var freezes = FundingLossRules.Freezes(o.Kind, status);
+      Guid? paymentId = owner?.Id;
+      Guid? walletId = owner?.WalletId;
+      // one row per gateway object, whatever the redelivery order: insert-or-nothing, then lock and merge
+      await db.Database.ExecuteSqlInterpolatedAsync(
+        $@"INSERT INTO ""FundingLosses"" (""Id"", ""Kind"", ""GatewayObjectId"", ""PaymentIntentId"", ""PaymentId"", ""WalletId"",
+             ""Amount"", ""Currency"", ""Status"", ""LastEventName"", ""LastEventId"", ""FirstSeenAt"", ""LastSeenAt"", ""Freezes"")
+           VALUES ({Guid.NewGuid()}, {kind}, {o.GatewayObjectId}, {o.PaymentIntentId}, {paymentId}, {walletId},
+             {o.Amount}, {o.Currency}, {status}, {o.EventName}, {o.EventId}, {o.ObservedAt}, {o.ObservedAt}, {freezes})
+           ON CONFLICT (""Kind"", ""GatewayObjectId"") DO NOTHING",
+        ct
+      );
+      var row = await db.FundingLosses
+        .FromSqlInterpolated($@"SELECT * FROM ""FundingLosses"" WHERE ""Kind"" = {kind} AND ""GatewayObjectId"" = {o.GatewayObjectId} FOR UPDATE")
+        .SingleAsync(ct);
+      var merged = FundingLossRules.Apply(row.ToDomain(), o);
+      row.Update(merged);
+      // a payment row that appeared after the first event binds the loss to its wallet
+      row.PaymentId ??= paymentId;
+      row.WalletId ??= walletId;
+      await db.SaveChangesAsync(ct);
+      if (tx != null)
+        await tx.CommitAsync(ct);
+      return row.ToDomain();
+    }
+    catch (Exception e) when (e is not OperationCanceledException)
+    {
+      logger.LogError(e, "Failed recording funding loss {Kind} '{ObjectId}'", o.Kind, o.GatewayObjectId);
+      return e;
+    }
+  }
+
+  public async Task<Result<bool>> IsWalletFrozen(Guid walletId, CancellationToken ct = default)
+  {
+    try
+    {
+      return await db.FundingLosses.AsNoTracking().AnyAsync(x => x.WalletId == walletId && x.Freezes && x.ResolvedAt == null, ct);
+    }
+    catch (Exception e) when (e is not OperationCanceledException)
+    {
+      logger.LogError(e, "Failed reading funding losses of wallet {WalletId}", walletId);
+      return e;
+    }
+  }
+
+  public async Task<Result<IReadOnlyList<FundingLoss>>> List(bool unresolvedOnly, int limit, CancellationToken ct = default)
+  {
+    try
+    {
+      var q = db.FundingLosses.AsNoTracking();
+      if (unresolvedOnly)
+        q = q.Where(x => x.ResolvedAt == null);
+      var rows = await q.OrderByDescending(x => x.LastSeenAt).ThenBy(x => x.Id).Take(Math.Clamp(limit, 1, 500)).ToArrayAsync(ct);
+      return rows.Select(r => r.ToDomain()).ToArray();
+    }
+    catch (Exception e) when (e is not OperationCanceledException)
+    {
+      logger.LogError(e, "Failed listing funding losses");
+      return e;
+    }
+  }
+
+  public async Task<Result<FundingLoss?>> Resolve(Guid id, string resolverId, string note, CancellationToken ct = default)
+  {
+    try
+    {
+      var row = await db.FundingLosses.SingleOrDefaultAsync(x => x.Id == id, ct);
+      if (row == null)
+        return (FundingLoss?)null;
+      row.ResolvedAt = DateTime.UtcNow;
+      row.ResolvedBy = resolverId;
+      row.ResolutionNote = note;
+      await db.SaveChangesAsync(ct);
+      return row.ToDomain();
+    }
+    catch (Exception e) when (e is not OperationCanceledException)
+    {
+      logger.LogError(e, "Failed resolving funding loss {Id}", id);
+      return e;
+    }
+  }
+}

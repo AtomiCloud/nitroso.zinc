@@ -21,7 +21,8 @@ public partial class AirwallexWebhookService(
   IPaymentMethodLookup? methodLookup = null,
   IWebhookEventStore? eventStore = null,
   IWithdrawalRefundRepository? refundRepo = null,
-  IRefundGateway? refundGateway = null
+  IRefundGateway? refundGateway = null,
+  IFundingLossRepository? fundingLoss = null
 )
 {
   public Task<Result<Unit>> ProcessEvent(
@@ -60,6 +61,7 @@ public partial class AirwallexWebhookService(
       ? await this.ProcessCardLeg(evt, withdrawalId, legNo, attempt)
       : AirwallexEventAdapter.IsTransferEvent(evt) ? await this.ProcessTransfer(evt, payload)
       : AirwallexEventAdapter.IsRefundEvent(evt) ? await this.ProcessRefund(evt)
+      : IsDisputeEvent(evt) ? await this.ProcessDispute(evt)
       : await this.ProcessPayment(evt);
   }
 
@@ -405,17 +407,10 @@ public partial class AirwallexWebhookService(
     );
 
     // a refund we did not mint (e.g. issued by hand on the Airwallex
-    // dashboard): acknowledge and ignore
+    // dashboard): the deposit lost that money outside zinc's books. Record it
+    // and freeze the wallet behind it (review #3); never ignore it.
     if (withdrawalId == null)
-    {
-      logger.LogWarning(
-        "Ignoring Airwallex refund event '{Name}' with foreign request id '{RequestId}' (refund '{RefundId}')",
-        evt.Name,
-        requestId,
-        refundId
-      );
-      return new Unit();
-    }
+      return await this.RecordFundingLoss(evt, FundingLossKind.Refund, refundId);
 
     var result = await (
       outcome switch
@@ -449,6 +444,54 @@ public partial class AirwallexWebhookService(
       return new Unit();
     }
     return result;
+  }
+
+  // Airwallex dispute / chargeback lifecycle events (payment_dispute.requires_response, .accepted,
+  // .challenged, .won, .lost, .reversed, .expired, .pending_closure, ...). Before review #3 they fell
+  // through to the deposit handler; now every one is recorded against the deposit's intent.
+  private static bool IsDisputeEvent(AirwallexEvent evt) =>
+    evt.Name.StartsWith("payment_dispute.", StringComparison.OrdinalIgnoreCase);
+
+  private Task<Result<Unit>> ProcessDispute(AirwallexEvent evt) =>
+    this.RecordFundingLoss(evt, FundingLossKind.Dispute, evt.Data.Payload.Id);
+
+  // Review #3: a refund zinc did not make, or a dispute, on a deposit's card payment. Recorded once per
+  // gateway object (redeliveries merge into the same row); an unresolved one freezes every withdrawal of
+  // the wallet behind the intent until an admin resolves it. No balance is debited here. A DB failure is
+  // returned so the controller answers 5xx and the gateway redelivers.
+  private async Task<Result<Unit>> RecordFundingLoss(AirwallexEvent evt, FundingLossKind kind, string? objectId)
+  {
+    var payload = evt.Data.Payload;
+    var intent = payload.PaymentIntentId;
+    if (string.IsNullOrWhiteSpace(objectId) || string.IsNullOrWhiteSpace(intent))
+    {
+      logger.LogError(
+        "Airwallex {Kind} event '{Name}' (event '{EventId}', object '{ObjectId}') names no payment intent: it cannot be bound to a deposit; review it on the gateway dashboard",
+        kind, evt.Name, evt.Id, objectId);
+      return new Unit();
+    }
+    if (fundingLoss == null)
+      return new InvalidOperationException("Funding-loss recording is unavailable; retry this event.");
+    var recorded = await fundingLoss.Record(new FundingLossObservation
+    {
+      Kind = kind,
+      GatewayObjectId = objectId,
+      PaymentIntentId = intent,
+      Amount = payload.Amount,
+      Currency = payload.Currency ?? string.Empty,
+      Status = RefundEventStatus(evt),
+      EventName = evt.Name,
+      EventId = string.IsNullOrWhiteSpace(evt.Id) ? null : evt.Id,
+      ObservedAt = DateTime.UtcNow,
+    });
+    if (recorded.IsFailure())
+      return recorded.FailureOrDefault();
+    var loss = recorded.Get();
+    // ids and status only: never amounts tied to a person in a warning that may be shipped elsewhere
+    logger.LogError(
+      "Funding loss recorded: Airwallex {Kind} '{ObjectId}' ({Status}) on intent '{IntentId}' wallet '{WalletId}'; withdrawals frozen: {Frozen}",
+      kind, objectId, loss.Status, intent, loss.WalletId, loss.Active);
+    return new Unit();
   }
 
   // Display-only bookkeeping for an in-flight refund event. A failure here is

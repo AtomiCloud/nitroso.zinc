@@ -42,6 +42,21 @@ public static class PieceReason
   public const string CardRefundDisabled = "card_refund_disabled";
   public const string Promo = "promo";
   public const string PayNowDisabled = "paynow_disabled";
+
+  // Funding eligibility (blocked reasons). Card money only ever leaves by PayNow
+  // when the card intent behind it is PROVEN to still hold it.
+  //   funding_unverified  the gateway fact that would prove the card funding is
+  //                       missing or not fresh (or no gateway payment backs the lot)
+  //   funding_reversed    fresh gateway figures show the card money was refunded,
+  //                       reversed or never captured outside zinc's books
+  //   funding_frozen      a refund / dispute zinc did not make was recorded on the
+  //                       wallet's funding: nothing leaves until an admin resolves it
+  public const string FundingUnverified = "funding_unverified";
+  public const string FundingReversed = "funding_reversed";
+  public const string FundingFrozen = "funding_frozen";
+
+  // (approve) a card-funded PayNow slice whose card rail is open again: re-quote
+  public const string CardRailAvailable = "card_rail_available";
 }
 
 public record PieceCard(string? Brand, string? Last4);
@@ -84,6 +99,11 @@ public record PieceInput
   // the refund room was read fresh from the gateway (always true for pieces
   // that need no gateway read)
   public bool Verified { get; init; } = true;
+
+  // non-null: the whole piece is blocked with this reason, whatever its source
+  // (funding_frozen: the wallet has an unresolved refund / dispute zinc did not
+  // make; funding_unverified: a card lot no gateway payment backs)
+  public string? Block { get; init; }
 }
 
 // One piece as the customer sees it: its available money split by rail.

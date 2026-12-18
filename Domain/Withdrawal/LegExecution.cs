@@ -82,6 +82,19 @@ public partial class WithdrawalLegService
       .Distinct(StringComparer.Ordinal).ToArray();
   }
 
+  // Every intent the legs' eligibility depends on: the card legs' rooms, AND the card funding behind each
+  // pending PayNow slice that did not come from a PayNow deposit or an admin credit. PayNow money that came
+  // from a card is only paid out once a fresh read proves the card intent still backs it (review #2/#3).
+  private IReadOnlyList<string> FundingIntents(IEnumerable<WithdrawalLeg> legs)
+  {
+    var list = legs.ToArray();
+    return RoomIntents(list).Concat(list
+        .Where(l => l.Rail == WithdrawalLegRail.PayNow && l.Status == WithdrawalLegStatus.Pending)
+        .SelectMany(l => l.Slices.Where(s => s.Source is not (LotSource.PayNow or LotSource.AdminCredit) && s.PaymentIntentId != null)
+          .Select(s => s.PaymentIntentId!)))
+      .Distinct(StringComparer.Ordinal).ToArray();
+  }
+
   private LegFacts NoFacts(bool verified) => new(new Dictionary<Guid, PiecePayment>(),
     new PiecesSyncResult { SyncedAt = Now, Verified = verified, Facts = new Dictionary<string, GatewayIntentFact>() },
     new HashSet<string>(StringComparer.Ordinal));
@@ -90,7 +103,7 @@ public partial class WithdrawalLegService
   // never from the whole batch's flag, and only for legs whose intents were requested.
   private async Task<Result<LegFacts>> FreshFacts(Withdrawal w, IEnumerable<WithdrawalLeg> legs, bool force = false, CancellationToken ct = default)
   {
-    var intents = RoomIntents(legs);
+    var intents = FundingIntents(legs);
     if (intents.Count == 0) return NoFacts(true);
     var snapshot = await piecesRepo.Load(w.Wallet.UserId, ct);
     if (snapshot.IsFailure()) return snapshot.FailureOrDefault();
@@ -117,18 +130,22 @@ public partial class WithdrawalLegService
     // The room belongs to the gateway INTENT. Re-read every payment row of the wallet on it (lot or not) with
     // ALL its fragments under the wallet lock, so claims made since the quote are never missed.
     var rowsByIntent = new Dictionary<string, IReadOnlyList<PiecePayment>>(StringComparer.Ordinal);
-    if (pending.Any(l => l.Rail == WithdrawalLegRail.Card))
+    PiecesSnapshot? snapshot = null;
+    if (pending.Length > 0)
     {
       var snapshotR = await piecesRepo.Load(w.Wallet.UserId);
       if (snapshotR.IsFailure()) return snapshotR.FailureOrDefault();
       if (snapshotR.Get() == null) return Problem(PiecesProblem.PiecesUnavailable, 409, "The wallet has no pieces.");
-      foreach (var g in snapshotR.Get()!.Payments.Values.Where(x => x.Gateway == AirwallexGateway).GroupBy(x => x.IntentId, StringComparer.Ordinal))
+      snapshot = snapshotR.Get()!;
+      foreach (var g in snapshot.Payments.Values.Where(x => x.Gateway == AirwallexGateway).GroupBy(x => x.IntentId, StringComparer.Ordinal))
         rowsByIntent[g.Key] = g.ToArray();
     }
-    // one budget per intent, shared by every pending card leg on it (oldest leg first)
+    // one budget per intent, shared by every pending card leg on it (oldest leg first), then by the
+    // card-funded PayNow slices: card legs are judged first so PayNow never takes room a card leg needs
     var roomLeft = new Dictionary<string, decimal>(StringComparer.Ordinal);
+    var fundLeft = new Dictionary<string, decimal>(StringComparer.Ordinal);
     var changed = new List<WithdrawalLeg>();
-    foreach (var leg in pending.OrderBy(l => l.LegNo))
+    foreach (var leg in pending.OrderBy(l => l.Rail == WithdrawalLegRail.Card ? 0 : 1).ThenBy(l => l.LegNo))
     {
       bool verified; string? reason = null;
       if (leg.Rail == WithdrawalLegRail.Card)
@@ -155,8 +172,9 @@ public partial class WithdrawalLegService
       }
       else
       {
-        // Only a card-sourced slice still on the card rail depends on a fresh room read.
-        verified = true;   // a PayNow leg depends on no gateway room fact
+        // A PayNow leg is cash: each slice's funding is judged on its lot's CURRENT classification
+        // (a method backfill may have reclassified it since the quote), and card money must prove it.
+        (verified, reason) = PayNowFunding(leg, snapshot!, rowsByIntent, facts, settings, window, now, roomLeft, fundLeft);
       }
       // The marker describes CURRENT eligibility: a reason sets it, a fresh verified read with no reason clears it
       // (policy disabled then re-enabled), and an unverified read keeps what was known rather than falsely clearing.
@@ -179,6 +197,62 @@ public partial class WithdrawalLegService
     }
     return Replace(p.Legs, changed.ToArray()).ToArray();
   }
+
+  // Review #2/#3/#6: may this pending PayNow leg pay cash NOW? A reason refuses it (leg_rail_changed);
+  // unverified refuses it (sync_unverified). Per slice, by the lot's CURRENT source:
+  //   PayNow / AdminCredit  fine
+  //   Promo                 promo (never cash)
+  //   Unknown / other       unknown_source (not cash until classified)
+  //   Card                  no gateway payment: funding_unverified; no fresh verified fact: unverified;
+  //                         the card rail is open again (refunds enabled, young enough, no failed refund):
+  //                         card_rail_available (re-quote); the intent no longer backs the slice after the
+  //                         card legs and the money still held on its pieces: funding_reversed
+  private (bool Verified, string? Reason) PayNowFunding(WithdrawalLeg leg, PiecesSnapshot snapshot,
+    IReadOnlyDictionary<string, IReadOnlyList<PiecePayment>> rowsByIntent, LegFacts facts, WithdrawalSettingsRecord settings,
+    TimeSpan window, DateTime now, Dictionary<string, decimal> roomLeft, Dictionary<string, decimal> fundLeft)
+  {
+    var verified = true;
+    var lots = snapshot.Lots.ToDictionary(l => l.Id);
+    foreach (var slice in leg.Slices)
+    {
+      var lot = lots.GetValueOrDefault(slice.LotId);
+      switch (lot?.Source ?? slice.Source)
+      {
+        case LotSource.PayNow or LotSource.AdminCredit: continue;
+        case LotSource.Card: break;
+        case LotSource.Promo: return (true, PieceReason.Promo);
+        default: return (true, PieceReason.UnknownSource);
+      }
+      var paymentId = lot?.PaymentId ?? slice.PaymentId;
+      var payment = paymentId is Guid id && snapshot.Payments.TryGetValue(id, out var p) && p.Gateway == AirwallexGateway ? p : null;
+      if (payment == null || !rowsByIntent.TryGetValue(payment.IntentId, out var rows)) return (true, PieceReason.FundingUnverified);
+      var intent = payment.IntentId;
+      var eval = IntentRoom.Evaluate(intent, rows, facts.Sync);
+      if (!(eval.Verified && IntentVerified(facts, intent)))
+      {
+        verified = false; // never vouched for without a fresh read of THIS card intent
+        continue;
+      }
+      var createdAt = lot?.CreatedAt ?? slice.PieceCreatedAt;
+      var closed = !settings.CardRefundEnabled ? PieceReason.CardRefundDisabled
+        : createdAt + window <= now ? PieceReason.TooOld
+        : eval.CardRefundFailed ? PieceReason.CardRefundFailed
+        : null;
+      if (closed == null) return (true, PieceReason.CardRailAvailable);
+      if (!fundLeft.TryGetValue(intent, out var left))
+        left = (roomLeft.TryGetValue(intent, out var afterCards) ? afterCards : eval.Room) - Owned(snapshot, intent);
+      if (WithdrawalQuoter.Cents(left) < slice.Amount) return (true, PieceReason.FundingReversed);
+      fundLeft[intent] = left - slice.Amount;
+    }
+    return (verified, null);
+  }
+
+  // Card money on this intent still in the customer's hands (usable, or held by a booking that may return):
+  // the intent must back it before any of its money leaves as cash.
+  private static decimal Owned(PiecesSnapshot snapshot, string intent) =>
+    snapshot.Lots.Where(l => l.Source == LotSource.Card && l.PaymentId is Guid id
+        && snapshot.Payments.TryGetValue(id, out var p) && p.Gateway == AirwallexGateway && p.IntentId == intent)
+      .Sum(l => l.Usable + l.BookingReserve);
 
   // ---------------------------------------------------------------- approve
 
@@ -299,6 +373,16 @@ public partial class WithdrawalLegService
       if (pastWindow.Length > 0)
         return new InvalidWithdrawalOperationException("This attempt is too old to safely resend. Reconcile the leg or resolve it manually.", p.Status.Status, WithdrawalOperations.Approve);
       return new Claim(p, null, []);
+    }
+    // An unresolved refund / dispute zinc did not make on this wallet's funding: nothing is sent or re-sent
+    // on either rail until an admin resolves it (review #3). Read under the wallet lock.
+    if (fundingLoss != null)
+    {
+      var frozen = await fundingLoss.IsWalletFrozen(w.Wallet.Id);
+      if (frozen.IsFailure()) return frozen.FailureOrDefault();
+      if (frozen.Get())
+        return Problem(PieceReason.FundingFrozen, 409,
+          "A refund or dispute zinc did not make is recorded on this wallet's funding. An admin must resolve it before money can leave.");
     }
     // PayNow switched off: no PayNow attempt or re-drive, and nothing else is claimed either.
     if (pending.Concat(redrive).Any(l => l.Rail == WithdrawalLegRail.PayNow))

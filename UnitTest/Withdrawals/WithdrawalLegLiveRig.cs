@@ -66,25 +66,31 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
       var sync = new FakePiecesSync {
         Answer = intents => new PiecesSyncResult {
           SyncedAt = DateTime.UtcNow, Verified = Verified,
-          Facts = intents.ToDictionary(i => i, i => new GatewayIntentFact {
+          Facts = intents.Where(i => !Unread.Contains(i)).ToDictionary(i => i, i => new GatewayIntentFact {
             IntentId = i, Status = "SUCCEEDED", Verified = Verified, CapturedAmount = Captured[i],
             Refunds = Gateway.Refunds.Where(r => r.Value.PaymentIntentId == i).Select(r => new GatewayRefundFact {
-              Amount = r.Value.Amount, Status = "ACCEPTED", Id = r.Key, RequestId = r.Value.RequestId }).ToArray(),
+              Amount = r.Value.Amount, Status = Gateway.ListedStatus(r.Key), Id = r.Key, RequestId = r.Value.RequestId })
+              .Concat(External.TryGetValue(i, out var manual) ? [new GatewayRefundFact { Amount = manual, Status = "SETTLED", Id = "rfd_manual_" + i, RequestId = null }] : [])
+              .ToArray(),
           }),
         },
       };
       var settings = new HookSettings(this);
       var fees = new App.Modules.Withdrawals.FeeCalculator(new FakeFees(PieceFixtures.TwoAndHalf));
-      var pieces = new WithdrawalPiecesService(piecesRepo, sync, settings, fees, Config);
+      var losses = new App.Modules.Payments.Data.FundingLossRepository(db, NullLogger<App.Modules.Payments.Data.FundingLossRepository>.Instance);
+      var pieces = new WithdrawalPiecesService(piecesRepo, sync, settings, fees, Config, fundingLoss: losses);
       var manager = new App.Modules.System.TransactionManager(NullLogger<App.Modules.System.TransactionManager>.Instance,
         db, Microsoft.Extensions.Options.Options.Create(new App.StartUp.Options.AppOption { WalletPiecesEnabled = Config.Enabled }));
       var svc = new WithdrawalLegService(t.kit.Legs(db), pieces, piecesRepo, sync, Config, t.kit.Wallets(db), t.kit.Txs(db),
         LegLiveKit.Generator, manager, new WithdrawalRefundRepository(db, NullLogger<WithdrawalRefundRepository>.Instance),
         Gateway, Gateway, Gateway, new LegSettings(Settings),
-        new WithdrawalRepository(db, NullLogger<WithdrawalRepository>.Instance), effects: EffectsFactory?.Invoke(db), payoutLock: new WithdrawalPayoutDeliveryRepository(db));
+        new WithdrawalRepository(db, NullLogger<WithdrawalRepository>.Instance), effects: EffectsFactory?.Invoke(db), payoutLock: new WithdrawalPayoutDeliveryRepository(db), fundingLoss: losses);
       return (svc, pieces, db);
     }
     public bool Verified { get; set; } = true;
+    // intents the sync cannot read right now (no fact at all), and refunds made by hand on the dashboard
+    public HashSet<string> Unread { get; } = new(StringComparer.Ordinal);
+    public Dictionary<string, decimal> External { get; } = new(StringComparer.Ordinal);
 
     public async Task<WithdrawalPrincipal> Create(params (LegLiveKit.Fund Piece, decimal Amount)[] picks) =>
       Ok(await TryCreate(null, picks));

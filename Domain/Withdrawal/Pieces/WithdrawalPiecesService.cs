@@ -17,7 +17,8 @@ public class WithdrawalPiecesService(
   IWithdrawalSettingsRepository settingsRepo,
   IFeeCalculator feeCalculator,
   IWithdrawalPiecesConfig config,
-  TimeProvider? clock = null
+  TimeProvider? clock = null,
+  IFundingLossRepository? fundingLoss = null
 ) : IWithdrawalPiecesService
 {
   private const string Airwallex = "Airwallex";
@@ -219,6 +220,25 @@ public class WithdrawalPiecesService(
       return new Context([], this.Clock.GetUtcNow().UtcDateTime, true, emptySpec.Get());
     }
 
+    // A wallet with an unresolved refund / dispute zinc did not make is frozen:
+    // nothing of it is offered on any rail until an admin resolves the loss
+    if (fundingLoss != null)
+    {
+      var frozenR = await fundingLoss.IsWalletFrozen(snapshot.WalletId, ct);
+      if (frozenR.IsFailure())
+        return frozenR.FailureOrDefault()!;
+      if (frozenR.Get())
+      {
+        var frozenSpec = await feeCalculator.Current(FeeType.Withdrawal);
+        if (frozenSpec.IsFailure())
+          return frozenSpec.FailureOrDefault()!;
+        var at = this.Clock.GetUtcNow().UtcDateTime;
+        var frozen = WithdrawalQuoter.Pieces(
+          snapshot.Lots.Select(l => new PieceInput { Lot = l, Block = PieceReason.FundingFrozen }), settings, at);
+        return new Context(frozen, at, true, frozenSpec.Get());
+      }
+    }
+
     // Only the payments behind Card pieces that still hold usable money are
     // synced and given a refund room
     var cardLots = snapshot
@@ -245,16 +265,24 @@ public class WithdrawalPiecesService(
 
     // The refund room belongs to the gateway INTENT, not to a payment row nor a
     // lot: several lots (or, in bad data, several payment rows) on one intent
-    // share ONE budget, the oldest lot first, and only a lot that can really
-    // use the card rail draws on it.
+    // share ONE budget, the oldest lot first. The budget is what the intent still
+    // BACKS: every card piece on it draws on it, whether its covered part then
+    // goes to the card or (card rail closed) to PayNow, so the same card money
+    // can never be vouched for twice. Money a booking holds on those pieces may
+    // still come back to the wallet, so it is set aside first.
     // every payment row on those intents counts, including ones whose own lots
     // are used up: their refund fragments still claim the intent's room
     var rowsByIntent = snapshot
       .Payments.Values.Where(p => p.Gateway == Airwallex && intentIds.Contains(p.IntentId, StringComparer.Ordinal))
       .GroupBy(p => p.IntentId, StringComparer.Ordinal)
       .ToDictionary(g => g.Key, g => (IReadOnlyList<PiecePayment>)g.ToArray(), StringComparer.Ordinal);
-    var roomLeft = new Dictionary<string, decimal>(StringComparer.Ordinal);
-    var inputs = snapshot
+    var bookedByIntent = snapshot
+      .Lots.Where(l => l.Source == LotSource.Card && l.BookingReserve > 0m)
+      .Select(l => (Lot: l, Payment: l.PaymentId is Guid id && snapshot.Payments.TryGetValue(id, out var p) ? p : null))
+      .Where(x => x.Payment is { Gateway: Airwallex })
+      .GroupBy(x => x.Payment!.IntentId, StringComparer.Ordinal)
+      .ToDictionary(g => g.Key, g => g.Sum(x => x.Lot.BookingReserve), StringComparer.Ordinal);
+    var drafts = snapshot
       .Lots.OrderBy(l => l.CreatedAt)
       .ThenBy(l => l.Id)
       .Select(l =>
@@ -266,29 +294,43 @@ public class WithdrawalPiecesService(
         var sourceKey = payment is { Gateway: Airwallex }
           ? WithdrawalSources.CardKey(payment.CardFingerprint, payment.CardBrand, payment.CardLast4, payment.IntentId)
           : null;
-        // No Airwallex payment behind the lot (another gateway, or the reference
-        // is missing): the card rail does not exist for it, a fact no sync can
-        // change, so it is simply PayNow and nothing is left to verify.
-        if (l.Usable <= 0m || payment is not { Gateway: Airwallex })
+        if (l.Usable <= 0m)
           return new PieceInput { Lot = l, Card = card, RefundRoom = 0m, Verified = true, CardSourceKey = sourceKey };
+        // A card lot no Airwallex payment backs (the reference is missing): its
+        // funding can never be proven, so it is not cash either
+        if (payment is not { Gateway: Airwallex })
+          return new PieceInput { Lot = l, Card = card, RefundRoom = 0m, Verified = true, CardSourceKey = sourceKey, Block = PieceReason.FundingUnverified };
         var eval = IntentRoom.Evaluate(payment.IntentId, rowsByIntent[payment.IntentId], synced);
-        var (room, verified) = (eval.Room, eval.Verified);
-        var failed = eval.CardRefundFailed;
-        if (!roomLeft.TryGetValue(payment.IntentId, out var left))
-          left = room;
-        if (WithdrawalQuoter.WholePieceReason(settings, l, failed, now) == null)
-          roomLeft[payment.IntentId] = left - Math.Min(left, WithdrawalQuoter.Cents(l.Usable));
         return new PieceInput
         {
           Lot = l,
           Card = card,
-          RefundRoom = left,
-          Verified = verified,
-          PriorCardLegFailed = failed,
+          RefundRoom = eval.Room,
+          Verified = eval.Verified,
+          PriorCardLegFailed = eval.CardRefundFailed,
           CardSourceKey = sourceKey,
         };
       })
       .ToArray();
+
+    // Share each intent's budget: pieces that can still use the card rail draw
+    // first (the gateway-enforced rail), then the ones whose card rail is closed;
+    // oldest first within each.
+    var roomLeft = new Dictionary<string, decimal>(StringComparer.Ordinal);
+    var shared = new Dictionary<Guid, decimal>();
+    foreach (var d in drafts
+      .Where(d => d.Lot.Source == LotSource.Card && d.Lot.Usable > 0m && d.Block == null)
+      .OrderBy(d => WithdrawalQuoter.WholePieceReason(settings, d.Lot, d.PriorCardLegFailed, now) == null ? 0 : 1)
+      .ThenBy(d => d.Lot.CreatedAt)
+      .ThenBy(d => d.Lot.Id))
+    {
+      var intent = snapshot.Payments[d.Lot.PaymentId!.Value].IntentId;
+      if (!roomLeft.TryGetValue(intent, out var left))
+        left = Math.Max(0m, d.RefundRoom - bookedByIntent.GetValueOrDefault(intent));
+      shared[d.Lot.Id] = left;
+      roomLeft[intent] = left - Math.Min(left, WithdrawalQuoter.Cents(d.Lot.Usable));
+    }
+    var inputs = drafts.Select(d => shared.TryGetValue(d.Lot.Id, out var room) ? d with { RefundRoom = room } : d).ToArray();
 
     var pieces = WithdrawalQuoter.Pieces(inputs, settings, now);
     var verifiedAll = inputs.All(i => i.Verified);

@@ -520,6 +520,27 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
              AND EXISTS (SELECT 1 FROM ""Transactions"" t WHERE t.""PaymentId"" = p.""Id"" AND t.""TransactionType"" = {deposit})",
         ct
       );
+      if (changed == 1)
+      {
+        // Review #6: the deposit's piece was classified from the method that was missing at credit time
+        // (Unknown, not withdrawable). Reclassify it in the SAME transaction, under the wallet row lock taken
+        // in the same order as the credit (payment, ledger, then wallet). The no-op UPDATE also moves the
+        // wallet tuple, so a money path holding an older RepeatableRead snapshot fails with 40001 and
+        // retries instead of acting on the stale class. Active (PiecesVersion >= 1) wallets included.
+        var source = (short)global::Domain.Wallet.Lots.PaymentSource.FromMethod(method.Method).Source;
+        var unknown = (short)global::Domain.Wallet.Lots.LotSource.Unknown;
+        await db.Database.ExecuteSqlInterpolatedAsync(
+          $@"UPDATE ""Wallets"" SET ""PiecesVersion"" = ""PiecesVersion""
+             WHERE ""Id"" = (SELECT ""WalletId"" FROM ""Payments"" WHERE ""Id"" = {paymentId})",
+          ct
+        );
+        if (source != unknown)
+          await db.Database.ExecuteSqlInterpolatedAsync(
+            $@"UPDATE ""WalletLots"" SET ""Source"" = {source}
+               WHERE ""PaymentId"" = {paymentId} AND ""Source"" = {unknown}",
+            ct
+          );
+      }
       scope.Complete();
       return changed == 1
         ? MethodBackfillWriteResult.Done()

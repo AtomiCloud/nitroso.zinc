@@ -200,6 +200,8 @@ public static class DomainServices
     s.AddScoped<RefundReconciliationRunner>();
 
     // Withdrawal by pieces: pieces view + quote (read-only, behind WalletPiecesEnabled)
+    // refunds / disputes zinc did not make on deposits (review #3): recorded by the webhook, freeze withdrawals
+    s.AddScoped<IFundingLossRepository, FundingLossRepository>().AutoTrace<IFundingLossRepository>();
     s.AddScoped<IWithdrawalPiecesRepository, WithdrawalPiecesRepository>();
     s.AddScoped<IWithdrawalPiecesSync, WithdrawalPiecesSync>();
     s.AddScoped<IWithdrawalPiecesConfig, WithdrawalPiecesConfig>();

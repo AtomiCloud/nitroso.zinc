@@ -113,8 +113,8 @@ public partial class WithdrawalLegService
       if (p.Flow != WithdrawalFlow.Pieces || p.ReserveCollectedAt != null || leg == null
         || leg.Rail != WithdrawalLegRail.Card || leg.PostSettlementFailure
         || !(leg.DefinitivelyFailed && before != null && SameFailedAttempt(before, leg)
-          || leg.RailChanged && leg.Status == WithdrawalLegStatus.Pending && leg.Attempt == 0))
-        return Problem("leg_not_failed", 409, "Only a definitively failed card leg or an unsubmitted leg whose rail changed may switch to PayNow.");
+          || leg.RailChanged && leg.Status == WithdrawalLegStatus.Pending && leg.Attempt == 0 && PayNowEligibleRailChange(leg.RailChangedReason)))
+        return Problem("leg_not_failed", 409, "Only a definitively failed card leg or an unsubmitted leg whose card rail closed by policy, age or a failed refund may switch to PayNow.");
       var settings = await settingsRepo.GetCurrent();
       if (settings.IsFailure()) return settings.FailureOrDefault();
       if ((settings.Get()?.Record ?? WithdrawalSettingsRecord.Default).PayNowMode == PayNowMode.Disabled)
@@ -170,6 +170,12 @@ public partial class WithdrawalLegService
       }).ToArray());
     }));
   }
+
+  // Review #3: a card leg whose card rail closed only because its intent no longer backs it (no_refund_room:
+  // refunded, reversed or not captured outside zinc) must never become PayNow cash. Only policy, age or a
+  // failed card refund open the PayNow rail for card money.
+  private static bool PayNowEligibleRailChange(string? reason) =>
+    reason is PieceReason.CardRefundDisabled or PieceReason.TooOld or PieceReason.CardRefundFailed;
 
   private static WithdrawalPiecesException SingleSourceRefusal() => Problem(PiecesProblem.NotSupportedForSingleSource, 400,
     "Single-source withdrawals never switch rails: a failed card refund returns to the wallet.");

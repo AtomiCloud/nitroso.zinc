@@ -49,9 +49,10 @@ public class WithdrawalPiecesServiceTests
     var view = (await Service(snap, sync).Pieces("u")).Get();
 
     view.Pieces.Select(p => (p.CardAmount, p.PayNowAmount, p.PayNowReason)).Should().Equal(
-      (20m, 30m, "no_refund_room"), // intent 1 is 30 refunded: only 20 left on ITS card
+      (20m, 0m, null), // intent 1 is 30 refunded: only 20 left on ITS card; the 30 is quarantined (review #3)
       (50m, 0m, null));
-    view.Totals.Should().Be(new PieceTotals(100m, 70m, 30m, 0m));
+    view.Pieces[0].Should().Match<WithdrawablePiece>(p => p.BlockedAmount == 30m && p.BlockedReason == "funding_reversed");
+    view.Totals.Should().Be(new PieceTotals(100m, 70m, 0m, 30m));
     view.Verified.Should().BeTrue();
     view.SyncedAt.Should().Be(Now.AddSeconds(-20));
     sync.Calls.Should().ContainSingle().Which.Should().BeEquivalentTo("int_1", "int_2");
@@ -84,7 +85,8 @@ public class WithdrawalPiecesServiceTests
     var snap = Snapshot([CardLot(1, 20m)], Payment(1, 20m));
     var notPaid = new GatewayIntentFact { IntentId = "int_1", Status = "REQUIRES_PAYMENT_METHOD", CapturedAmount = 0m, Verified = true };
     var p = (await Service(snap, new FakePiecesSync(Synced(true, notPaid))).Pieces("u")).Get().Pieces.Single();
-    (p.CardAmount, p.PayNowAmount).Should().Be((0m, 20m));
+    // review #3: money the gateway says it never captured is quarantined, not cash
+    (p.CardAmount, p.PayNowAmount, p.BlockedAmount, p.BlockedReason).Should().Be((0m, 0m, 20m, "funding_reversed"));
   }
 
   [Fact]
@@ -97,7 +99,8 @@ public class WithdrawalPiecesServiceTests
     var view = (await svc.Pieces("u")).Get();
     view.Verified.Should().BeFalse();
     view.Pieces.Should().OnlyContain(p => !p.Verified);
-    view.Pieces.Select(p => (p.CardAmount, p.PayNowAmount)).Should().Equal((20m, 0m), (0m, 20m));
+    // int_1: its last-known room may still use the card rail; int_2 (never read): blocked, never PayNow (review #2)
+    view.Pieces.Select(p => (p.CardAmount, p.PayNowAmount, p.BlockedAmount)).Should().Equal((20m, 0m, 0m), (0m, 0m, 20m));
 
     var q = (await svc.Quote("u", [new QuotePick(Id(1), 20m)])).Get();
     q.Verified.Should().BeFalse();
@@ -235,11 +238,11 @@ public class WithdrawalPiecesServiceTests
   public async Task A_failed_gateway_refund_that_is_ours_flags_the_intent_before_zinc_records_it()
   {
     var ours = Fragment(1, 20m, "wd-1-0"); // still Created in zinc
-    var snap = Snapshot([CardLot(1, 40m)], Payment(1, 40m, ours));
+    var snap = Snapshot([CardLot(1, 20m)], Payment(1, 40m, ours)); // the 20 refund is reserved off the piece
     var sync = new FakePiecesSync(Synced(true, Fact("int_1", 40m, true,
       new GatewayRefundFact { Amount = 20m, Status = "FAILED", Id = "rf_1", RequestId = "wd-1-0" })));
     var p = (await Service(snap, sync).Pieces("u")).Get().Pieces.Single();
-    (p.CardAmount, p.PayNowAmount, p.PayNowReason).Should().Be((0m, 40m, "card_refund_failed"));
+    (p.CardAmount, p.PayNowAmount, p.PayNowReason).Should().Be((0m, 20m, "card_refund_failed"));
 
     // a failed refund that is NOT ours (someone's dashboard attempt) does not flag it
     var other = new FakePiecesSync(Synced(true, Fact("int_1", 40m, true,
@@ -363,24 +366,26 @@ public class WithdrawalPiecesServiceTests
   }
 
   [Fact]
-  public async Task A_card_lot_without_an_airwallex_payment_is_plain_paynow_with_nothing_to_verify()
+  public async Task A_card_lot_without_an_airwallex_payment_is_blocked_with_nothing_to_verify()
   {
     var snap = Snapshot([new WalletLot(Id(1), WalletId0, LotSource.Card, null, Now.AddDays(-2), 10m, 10m, 0, 0)]);
     var sync = new FakePiecesSync(Synced(true));
     var view = (await Service(snap, sync).Pieces("u")).Get();
     var p = view.Pieces.Single();
-    (p.CardAmount, p.PayNowAmount, p.PayNowReason, p.Verified).Should().Be((0m, 10m, "no_refund_room", true));
+    // review #6: card money whose funding can never be proven is not cash
+    (p.CardAmount, p.PayNowAmount, p.BlockedAmount, p.BlockedReason, p.Verified).Should().Be((0m, 0m, 10m, "funding_unverified", true));
     sync.Calls.Should().BeEmpty();
   }
 
   [Fact]
-  public async Task With_no_gateway_history_at_all_there_is_no_card_room()
+  public async Task With_no_gateway_history_at_all_nothing_is_offered()
   {
     var snap = Snapshot([CardLot(1, 30m)], Payment(1, 30m));
     var view = (await Service(snap, new FakePiecesSync(Synced(false))).Pieces("u")).Get();
     view.Verified.Should().BeFalse();
     var p = view.Pieces.Single();
-    (p.CardAmount, p.PayNowAmount, p.PayNowReason, p.Verified).Should().Be((0m, 30m, "no_refund_room", false));
+    // review #2: unknown room is not zero room: blocked, never PayNow
+    (p.CardAmount, p.PayNowAmount, p.BlockedAmount, p.BlockedReason, p.Verified).Should().Be((0m, 0m, 30m, "funding_unverified", false));
   }
 
   [Fact]

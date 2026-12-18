@@ -20,6 +20,22 @@ namespace App.Modules.Withdrawals.Data;
 public class WithdrawalPiecesRepository(MainDbContext db, ILogger<WithdrawalPiecesRepository> logger)
   : IWithdrawalPiecesRepository
 {
+  // Review #6: a lot's classification follows its deposit payment's CURRENT method. A lot credited while
+  // the method was unknown (Unknown) takes the method once it is known (backfill), even for wallets whose
+  // pieces were activated before the backfill wrote it; a lot whose stored class CONTRADICTS the known
+  // method is untrusted and treated as Unknown (not cash). Read-only: the money paths re-read it.
+  internal static LotSource EffectiveSource(WalletLot lot, IReadOnlyDictionary<Guid, string?> methods)
+  {
+    if (lot.PaymentId is not Guid id || !methods.TryGetValue(id, out var method))
+      return lot.Source;
+    var known = PaymentSource.FromMethod(method).Source;
+    if (known == LotSource.Unknown)
+      return lot.Source;
+    return lot.Source == LotSource.Unknown || lot.Source == known ? known
+      : lot.Source is LotSource.Card or LotSource.PayNow ? LotSource.Unknown
+      : lot.Source;
+  }
+
   public async Task<Result<PiecesSnapshot?>> Load(string userId, CancellationToken ct = default)
   {
     var ambient = db.Database.CurrentTransaction != null || global::System.Transactions.Transaction.Current != null;
@@ -54,7 +70,7 @@ public class WithdrawalPiecesRepository(MainDbContext db, ILogger<WithdrawalPiec
     var payments = await db.Payments.AsNoTracking().Where(p => p.WalletId == wallet.Id && linked.Contains(p.ExternalReference))
       .Select(p => new
       {
-        p.Id, p.ExternalReference, p.Gateway, p.Status, p.CapturedAmount, p.CardBrand, p.CardLast4, p.CardFingerprint,
+        p.Id, p.ExternalReference, p.Gateway, p.Status, p.CapturedAmount, p.CardBrand, p.CardLast4, p.CardFingerprint, p.Method,
       }).ToArrayAsync(ct);
     var allPaymentIds = payments.Select(p => p.Id).ToArray();
     var fragments = await db.WithdrawalRefunds.AsNoTracking().Where(f => allPaymentIds.Contains(f.PaymentId))
@@ -63,10 +79,11 @@ public class WithdrawalPiecesRepository(MainDbContext db, ILogger<WithdrawalPiec
       await tx.CommitAsync(ct);
 
     var fragmentsByPayment = fragments.Select(f => f.ToDomain()).ToLookup(f => f.PaymentId);
+    var methods = payments.ToDictionary(p => p.Id, p => p.Method);
     return new PiecesSnapshot
     {
       WalletId = wallet.Id,
-      Lots = domainLots,
+      Lots = domainLots.Select(l => l with { Source = EffectiveSource(l, methods) }).ToImmutableArray(),
       Payments = payments.ToDictionary(p => p.Id, p => new PiecePayment
       {
         PaymentId = p.Id,

@@ -123,15 +123,23 @@ public class WithdrawalLegTests
     var w = Owner();
     var stale = await w.Quote(OwnerPicks);
 
-    // someone refunded 10 on the card intent at Airwallex: the card room shrinks
-    w.ExternalRefundIntent = "int_1";
-    w.ExternalRefunded = 10;
+    // card refunds were switched off since the quote: the card piece now goes PayNow
+    w.Settings = WithdrawalSettingsRecord.Default with { CardRefundEnabled = false };
     var changed = await w.Svc.Create(LegWorld.UserId, new CreatePiecesWithdrawal(OwnerPicks, stale.QuoteHash, LegWorld.Name, LegWorld.Phone, Guid.NewGuid()));
     var problem = changed.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Subject;
     (problem.Code, problem.Status).Should().Be(("quote_changed", 409));
     problem.Quote.Should().NotBeNull();
     problem.Quote!.QuoteHash.Should().NotBe(stale.QuoteHash);
-    problem.Quote.CardLegs.Sum(l => l.Gross).Should().Be(20, "only the remaining card room is a card leg now");
+    problem.Quote.CardLegs.Should().BeEmpty("the card rail is closed now");
+    problem.Quote.PayNowLeg!.Gross.Should().Be(56);
+    w.Settings = null;
+
+    // someone refunded 10 on the card intent at Airwallex: those 10 are quarantined (review #3), so the
+    // same picks cannot be quoted at all any more
+    w.ExternalRefundIntent = "int_1";
+    w.ExternalRefunded = 10;
+    Code(await w.Svc.Create(LegWorld.UserId, new CreatePiecesWithdrawal(OwnerPicks, stale.QuoteHash, LegWorld.Name, LegWorld.Phone, Guid.NewGuid())))
+      .Should().Be("piece_not_withdrawable");
 
     // a hash bound to different picks, or none at all, is equally refused
     w.ExternalRefunded = 0;

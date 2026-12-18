@@ -21,9 +21,23 @@ public class WithdrawalService(
   IWithdrawalSettlementEffects? settlementEffects = null,
   IWithdrawalPayoutLock? payoutLock = null,
   IWithdrawalLegService? legService = null,
-  Domain.Withdrawal.Pieces.IWithdrawalPiecesConfig? piecesConfig = null
+  Domain.Withdrawal.Pieces.IWithdrawalPiecesConfig? piecesConfig = null,
+  Domain.Payment.IFundingLossRepository? fundingLoss = null
 ) : IWithdrawalService
 {
+  // Review #3: a wallet with an unresolved refund / dispute zinc did not make on its deposits is frozen: no
+  // legacy withdrawal is created or approved for it until an admin resolves the loss.
+  private async Task<Exception?> Frozen(Guid walletId)
+  {
+    if (fundingLoss == null) return null;
+    var frozen = await fundingLoss.IsWalletFrozen(walletId);
+    if (frozen.IsFailure()) return frozen.FailureOrDefault();
+    return frozen.Get()
+      ? new WithdrawalPiecesException(Domain.Withdrawal.Pieces.PieceReason.FundingFrozen, 409,
+        "A refund or dispute zinc did not make is recorded on this wallet's funding. An admin must resolve it before money can leave.")
+      : null;
+  }
+
   private const int DefaultRefundWindowDays = IWithdrawalService.DefaultRefundWindowDays;
 
   public Task<Result<IEnumerable<WithdrawalPrincipal>>> Search(WithdrawalSearch search)
@@ -97,6 +111,7 @@ public class WithdrawalService(
             );
             return Task.FromResult<Result<WalletAggregate>>(min.IsFailure() ? min.FailureOrDefault()! : w);
           })
+          .ThenAwait(async w => (await this.Frozen(w.Principal.Id)) is { } frozen ? (Result<WalletAggregate>)frozen : (Result<WalletAggregate>)w)
           // method policy: the admin-configured withdrawal settings decide
           // which rails accept NEW withdrawals right now (existing
           // withdrawals are unaffected — approve/webhooks run regardless)
@@ -529,6 +544,9 @@ public class WithdrawalService(
   {
     var routed = await RouteLegs(id, s => s.Approve(id, payeeName));
     if (routed != null) return routed.Value;
+    var owner = await repo.Get(id, null);
+    if (owner.IsSuccess() && owner.Get() is { } existing && await this.Frozen(existing.Wallet.Id) is { } frozenWallet)
+      return frozenWallet;
     // Phase 1 (claim): Pending -> Processing with a fresh attempt number, in
     // ONE transaction so two concurrent approves can never both claim the
     // withdrawal. A withdrawal already Processing WITHOUT a confirmation

@@ -1,4 +1,5 @@
 using App.Modules.Bookings.Data;
+using App.Modules.Common;
 using App.Modules.Costs.Data;
 using App.Modules.Discounts.Data;
 using App.Modules.Invoices.Data;
@@ -31,6 +32,9 @@ public class MainDbContext(
   public const string Key = "MAIN";
 
   public DbSet<PaymentData> Payments { get; set; }
+
+  // last-run timestamps of the background jobs (one row per job key)
+  public DbSet<BackgroundJobRunData> BackgroundJobRuns { get; set; }
 
   // Airwallex's own per-movement fees (financial transactions), captured
   // after the fact by the gateway-fee sync

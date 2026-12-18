@@ -121,6 +121,117 @@ public class PayNowTransferTests
   [Fact]
   public void Overlong_names_are_rejected() => PayNowTransferFields.ValidPayeeName(new string('A', 141)).Should().BeFalse();
 
+  // ---- customer-entered payee name (withdrawal request) ----
+
+  [Theory]
+  [InlineData("Jane Tan")]
+  [InlineData("Jo")]
+  [InlineData("O'Neil-Smith, Jane A.")]
+  [InlineData("José Tan")]
+  [InlineData("Nguyễn Văn An")]
+  [InlineData("தமிழ் செல்வி")]
+  [InlineData("陈伟")]
+  [InlineData("محمد علي")]
+  [InlineData("Иван Петров")]
+  public void Customer_names_accept_letters_in_any_script_spaces_and_basic_punctuation(string name) =>
+    PayNowTransferFields.ValidCustomerPayeeName(name).Should().BeTrue();
+
+  [Theory]
+  [InlineData("J")]
+  [InlineData("陈")]
+  [InlineData("Jane Tan 2")]
+  [InlineData("Jane123")]
+  [InlineData("Jane 😀 Tan")]
+  [InlineData("...")]
+  [InlineData("- '")]
+  [InlineData("Jane / Tan")]
+  [InlineData("A@B")]
+  [InlineData("Jane & Tan")]
+  [InlineData("(Jane) Tan")]
+  [InlineData("<script>")]
+  [InlineData("Jane_Tan")]
+  [InlineData("Jane​Tan")]
+  public void Customer_names_reject_digits_emoji_symbols_and_letterless_input(string name) =>
+    PayNowTransferFields.ValidCustomerPayeeName(name).Should().BeFalse();
+
+  // Names that render blank or garble: Hangul fillers, default-ignorables,
+  // a leading non-letter, marks off a letter. Both rules refuse them.
+  [Theory]
+  [InlineData("\u3164\u3164")]
+  [InlineData("\u115F\u1160")]
+  [InlineData("Jane\u3164Tan")]
+  [InlineData("\uFFA0Jane")]
+  [InlineData("Jane\uFE0FTan")]
+  [InlineData("Jane\uFE00Tan")]
+  [InlineData("Jane\u034FTan")]
+  [InlineData("Jane\u180BTan")]
+  [InlineData("Jane\u180FTan")]
+  [InlineData("Jane\u17B4Tan")]
+  [InlineData("Jane\u17B5Tan")]
+  [InlineData("Jane\u200BTan")]
+  [InlineData("Jane\u200DTan")]
+  [InlineData("Jane\u202ETan")]
+  [InlineData("Jane\u0000Tan")]
+  [InlineData("\u0301Jane")]
+  [InlineData(" Jane")]
+  [InlineData(".Jane")]
+  [InlineData("'Jane")]
+  [InlineData("-Jane")]
+  [InlineData("Jane \u0301Tan")]
+  [InlineData("Jane.\u0301Tan")]
+  [InlineData("Ja\u0301\u0302\u0303\u0304ne")]
+  public void Both_rules_reject_invisible_and_mark_abuse(string name)
+  {
+    PayNowTransferFields.ValidCustomerPayeeName(name).Should().BeFalse();
+    PayNowTransferFields.ValidPayeeName(name).Should().BeFalse();
+  }
+
+  [Fact]
+  public void Both_rules_reject_a_letter_buried_under_100_accents()
+  {
+    var name = "J" + new string('\u0301', 100);
+    PayNowTransferFields.ValidCustomerPayeeName(name).Should().BeFalse();
+    PayNowTransferFields.ValidPayeeName(name).Should().BeFalse();
+  }
+
+  [Fact]
+  public void Up_to_three_marks_on_one_letter_are_fine()
+  {
+    var name = "Ja\u0301\u0302\u0303ne";
+    PayNowTransferFields.ValidCustomerPayeeName(name).Should().BeTrue();
+    PayNowTransferFields.ValidPayeeName(name).Should().BeTrue();
+  }
+
+  [Fact]
+  public void Customer_name_length_is_2_to_140()
+  {
+    PayNowTransferFields.ValidCustomerPayeeName(new string('A', 140)).Should().BeTrue();
+    PayNowTransferFields.ValidCustomerPayeeName(new string('A', 141)).Should().BeFalse();
+  }
+
+  [Theory]
+  [InlineData("Tan (Jane)")]
+  [InlineData("A@B & C/D")]
+  public void Admin_rule_still_allows_its_wider_set(string name) =>
+    PayNowTransferFields.ValidPayeeName(name).Should().BeTrue();
+
+  [Theory]
+  [InlineData("  Jane Tan  ", "Jane Tan")]
+  [InlineData("Jane    Ann\tTan", "Jane Ann Tan")]
+  [InlineData("\n Jane \r\n Tan \t", "Jane Tan")]
+  [InlineData("Jane Tan", "Jane Tan")]
+  [InlineData("José", "José")]
+  public void Normalize_trims_collapses_whitespace_and_composes(string raw, string expected) =>
+    PayNowTransferFields.NormalizePayeeName(raw).Should().Be(expected);
+
+  [Theory]
+  [InlineData(null)]
+  [InlineData("")]
+  [InlineData("   ")]
+  [InlineData("\t\n")]
+  public void Normalize_returns_null_when_nothing_is_left(string? raw) =>
+    PayNowTransferFields.NormalizePayeeName(raw).Should().BeNull();
+
   [Theory]
   [InlineData("91234567")]
   [InlineData("+6591234567")]

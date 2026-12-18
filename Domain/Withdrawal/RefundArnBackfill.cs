@@ -1,4 +1,5 @@
 using CSharp_Result;
+using Domain.Payment;
 using Microsoft.Extensions.Logging;
 
 namespace Domain.Withdrawal;
@@ -22,6 +23,10 @@ public record RefundArnBackfillReport
   // gateway will never answer for them, so they are excluded from the backlog
   // entirely. Reported so the permanent gap in the export is visible.
   public required int Unbackfillable { get; init; }
+
+  // the run stopped early because the gateway kept answering HTTP 429; the
+  // fragments it did not reach stay in the backlog for the next run
+  public bool RateLimited { get; init; }
 }
 
 // Backfills the Acquirer Reference Number of settled card-refund fragments
@@ -32,9 +37,12 @@ public record RefundArnBackfillReport
 public class RefundArnBackfillRunner(
   IWithdrawalRefundRepository refundRepo,
   IRefundGateway gateway,
-  ILogger<RefundArnBackfillRunner> logger
+  ILogger<RefundArnBackfillRunner> logger,
+  GatewayCallPacer? pacer = null
 )
 {
+  private readonly GatewayCallPacer pacer = pacer ?? new GatewayCallPacer(GatewayPacing.None);
+
   public const int BatchSize = 50;
 
   public const int MaxBatchesPerRun = 20;
@@ -68,6 +76,7 @@ public class RefundArnBackfillRunner(
     // this the next batch query would return the same rows again and the
     // drain would spin on them instead of advancing through the backlog.
     var pending = new HashSet<Guid>();
+    var rateLimited = false;
 
     while (batches < maxBatches && !ct.IsCancellationRequested)
     {
@@ -88,7 +97,23 @@ public class RefundArnBackfillRunner(
           continue;
 
         scanned++;
-        var lookup = await gateway.GetRefundStatus(fragment.AirwallexRefundId);
+        var refundId = fragment.AirwallexRefundId;
+        var lookup = await this.pacer.Call(() => gateway.GetRefundStatus(refundId), ct);
+        if (!lookup.IsSuccess() && GatewayRateLimit.IsRateLimited(lookup.FailureOrDefault()))
+        {
+          // still rate limited after the backoff: stop the whole drain. This
+          // fragment and everything after it stay in the backlog (nothing was
+          // written) for the next run, instead of hammering through the batch.
+          logger.LogWarning(
+            "ARN backfill stopped early: gateway rate limited (HTTP 429) at refund '{RefundId}' "
+              + "(fragment '{Id}'); the rest stays pending for the next run",
+            refundId,
+            fragment.Id
+          );
+          pending.Add(fragment.Id);
+          rateLimited = true;
+          break;
+        }
         if (!lookup.IsSuccess())
         {
           // a transport blip must not abort the drain: skip the row for this
@@ -127,6 +152,9 @@ public class RefundArnBackfillRunner(
         captured++;
       }
 
+      if (rateLimited)
+        break;
+
       // a short batch means the query had nothing left to give beyond what it
       // just returned, so another round trip this run would come back empty
       if (backlog.Count < BatchSize)
@@ -140,6 +168,7 @@ public class RefundArnBackfillRunner(
       Captured = captured,
       Pending = pending.Count,
       Unbackfillable = unbackfillable,
+      RateLimited = rateLimited,
     };
   }
 }

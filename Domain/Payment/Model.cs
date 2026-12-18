@@ -102,4 +102,13 @@ public record PaymentRecord
   public required string Status { get; init; }
 
   public required JsonDocument AdditionalData { get; init; }
+
+  public PaymentRecord WithMethod(CapturedMethod m) =>
+    this with
+    {
+      Method = m.Method,
+      CardBrand = m.CardBrand,
+      CardLast4 = m.CardLast4,
+      CardFingerprint = m.CardFingerprint,
+    };
 }

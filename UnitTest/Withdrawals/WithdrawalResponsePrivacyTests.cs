@@ -1,10 +1,12 @@
 using System.Reflection;
 using System.Security.Claims;
 using System.Text.Json;
+using App.Error.V1;
 using App.Modules.Withdrawals.API.V1;
 using App.StartUp.Options;
 using App.StartUp.Services.Auth;
 using CSharp_Result;
+using Domain.Exceptions;
 using Domain.Withdrawal;
 using FluentAssertions;
 using Microsoft.AspNetCore.Http;
@@ -142,6 +144,70 @@ public class WithdrawalResponsePrivacyTests
     payout.ToRes().LastError.Should().BeNull();
   }
 
+  [Theory]
+  [InlineData(true, "payee_name_required")]
+  [InlineData(false, "payee_name_invalid")]
+  public async Task Create_payee_name_failures_are_a_400_payee_name_problem(bool required, string code)
+  {
+    var service = DispatchProxy.Create<IWithdrawalService, ServiceProxy>();
+    var proxy = (ServiceProxy)(object)service;
+    proxy.Withdrawal = Example();
+    proxy.CreateFailure = required ? PayeeNameException.RequiredOnRequest() : PayeeNameException.InvalidOnRequest();
+    var controller = new WithdrawalController(
+      service, new(), new(), new(), new(), new(), new(),
+      new WithdrawalImageEnricher(new NoFilesStorage()), null!, null!,
+      new Snapshot<WithdrawalOption>(new()), new Auth("customer"));
+    controller.ControllerContext = new ControllerContext {
+      HttpContext = new DefaultHttpContext {
+        User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, UserId)], "test")),
+      },
+    };
+
+    var response = await controller.Create(UserId, new(100, "91234567", "PayNow"));
+
+    response.Result.Should().BeOfType<StatusCodeResult>().Which.StatusCode.Should().Be(400);
+    var problem = controller.HttpContext.Items["DomainProblemContext"].Should().BeOfType<PayeeNameProblem>().Which;
+    problem.Code.Should().Be(code);
+    problem.Id.Should().Be(code);
+  }
+
+  [Theory]
+  [InlineData("tin", WithdrawalMethod.PayNow, true, 403)]
+  [InlineData("admin", WithdrawalMethod.PayNow, false, 200)]
+  // fails closed: a caller that is not plainly an admin counts as a machine
+  [InlineData("owner", WithdrawalMethod.PayNow, true, 403)]
+  [InlineData("tin", WithdrawalMethod.CardRefund, true, 200)]
+  [InlineData("admin", WithdrawalMethod.CardRefund, false, 200)]
+  public async Task Approve_marks_tin_as_a_machine_caller_and_paynow_refusal_is_403(
+    string role, WithdrawalMethod method, bool byMachine, int status)
+  {
+    var service = DispatchProxy.Create<IWithdrawalService, ServiceProxy>();
+    var proxy = (ServiceProxy)(object)service;
+    var w = Example();
+    proxy.Withdrawal = w with { Principal = w.Principal with { Record = w.Principal.Record with { Method = method } } };
+    var controller = new WithdrawalController(
+      service, new(), new(), new(), new(), new(), new(),
+      new WithdrawalImageEnricher(new NoFilesStorage()), null!, null!,
+      new Snapshot<WithdrawalOption>(new()), new Auth(role));
+    controller.ControllerContext = new ControllerContext {
+      HttpContext = new DefaultHttpContext {
+        User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, UserId)], "test")),
+      },
+    };
+
+    var response = await controller.Approve(proxy.Withdrawal.Principal.Id);
+
+    proxy.ApproveByMachine.Should().Be(byMachine);
+    if (status == 200)
+    {
+      response.Result.Should().BeOfType<OkObjectResult>();
+      return;
+    }
+    response.Result.Should().BeOfType<StatusCodeResult>().Which.StatusCode.Should().Be(403);
+    controller.HttpContext.Items["DomainProblemContext"].Should().BeOfType<PayNowRequiresAdmin>()
+      .Which.Code.Should().Be("paynow_requires_admin");
+  }
+
   private static object Body<T>(ActionResult<T> response) =>
     response.Result.Should().BeOfType<OkObjectResult>().Subject.Value!;
 
@@ -161,18 +227,32 @@ public class WithdrawalResponsePrivacyTests
   public class ServiceProxy : DispatchProxy
   {
     public Withdrawal Withdrawal { get; set; } = null!;
+    public Exception? CreateFailure { get; set; }
+    public bool? ApproveByMachine { get; private set; }
     public List<string> Calls { get; } = [];
     protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
     {
       var method = targetMethod!.Name;
       Calls.Add(method);
       return method switch {
+        nameof(IWithdrawalService.Approve) => Approve((bool)args![3]!),
+        nameof(IWithdrawalService.Create) when CreateFailure != null =>
+          Task.FromResult<Result<WithdrawalPrincipal>>(CreateFailure),
         nameof(IWithdrawalService.Cancel) or nameof(IWithdrawalService.Create) =>
           Task.FromResult<Result<WithdrawalPrincipal>>(Withdrawal.Principal),
         nameof(IWithdrawalService.Get) => Task.FromResult<Result<Withdrawal?>>(Withdrawal),
         nameof(IWithdrawalService.Search) => Task.FromResult<Result<IEnumerable<WithdrawalPrincipal>>>(new[] { Withdrawal.Principal }),
         _ => throw new InvalidOperationException("Unexpected service call: " + method),
       };
+    }
+    private Task<Result<WithdrawalPrincipal>> Approve(bool byMachine)
+    {
+      ApproveByMachine = byMachine;
+      // mirrors WithdrawalService.Approve's machine-caller guard
+      return Task.FromResult<Result<WithdrawalPrincipal>>(
+        byMachine && Withdrawal.Principal.Record.Method == WithdrawalMethod.PayNow
+          ? (Result<WithdrawalPrincipal>)new PayNowApprovalRequiresAdminException()
+          : Withdrawal.Principal);
     }
   }
 

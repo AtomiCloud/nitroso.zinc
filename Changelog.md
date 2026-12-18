@@ -1,3 +1,32 @@
+## [1.80.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.79.2...v1.80.0) (2026-12-18)
+
+
+### ✨ Features ✨
+
+* **withdrawals:** collect the PayNow payee's full legal name on withdrawal requests ([#102](https://github.com/AtomiCloud/nitroso.zinc/issues/102)) ([c8c62fb](https://github.com/AtomiCloud/nitroso.zinc/commit/c8c62fb7f58dd72f675e1397ca616ce9004b5b1d))
+
+## [1.79.2](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.79.1...v1.79.2) (2026-12-18)
+
+
+### 🐛 Bug Fixes 🐛
+
+* **withdrawals:** pin the Airwallex API version on PayNow transfer calls ([#101](https://github.com/AtomiCloud/nitroso.zinc/issues/101)) ([e69ae08](https://github.com/AtomiCloud/nitroso.zinc/commit/e69ae08a87f69e91ec0dfda2dce8b70bd54982b2))
+
+## [1.79.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.79.0...v1.79.1) (2026-12-18)
+
+
+### 🐛 Bug Fixes 🐛
+
+* **db:** prune idle pooled connections before Neon suspends the compute ([#99](https://github.com/AtomiCloud/nitroso.zinc/issues/99)) ([02dfaab](https://github.com/AtomiCloud/nitroso.zinc/commit/02dfaabb183e3f40691e5af6954ec896101b12f1))
+* **payments:** run Airwallex background syncs on one pod with jitter and 429 backoff; targeted credited-payment resync ([#98](https://github.com/AtomiCloud/nitroso.zinc/issues/98)) ([3ec244e](https://github.com/AtomiCloud/nitroso.zinc/commit/3ec244e93e7d98067dbad563a69e3a2dc1138cd9))
+
+## [1.79.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.78.1...v1.79.0) (2026-12-18)
+
+
+### ✨ Features ✨
+
+* **payments:** record the payment method and card on every payment ([#89](https://github.com/AtomiCloud/nitroso.zinc/issues/89)) ([69d3609](https://github.com/AtomiCloud/nitroso.zinc/commit/69d36098ca4eabb04681672587da198a675209ae))
+
 ## [1.78.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.78.0...v1.78.1) (2026-12-18)
 
 

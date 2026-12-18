@@ -1,6 +1,6 @@
 # Withdrawal by pieces — API contract (Z5 / Z6 / Z7 / A1)
 
-Status: **contract v1.12** — the source of truth for the zinc implementation
+Status: **contract v1.13** — the source of truth for the zinc implementation
 (Z5 quote, Z6 mixed-leg withdrawals, Z7 emails) and the argon screens (A1).
 Change it only by PR, and bump the version line.
 
@@ -336,6 +336,7 @@ special cases.
 | `legs_changed`             | 409    | approve with `expectedLegs` that no longer match                                                                              |
 | `beneficiary_changed`      | 409    | approve with `expectedPayNow` that no longer matches stored PayNow details                                                    |
 | `idempotency_conflict`     | 409    | create with a reused `clientRequestId` and a different body                                                                   |
+| `wallet_busy`              | 409    | the wallet kept changing through 3 rolled-back serialization retries; nothing changed, reload and retry (not a pieces fault)  |
 | `quote_changed`            | 409    | create: hash mismatch or expired; body has `quote`                                                                            |
 | `paynow_details_required`  | 400    | PayNow part present but name/phone missing                                                                                    |
 | `paynow_phone_invalid`     | 400    | phone not an SG mobile                                                                                                        |

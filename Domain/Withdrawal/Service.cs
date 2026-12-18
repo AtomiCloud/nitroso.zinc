@@ -57,6 +57,12 @@ public class WithdrawalService(
     if (piecesConfig?.Enabled == true || record.Method == WithdrawalMethod.Pieces)
       return Task.FromResult<Result<WithdrawalPrincipal>>(new WithdrawalPiecesException(
         "withdrawal_flow_upgraded", 400, "Choose the pieces to withdraw and request a quote."));
+    // whole cents, > 0, not absurdly large (abuse review #16): refused BEFORE anything is read or
+    // reserved. The minimum withdrawal (#10) is checked below, once the wallet is loaded, because
+    // the whole usable balance may be withdrawn even when it is under the minimum
+    var amountCheck = Pieces.WithdrawalSources.CheckAmount(record.Amount);
+    if (amountCheck.IsFailure())
+      return Task.FromResult<Result<WithdrawalPrincipal>>(amountCheck.FailureOrDefault()!);
     // PayNow pays a named account holder: the customer must give the payee's
     // full legal name up front (stored, then used at approval unless an admin
     // overrides it). Card refunds return to the funding cards, so any name is
@@ -79,6 +85,18 @@ public class WithdrawalService(
         walletRepo
           .GetByUserId(userId)
           .NullToError(userId)
+          // at least the minimum withdrawal (abuse review #10), unless this is the wallet's WHOLE
+          // usable balance (a leftover under the minimum is never stranded). Still BEFORE the
+          // reserve moves, so a refused request locks nothing
+          .ThenAwait(w =>
+          {
+            var min = Pieces.WithdrawalSources.CheckAmount(
+              record.Amount,
+              piecesConfig?.MinWithdrawalAmount ?? Pieces.WithdrawalSources.DefaultMinimum,
+              w.Principal.Record.Usable
+            );
+            return Task.FromResult<Result<WalletAggregate>>(min.IsFailure() ? min.FailureOrDefault()! : w);
+          })
           // method policy: the admin-configured withdrawal settings decide
           // which rails accept NEW withdrawals right now (existing
           // withdrawals are unaffected — approve/webhooks run regardless)
@@ -348,6 +366,12 @@ public class WithdrawalService(
       return read.FailureOrDefault();
     var current = read.SuccessOrDefault();
 
+    // a stored amount that is not whole positive cents cannot be paid out: reject it instead,
+    // before any gateway read or fragment release (the amount of a withdrawal never changes)
+    var storedAmount = Pieces.WithdrawalSources.CheckAmount(current.Principal.Record.Amount);
+    if (storedAmount.IsFailure())
+      return storedAmount.FailureOrDefault()!;
+
     // null = no card fragments were vetted (not a parked card withdrawal)
     List<WithdrawalRefundFragment>? release = null;
     if (IsParkedCardRefund(current))
@@ -485,6 +509,12 @@ public class WithdrawalService(
               );
               return Task.FromResult((Result<(Withdrawal, WithdrawalPayout, bool)>)r);
             }
+            // never send a stored amount that is not whole positive cents (a historic row from
+            // before the strict create guard); the admin rejects it, releasing the exact reserve.
+            // The minimum is NOT re-applied: it gates new requests, not money already reserved
+            var storedAmount = Pieces.WithdrawalSources.CheckAmount(w.Principal.Record.Amount);
+            if (storedAmount.IsFailure())
+              return Task.FromResult((Result<(Withdrawal, WithdrawalPayout, bool)>)storedAmount.FailureOrDefault()!);
             if (w.Principal.Payout?.PostSettlementFailure == true)
               return Task.FromResult((Result<(Withdrawal, WithdrawalPayout, bool)>)new InvalidWithdrawalOperationException(
                 "This payout failed after settlement and requires manual finance reconciliation.", status, WithdrawalOperations.Approve));

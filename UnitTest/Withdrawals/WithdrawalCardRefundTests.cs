@@ -45,8 +45,11 @@ public class WithdrawalCardRefundTests
     public required FakePayoutGateway PayNowGateway { get; init; }
   }
 
-  private static Harness Make(Withdrawal? withdrawal)
+  private static Harness Make(Withdrawal? withdrawal, decimal? minimum = null, decimal? usable = null)
   {
+    // usable: the wallet's whole usable balance (the legacy minimum is waived for exactly that amount)
+    if (usable != null && withdrawal != null)
+      withdrawal = withdrawal with { Wallet = withdrawal.Wallet with { Record = withdrawal.Wallet.Record with { Usable = usable.Value } } };
     var repo = new FakeWithdrawalRepository(withdrawal);
     var wallet = new FakeWalletRepository(withdrawal);
     var txn = new FakeTransactionRepository();
@@ -73,7 +76,10 @@ public class WithdrawalCardRefundTests
           PayNowMode = PayNowMode.Enabled,
           SweepEnabled = false,
         }
-      )
+      ),
+      piecesConfig: minimum == null
+        ? null
+        : new UnitTest.Withdrawals.Pieces.FakePiecesConfig { Enabled = false, MinWithdrawalAmount = minimum.Value }
     );
     return new Harness
     {
@@ -294,6 +300,180 @@ public class WithdrawalCardRefundTests
 
     result.IsSuccess().Should().BeTrue();
     h.Refunds.PoolQueries.Should().Be(0);
+  }
+
+  // ---- Amount limits (abuse review #10 / #16) ----
+
+  private static WithdrawalRecord LegacyRecord(WithdrawalMethod method, decimal amount) =>
+    new()
+    {
+      Amount = amount,
+      Method = method,
+      PayNowNumber = method == WithdrawalMethod.PayNow ? "91234567" : null,
+      PayeeName = method == WithdrawalMethod.PayNow ? "Jane Tan" : null,
+    };
+
+  // #10: splitting a withdrawal into many tiny ones rounds the percentage fee to 0
+  // (4% of 0.12 = 0.0048 -> 0.00): nothing below the minimum may ever be reserved
+  [Theory]
+  [InlineData(WithdrawalMethod.PayNow, "0.99")]
+  [InlineData(WithdrawalMethod.PayNow, "0.12")]
+  [InlineData(WithdrawalMethod.PayNow, "0.01")]
+  [InlineData(WithdrawalMethod.CardRefund, "0.99")]
+  [InlineData(WithdrawalMethod.CardRefund, "0.12")]
+  [InlineData(WithdrawalMethod.CardRefund, "0.01")]
+  public async Task Create_below_the_minimum_is_refused_before_anything_is_reserved(WithdrawalMethod method, string amount)
+  {
+    var h = Make(WithdrawalWith(WithdrawStatus.Pending, method));
+    h.Refunds.FundingPayments = [Payment(200m, 10)];
+
+    var result = await h.Service.Create("user-1", LegacyRecord(method, decimal.Parse(amount, System.Globalization.CultureInfo.InvariantCulture)));
+
+    result.IsFailure().Should().BeTrue();
+    result.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>()
+      .Which.Code.Should().Be("amount_below_minimum");
+    h.Wallet.PrepareWithdrawCalls.Should().Be(0);
+    h.Txn.Records.Should().BeEmpty();
+  }
+
+  [Theory]
+  [InlineData(WithdrawalMethod.PayNow)]
+  [InlineData(WithdrawalMethod.CardRefund)]
+  public async Task Create_at_exactly_the_minimum_is_accepted(WithdrawalMethod method)
+  {
+    var h = Make(WithdrawalWith(WithdrawStatus.Pending, method));
+    h.Refunds.FundingPayments = [Payment(200m, 10)];
+
+    var result = await h.Service.Create("user-1", LegacyRecord(method, 1.00m));
+
+    result.IsSuccess().Should().BeTrue();
+    h.Wallet.PrepareWithdrawCalls.Should().Be(1);
+  }
+
+  [Fact]
+  public async Task The_minimum_is_the_configured_one()
+  {
+    var h = Make(WithdrawalWith(WithdrawStatus.Pending, WithdrawalMethod.PayNow), minimum: 5m);
+
+    var below = await h.Service.Create("user-1", LegacyRecord(WithdrawalMethod.PayNow, 4.99m));
+    var at = await h.Service.Create("user-1", LegacyRecord(WithdrawalMethod.PayNow, 5m));
+
+    below.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Which.Code.Should().Be("amount_below_minimum");
+    at.IsSuccess().Should().BeTrue();
+  }
+
+  // owner decision: the WHOLE usable balance may be withdrawn even when it is under the minimum
+  [Theory]
+  [InlineData(WithdrawalMethod.PayNow)]
+  [InlineData(WithdrawalMethod.CardRefund)]
+  public async Task Create_of_the_whole_usable_balance_is_accepted_even_under_the_minimum(WithdrawalMethod method)
+  {
+    var h = Make(WithdrawalWith(WithdrawStatus.Pending, method), usable: 0.40m);
+    h.Refunds.FundingPayments = [Payment(200m, 10)];
+
+    var result = await h.Service.Create("user-1", LegacyRecord(method, 0.40m));
+
+    result.IsSuccess().Should().BeTrue(result.FailureOrDefault()?.ToString());
+    h.Wallet.PrepareWithdrawCalls.Should().Be(1);
+  }
+
+  [Theory]
+  [InlineData(WithdrawalMethod.PayNow)]
+  [InlineData(WithdrawalMethod.CardRefund)]
+  public async Task Create_of_a_partial_amount_under_the_minimum_is_still_refused(WithdrawalMethod method)
+  {
+    var h = Make(WithdrawalWith(WithdrawStatus.Pending, method), usable: 5.00m);
+    h.Refunds.FundingPayments = [Payment(200m, 10)];
+
+    var result = await h.Service.Create("user-1", LegacyRecord(method, 0.40m));
+
+    result.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Which.Code.Should().Be("amount_below_minimum");
+    h.Wallet.PrepareWithdrawCalls.Should().Be(0);
+    h.Txn.Records.Should().BeEmpty();
+  }
+
+  // the whole-balance exception waives only the minimum: the card rail still needs its refundable pool
+  [Fact]
+  public async Task Create_of_the_whole_usable_balance_by_card_still_has_to_fit_the_refundable_pool()
+  {
+    var h = Make(WithdrawalWith(WithdrawStatus.Pending, WithdrawalMethod.CardRefund), usable: 0.40m);
+    h.Refunds.FundingPayments = [Payment(0.10m, 10)];
+
+    var result = await h.Service.Create("user-1", LegacyRecord(WithdrawalMethod.CardRefund, 0.40m));
+
+    result.FailureOrDefault().Should().BeOfType<InsufficientRefundablePoolException>();
+    h.Wallet.PrepareWithdrawCalls.Should().Be(0);
+  }
+
+  // #16: legacy create accepted any positive precision / size
+  [Theory]
+  [InlineData(WithdrawalMethod.PayNow, "10.005", "amount_invalid")]
+  [InlineData(WithdrawalMethod.PayNow, "1.234", "amount_invalid")]
+  [InlineData(WithdrawalMethod.PayNow, "0", "amount_invalid")]
+  [InlineData(WithdrawalMethod.PayNow, "-5", "amount_invalid")]
+  [InlineData(WithdrawalMethod.PayNow, "0.0000001", "amount_invalid")]
+  [InlineData(WithdrawalMethod.PayNow, "100000000", "amount_exceeds_available")]
+  [InlineData(WithdrawalMethod.CardRefund, "10.005", "amount_invalid")]
+  [InlineData(WithdrawalMethod.CardRefund, "100000000", "amount_exceeds_available")]
+  public async Task Create_refuses_sub_cent_non_positive_and_oversized_amounts(WithdrawalMethod method, string amount, string code)
+  {
+    var h = Make(WithdrawalWith(WithdrawStatus.Pending, method));
+    h.Refunds.FundingPayments = [Payment(900_000_000m, 10)];
+
+    var result = await h.Service.Create("user-1", LegacyRecord(method, decimal.Parse(amount, System.Globalization.CultureInfo.InvariantCulture)));
+
+    result.IsFailure().Should().BeTrue();
+    result.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Which.Code.Should().Be(code);
+    h.Wallet.PrepareWithdrawCalls.Should().Be(0);
+  }
+
+  // #16: a historic pending row with an unsendable amount is never approved
+  [Theory]
+  [InlineData(WithdrawalMethod.PayNow)]
+  [InlineData(WithdrawalMethod.CardRefund)]
+  public async Task Approve_refuses_a_stored_sub_cent_amount_and_sends_nothing(WithdrawalMethod method)
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending, method);
+    w = w with { Principal = w.Principal with { Record = w.Principal.Record with { Amount = 10.005m } } };
+    var h = Make(w);
+    h.Refunds.FundingPayments = [Payment(200m, 10)];
+
+    var result = await h.Service.Approve(w.Principal.Id);
+
+    result.IsFailure().Should().BeTrue();
+    result.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Which.Code.Should().Be("amount_invalid");
+    h.PayNowGateway.Requests.Should().BeEmpty();
+    h.Gateway.Requests.Should().BeEmpty();
+    h.Repo.StatusWrites.Should().BeEmpty();
+  }
+
+  // a historic row BELOW the minimum (but whole cents) is still approvable: the
+  // minimum only gates new requests, it must not strand money already reserved
+  [Fact]
+  public async Task Approve_still_works_for_a_historic_whole_cent_amount_below_the_minimum()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending, WithdrawalMethod.PayNow);
+    w = w with { Principal = w.Principal with { Record = w.Principal.Record with { Amount = 0.50m } } };
+    var h = Make(w);
+
+    var result = await h.Service.Approve(w.Principal.Id);
+
+    result.IsSuccess().Should().BeTrue();
+  }
+
+  // #16: manual completion of a withdrawal with an unsendable stored amount
+  [Fact]
+  public async Task Manual_complete_refuses_a_stored_sub_cent_amount()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending, WithdrawalMethod.PayNow);
+    w = w with { Principal = w.Principal with { Record = w.Principal.Record with { Amount = 10.005m } } };
+    var h = Make(w);
+
+    var result = await h.Service.Complete(w.Principal.Id, "admin-1", "hand paid", new MemoryStream([1]));
+
+    result.IsFailure().Should().BeTrue();
+    result.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Which.Code.Should().Be("amount_invalid");
+    h.Repo.StatusWrites.Should().NotContain(s => s.Status == WithdrawStatus.Completed);
   }
 
   // ---- Approve routing ----

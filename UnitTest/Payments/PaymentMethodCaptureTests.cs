@@ -745,6 +745,7 @@ public class PaymentMethodCaptureTests
 
   private sealed class FakeRepo : IPaymentRepository
   {
+    public Task<Result<int>> CountOutstanding(Guid walletId, DateTime since) => throw new NotSupportedException();
     public PaymentRecord Completed = null!;
 
     public Task<Result<Payment?>> UpdateById(Guid id, PaymentRecord record)

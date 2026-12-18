@@ -156,6 +156,7 @@ public class PaymentServiceDepositFeeTests
 
   private sealed class FakePaymentRepository(bool alreadyCredited = false) : IPaymentRepository
   {
+    public Task<Result<int>> CountOutstanding(Guid walletId, DateTime since) => throw new NotSupportedException();
     public Task<Result<IEnumerable<CapturedPayment>>> ListCaptured(CapturedPaymentsQuery query) =>
       throw new NotSupportedException();
 

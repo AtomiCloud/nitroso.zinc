@@ -221,6 +221,17 @@ Recovery:
 Withdrawal:
   RefundWindowDays: 180
   SenderBusinessName: BunnyBooker
+  # smallest withdrawal a customer can request (SGD), on every path; stops splitting into dust
+  MinWithdrawalAmount: 1.00
+
+# per-customer abuse limits on the money endpoints (per JWT subject; the request limits are
+# in-memory per pod). 429 + Retry-After when exceeded; an unpaid payment intent only counts
+# for the window, and a paid or cancelled one never counts
+CustomerLimits:
+  CreateRequestsPerMinute: 10
+  ReadRequestsPerMinute: 60
+  MaxOutstandingPaymentIntents: 10
+  OutstandingPaymentIntentWindowHours: 1
 
 Smtp:
   TRANSACTIONAL:

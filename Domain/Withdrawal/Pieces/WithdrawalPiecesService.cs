@@ -80,14 +80,24 @@ public class WithdrawalPiecesService(
     var normalised = WithdrawalQuoter.NormalisePicks(picks);
     if (normalised.IsFailure())
       return normalised.FailureOrDefault()!;
+    var total = WithdrawalQuoter.TotalGross(normalised.Get());
 
     var ctx = await this.Build(userId, fresh, ct, exhaustive);
     if (ctx.IsFailure())
       return ctx.FailureOrDefault()!;
     var c = ctx.Get();
 
+    // the minimum applies to the withdrawal as a whole (the picks' total), so a withdrawal
+    // cannot be sliced under it by spreading it over many tiny picks. The one exception: a
+    // total that is EVERYTHING withdrawable in the wallet (a leftover under the minimum can be
+    // withdrawn in full, so nobody's money is stranded)
+    var everything = c.Pieces.Sum(p => p.CardAmount + p.PayNowAmount);
+    var min = WithdrawalSources.CheckAmount(total, config.MinWithdrawalAmount, everything);
+    if (min.IsFailure())
+      return min.FailureOrDefault()!;
+
     // ONE read of the fee spec: the spec shown and the fee charged cannot differ
-    var fee = c.FeeSpec.Fee(WithdrawalQuoter.TotalGross(normalised.Get()));
+    var fee = c.FeeSpec.Fee(total);
 
     return new QuoteInput
     {
@@ -154,7 +164,7 @@ public class WithdrawalPiecesService(
     if (ctx.IsFailure())
       return ctx.FailureOrDefault()!;
     var c = ctx.Get();
-    var allocated = WithdrawalSources.Allocate(c.Pieces, source, amount);
+    var allocated = WithdrawalSources.Allocate(c.Pieces, source, amount, config.MinWithdrawalAmount);
     if (allocated.IsFailure())
       return allocated.FailureOrDefault()!;
     var (chosen, picks) = allocated.Get();

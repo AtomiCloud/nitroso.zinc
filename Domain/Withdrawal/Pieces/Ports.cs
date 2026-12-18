@@ -92,6 +92,9 @@ public interface IWithdrawalPiecesConfig
   int CardRefundMaxAgeDays { get; }
   int CardRefundSafetyDays { get; }
 
+  // Withdrawal:MinWithdrawalAmount (default 1.00): no withdrawal request below this, on any path
+  decimal MinWithdrawalAmount { get; }
+
   // overall budget of one gateway sync (SyncTimeoutSeconds, default 5)
   TimeSpan SyncTimeout { get; }
 

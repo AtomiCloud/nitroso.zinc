@@ -1,4 +1,5 @@
 using CSharp_Result;
+using Domain.Exceptions;
 using Microsoft.Extensions.Logging;
 using Domain.Transaction;
 using Domain.Wallet;
@@ -14,7 +15,8 @@ public class PaymentService(
   ITransactionGenerator generator,
   ITransactionManager transactionManager,
   IFeeCalculator feeCalculator,
-  ILogger<PaymentService>? logger = null
+  ILogger<PaymentService>? logger = null,
+  IPaymentIntentLimits? limits = null
 ) : IPaymentService
 {
   // The full captured amount is deposited first, then the deposit fee (if one
@@ -105,14 +107,29 @@ public class PaymentService(
     return repo.GetByRef(id);
   }
 
-  public Task<Result<(PaymentPrincipal, PaymentSecret)>> Create(
+  public async Task<Result<(PaymentPrincipal, PaymentSecret)>> Create(
     Guid walletId,
     decimal amount,
     string currency,
     Guid id
   )
   {
-    return gateway
+    // Cap the wallet's UNPAID intents BEFORE the gateway is called, so an abusive caller
+    // cannot pile up gateway intents. A soft cap: concurrent creates can overshoot it, bounded
+    // by the per-user create rate limit (CreateRequestsPerMinute per pod).
+    if (limits != null)
+    {
+      var outstanding = await repo.CountOutstanding(walletId, DateTime.UtcNow - limits.Window);
+      if (outstanding.IsFailure())
+        return outstanding.FailureOrDefault()!;
+      if (outstanding.Get() >= limits.MaxOutstanding)
+        return new TooManyOutstandingPaymentsException(
+          $"This wallet already has {outstanding.Get()} unpaid payment intents (the limit is {limits.MaxOutstanding} within {limits.Window.TotalHours:0.#} hours). Finish one of them, or try again later.",
+          limits.MaxOutstanding,
+          outstanding.Get()
+        );
+    }
+    return await gateway
       .Create(id, amount, currency)
       .ThenAwait(x =>
         repo.Create(walletId, x.Item1, x.Item2).Then(p => (p, x.Item3), Errors.MapAll)

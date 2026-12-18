@@ -3,6 +3,7 @@ using App.Error.V1;
 using App.Modules.Common;
 using App.Modules.Payments.Airwallex;
 using App.StartUp.Registry;
+using App.StartUp.Services;
 using App.StartUp.Services.Auth;
 using App.Utility;
 using Asp.Versioning;
@@ -12,6 +13,7 @@ using Domain.Payment;
 using Domain.Wallet;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 
 namespace App.Modules.Payments.API.V1;
 
@@ -118,15 +120,19 @@ public class PaymentController(
     );
   }
 
-  [Authorize, HttpPost("{walletId:guid}")]
+  // A payment intent credits the wallet it is created on, so it is bound to the JWT subject:
+  // the userId must BE the caller (no staff delegation — nothing needs it; the UI only ever
+  // tops up the caller's own wallet) and the wallet must belong to them. A null userId can no
+  // longer skip the owner filter of walletService.Get.
+  [Authorize, EnableRateLimiting(RateLimitPolicies.Create), HttpPost("{walletId:guid}")]
   public async Task<ActionResult<CreatePaymentRes>> CreatePayment(
     Guid walletId,
     string userId,
     [FromBody] CreatePaymentReq req
   )
   {
-    var p = await createPaymentReqValidator
-      .ValidateAsyncResult(req, "Invalid CreatePaymentReq")
+    var p = await this.GuardAsync(userId)
+      .ThenAwait(_ => createPaymentReqValidator.ValidateAsyncResult(req, "Invalid CreatePaymentReq"))
       .ThenAwait(r =>
         walletService
           .Get(walletId, userId)

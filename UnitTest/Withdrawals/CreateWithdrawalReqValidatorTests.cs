@@ -72,4 +72,36 @@ public class CreateWithdrawalReqValidatorTests
       .IsValid.Should()
       .BeFalse();
   }
+
+  // The payee name is checked in the domain (WithdrawalService.Create) so a
+  // missing or bad name surfaces as the payee_name_required / payee_name_invalid
+  // problem codes, not as a generic validation error.
+  [Theory]
+  [InlineData("PayNow", "91234567", "Jane Tan")]
+  [InlineData("PayNow", "91234567", null)]
+  [InlineData("CardRefund", null, "Jane Tan")]
+  public void Payee_name_does_not_fail_request_validation(string method, string? payNow, string? name) =>
+    validator.Validate(new CreateWithdrawalReq(100m, payNow, method, name)).IsValid.Should().BeTrue();
+
+  [Fact]
+  public void Payee_name_binds_from_camel_case_json_and_reaches_the_paynow_record()
+  {
+    var req = System.Text.Json.JsonSerializer.Deserialize<CreateWithdrawalReq>(
+      """{"amount":100,"payNowNumber":"91234567","method":"PayNow","payeeName":"Jane Tan"}""",
+      new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web))!;
+    req.PayeeName.Should().Be("Jane Tan");
+    req.ToDomain().PayeeName.Should().Be("Jane Tan");
+    (req with { Method = null }).ToDomain().PayeeName.Should().Be("Jane Tan", "an omitted method is PayNow");
+  }
+
+  [Fact]
+  public void Card_refund_request_drops_any_payee_name() =>
+    new CreateWithdrawalReq(100m, null, "CardRefund", "Jane Tan").ToDomain().PayeeName.Should().BeNull();
+
+  [Fact]
+  public void Legacy_body_without_payee_name_still_binds() =>
+    System.Text.Json.JsonSerializer.Deserialize<CreateWithdrawalReq>(
+      """{"amount":100,"payNowNumber":"91234567","method":"PayNow"}""",
+      new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web))!
+      .PayeeName.Should().BeNull();
 }

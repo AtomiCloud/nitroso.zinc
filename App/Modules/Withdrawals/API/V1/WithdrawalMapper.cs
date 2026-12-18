@@ -231,6 +231,8 @@ public static class WithdrawalMapper
       Method = method,
       // card refunds carry no PayNow id even if one slipped into the request
       PayNowNumber = method == WithdrawalMethod.CardRefund ? null : record.PayNowNumber,
+      // card refunds pay the funding cards, not a named account holder
+      PayeeName = method == WithdrawalMethod.CardRefund ? null : record.PayeeName,
     };
   }
 

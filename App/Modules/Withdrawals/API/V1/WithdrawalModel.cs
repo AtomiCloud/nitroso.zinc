@@ -31,7 +31,9 @@ public record ExportWithdrawalQuery(
 
 // Method: "PayNow" (default when omitted, rollout compat) or "CardRefund".
 // PayNowNumber is required for PayNow and must be null/absent for CardRefund.
-public record CreateWithdrawalReq(decimal Amount, string? PayNowNumber, string? Method);
+// PayeeName: the PayNow account holder's full legal name. Required for PayNow
+// (400 payee_name_required / payee_name_invalid); ignored for CardRefund.
+public record CreateWithdrawalReq(decimal Amount, string? PayNowNumber, string? Method, string? PayeeName = null);
 
 public record ApproveWithdrawalReq(string? PayeeName);
 

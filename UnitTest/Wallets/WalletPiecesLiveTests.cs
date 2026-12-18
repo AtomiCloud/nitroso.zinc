@@ -850,7 +850,7 @@ public class WalletPiecesLiveTests(WalletPiecesLivePostgres postgres)
       if (Interlocked.Increment(ref readers) == 2) bothRead.TrySetResult();
       await bothRead.Task.WaitAsync(TimeSpan.FromSeconds(30));
     });
-    var record = new WithdrawalRecord { Amount = 5, Method = WithdrawalMethod.PayNow, PayNowNumber = "synthetic" };
+    var record = new WithdrawalRecord { Amount = 5, Method = WithdrawalMethod.PayNow, PayNowNumber = "synthetic", PayeeName = "  Synthetic   Payee " };
     async Task<Guid?> Create(IWithdrawalSettingsRepository policy)
     {
       await using var db = postgres.Context();
@@ -876,6 +876,7 @@ public class WalletPiecesLiveTests(WalletPiecesLivePostgres postgres)
     await using var verify = postgres.Context();
     var withdrawals = await verify.Withdrawals.Where(w => w.WalletId == wallet).ToArrayAsync();
     withdrawals.Should().HaveCount(2);
+    withdrawals.Should().OnlyContain(w => w.PayeeName == "Synthetic Payee", "the service stores the normalized payee name");
     withdrawals.Select(w => w.Id).Should().BeEquivalentTo(new[] { winner, retry!.Value });
     var requests = await verify.Transactions.Where(t => t.WalletId == wallet && t.TransactionType == (short)TransactionType.WithdrawRequest).ToArrayAsync();
     requests.Should().HaveCount(2);

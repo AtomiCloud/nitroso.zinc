@@ -18,14 +18,14 @@ public class WithdrawalServiceGuardTests
   private const decimal Amount = 100m;
   private const decimal Fee = 4m;
 
-  private enum GatewayMode
+  internal enum GatewayMode
   {
     Succeeds,
     RejectsDefinitively,
     FailsAmbiguously,
   }
 
-  private static (
+  internal static (
     WithdrawalService Service,
     FakeWithdrawalRepository Repo,
     FakeWalletRepository Wallet,
@@ -64,7 +64,7 @@ public class WithdrawalServiceGuardTests
     return (service, repo, wallet, txn, gateway);
   }
 
-  private static Withdrawal WithdrawalWith(
+  internal static Withdrawal WithdrawalWith(
     WithdrawStatus status,
     WithdrawalPayout? payout = null
   )
@@ -1113,7 +1113,7 @@ public class WithdrawalServiceGuardTests
   // ---- fakes ----
 
   // the PayNow rail must never touch the card-refund collaborators
-  private sealed class UnusedRefundRepository : IWithdrawalRefundRepository
+  internal sealed class UnusedRefundRepository : IWithdrawalRefundRepository
   {
     public Task<Result<List<FundingPayment>>> ListFundingPayments(Guid walletId, DateTime since) =>
       throw new NotImplementedException();
@@ -1172,7 +1172,7 @@ public class WithdrawalServiceGuardTests
     ) => throw new NotImplementedException();
   }
 
-  private sealed class UnusedRefundGateway : IRefundGateway
+  internal sealed class UnusedRefundGateway : IRefundGateway
   {
     public Task<Result<RefundConfirmation>> CreateRefund(RefundRequest request) =>
       throw new NotImplementedException();
@@ -1187,12 +1187,12 @@ public class WithdrawalServiceGuardTests
       throw new NotImplementedException();
   }
 
-  private sealed class PassThroughTransactionManager : ITransactionManager
+  internal sealed class PassThroughTransactionManager : ITransactionManager
   {
     public Task<Result<T>> Start<T>(Func<Task<Result<T>>> func) => func();
   }
 
-  private sealed class FourPercentFeeCalculator : IFeeCalculator
+  internal sealed class FourPercentFeeCalculator : IFeeCalculator
   {
     public Task<Result<FeeSpec>> Current(FeeType type) =>
       Task.FromResult<Result<FeeSpec>>(new FeeSpec { Percentage = 4m, FlatAmount = 0m });
@@ -1201,7 +1201,7 @@ public class WithdrawalServiceGuardTests
       Task.FromResult<Result<decimal>>(Math.Round(amount * 0.04m, 2, MidpointRounding.ToEven));
   }
 
-  private sealed class FakeWithdrawalStorage : IWithdrawalStorage
+  internal sealed class FakeWithdrawalStorage : IWithdrawalStorage
   {
     public Task<Result<string>> Save(Stream stream) =>
       Task.FromResult((Result<string>)"receipt-key");
@@ -1212,13 +1212,17 @@ public class WithdrawalServiceGuardTests
       Task.FromResult((Result<string>)"url");
   }
 
-  private sealed class FakePayoutGateway(GatewayMode mode) : IPayoutGateway
+  internal sealed class FakePayoutGateway(GatewayMode mode) : IPayoutGateway
   {
     public List<PayoutRequest> Requests { get; } = [];
 
     // null = the lookup itself fails (transport error); otherwise returned
     public PayoutStatus? LookupResult { get; set; }
     public (string RequestId, string? ConfirmationNumber)? LastLookup { get; private set; }
+    public int LookupCount { get; private set; }
+    public void ResetCounts() => LookupCount = 0;
+    // the lookup THROWS instead of returning a failure
+    public Exception? ThrowOnLookup { get; set; }
 
     public Task<Result<PayoutConfirmation>> CreatePayout(PayoutRequest request)
     {
@@ -1239,6 +1243,9 @@ public class WithdrawalServiceGuardTests
     )
     {
       LastLookup = (requestId, confirmationNumber);
+      LookupCount++;
+      if (ThrowOnLookup != null)
+        throw ThrowOnLookup;
       if (LookupResult == null)
         return Task.FromResult<Result<PayoutStatus>>(
           new HttpRequestException("lookup transport error")
@@ -1247,7 +1254,7 @@ public class WithdrawalServiceGuardTests
     }
   }
 
-  private sealed class FakeWithdrawalRepository(Withdrawal? withdrawal) : IWithdrawalRepository
+  internal sealed class FakeWithdrawalRepository(Withdrawal? withdrawal) : IWithdrawalRepository
   {
     private WithdrawalRecord? currentRecord;
     private WithdrawStatus? current;
@@ -1271,7 +1278,7 @@ public class WithdrawalServiceGuardTests
 
     public Task<Result<Withdrawal?>> Get(Guid id, string? userId)
     {
-      if (withdrawal == null)
+      if (withdrawal == null || id != withdrawal.Principal.Id)
         return Task.FromResult((Result<Withdrawal?>)(Withdrawal?)null);
       // reflect prior status/payout writes, as the DB would
       var status =
@@ -1293,6 +1300,10 @@ public class WithdrawalServiceGuardTests
       return Task.FromResult((Result<Withdrawal?>)w);
     }
 
+    // simulates our own DB failing on a write
+    public Exception? UpdateFailure { get; set; }
+    public int UpdateCalls { get; private set; }
+
     public Task<Result<WithdrawalPrincipal?>> Update(
       string? userId,
       Guid id,
@@ -1302,6 +1313,9 @@ public class WithdrawalServiceGuardTests
       WithdrawalPayout? payout = null
     )
     {
+      UpdateCalls++;
+      if (UpdateFailure != null)
+        return Task.FromResult((Result<WithdrawalPrincipal?>)UpdateFailure);
       if (record != null) currentRecord = record;
       if (status != null)
       {
@@ -1330,6 +1344,32 @@ public class WithdrawalServiceGuardTests
       return Task.FromResult((Result<WithdrawalPrincipal?>)principal);
     }
 
+    // webhook poke lookups (mirror the real repository for this one withdrawal)
+    public int? LastOpenLimit { get; private set; }
+    // how many times the open-payout list repeats this one withdrawal
+    public int OpenIdsRepeat { get; set; } = 1;
+    public int FindByTransferCalls { get; private set; }
+
+    public Task<Result<Guid?>> FindIdByTransferId(string transferId)
+    {
+      FindByTransferCalls++;
+      var payout = payoutTouched ? currentPayout : withdrawal?.Principal.Payout;
+      return Task.FromResult((Result<Guid?>)(
+        withdrawal != null && payout?.ConfirmationNumber == transferId ? withdrawal.Principal.Id : (Guid?)null));
+    }
+
+    public Task<Result<IReadOnlyList<Guid>>> OpenPayNowPayoutIds(int limit)
+    {
+      LastOpenLimit = limit;
+      var status = current ?? withdrawal?.Principal.Status.Status;
+      var payout = payoutTouched ? currentPayout : withdrawal?.Principal.Payout;
+      IReadOnlyList<Guid> ids =
+        withdrawal != null && status == WithdrawStatus.Processing
+        && withdrawal.Principal.Record.Method == WithdrawalMethod.PayNow && payout != null
+          ? Enumerable.Repeat(withdrawal.Principal.Id, OpenIdsRepeat).Take(limit).ToList() : [];
+      return Task.FromResult(new Result<IReadOnlyList<Guid>>(ids));
+    }
+
     public Task<Result<IEnumerable<WithdrawalPrincipal>>> Search(WithdrawalSearch search) =>
       throw new NotImplementedException();
 
@@ -1342,7 +1382,7 @@ public class WithdrawalServiceGuardTests
       throw new NotImplementedException();
   }
 
-  private sealed class FakeWalletRepository : IWalletRepository
+  internal sealed class FakeWalletRepository : IWalletRepository
   {
     public int WithdrawCalls { get; private set; }
     public int CancelWithdrawCalls { get; private set; }
@@ -1399,7 +1439,7 @@ public class WithdrawalServiceGuardTests
       throw new NotImplementedException();
   }
 
-  private sealed class FakeTransactionRepository : ITransactionRepository
+  internal sealed class FakeTransactionRepository : ITransactionRepository
   {
     public List<TransactionRecord> Records { get; } = [];
 

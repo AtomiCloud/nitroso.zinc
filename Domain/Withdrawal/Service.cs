@@ -1203,14 +1203,21 @@ public class WithdrawalService(
   // keeps counting toward the cap like any other inconclusive answer.
   private static readonly string[] ConfirmedInFlightStatuses = ["RECEIVED", "ACCEPTED"];
 
+  public Task<Result<Guid?>> FindIdByTransferId(string transferId) =>
+    repo.FindIdByTransferId(transferId);
+
+  public Task<Result<IReadOnlyList<Guid>>> OpenPayNowPayoutIds(int limit) =>
+    repo.OpenPayNowPayoutIds(limit);
+
   // Reconciliation: asks the gateway what actually happened to a Processing
   // withdrawal's payout — the PayNow transfer, or each still-pending refund
   // fragment of a card withdrawal. Settled/failed outcomes are delegated to
   // the same guarded transitions the webhooks use; anything inconclusive
   // (still in flight, not found, or the lookup itself failing) increments
-  // the attempt counter and parks the withdrawal at the cap. Never moves
-  // money itself.
-  public async Task<Result<WithdrawalPrincipal>> Reconcile(Guid id)
+  // the attempt counter and parks the withdrawal at the cap (unless
+  // countInconclusive is false: webhook pokes never count or park). Never
+  // moves money itself.
+  public async Task<Result<WithdrawalPrincipal>> Reconcile(Guid id, bool countInconclusive = true)
   {
     var read = await repo.Get(id, null).NullToError(id.ToString());
     if (read.IsFailure())
@@ -1222,6 +1229,15 @@ public class WithdrawalService(
         || payout == null)
       return new InvalidWithdrawalOperationException(
         "Reconcile requires a 'Processing' withdrawal with payout bookkeeping",
+        w.Principal.Status.Status,
+        WithdrawalOperations.Reconcile
+      );
+
+    // a webhook poke only ever concerns PayNow transfers; card refunds are
+    // driven by refund.* events and the sweep
+    if (!countInconclusive && w.Principal.Record.Method != WithdrawalMethod.PayNow)
+      return new InvalidWithdrawalOperationException(
+        "A payout poke only re-checks PayNow withdrawals",
         w.Principal.Status.Status,
         WithdrawalOperations.Reconcile
       );
@@ -1245,20 +1261,36 @@ public class WithdrawalService(
     }
     else
     {
-      var lookup = await payoutGateway.GetPayoutStatus(
-        $"{id}-{payout.Attempt}",
-        payout.ConfirmationNumber
-      );
+      Result<PayoutStatus> lookup;
+      try
+      {
+        lookup = await payoutGateway.GetPayoutStatus(
+          $"{id}-{payout.Attempt}",
+          payout.ConfirmationNumber
+        );
+      }
+      catch (Exception e)
+      {
+        // a lookup that throws is a failed lookup (inconclusive), never a
+        // reason to abort the reconcile half way
+        lookup = e;
+      }
 
       if (lookup.IsSuccess())
       {
         var gateway = lookup.SuccessOrDefault();
-        var observed = await this.RecordPayoutProgress(id, payout.Attempt, gateway.ConfirmationNumber,
+        // a blank transfer id is no id: never persist it over the real one
+        var gatewayTransferId = string.IsNullOrWhiteSpace(gateway.ConfirmationNumber)
+          ? null
+          : gateway.ConfirmationNumber;
+        var observed = await this.RecordPayoutProgress(id, payout.Attempt, gatewayTransferId,
           gateway.GatewayStatus, gateway.Outcome == PayoutOutcome.Failed ? $"Airwallex reports the transfer failed: {gateway.LastError}. Requeue to retry or mark paid with a receipt." : null);
         if (observed.IsFailure()) return observed.FailureOrDefault();
         switch (gateway.Outcome)
         {
-          case PayoutOutcome.Settled:
+          // a PAID answer with no transfer id is not proof of anything we can
+          // record: treat it as inconclusive rather than collect
+          case PayoutOutcome.Settled when !string.IsNullOrWhiteSpace(gateway.ConfirmationNumber):
             return await this.CompletePayout(id, gateway.ConfirmationNumber!, payout.Attempt);
           case PayoutOutcome.Failed:
             return await this.FailPayout(
@@ -1271,9 +1303,43 @@ public class WithdrawalService(
             && new[] { "IN_APPROVAL", "SCHEDULED", "PROCESSING", "SENT" }.Contains(gateway.GatewayStatus?.ToUpperInvariant()))
           return observed;
       }
+      else if (!countInconclusive)
+      {
+        // A poke that could not look the transfer up writes nothing. For a
+        // Processing withdrawal the 6-hourly tin sweep is the safety net; for
+        // Completed / parked ones (a late RETURNED, a late PAID) nothing else
+        // would ever look, so surface the failure and let the gateway redeliver.
+        // Not where no later GET could still transition the row (a
+        // receipt-backed manual completion, a payout already flagged for
+        // post-settlement finance review) and not for a permanent identity
+        // mismatch (PayoutIdentityMismatchException from the gateway mapping),
+        // which every retry would hit again.
+        // Decide from the CURRENT row, not the snapshot taken before the GET:
+        // a concurrent reconcile may have just completed it.
+        var fresh = await repo.Get(id, null);
+        var current = fresh.IsSuccess() ? fresh.SuccessOrDefault() : null;
+        // unreadable row: our own DB trouble, let the gateway redeliver
+        if (fresh.IsFailure())
+          return fresh.FailureOrDefault();
+        var cur = current?.Principal;
+        if (
+          cur?.Payout != null
+          && cur.Status.Status != WithdrawStatus.Processing
+          && cur.Complete?.Receipt == null
+          && !cur.Payout.PostSettlementFailure
+          && !IsPermanentLookupFailure(lookup.FailureOrDefault())
+        )
+          return lookup.FailureOrDefault();
+      }
       else
+        // sweep / admin refresh: record the failed refresh for the admin page
         await this.RecordPayoutProgress(id, payout.Attempt, null, null, "Could not refresh Airwallex transfer status. Try reconcile again.");
     }
+
+    // A webhook poke is only a nudge to look: whatever it could not conclude
+    // is left exactly as it was (the 6-hourly sweep still counts and parks).
+    if (!countInconclusive)
+      return await repo.Get(id, null).NullToError(id.ToString()).Then(x => x.Principal, Errors.MapNone);
 
     // Inconclusive: count the sweep; at the cap, park for a human. The write
     // is conditional on the state being unchanged so a concurrent webhook or
@@ -1309,6 +1375,26 @@ public class WithdrawalService(
           })
     );
   }
+
+  // A lookup failure that is PERMANENT (every retry fails the same way) is not
+  // worth a redelivery: a deterministic 4xx (other than 401/408/429) or a
+  // gateway identity mismatch. Everything else — transport errors, timeouts,
+  // 5xx, and failures on OUR side of the lookup (token cache, config) — may
+  // clear on a retry, and losing a late RETURNED/PAID is worse than a bounded
+  // redelivery.
+  private static bool IsPermanentLookupFailure(Exception e) =>
+    e switch
+    {
+      PayoutIdentityMismatchException => true,
+      HttpRequestException { StatusCode: { } code } =>
+        (int)code is >= 400 and < 500
+        && code is not (
+          System.Net.HttpStatusCode.Unauthorized // expired bearer token: a retry mints a new one
+          or System.Net.HttpStatusCode.RequestTimeout
+          or System.Net.HttpStatusCode.TooManyRequests
+        ),
+      _ => false,
+    };
 
   // Clear the strike counter after a confirmed-healthy sweep. Delegated to
   // one conditional single-column UPDATE (still Processing, same attempt) so
@@ -1796,7 +1882,8 @@ public class WithdrawalService(
               return Task.FromResult((Result<WithdrawalPrincipal>)w.Principal);
 
             if (status is not (WithdrawStatus.Processing or WithdrawStatus.Completed))
-              return Stale($"failure event for withdrawal '{id}' in '{status}': {reason}");
+              // never embed the gateway's failure text: the transaction manager logs this
+              return Stale($"failure event for withdrawal '{id}' in '{status}'");
 
             // a failure event for a superseded attempt must not release the
             // claim of the attempt currently in flight

@@ -79,8 +79,15 @@ public class PaymentMethodCaptureTests
     PaymentMethods.Normalise(type).Should().BeNull();
 
   [Fact]
-  public void An_overlong_type_is_cut_to_the_column_size() =>
-    PaymentMethods.Normalise(new string('x', 80)).Should().HaveLength(32);
+  public void An_overlong_type_is_unknown_not_truncated()
+  {
+    PaymentMethods.Normalise(new string('x', 32)).Should().HaveLength(32);
+    PaymentMethods.Normalise(new string('x', 33)).Should().BeNull();
+  }
+
+  [Fact]
+  public void A_database_safe_unicode_type_is_kept_lowercase() =>
+    PaymentMethods.Normalise("Café").Should().Be("café");
 
   [Fact]
   public void Card_details_are_sanitised_to_the_column_sizes()
@@ -447,10 +454,11 @@ public class PaymentMethodCaptureTests
   [InlineData("car\u0000d")]
   [InlineData("pay now")]
   [InlineData("a|b")]
-  [InlineData("caf\u00e9")]
-  [InlineData("card\n")]
+  [InlineData("ca\trd")]
+  [InlineData("ca\nrd")]
+  [InlineData("ab\ud800cd")]
   public void A_type_Postgres_or_the_plan_hash_cannot_hold_is_no_method(string type) =>
-    PaymentMethods.Normalise(type is "card\n" ? "ca\trd" : type).Should().BeNull();
+    PaymentMethods.Normalise(type).Should().BeNull();
 
   [Fact]
   public void Card_details_with_unsafe_characters_are_dropped_not_stored()
@@ -460,6 +468,155 @@ public class PaymentMethodCaptureTests
     m.CardBrand.Should().BeNull();
     m.CardFingerprint.Should().BeNull();
     m.CardLast4.Should().Be("4242");
+  }
+
+  // ---- Google Pay / Apple Pay carry their card under <type>.tokenized_card ----
+
+  private const string GooglePayAttempt = """
+    { "id": "att_g", "status": "PAID", "captured_amount": 30,
+      "payment_method": { "type": "googlepay",
+        "googlepay": { "tokenized_card": { "brand": "mastercard", "last4": "1111", "fingerprint": "fp_g" } } } }
+    """;
+
+  private const string ApplePayAttempt = """
+    { "id": "att_a", "status": "PAID", "captured_amount": 30,
+      "payment_method": { "type": "applepay",
+        "applepay": { "tokenized_card": { "brand": "visa", "last4": "2222", "fingerprint": "fp_a" } } } }
+    """;
+
+  [Fact]
+  public void Wallet_payments_keep_their_card_details_and_the_right_method()
+  {
+    var adapter = new AirwallexEventAdapter();
+
+    var g = adapter.ProcessEvent(Parse(Payload(GooglePayAttempt))).Item2;
+    (g.Method, g.CardBrand, g.CardLast4, g.CardFingerprint).Should().Be(("googlepay", "mastercard", "1111", "fp_g"));
+
+    var a = adapter.ProcessEvent(Parse(Payload(ApplePayAttempt))).Item2;
+    (a.Method, a.CardBrand, a.CardLast4, a.CardFingerprint).Should().Be(("card", "visa", "2222", "fp_a"));
+    PaymentSource.FromMethod(a.Method).Source.Should().Be(LotSource.Card);
+    PaymentSource.FromMethod(g.Method).Source.Should().Be(LotSource.Card);
+  }
+
+  [Fact]
+  public async Task Wallet_card_details_reach_the_backfill_facts_through_the_shared_attempt_read()
+  {
+    var stub = new Stub
+    {
+      Reply = path =>
+        path.Contains("payment_attempts")
+          ? (HttpStatusCode.OK, "{ \"has_more\": false, \"items\": [ " + GooglePayAttempt + " ] }")
+          : (HttpStatusCode.OK, "{ \"id\":\"int_abc\",\"status\":\"SUCCEEDED\",\"captured_amount\":30 }"),
+    };
+    var source = new AirwallexPaymentSyncSource(
+      new AirWallexClient(new Factory(stub), new Token(), NullLogger<AirWallexClient>.Instance),
+      new Microsoft.Extensions.Caching.Memory.MemoryCache(new Microsoft.Extensions.Caching.Memory.MemoryCacheOptions()),
+      NullLogger<AirwallexPaymentSyncSource>.Instance
+    );
+
+    var fact = (await source.Fetch(Guid.NewGuid(), ["int_abc"], fresh: true))["int_abc"];
+
+    var a = fact.Attempts.Should().ContainSingle().Subject;
+    (a.PaymentMethodType, a.CardBrand, a.CardLast4, a.CardFingerprint).Should().Be(("googlepay", "mastercard", "1111", "fp_g"));
+  }
+
+  [Fact]
+  public async Task One_undecodable_card_field_keeps_the_other_evidence_end_to_end()
+  {
+    // an escaped unpaired surrogate cannot be decoded: only THAT field is lost
+    const string corrupt = """
+      { "id": "att_c", "status": "PAID", "captured_amount": 30,
+        "payment_method": { "type": "card",
+          "card": { "brand": "visa", "last4": "4242", "fingerprint": "fp\ud800x" } } }
+      """;
+
+    var viaWebhook = new AirwallexEventAdapter().ProcessEvent(Parse(Payload(corrupt))).Item2;
+    (viaWebhook.Method, viaWebhook.CardBrand, viaWebhook.CardLast4, viaWebhook.CardFingerprint)
+      .Should().Be(("card", "visa", "4242", null));
+
+    var stub = new Stub
+    {
+      Reply = path =>
+        path.Contains("payment_attempts")
+          ? (HttpStatusCode.OK, "{ \"has_more\": false, \"items\": [ " + corrupt + " ] }")
+          : (HttpStatusCode.OK, "{ \"id\":\"int_abc\",\"status\":\"SUCCEEDED\",\"captured_amount\":30 }"),
+    };
+    var source = new AirwallexPaymentSyncSource(
+      new AirWallexClient(new Factory(stub), new Token(), NullLogger<AirWallexClient>.Instance),
+      new Microsoft.Extensions.Caching.Memory.MemoryCache(new Microsoft.Extensions.Caching.Memory.MemoryCacheOptions()),
+      NullLogger<AirwallexPaymentSyncSource>.Instance
+    );
+    var fact = (await source.Fetch(Guid.NewGuid(), ["int_abc"], fresh: true))["int_abc"];
+    fact.Verified.Should().BeTrue("the read as a whole survives");
+    var a = fact.Attempts.Should().ContainSingle().Subject;
+    (a.Status, a.CapturedAmount, a.PaymentMethodType, a.CardBrand, a.CardFingerprint)
+      .Should().Be(("PAID", 30m, "card", "visa", null));
+  }
+
+  private sealed class GatedToken : IGatewayAuthenticator
+  {
+    public readonly ManualResetEventSlim Release = new(false);
+
+    public Task<Result<string>> GetToken()
+    {
+      this.Release.Wait();
+      return Task.FromResult("token".ToResult());
+    }
+  }
+
+  [Fact]
+  public async Task Stalled_lookups_are_capped_process_wide_and_extra_ones_are_skipped_not_queued()
+  {
+    var gate = new GatedToken();
+    var stub = new Stub { Reply = _ => (HttpStatusCode.OK, "{}") };
+    AirwallexPaymentMethodLookup Make() =>
+      new(
+        new AirWallexClient(new Factory(stub), gate, NullLogger<AirWallexClient>.Instance),
+        NullLogger<AirwallexPaymentMethodLookup>.Instance,
+        TimeSpan.FromMilliseconds(100)
+      );
+    try
+    {
+      // MaxInFlight calls stall inside the token fetch; each returns unknown at its deadline
+      var stalled = Enumerable.Range(0, AirwallexPaymentMethodLookup.MaxInFlight).Select(_ => Make().ForIntent("int_abc")).ToArray();
+      (await Task.WhenAll(stalled)).Should().AllBeEquivalentTo((CapturedMethod?)null);
+
+      // their slots are still held (the calls have not really ended): the next lookup is skipped at once
+      var clock = System.Diagnostics.Stopwatch.StartNew();
+      (await Make().ForIntent("int_abc")).Should().BeNull();
+      clock.Elapsed.Should().BeLessThan(TimeSpan.FromMilliseconds(80));
+    }
+    finally
+    {
+      gate.Release.Set();
+    }
+    // once the stalled calls really end the slots come back and nothing was ever sent
+    for (var i = 0; i < 100 && stub.Requests.Count == 0; i++)
+      await Task.Delay(20);
+    stub.Requests.Should().BeEmpty("calls abandoned past their deadline never send the GET");
+    var free = new Stub { Reply = _ => (HttpStatusCode.OK, "{ \"id\":\"i\",\"latest_payment_attempt\": " + CardAttempt + " }") };
+    var again = new AirwallexPaymentMethodLookup(
+      new AirWallexClient(new Factory(free), new Token(), NullLogger<AirWallexClient>.Instance),
+      NullLogger<AirwallexPaymentMethodLookup>.Instance,
+      TimeSpan.FromSeconds(2)
+    );
+    PaymentMethods.Normalise("x").Should().Be("x");
+    CapturedMethod? got = null;
+    for (var i = 0; i < 100 && got is null; i++)
+    {
+      got = await again.ForIntent("int_abc");
+      if (got is null)
+        await Task.Delay(20);
+    }
+    got!.Method.Should().Be("card", "capacity is restored once the stalled calls end");
+  }
+
+  [Fact]
+  public void Ordinary_logs_never_carry_card_identifiers()
+  {
+    var log = Incoming("card", "visa", "4242").ForLog();
+    log.Should().Contain("card").And.NotContain("4242").And.NotContain("visa");
+    (Incoming("card") with { CardFingerprint = "fp_secret" }).ForLog().Should().NotContain("fp_secret");
   }
 
   // ---- no-overwrite rule ----

@@ -464,6 +464,9 @@ public class AirWallexClient(
       .GetToken()
       .ThenAwait(async token =>
       {
+        // a caller that gave up while the (non-cancellable) token fetch was
+        // still running must not send the request afterwards
+        ct.ThrowIfCancellationRequested();
         var request = new HttpRequestMessage
         {
           Method = HttpMethod.Get,

@@ -103,17 +103,35 @@ public static class AirwallexTransferStatuses
 // attempt just means "nothing to query yet".
 public record AirwallexCardRes
 {
-  // only string values of an object are read; anything else is ignored
+  // Only string values of an object are read; anything else is ignored, and a
+  // string that cannot be decoded (e.g. an escaped unpaired surrogate) drops
+  // just that one field, never the other evidence.
   public static AirwallexCardRes? Parse(global::System.Text.Json.JsonElement? raw)
   {
     if (raw is not { ValueKind: global::System.Text.Json.JsonValueKind.Object } card)
       return null;
-    string? S(string name) =>
-      card.TryGetProperty(name, out var p) && p.ValueKind == global::System.Text.Json.JsonValueKind.String
-        ? p.GetString()
-        : null;
+    string? S(string name)
+    {
+      try
+      {
+        return card.TryGetProperty(name, out var p) && p.ValueKind == global::System.Text.Json.JsonValueKind.String
+          ? p.GetString()
+          : null;
+      }
+      catch (global::System.InvalidOperationException)
+      {
+        return null;
+      }
+    }
     return new AirwallexCardRes { Brand = S("brand"), Last4 = S("last4"), Fingerprint = S("fingerprint") };
   }
+
+  // the object at wallet.tokenized_card of a googlepay / applepay method
+  public static AirwallexCardRes? ParseWallet(global::System.Text.Json.JsonElement? wallet) =>
+    wallet is { ValueKind: global::System.Text.Json.JsonValueKind.Object } w
+    && w.TryGetProperty("tokenized_card", out var card)
+      ? Parse(card)
+      : null;
 
   public string? Brand { get; set; }
 
@@ -134,8 +152,23 @@ public record AirwallexPaymentMethodRes
   [JsonPropertyName("card")]
   public global::System.Text.Json.JsonElement? RawCard { get; set; }
 
+  // Airwallex documents wallet card details under <type>.tokenized_card
+  [JsonPropertyName("googlepay")]
+  public global::System.Text.Json.JsonElement? RawGooglePay { get; set; }
+
+  [JsonPropertyName("applepay")]
+  public global::System.Text.Json.JsonElement? RawApplePay { get; set; }
+
+  // The card details for this method's type: wallets read their
+  // tokenized_card, everything else reads `card`. Shared by the webhook, the
+  // fallback lookup and the backfill so all three agree.
   [JsonIgnore]
-  public AirwallexCardRes? Card => AirwallexCardRes.Parse(this.RawCard);
+  public AirwallexCardRes? Card =>
+    string.Equals(this.Type, "googlepay", StringComparison.OrdinalIgnoreCase)
+      ? AirwallexCardRes.ParseWallet(this.RawGooglePay) ?? AirwallexCardRes.Parse(this.RawCard)
+    : string.Equals(this.Type, "applepay", StringComparison.OrdinalIgnoreCase)
+      ? AirwallexCardRes.ParseWallet(this.RawApplePay) ?? AirwallexCardRes.Parse(this.RawCard)
+    : AirwallexCardRes.Parse(this.RawCard);
 }
 
 public record AirwallexPaymentAttemptRes

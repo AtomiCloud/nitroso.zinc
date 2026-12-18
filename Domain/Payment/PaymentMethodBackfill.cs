@@ -12,6 +12,10 @@ public record MethodBackfillRow
 
   // the gateway's intent id (Payments.ExternalReference)
   public required string IntentId { get; init; }
+
+  // the row has no method but already holds card values: never merged, left
+  // for a human
+  public bool HasStrayCardValues { get; init; }
 }
 
 public enum MethodBackfillKind
@@ -80,6 +84,18 @@ public static class PaymentMethodBackfill
             MethodBackfillKind.Unavailable,
             row,
             fact is null ? "gateway read failed" : "gateway read failed (last-known only)"
+          )
+        );
+        continue;
+      }
+
+      if (row.HasStrayCardValues)
+      {
+        items.Add(
+          Item(
+            MethodBackfillKind.Ambiguous,
+            row,
+            "the row has no method but already holds card values: set it by hand"
           )
         );
         continue;

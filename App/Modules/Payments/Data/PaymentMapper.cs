@@ -86,6 +86,19 @@ public static class PaymentMapper
     return data;
   }
 
+  // what ordinary logs may say about a record: never the card identifiers
+  public static string ForLog(this PaymentRecord record) =>
+    global::System.Text.Json.JsonSerializer.Serialize(
+      new
+      {
+        record.Status,
+        record.Amount,
+        record.CapturedAmount,
+        record.Currency,
+        record.Method,
+      }
+    );
+
   // true when the row already has a Method and the record states a different one
   public static bool MethodConflicts(PaymentData data, PaymentRecord record) =>
     data.Method is not null

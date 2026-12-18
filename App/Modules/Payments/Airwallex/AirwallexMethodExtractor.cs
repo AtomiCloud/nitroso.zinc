@@ -45,9 +45,12 @@ public static class AirwallexMethodExtractor
 // backfill, so the webhook is never delayed by more than one bounded call.
 //
 // The whole call (the authenticator's token fetch included, which is not
-// cancellable) runs on the pool and is awaited with a hard timeout, so a
-// stalled gateway can never hold the webhook past it. Never throws
-// (cancellation aside): the caller credits the money whatever this returns.
+// cancellable) runs on the pool and is awaited with a hard timeout. At most
+// MaxInFlight calls exist process-wide, and a slot is held until its call
+// REALLY ends (not merely until we stop waiting): when none is free the lookup
+// is skipped (unknown), so a stalled gateway can never pile up work behind the
+// webhooks. Never throws (cancellation aside): the caller credits the money
+// whatever this returns.
 public class AirwallexPaymentMethodLookup(
   AirWallexClient client,
   ILogger<AirwallexPaymentMethodLookup> logger,
@@ -55,16 +58,57 @@ public class AirwallexPaymentMethodLookup(
 ) : IPaymentMethodLookup
 {
   public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(4);
+  public const int MaxInFlight = 4;
+
+  private static readonly SemaphoreSlim Slots = new(MaxInFlight);
 
   public async Task<CapturedMethod?> ForIntent(string intentId, CancellationToken ct = default)
   {
+    if (!Slots.Wait(0))
+    {
+      logger.LogWarning(
+        "Payment method lookup for intent '{IntentId}' skipped: too many lookups already in flight",
+        intentId
+      );
+      return null;
+    }
+
     var limit = timeout ?? DefaultTimeout;
-    using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-    cts.CancelAfter(limit);
-    Task<Result<AirwallexPaymentIntentRes?>>? work = null;
+    var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+    Task<Result<AirwallexPaymentIntentRes?>> work;
     try
     {
-      work = Task.Run(() => client.GetPaymentIntent(intentId, cts.Token), cts.Token);
+      cts.CancelAfter(limit);
+      work = Task.Run(
+        async () =>
+        {
+          // a call that was abandoned while waiting on the token never sends
+          cts.Token.ThrowIfCancellationRequested();
+          return await client.GetPaymentIntent(intentId, cts.Token);
+        },
+        cts.Token
+      );
+    }
+    catch
+    {
+      cts.Dispose();
+      Slots.Release();
+      throw;
+    }
+    // runs when the call really ends: observes its fault, frees the slot and
+    // the timer
+    _ = work.ContinueWith(
+      t =>
+      {
+        _ = t.Exception;
+        cts.Dispose();
+        Slots.Release();
+      },
+      TaskScheduler.Default
+    );
+
+    try
+    {
       var intent = await work.WaitAsync(limit, ct);
       if (!intent.IsSuccess())
       {
@@ -79,8 +123,6 @@ public class AirwallexPaymentMethodLookup(
     }
     catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
     {
-      // a call abandoned by the timeout may still fault later: observe it
-      _ = work?.ContinueWith(t => _ = t.Exception, TaskScheduler.Default);
       // type only: an exception message may quote provider text
       logger.LogWarning(
         "Payment method lookup for intent '{IntentId}' failed: {ErrorType}",

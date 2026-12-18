@@ -351,7 +351,13 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
         )
         .OrderBy(x => x.CreatedAt)
         .ThenBy(x => x.Id)
-        .Select(x => new MethodBackfillRow { PaymentId = x.Id, IntentId = x.ExternalReference })
+        .Select(x => new MethodBackfillRow
+        {
+          PaymentId = x.Id,
+          IntentId = x.ExternalReference,
+          HasStrayCardValues =
+            x.CardBrand != null || x.CardLast4 != null || x.CardFingerprint != null,
+        })
         .ToArrayAsync(ct);
       return ((IReadOnlyList<MethodBackfillRow>)rows).ToResult();
     }
@@ -379,14 +385,34 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
   {
     try
     {
+      if (global::System.Transactions.Transaction.Current is not null)
+        return new InvalidOperationException(
+          "WriteMethodIfNull must not run inside an ambient transaction"
+        );
+
       var deposit = (short)global::Domain.Transaction.TransactionType.Deposit;
+      // its own transaction, locking in the SAME order as RestoreSucceeded and
+      // the webhook (payment row, then its ledger row) so overlapping writers
+      // queue instead of deadlocking
+      using var scope = new global::System.Transactions.TransactionScope(
+        global::System.Transactions.TransactionScopeOption.RequiresNew,
+        new global::System.Transactions.TransactionOptions
+        {
+          IsolationLevel = global::System.Transactions.IsolationLevel.ReadCommitted,
+        },
+        global::System.Transactions.TransactionScopeAsyncFlowOption.Enabled
+      );
+      await db.Database.ExecuteSqlInterpolatedAsync(
+        $"SELECT 1 FROM \"Payments\" WHERE \"Id\" = {paymentId} FOR UPDATE",
+        ct
+      );
+      await db.Database.ExecuteSqlInterpolatedAsync(
+        $"SELECT 1 FROM \"Transactions\" WHERE \"PaymentId\" = {paymentId} AND \"TransactionType\" = {deposit} FOR SHARE",
+        ct
+      );
+      // both rows are locked: re-check every planned predicate and write
       var changed = await db.Database.ExecuteSqlInterpolatedAsync(
-        $@"WITH ledger AS (
-             SELECT 1 FROM ""Transactions"" t
-             WHERE t.""PaymentId"" = {paymentId} AND t.""TransactionType"" = {deposit}
-             FOR SHARE
-           )
-           UPDATE ""Payments"" p SET
+        $@"UPDATE ""Payments"" p SET
              ""Method"" = {method.Method},
              ""CardBrand"" = {method.CardBrand},
              ""CardLast4"" = {method.CardLast4},
@@ -397,9 +423,10 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
              AND p.""CardBrand"" IS NULL
              AND p.""CardLast4"" IS NULL
              AND p.""CardFingerprint"" IS NULL
-             AND EXISTS (SELECT 1 FROM ledger)",
+             AND EXISTS (SELECT 1 FROM ""Transactions"" t WHERE t.""PaymentId"" = p.""Id"" AND t.""TransactionType"" = {deposit})",
         ct
       );
+      scope.Complete();
       return changed == 1
         ? MethodBackfillWriteResult.Done()
         : MethodBackfillWriteResult.Skip();
@@ -468,7 +495,7 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
       logger.LogInformation(
         "Creating Payment: {@Reference} with record '{@Record}' in Wallet '{WalletId}",
         reference.ToJson(),
-        record.ToJson(),
+        record.ForLog(),
         walletId
       );
 
@@ -494,7 +521,7 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
         "Failed creating payment under wallet '{WalletId}' with ref '{@Reference}' and record {@Record} ",
         walletId,
         reference.ToJson(),
-        record.ToJson()
+        record.ForLog()
       );
       throw;
     }
@@ -504,7 +531,7 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
   {
     try
     {
-      logger.LogInformation("Updating Payment '{Id} (ID)' with: {@Record}", id, v2.ToJson());
+      logger.LogInformation("Updating Payment '{Id} (ID)' with: {@Record}", id, v2.ForLog());
 
       // Lock the row before the guard reads it. Callers run this inside the
       // RepeatableRead transaction manager, so a concurrent writer either
@@ -594,7 +621,7 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
         e,
         "Failed to update Payment '{Id} (ID)' with: {@Record} due to conflict with existing record",
         id,
-        v2.ToJson()
+        v2.ForLog()
       );
       return new EntityConflict(
         $"Failed to update Payment '{id} (ID)' due to conflicting with existing record",
@@ -607,7 +634,7 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
         e,
         "Failed to update Payment '{Id} (ID)' under with: '{@Record}'",
         id,
-        v2.ToJson()
+        v2.ForLog()
       );
       throw;
     }
@@ -620,7 +647,7 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
       logger.LogInformation(
         "Updating Payment '{Reference} (Reference)' with: {@Record}",
         reference,
-        v2.ToJson()
+        v2.ForLog()
       );
 
       await db.Database.ExecuteSqlInterpolatedAsync(
@@ -705,7 +732,7 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
         e,
         "Failed to update Payment '{Reference} (Reference)' with: {@Record} due to conflict with existing record",
         reference,
-        v2.ToJson()
+        v2.ForLog()
       );
       return new EntityConflict(
         $"Failed to update Payment '{reference} (Reference)' due to conflicting with existing record",
@@ -718,7 +745,7 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
         e,
         "Failed to update Payment '{Reference} (Reference)' under with: '{@Record}'",
         reference,
-        v2.ToJson()
+        v2.ForLog()
       );
       throw;
     }

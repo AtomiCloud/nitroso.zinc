@@ -18,8 +18,9 @@ public record CapturedMethod(
 //   anything else -> stored lowercase as-is (PaymentSource.FromMethod maps it
 //                    to Unknown, so the wallet-pieces backfill flags it)
 //
-// The column is varchar(32): an over-long type is cut, never allowed to make
-// the write (and so the credit) fail.
+// The column is varchar(32): an unrepresentable or over-long type is "no
+// method" (reported by the backfill), never allowed to fail the write (and so
+// the credit).
 public static class PaymentMethods
 {
   public const string Card = "card";
@@ -34,10 +35,16 @@ public static class PaymentMethods
   public static string? Normalise(string? gatewayType)
   {
     var t = gatewayType?.Trim().ToLowerInvariant();
-    // gateway text is untrusted: anything outside [a-z0-9_.-] (control or NUL
-    // characters, which Postgres rejects, spaces, separators) is "no method",
-    // never a failed write
-    if (string.IsNullOrEmpty(t) || !t.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.'))
+    // gateway text is untrusted: only letters, digits and _ - . are kept
+    // (control / NUL characters, lone surrogates, spaces and separators are
+    // "no method", never a failed write), and a value over the column size is
+    // unknown rather than truncated (truncation would make different types
+    // indistinguishable)
+    if (
+      string.IsNullOrEmpty(t)
+      || t.Length > MethodMax
+      || !t.All(c => char.IsLetterOrDigit(c) || c is '_' or '-' or '.')
+    )
       return null;
     return t switch
     {
@@ -45,7 +52,7 @@ public static class PaymentMethods
       "paynow" => PayNow,
       "googlepay" => GooglePay,
       "applepay" => Card,
-      _ => t.Length > MethodMax ? t[..MethodMax] : t,
+      _ => t,
     };
   }
 

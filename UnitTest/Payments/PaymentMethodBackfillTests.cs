@@ -278,6 +278,21 @@ public class PaymentMethodBackfillTests
   }
 
   [Fact]
+  public void A_row_that_already_holds_card_values_without_a_method_is_never_planned_for_a_write()
+  {
+    var row = new MethodBackfillRow { PaymentId = Guid.NewGuid(), IntentId = "int_1", HasStrayCardValues = true };
+
+    var i = PaymentMethodBackfill.Plan(
+      [row],
+      new Dictionary<string, GatewayIntentFact> { ["int_1"] = SingleCard("int_1") }
+    ).Single();
+
+    i.Kind.Should().Be(MethodBackfillKind.Ambiguous);
+    i.IsApplicable.Should().BeFalse();
+    i.Evidence.Should().Contain("already holds card values");
+  }
+
+  [Fact]
   public void An_unknown_method_type_is_planned_lowercase_as_is() =>
     PlanOne(Fact("int_1", true, Attempt("PAID", "GrabPay"))).Method.Should().Be("grabpay");
 

@@ -153,6 +153,117 @@ public class PaymentMethodBackfillRepositoryTests
   }
 
   [PaymentRacePostgresFact]
+  public async Task Overlapping_with_the_resync_restore_never_deadlocks_and_both_writes_land()
+  {
+    await PaymentRepositoryRaceTests.WithDatabase(async o =>
+    {
+      for (var round = 0; round < 15; round++)
+      {
+        var id = await PaymentRepositoryRaceTests.SeedPending(o); // REQUIRES_CUSTOMER_ACTION / 0
+        await Credit(o, id); // Deposit of 40
+
+        var restore = Task.Run(async () =>
+        {
+          await using var c = PaymentRepositoryRaceTests.Ctx(o);
+          return await Repo(c).RestoreSucceeded(id, "REQUIRES_CUSTOMER_ACTION", 0m, 40m);
+        });
+        var write = Task.Run(async () =>
+        {
+          await using var c = PaymentRepositoryRaceTests.Ctx(o);
+          return await Repo(c).WriteMethodIfNull(id, IntentOf(id), Visa);
+        });
+        await Task.WhenAll(restore, write);
+        var restored = await restore;
+        var written = await write;
+
+        restored.IsSuccess().Should().BeTrue(restored.FailureOrDefault()?.Message);
+        if (!restored.Get().Restored)
+        {
+          // the resync's own serialization guard may skip a row the backfill just
+          // changed ("changed since plan"): never an error, and a re-run lands it
+          restored.Get().Reason.Should().Be("changed since plan");
+          await using var again = PaymentRepositoryRaceTests.Ctx(o);
+          (await Repo(again).RestoreSucceeded(id, "REQUIRES_CUSTOMER_ACTION", 0m, 40m)).Get().Restored.Should().BeTrue();
+        }
+        written.IsSuccess().Should().BeTrue(written.FailureOrDefault()?.Message);
+        written.Get().Written.Should().BeTrue();
+        var row = await Read(o, id);
+        (row.Status, row.CapturedAmount, row.Method).Should().Be(("SUCCEEDED", 40m, "card"));
+      }
+    });
+  }
+
+  [PaymentRacePostgresFact]
+  public async Task A_signed_webhook_with_hostile_card_metadata_credits_once_with_the_right_lot_source()
+  {
+    await PaymentRepositoryRaceTests.WithDatabase(async o =>
+    {
+      var id = await PaymentRepositoryRaceTests.SeedPending(o);
+      var json = "{\"name\":\"payment_intent.succeeded\",\"data\":{\"object\":{\"id\":\"int_x\",\"request_id\":\"" + id
+        + "\",\"amount\":40,\"captured_amount\":40,\"currency\":\"SGD\",\"status\":\"SUCCEEDED\",\"latest_payment_attempt\":"
+        + "{\"status\":\"PAID\",\"payment_method\":{\"type\":\"googlepay\",\"googlepay\":{\"tokenized_card\":{\"brand\":\"visa\",\"last4\":\"4242\",\"fingerprint\":\"fp\\u0000x\"}}}}}}}";
+
+      async Task Deliver()
+      {
+        await using var db = PaymentRepositoryRaceTests.Ctx(o);
+        var payments = new PaymentService(
+          Repo(db),
+          new NoGateway(),
+          new App.Modules.Wallets.Data.WalletRepository(
+            db,
+            NullLogger<App.Modules.Wallets.Data.WalletRepository>.Instance,
+            Microsoft.Extensions.Options.Options.Create(new App.StartUp.Options.AppOption { WalletPiecesEnabled = true })
+          ),
+          new TransactionRepository(db, NullLogger<TransactionRepository>.Instance),
+          new TransactionGenerator(),
+          new App.Modules.System.TransactionManager(NullLogger<App.Modules.System.TransactionManager>.Instance),
+          new App.Modules.Withdrawals.FeeCalculator(
+            new App.Modules.Withdrawals.Data.FeeRepository(db, NullLogger<App.Modules.Withdrawals.Data.FeeRepository>.Instance)
+          )
+        );
+        var calc = new App.Modules.Payments.Airwallex.AirwallexHmacCalculator(
+          Microsoft.Extensions.Options.Options.Create(
+            new App.StartUp.Options.PaymentOption
+            {
+              Airwallex = new App.StartUp.Options.AirwallexOption { WebhookKey = "k", ApiKey = "", BaseAddress = "", ClientId = "" },
+            }
+          )
+        );
+        var webhook = new App.Modules.Payments.Airwallex.AirwallexWebhookService(
+          payments,
+          null!,
+          new App.Modules.Payments.Airwallex.AirwallexEventAdapter(),
+          calc,
+          NullLogger<App.Modules.Payments.Airwallex.AirwallexWebhookService>.Instance,
+          null
+        );
+        var sig = calc.Compute("1", json).SuccessOrDefault()!;
+        var evt = JsonSerializer.Deserialize<App.Modules.Payments.Airwallex.AirwallexEvent>(json)!;
+        var r = await webhook.ProcessEvent(evt, "1", json, sig);
+        r.IsSuccess().Should().BeTrue(r.FailureOrDefault()?.ToString());
+      }
+
+      await Deliver();
+      await Deliver(); // redelivery: exactly-once
+
+      await using var check = PaymentRepositoryRaceTests.Ctx(o);
+      var row = await check.Payments.AsNoTracking().SingleAsync(x => x.Id == id);
+      (row.Status, row.CapturedAmount, row.Method, row.CardBrand, row.CardLast4, row.CardFingerprint)
+        .Should().Be(("SUCCEEDED", 40m, "googlepay", "visa", "4242", null));
+      (await check.Transactions.CountAsync(t => t.PaymentId == id)).Should().Be(1);
+      var lot = await check.WalletLots.AsNoTracking().SingleAsync(l => l.PaymentId == id);
+      lot.Source.Should().Be((short)Domain.Wallet.Lots.LotSource.Card);
+      lot.Original.Should().Be(40m);
+    });
+  }
+
+  private sealed class NoGateway : IPaymentGateway
+  {
+    public Task<Result<(PaymentReference, PaymentRecord, PaymentSecret)>> Create(Guid id, decimal amount, string currency) =>
+      throw new NotSupportedException();
+  }
+
+  [PaymentRacePostgresFact]
   public async Task A_concurrent_delete_of_the_deposit_ledger_row_stops_the_write()
   {
     await PaymentRepositoryRaceTests.WithDatabase(async o =>

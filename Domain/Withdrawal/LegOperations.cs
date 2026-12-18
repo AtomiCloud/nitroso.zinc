@@ -14,14 +14,27 @@ public partial class WithdrawalLegService
   public Task<Result<WithdrawalPrincipal>> Reject(Guid id, string completerId, string note) =>
     Restore(id, null, completerId, note, true);
 
-  private Task<Result<WithdrawalPrincipal>> Restore(Guid id, string? userId, string completerId, string note, bool reject) =>
-    Money<WithdrawalPrincipal>(async () =>
+  private async Task<Result<WithdrawalPrincipal>> Restore(Guid id, string? userId, string completerId, string note, bool reject)
+  {
+    var peek = await withdrawals.Get(id, userId).NullToError(id.ToString());
+    if (peek.IsFailure()) return peek.FailureOrDefault();
+    if (peek.Get().Principal.Legs.Any(l => l.PostSettlementFailure || l.Status is WithdrawalLegStatus.Processing or WithdrawalLegStatus.Completed
+      || l.Attempt > 0 && !l.DefinitivelyFailed && l.Status != WithdrawalLegStatus.SwitchedToPayNow))
+      return Problem("withdrawal_in_flight", 409, "The reserve cannot be released while any leg has settled or may still move money.");
+    var proven = peek.Get().Principal.Legs.Where(l => l.DefinitivelyFailed).ToArray();
+    foreach (var failed in proven)
+    {
+      var proof = await ProveFailure(failed);
+      if (proof.IsFailure()) return proof.FailureOrDefault();
+    }
+    return await Money<WithdrawalPrincipal>(async () =>
     {
       var read = await legsRepo.Lock(id, userId).NullToError(id.ToString());
       if (read.IsFailure()) return read.FailureOrDefault();
       var w = read.Get();
       var p = w.Principal;
       if (p.Flow != WithdrawalFlow.Pieces || p.ReserveCollectedAt != null
+        || proven.Any(old => !SameFailedAttempt(old, p.Legs.SingleOrDefault(l => l.Id == old.Id)))
         || (reject ? p.Status.Status is not (WithdrawStatus.Pending or WithdrawStatus.RequireManualIntervention) : p.Status.Status != WithdrawStatus.Pending)
         || p.Legs.Any(l => l.PostSettlementFailure || l.Status is WithdrawalLegStatus.Processing or WithdrawalLegStatus.Completed
           || (l.Attempt > 0 && !l.DefinitivelyFailed && l.Status != WithdrawalLegStatus.SwitchedToPayNow)))
@@ -39,6 +52,7 @@ public partial class WithdrawalLegService
           : l with { Status = WithdrawalLegStatus.Cancelled }).ToArray(), ManualReason = null,
       });
     });
+  }
 
   public async Task<Result<WithdrawalPrincipal>> SetPayNowDetails(Guid id, string userId, string? name, string? phone)
   {
@@ -60,10 +74,164 @@ public partial class WithdrawalLegService
       var (legalName, mobile) = details.Get();
       p = p with { Record = p.Record with { PayeeName = legalName, PayNowNumber = mobile }, ManualReason = null };
       // Submitted beneficiaries live on their own legs and remain immutable.
-      return await legsRepo.Save(p with { Status = new WithdrawalStatus { Status = WithdrawStatus.Pending } });
+      return await SaveAndRollup(w with { Principal = p }, p.Legs);
       });
     }
     return await AfterCommit(result);
   }
 
+  public async Task<Result<WithdrawalPrincipal>> SwitchToPayNow(Guid id, Guid legId)
+  {
+    var peek = await withdrawals.Get(id, null).NullToError(id.ToString());
+    if (peek.IsFailure()) return peek.FailureOrDefault();
+    var before = peek.Get().Principal.Legs.SingleOrDefault(l => l.Id == legId);
+    if (before?.DefinitivelyFailed == true)
+    {
+      var proof = await ProveFailure(before);
+      if (proof.IsFailure()) return proof.FailureOrDefault();
+    }
+    return await AfterCommit(await Money<WithdrawalPrincipal>(async () =>
+    {
+      var read = await legsRepo.Lock(id).NullToError(id.ToString());
+      if (read.IsFailure()) return read.FailureOrDefault();
+      var w = read.Get(); var p = w.Principal;
+      var leg = p.Legs.SingleOrDefault(l => l.Id == legId);
+      if (p.Flow != WithdrawalFlow.Pieces || p.ReserveCollectedAt != null || leg == null
+        || leg.Rail != WithdrawalLegRail.Card || leg.PostSettlementFailure
+        || !(leg.DefinitivelyFailed && before != null && SameFailedAttempt(before, leg)
+          || leg.RailChanged && leg.Status == WithdrawalLegStatus.Pending && leg.Attempt == 0))
+        return Problem("leg_not_failed", 409, "Only a definitively failed card leg or an unsubmitted leg whose rail changed may switch to PayNow.");
+      var netSlices = leg.Slices.Where(s => s.Amount > s.Fee).Select(s => s with { Amount = s.Amount - s.Fee, Fee = 0 }).ToArray();
+      if (netSlices.Sum(s => s.Amount) != leg.Net)
+        return Problem("pieces_unavailable", 409, "The failed card leg does not match its reserved net slices.");
+      var changed = p.Legs.Where(l => l.Id != legId).ToList();
+      // Retain the quoted amounts for audit, with only fee money owned here.
+      changed.Add(leg with { Status = WithdrawalLegStatus.SwitchedToPayNow,
+        Slices = leg.Slices.Where(s => s.Fee > 0).Select(s => s with { Amount = s.Fee }).ToArray() });
+      var pending = changed.FirstOrDefault(l => l.Rail == WithdrawalLegRail.PayNow
+        && l.Status == WithdrawalLegStatus.Pending && l.Attempt == 0 && l.Payout == null);
+      if (pending == null)
+        changed.Add(new WithdrawalLeg {
+          Id = Guid.NewGuid(), WithdrawalId = id, LegNo = p.Legs.Max(l => l.LegNo) + 1,
+          Rail = WithdrawalLegRail.PayNow, Gross = leg.Net, Fee = 0, Net = leg.Net,
+          Verified = leg.Verified, Slices = netSlices,
+        });
+      else
+      {
+        changed.Remove(pending);
+        var slices = pending.Slices.Concat(netSlices).GroupBy(s => s.LotId).Select(g =>
+          g.First() with { Amount = g.Sum(s => s.Amount), Fee = g.Sum(s => s.Fee) }).ToArray();
+        changed.Add(pending with { Gross = pending.Gross + leg.Net, Net = pending.Net + leg.Net,
+          Verified = pending.Verified && leg.Verified, Slices = slices });
+      }
+      return await SaveAndRollup(w, changed.OrderBy(l => l.LegNo).ToArray());
+    }));
+  }
+
+  public async Task<Result<WithdrawalPrincipal>> MarkPaid(Guid id, Guid legId, string completerId, Stream receipt)
+  {
+    var peek = await withdrawals.Get(id, null).NullToError(id.ToString());
+    if (peek.IsFailure()) return peek.FailureOrDefault();
+    var before = peek.Get().Principal.Legs.SingleOrDefault(l => l.Id == legId);
+    if (before?.DefinitivelyFailed != true)
+      return Problem("leg_not_failed", 409, "Manual payment requires a definitively failed leg.");
+    var proof = await ProveFailure(before);
+    if (proof.IsFailure()) return proof.FailureOrDefault();
+    return await AfterCommit(await Money<WithdrawalPrincipal>(async () => {
+      var read = await legsRepo.Lock(id).NullToError(id.ToString());
+      if (read.IsFailure()) return read.FailureOrDefault();
+      var w = read.Get(); var p = w.Principal;
+      var leg = p.Legs.SingleOrDefault(l => l.Id == legId);
+      if (p.Flow != WithdrawalFlow.Pieces || p.ReserveCollectedAt != null || leg?.DefinitivelyFailed != true
+        || !SameFailedAttempt(before, leg))
+        return Problem("leg_not_failed", 409, "Manual payment requires a definitively failed leg.");
+      var saved = await storage.Save(receipt);
+      if (saved.IsFailure()) return saved.FailureOrDefault();
+      return await SaveAndRollup(w, p.Legs.Select(l => l.Id != legId ? l : l with {
+        Status = WithdrawalLegStatus.Completed, CompletedAt = Now, Receipt = saved.Get(),
+      }).ToArray());
+    }));
+  }
+
+  private static bool SameFailedAttempt(WithdrawalLeg before, WithdrawalLeg? current) =>
+    current?.DefinitivelyFailed == true && current.Attempt == before.Attempt
+      && current.RefundFragmentId == before.RefundFragmentId && current.Refund?.AirwallexRefundId == before.Refund?.AirwallexRefundId
+      && current.Payout?.ConfirmationNumber == before.Payout?.ConfirmationNumber;
+
+  private async Task<Result<Unit>> ProveFailure(WithdrawalLeg leg)
+  {
+    var refuse = Problem("leg_not_failed", 409, "The gateway must confirm this exact attempt is no longer moving money.");
+    if (!leg.DefinitivelyFailed) return refuse;
+    if (leg.Rail == WithdrawalLegRail.PayNow)
+    {
+      var proof = await payoutGateway.GetPayoutStatus(leg.GetRequestId(), leg.Payout?.ConfirmationNumber);
+      return proof.IsSuccess() && proof.Get().Outcome == PayoutOutcome.Failed
+        && (leg.Payout?.ConfirmationNumber == null || proof.Get().ConfirmationNumber == leg.Payout.ConfirmationNumber)
+        ? new Unit() : refuse;
+    }
+    if (leg.Refund is not { Status: RefundFragmentStatus.Failed } fragment) return refuse;
+    if (fragment.AirwallexRefundId is { } refundId)
+    {
+      var proof = await refundGateway.GetRefundStatus(refundId);
+      return proof.IsSuccess() && proof.Get().Outcome == PayoutOutcome.Failed && proof.Get().ConfirmationNumber == refundId
+        ? new Unit() : refuse;
+    }
+    // A definitively refused create may never have obtained a refund id. A
+    // fresh intent listing must still rule out a delayed accepted request.
+    var listed = await refundGateway.ListRefundsByPaymentIntent(fragment.PaymentIntentId);
+    if (listed.IsFailure() || listed.Get().Any(r => r.RequestId == fragment.RequestId && r.Outcome != PayoutOutcome.Failed)) return refuse;
+    return new Unit();
+  }
+
+  private async Task<Result<WithdrawalPrincipal>> SaveAndRollup(Withdrawal w, IReadOnlyList<WithdrawalLeg> legs)
+  {
+    var p = w.Principal;
+    if (p.Flow != WithdrawalFlow.Pieces) return Problem("pieces_required", 409, "This operation requires a pieces withdrawal.");
+    var postFailure = legs.Any(l => l.PostSettlementFailure || l.Payout?.PostSettlementFailure == true);
+    var needsDetails = legs.Any(l => l.Rail == WithdrawalLegRail.PayNow && !l.AbsorbedByFee
+        && l.Status == WithdrawalLegStatus.Pending) &&
+      (string.IsNullOrWhiteSpace(p.Record.PayeeName) || string.IsNullOrWhiteSpace(p.Record.PayNowNumber));
+    var allFinal = legs.Count > 0 && legs.Any(l => !l.AbsorbedByFee) && legs.All(l => l.AbsorbedByFee
+      || l.Status is WithdrawalLegStatus.Completed or WithdrawalLegStatus.SwitchedToPayNow);
+    var unknown = p.ManualReason == "payout_unknown" && legs.Any(l => l.Status == WithdrawalLegStatus.Processing && l.Payout?.ReconcileAttempts >= 8);
+    var status = postFailure || needsDetails || unknown || legs.Any(l => l.Status == WithdrawalLegStatus.Failed)
+      ? WithdrawStatus.RequireManualIntervention
+      : allFinal ? WithdrawStatus.Completed
+      : legs.Any(l => l.Status == WithdrawalLegStatus.Processing) ? WithdrawStatus.Processing : WithdrawStatus.Pending;
+    var reason = postFailure ? "post_settlement_failure" : needsDetails ? "paynow_details_required"
+      : unknown ? "payout_unknown" : legs.Any(l => l.Status == WithdrawalLegStatus.Failed) ? "leg_failed" : null;
+    if (p.ReserveCollectedAt == null && status == WithdrawStatus.Completed)
+    {
+      var totalFee = legs.Sum(l => l.Fee);
+      var totalNet = legs.Where(l => l.Status != WithdrawalLegStatus.SwitchedToPayNow).Sum(l => l.Net);
+      var netSlices = SumSlices(legs.SelectMany(l => l.Slices).Select(s => new LotSlice(s.LotId, s.Amount - s.Fee)));
+      var feeSlices = SumSlices(legs.SelectMany(l => l.Slices).Select(s => new LotSlice(s.LotId, s.Fee)));
+      if (totalFee + totalNet != p.Record.Amount || netSlices.Sum(s => s.Amount) != totalNet || feeSlices.Sum(s => s.Amount) != totalFee)
+        return Problem("pieces_unavailable", 409, "Leg amounts and reserved funding slices do not match the withdrawal.");
+      if (totalNet > 0)
+      {
+        var ledger = generator.CompleteWithdrawalRequest(p.Record, totalFee) with { WithdrawalId = p.Id };
+        var collected = await walletRepo.Withdraw(w.Wallet.Id, totalNet, new WalletMutation(ledger) { Slices = netSlices }).NullToError(w.Wallet.Id.ToString());
+        if (collected.IsFailure()) return collected.FailureOrDefault();
+        var recorded = await transactions.Create(w.Wallet.Id, ledger);
+        if (recorded.IsFailure()) return recorded.FailureOrDefault();
+      }
+      if (totalFee > 0)
+      {
+        var ledger = generator.WithdrawalFeeCharge(p.Record, totalFee) with { WithdrawalId = p.Id };
+        var collected = await walletRepo.Withdraw(w.Wallet.Id, totalFee, new WalletMutation(ledger) { Slices = feeSlices }).NullToError(w.Wallet.Id.ToString());
+        if (collected.IsFailure()) return collected.FailureOrDefault();
+        var recorded = await transactions.Create(w.Wallet.Id, ledger);
+        if (recorded.IsFailure()) return recorded.FailureOrDefault();
+      }
+      p = p with { ReserveCollectedAt = Now, Complete = new WithdrawalComplete {
+        CompletedAt = Now, CompleterId = null, Note = "All withdrawal legs completed.", Receipt = null,
+      } };
+    }
+    return await legsRepo.Save(p with { Legs = legs, Status = new WithdrawalStatus { Status = status }, ManualReason = reason,
+      Verified = legs.Where(l => !l.AbsorbedByFee && l.Status != WithdrawalLegStatus.SwitchedToPayNow).All(l => l.Verified) });
+  }
+
+  private static IReadOnlyList<LotSlice> SumSlices(IEnumerable<LotSlice> slices) =>
+    slices.GroupBy(s => s.LotId).Select(g => new LotSlice(g.Key, g.Sum(s => s.Amount))).Where(s => s.Amount > 0).ToArray();
 }

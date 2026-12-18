@@ -23,6 +23,9 @@ public interface IWithdrawalLegService
   async Task<Result<CreatedPiecesWithdrawal>> CreateWithOutcome(string userId, CreatePiecesWithdrawal request, CancellationToken ct = default) =>
     (await Create(userId, request, ct)).Then(p => new CreatedPiecesWithdrawal(p, false), Errors.MapNone);
   Task<Result<WithdrawalPrincipal>> Approve(Guid id, string? payeeName = null);
+  Task<Result<WithdrawalPrincipal>> Approve(Guid id, string? payeeName, IReadOnlyList<ExpectedWithdrawalLeg>? expectedLegs) => Approve(id, payeeName);
+  Task<Result<WithdrawalPrincipal>> Approve(Guid id, string? payeeName, IReadOnlyList<ExpectedWithdrawalLeg>? expectedLegs,
+    ExpectedPayNow? expectedPayNow) => Approve(id, payeeName, expectedLegs);
   Task<Result<WithdrawalPrincipal>> Cancel(Guid id, string userId, string note);
   Task<Result<WithdrawalPrincipal>> Reject(Guid id, string completerId, string note);
   Task<Result<WithdrawalPrincipal>> Sync(Guid id);

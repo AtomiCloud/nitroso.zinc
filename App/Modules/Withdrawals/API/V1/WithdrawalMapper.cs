@@ -83,7 +83,7 @@ public static class WithdrawalMapper
         ? null : new PayoutReceiptRes(w.PayoutReceipt, null),
       w.Flow.ToString(), w.QuoteHash, w.SyncedAt, w.Verified,
       includePayoutDiagnostics ? w.SyncDiff.Select(d => new WithdrawalSyncDiffRes(d.LotId, d.Field, d.Before, d.After)).ToArray() : null,
-      w.Record.PayeeName, w.Record.PayNowNumber, w.ManualReason
+      w.Record.PayeeName, w.Record.PayNowNumber, w.ManualReason, w.ClientRequestId
     );
 
   public static WithdrawalRes ToRes(this Withdrawal w, bool includePayoutDiagnostics = false) =>
@@ -93,9 +93,9 @@ public static class WithdrawalMapper
       w.Completer?.ToRes(),
       w.Wallet.ToRes(),
       w.Refunds.Select(x => x.ToRes(includePayoutDiagnostics))
-    ) { Legs = w.Principal.Flow == WithdrawalFlow.Legacy ? [] : w.Principal.Legs.Select(l => l.ToRes(includePayoutDiagnostics)).ToArray() };
+    ) { Legs = w.Principal.Flow == WithdrawalFlow.Legacy ? [] : w.Principal.Legs.Select(l => l.ToRes(includePayoutDiagnostics, w.Principal.Record)).ToArray() };
 
-  public static WithdrawalLegRes ToRes(this WithdrawalLeg leg, bool includePayoutDiagnostics = false) =>
+  public static WithdrawalLegRes ToRes(this WithdrawalLeg leg, bool includePayoutDiagnostics = false, WithdrawalRecord? record = null) =>
     new(leg.Id, leg.Rail.ToString(), leg.Status.ToString(), leg.AbsorbedByFee,
       WithdrawalPiecesMapper.Money(leg.Gross), WithdrawalPiecesMapper.Money(leg.Fee), WithdrawalPiecesMapper.Money(leg.Net),
       leg.Verified, leg.Rail != WithdrawalLegRail.Card || leg.Card == null ? null : new PieceCardRes(leg.Card.Brand, leg.Card.Last4),
@@ -104,7 +104,8 @@ public static class WithdrawalMapper
       leg.Rail == WithdrawalLegRail.PayNow ? leg.Payout?.ToRes(includePayoutDiagnostics) : null,
       leg.DefinitivelyFailed, leg.CompletedAt, LegReceipt(leg),
       leg.RailChanged, leg.RailChangedReason, leg.IsExecutable(DateTime.UtcNow), leg.RedrivableUntil(),
-      leg.PostSettlementFailure || leg.Payout?.PostSettlementFailure == true);
+      leg.PostSettlementFailure || leg.Payout?.PostSettlementFailure == true,
+      leg.Rail == WithdrawalLegRail.PayNow ? new PayNowBeneficiaryRes(leg.PayNowFullName ?? record?.PayeeName, leg.PayNowPhone ?? record?.PayNowNumber) : null);
 
   private static PayoutReceiptRes? LegReceipt(WithdrawalLeg leg)
   {

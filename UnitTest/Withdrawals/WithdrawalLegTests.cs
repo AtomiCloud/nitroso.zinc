@@ -21,6 +21,29 @@ namespace UnitTest.Withdrawals;
 public class WithdrawalLegTests
 {
   [Fact]
+  public async Task An_unattempted_paynow_leg_absorbed_by_fee_does_not_freeze_details()
+  {
+    var w = new LegWorld(x => { x.Card(1, 20).PayNow(2, 1); x.Fees = new Domain.FeeSpec { Percentage = 0, FlatAmount = 1 }; });
+    var p = await w.Create(LegWorld.Picks((1, 20), (2, 1)), null, null);
+    p.Legs.Single(l => l.Rail == WithdrawalLegRail.PayNow).Status.Should().Be(WithdrawalLegStatus.Skipped);
+    var updated = await w.Ok(w.Svc.SetPayNowDetails(p.Id, LegWorld.UserId, LegWorld.Name, LegWorld.Phone));
+    updated.Record.PayNowNumber.Should().Be(LegWorld.StoredPhone);
+  }
+  [Theory]
+  [InlineData(WithdrawalLegStatus.Pending)]
+  [InlineData(WithdrawalLegStatus.Processing)]
+  [InlineData(WithdrawalLegStatus.Completed)]
+  [InlineData(WithdrawalLegStatus.Failed)]
+  public async Task Paynow_details_freeze_after_an_attempt_even_without_gateway_confirmation(WithdrawalLegStatus status)
+  {
+    var w = new LegWorld(x => x.PayNow(1, 20));
+    var p = await w.Create(LegWorld.Picks((1, 10)));
+    w.Store[p.Id] = p with { Legs = p.Legs.Select(l => l with { Attempt = 1, Status = status }).ToArray() };
+    var result = await w.Svc.SetPayNowDetails(p.Id, LegWorld.UserId, "OTHER PERSON", "81234567");
+    result.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Which.Code.Should().Be("paynow_details_locked");
+    w.Now_(p.Id).Record.PayeeName.Should().Be(LegWorld.Name);
+  }
+  [Fact]
   public async Task A_fee_that_consumes_the_whole_withdrawal_is_rejected_without_reserving_money()
   {
     var w = new LegWorld(x => { x.PayNow(1, 1); x.Fees = new FeeSpec { Percentage = 0, FlatAmount = 1 }; });

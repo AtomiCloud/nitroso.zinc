@@ -2,6 +2,7 @@ using Domain.Exceptions;
 using Domain.Transaction;
 using Domain.Withdrawal;
 using UnitTest.Withdrawals.Pieces;
+using App.Modules.Withdrawals.API.V1;
 
 namespace UnitTest.Withdrawals;
 
@@ -16,6 +17,7 @@ public class WithdrawalLegIdempotencyTests
     var request = new CreatePiecesWithdrawal(picks, quote.QuoteHash, " TAN AH KOW ", "+65 9123 4567", Guid.NewGuid());
     var first = (await w.Svc.CreateWithOutcome(LegWorld.UserId, request)).Get();
     first.Replayed.Should().BeFalse();
+    first.Principal.ToRes().ClientRequestId.Should().Be(request.ClientRequestId);
     var retry = (await w.Svc.CreateWithOutcome(LegWorld.UserId, request with {
       Picks = picks.Reverse().ToArray(), QuoteHash = "expired-or-refreshed", PayNowFullName = LegWorld.Name, PayNowPhone = "91234567",
     })).Get();

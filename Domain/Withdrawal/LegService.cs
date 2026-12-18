@@ -70,7 +70,7 @@ public partial class WithdrawalLegService(
       }
       catch (WithdrawalPiecesException problem) { return problem; }
       catch (Exception e) when (RetryableMoney(e)) { }
-      if (attempt >= 2) return Problem(PiecesProblem.PiecesUnavailable, 409, "The wallet changed concurrently. Reload and retry.");
+      if (attempt >= 2) return Problem("wallet_busy", 409, "The wallet changed concurrently. Reload and retry.");
     }
   }
 

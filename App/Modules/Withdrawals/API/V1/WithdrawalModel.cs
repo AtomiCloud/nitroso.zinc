@@ -88,7 +88,7 @@ public record WithdrawalPrincipalRes(
   PayoutReceiptRes? PayoutReceipt = null,
   string Flow = "Legacy", string? QuoteHash = null, DateTime? SyncedAt = null,
   bool Verified = false, IReadOnlyList<WithdrawalSyncDiffRes>? SyncDiff = null,
-  string? PayNowFullName = null, string? PayNowPhone = null, string? ManualReason = null
+  string? PayNowFullName = null, string? PayNowPhone = null, string? ManualReason = null, Guid? ClientRequestId = null
 );
 
 // DEPRECATED: rollout-compat shape for GET Withdrawal/fee — use the Fee
@@ -113,7 +113,9 @@ public record WithdrawalLegRes(Guid Id, string Rail, string Status, bool Absorbe
   IReadOnlyList<WithdrawalLegSliceRes> Slices, WithdrawalRefundRes? Refund,
   WithdrawalPayoutRes? Payout, bool DefinitivelyFailed, DateTime? CompletedAt,
   PayoutReceiptRes? Receipt = null, bool RailChanged = false, string? RailChangedReason = null,
-  bool Executable = false, DateTime? RedrivableUntil = null, bool PostSettlementFailure = false);
+  bool Executable = false, DateTime? RedrivableUntil = null, bool PostSettlementFailure = false,
+  PayNowBeneficiaryRes? PayNow = null);
+public record PayNowBeneficiaryRes(string? FullName, string? Phone);
 
 public record PayNowDetailsReq(string? PayNowFullName, string? PayNowPhone);
 

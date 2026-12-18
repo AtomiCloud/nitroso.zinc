@@ -83,6 +83,18 @@ public class WithdrawalLegContractTests
     WithdrawalLegRequestId.TryParse($"{Guid.NewGuid()}-{suffix}", out _, out _, out _).Should().BeFalse();
 
   [Fact]
+  public void Paynow_leg_shows_current_details_until_its_own_beneficiary_is_frozen()
+  {
+    var record = new WithdrawalRecord { Amount = 10, Method = WithdrawalMethod.Pieces, PayeeName = "CURRENT PERSON", PayNowNumber = "+65-91234567" };
+    var leg = new WithdrawalLeg { Id = Guid.NewGuid(), WithdrawalId = Guid.NewGuid(), LegNo = 1,
+      Rail = WithdrawalLegRail.PayNow, Gross = 10, Fee = 1, Net = 9 };
+    leg.ToRes(false, record).PayNow.Should().Be(new PayNowBeneficiaryRes("CURRENT PERSON", "+65-91234567"));
+    (leg with { PayNowFullName = "FROZEN PERSON", PayNowPhone = "+65-81112222" }).ToRes(false, record)
+      .PayNow.Should().Be(new PayNowBeneficiaryRes("FROZEN PERSON", "+65-81112222"));
+    (leg with { Rail = WithdrawalLegRail.Card }).ToRes(false, record).PayNow.Should().BeNull();
+  }
+
+  [Fact]
   public void Customer_leg_mapping_hides_both_refund_and_payout_diagnostics()
   {
     var id = Guid.NewGuid();

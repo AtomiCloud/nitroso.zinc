@@ -50,6 +50,16 @@ public class AirwallexPaymentSyncSource(
     IReadOnlyCollection<string> intentIds,
     bool fresh,
     CancellationToken ct = default
+  ) => (await this.FetchWithMisses(walletId, intentIds, fresh, ct)).Facts;
+
+  // Fetch, plus the intents whose GET answered 404 (the gateway does not know
+  // them). The facts, caching and fallbacks are exactly Fetch's: a 404 is
+  // still a failed read for them.
+  public async Task<GatewayFetch> FetchWithMisses(
+    Guid walletId,
+    IReadOnlyCollection<string> intentIds,
+    bool fresh,
+    CancellationToken ct = default
   )
   {
     var walletLock = WalletLocks.GetOrAdd(walletId, _ => new SemaphoreSlim(1, 1));
@@ -57,6 +67,7 @@ public class AirwallexPaymentSyncSource(
     try
     {
       var result = new Dictionary<string, GatewayIntentFact>(StringComparer.Ordinal);
+      var notFound = new HashSet<string>(StringComparer.Ordinal);
       var toRead = new List<string>();
       foreach (var id in intentIds.Distinct(StringComparer.Ordinal))
         if (
@@ -71,18 +82,20 @@ public class AirwallexPaymentSyncSource(
       var reads = await Task.WhenAll(
         toRead.Select(async id =>
         {
-          var read = await this.Read(id, ct);
+          var (read, missing) = await this.Read(id, ct);
           // evict the moment a refresh fails, so a sibling that is cancelled
           // or throws cannot leave a Verified=true entry behind
           if (read is null)
             cache.Remove(FreshKey(id));
-          return read;
+          return (Read: read, Missing: missing);
         })
       );
       for (var i = 0; i < toRead.Count; i++)
       {
         var id = toRead[i];
-        var read = reads[i];
+        var (read, missing) = reads[i];
+        if (missing)
+          notFound.Add(id);
         if (read is not null)
         {
           result[id] = read;
@@ -103,7 +116,7 @@ public class AirwallexPaymentSyncSource(
         }
       }
 
-      return result;
+      return new GatewayFetch { Facts = result, NotFound = notFound };
     }
     finally
     {
@@ -111,30 +124,40 @@ public class AirwallexPaymentSyncSource(
     }
   }
 
-  // null = could not be read (timeout / error / unknown intent)
-  private async Task<GatewayIntentFact?> Read(string intentId, CancellationToken ct)
+  // Fact null = could not be read (timeout / error / unknown intent);
+  // NotFound = the intent GET answered 404 (the gateway does not know it)
+  private async Task<(GatewayIntentFact? Fact, bool NotFound)> Read(
+    string intentId,
+    CancellationToken ct
+  )
   {
     try
     {
-      var intent = await this.Call(intentId, t => client.GetPaymentIntent(intentId, t), ct);
+      var (intentOk, intent) = await this.Call(
+        intentId,
+        t => client.GetPaymentIntent(intentId, t),
+        ct
+      );
+      if (!intentOk)
+        return (null, false);
       if (intent is null)
-        return null;
-      var attempts = await this.Call(
+        return (null, true);
+      var (_, attempts) = await this.Call(
         intentId,
         t => client.ListPaymentAttemptsByPaymentIntent(intentId, t),
         ct
       );
       if (attempts is null)
-        return null;
-      var refunds = await this.Call(
+        return (null, false);
+      var (_, refunds) = await this.Call(
         intentId,
         t => client.ListRefundsByPaymentIntent(intentId, t),
         ct
       );
       if (refunds is null)
-        return null;
+        return (null, false);
 
-      return new GatewayIntentFact
+      return (new GatewayIntentFact
       {
         IntentId = intentId,
         Status = intent.Status ?? string.Empty,
@@ -154,7 +177,7 @@ public class AirwallexPaymentSyncSource(
           .Select(r => new GatewayRefundFact { Amount = r.Amount, Status = r.Status })
           .ToArray(),
         Verified = true,
-      };
+      }, false);
     }
     catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
     {
@@ -164,17 +187,19 @@ public class AirwallexPaymentSyncSource(
         intentId,
         e.GetType().Name
       );
-      return null;
+      return (null, false);
     }
   }
 
-  // One gateway call under the per-call timeout; null on timeout / failure.
+  // One gateway call under the per-call timeout. Ok=false on timeout /
+  // failure; Ok=true with a null Value is the call's own null answer (a 404
+  // for the intent GET).
   // The whole call — the authenticator's token fetch included, which is not
   // cancellable and may block before its first await — runs on the pool and
   // is awaited with the timeout. The gate slot is held until the call REALLY
   // ends (not merely until we stop waiting for it), so stalled calls can never
   // pile up beyond the gate's size.
-  private async Task<T?> Call<T>(
+  private async Task<(bool Ok, T? Value)> Call<T>(
     string intentId,
     Func<CancellationToken, Task<Result<T>>> call,
     CancellationToken ct
@@ -217,9 +242,9 @@ public class AirwallexPaymentSyncSource(
           intentId,
           failure is HttpRequestException h ? h.Message : failure?.GetType().Name
         );
-        return null;
+        return (false, null);
       }
-      return r.Get();
+      return (true, r.Get());
     }
     catch (Exception e) when (e is TimeoutException or OperationCanceledException)
     {
@@ -230,7 +255,7 @@ public class AirwallexPaymentSyncSource(
         intentId,
         this.Timeout
       );
-      return null;
+      return (false, null);
     }
   }
 }

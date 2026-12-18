@@ -5,7 +5,8 @@ public record TransferReq(decimal Amount, string Desc);
 // body of POST api/v1/admin/payments/resync
 public record ResyncPaymentsReq
 {
-  // "all" or a user id
+  // "all", "credited" (payments not SUCCEEDED that have a Deposit ledger
+  // row, paged by payment id) or a user id
   public string Scope { get; init; } = string.Empty;
 
   // report only (default); false applies, and needs Confirm
@@ -15,10 +16,11 @@ public record ResyncPaymentsReq
   // (at most 30 minutes old)
   public string? Confirm { get; init; }
 
-  // scope "all" only: the nextCursor of the previous page (omit for the first)
+  // scope "all" / "credited" only: the nextCursor of the previous page (omit
+  // for the first)
   public string? Cursor { get; init; }
 
-  // scope "all" only: wallets per page, 1..200
+  // scope "all": wallets per page; scope "credited": payments per page; 1..200
   public int PageSize { get; init; } = 100;
 }
 
@@ -33,7 +35,13 @@ public record ResyncRepairRes(
   string Evidence,
   bool Verified,
   // planned | applied | skipped: <reason> | report-only
-  string Disposition
+  string Disposition,
+  // scope "credited" only: true = report-only, a person should look at it
+  // (never written); false for every row of the other scopes
+  bool NeedsHumanLook = false,
+  // gateway_not_found | amount_mismatch | unverified | unexpected_state |
+  // gateway_not_paid | missed_credit; null when NeedsHumanLook is false
+  string? NeedsHumanLookReason = null
 );
 
 public record ResyncSkippedRes(Guid PaymentId, string IntentId, string Reason);
@@ -101,3 +109,6 @@ public record BackfillPaymentMethodsRes(
   IReadOnlyList<BackfillMethodItemRes> Items,
   IReadOnlyList<BackfillMethodSkippedRes> Skipped
 );
+
+// GET api/v1/admin/payments/resync/credited/count
+public record ResyncCreditedCountRes(int Count);

@@ -17,6 +17,38 @@ public interface IPaymentSyncSource
     bool fresh,
     CancellationToken ct = default
   );
+
+  // Fetch, plus the intents the gateway DEFINITIVELY does not know (HTTP 404)
+  // — Fetch alone cannot tell those apart from a failed read. The facts are
+  // exactly what Fetch returns.
+  async Task<GatewayFetch> FetchWithMisses(
+    Guid walletId,
+    IReadOnlyCollection<string> intentIds,
+    bool fresh,
+    CancellationToken ct = default
+  ) =>
+    new()
+    {
+      Facts = await this.Fetch(walletId, intentIds, fresh, ct),
+      NotFound = new HashSet<string>(StringComparer.Ordinal),
+    };
+}
+
+public record GatewayFetch
+{
+  public required IReadOnlyDictionary<string, GatewayIntentFact> Facts { get; init; }
+
+  // intent ids the gateway answered 404 for
+  public required IReadOnlySet<string> NotFound { get; init; }
+}
+
+// one "credited" resync candidate: a payment that is not SUCCEEDED but has a
+// linked TransactionType.Deposit ledger row (the wallet was credited for it)
+public record CreditedPaymentRow
+{
+  public required Guid WalletId { get; init; }
+
+  public required SyncPaymentRow Row { get; init; }
 }
 
 // a stored payment plus the Amount of its Deposit ledger row (null = none)
@@ -57,6 +89,20 @@ public interface IPaymentSyncRepository
     int take,
     CancellationToken ct = default
   );
+
+  // "credited" scope candidates (read-only, untracked): payments whose Status
+  // is not SUCCEEDED (case-insensitive) AND that have a linked
+  // TransactionType.Deposit ledger row, ascending by payment id in Postgres
+  // uuid order, strictly after `after` (null = from the start), at most
+  // `take`. DepositAmount is always set.
+  Task<Result<IReadOnlyList<CreditedPaymentRow>>> CreditedCandidates(
+    Guid? after,
+    int take,
+    CancellationToken ct = default
+  );
+
+  // how many "credited" candidates exist (same predicate), for the admin page
+  Task<Result<int>> CountCreditedCandidates(CancellationToken ct = default);
 
   // The ONLY write the sync makes. In one RepeatableRead transaction: lock the
   // payment row, re-read it untracked, and write SUCCEEDED + newCaptured (and a
@@ -132,9 +178,11 @@ public interface IPaymentSyncService
 {
   Task<Result<SyncResult>> SyncWallet(Guid walletId, bool apply, CancellationToken ct = default);
 
-  // scope: "all" (paged by wallet id) or a user id (one page). dryRun reports
-  // and returns a confirm token; applying needs dryRun=false and the token of
-  // a dry run of the same scope / cursor / pageSize (see ResyncToken).
+  // scope: "all" (paged by wallet id), "credited" (paged by payment id: only
+  // payments that are not SUCCEEDED but have a Deposit ledger row) or a user
+  // id (one page). dryRun reports and returns a confirm token; applying needs
+  // dryRun=false and the token of a dry run of the same scope / cursor /
+  // pageSize (see ResyncToken) — for "credited" also of the same candidate set.
   Task<Result<ResyncReport>> Resync(
     string scope,
     bool dryRun,
@@ -143,6 +191,9 @@ public interface IPaymentSyncService
     int? pageSize = null,
     CancellationToken ct = default
   );
+
+  // number of "credited" scope candidates (DB only, no gateway call)
+  Task<Result<int>> CountCredited(CancellationToken ct = default);
 }
 
 public class PaymentSyncService(
@@ -153,6 +204,7 @@ public class PaymentSyncService(
 ) : IPaymentSyncService
 {
   public const string AllScope = "all";
+  public const string CreditedScope = "credited";
   public const int DefaultPageSize = 100;
   public const int MaxPageSize = 200;
   private const int WalletConcurrency = 4;
@@ -163,7 +215,9 @@ public class PaymentSyncService(
     Guid WalletId,
     IReadOnlyList<SyncPaymentRow> Rows,
     PaymentSyncPlan Plan,
-    bool Verified
+    bool Verified,
+    IReadOnlyDictionary<string, GatewayIntentFact> Facts,
+    IReadOnlySet<string> NotFound
   );
 
   // DB-free: gateway reads + the pure plan (safe to run concurrently)
@@ -185,9 +239,14 @@ public class PaymentSyncService(
       .Select(x => x.Payment.Reference.ExternalReference)
       .Distinct(StringComparer.Ordinal)
       .ToArray();
-    var facts = intentIds.Length == 0
-      ? new Dictionary<string, GatewayIntentFact>()
-      : await source.Fetch(walletId, intentIds, fresh, ct);
+    var fetched = intentIds.Length == 0
+      ? new GatewayFetch
+      {
+        Facts = new Dictionary<string, GatewayIntentFact>(),
+        NotFound = new HashSet<string>(StringComparer.Ordinal),
+      }
+      : await source.FetchWithMisses(walletId, intentIds, fresh, ct);
+    var facts = fetched.Facts;
     var plan = PaymentSync.Plan(
       rows.Select(x => new StoredPaymentFact
       {
@@ -203,7 +262,7 @@ public class PaymentSyncService(
     var verified =
       intentIds.All(id => facts.TryGetValue(id, out var f) && f.Verified)
       && (repairOnly || plan.UnknownRoomIntents.Count == 0);
-    return new WalletWork(walletId, rows, plan, verified);
+    return new WalletWork(walletId, rows, plan, verified, facts, fetched.NotFound);
   }
 
   // Writes ONLY verified restore-succeeded repairs, each through the
@@ -287,6 +346,8 @@ public class PaymentSyncService(
   )
   {
     var key = scope.Trim();
+    if (string.Equals(key, CreditedScope, StringComparison.OrdinalIgnoreCase))
+      return await this.ResyncCredited(dryRun, confirm, cursor, pageSize, ct);
     var isAll = string.Equals(key, AllScope, StringComparison.OrdinalIgnoreCase);
     var scopeKey = isAll ? AllScope : key;
 
@@ -306,7 +367,7 @@ public class PaymentSyncService(
       }
     }
     else if (!string.IsNullOrEmpty(cursor))
-      return new InvalidResyncRequestException("cursor is only valid with scope 'all'");
+      return new InvalidResyncRequestException("cursor is only valid with scope 'all' or 'credited'");
 
     var walletIds = new List<Guid>();
     string? nextCursor = null;
@@ -453,6 +514,247 @@ public class PaymentSyncService(
       NextCursor = nextCursor,
       PageSize = size,
     };
+  }
+
+  public Task<Result<int>> CountCredited(CancellationToken ct = default) =>
+    syncRepo.CountCreditedCandidates(ct);
+
+  // Scope "credited": the cheap, targeted repair. Candidates are payments that
+  // are NOT SUCCEEDED but have a linked Deposit ledger row (the wallet was
+  // credited), paged by payment id; only THEIR intents are read from the
+  // gateway. Planning and writing are the shared code above, unchanged: only
+  // a verified restore-succeeded repair whose captured amount equals the
+  // Deposit amount is written, under the repository's row lock + re-check.
+  // Every other candidate is reported with a HumanLookReason and never
+  // written. The confirm token additionally binds the page's exact candidate
+  // id set, so an apply can never act on a page whose membership moved.
+  private async Task<Result<ResyncReport>> ResyncCredited(
+    bool dryRun,
+    string? confirm,
+    string? cursor,
+    int? pageSize,
+    CancellationToken ct
+  )
+  {
+    var size = pageSize ?? DefaultPageSize;
+    if (size < 1 || size > MaxPageSize)
+      return new InvalidResyncRequestException($"pageSize must be between 1 and {MaxPageSize}");
+    Guid? after = null;
+    if (!string.IsNullOrEmpty(cursor))
+    {
+      if (!ResyncCursor.TryDecode(cursor, out var id))
+        return new InvalidResyncRequestException("cursor is not a valid page cursor");
+      after = id;
+    }
+    var tokenCursor = cursor ?? string.Empty;
+
+    // an apply is refused before any DB page read or gateway call when its
+    // token is unusable
+    ResyncTokenData? presented = null;
+    string? presentedIds = null;
+    string? presentedPlan = null;
+    if (!dryRun)
+    {
+      if (!ResyncToken.TryParse(confirm, out var parsed))
+        return Mismatch("Confirm token is missing or malformed: run a dry run and echo its confirm token.");
+      if (!ResyncToken.IsFresh(parsed, this.Clock.GetUtcNow()))
+        return Mismatch(
+          $"Confirm token is older than {(int)ResyncToken.MaxAge.TotalMinutes} minutes: run a dry run again."
+        );
+      if (
+        !string.Equals(parsed.Scope, CreditedScope, StringComparison.Ordinal)
+        || !string.Equals(parsed.Cursor, tokenCursor, StringComparison.Ordinal)
+        || parsed.PageSize != size
+        || !TrySplitCreditedHash(parsed.PlanHash, out presentedIds, out presentedPlan)
+      )
+        return Mismatch("Confirm token was issued for a different scope, cursor or pageSize.");
+      presented = parsed;
+    }
+
+    // 1. the page of candidates (one extra row tells whether more follow)
+    var found = await syncRepo.CreditedCandidates(after, size + 1, ct);
+    if (!found.IsSuccess())
+      return found.FailureOrDefault()!;
+    var page = found.Get().Take(size).ToArray();
+    var nextCursor = found.Get().Count > size
+      ? ResyncCursor.Encode(page[^1].Row.Payment.Reference.Id)
+      : null;
+    var idsHash = CandidateSetHash(page.Select(x => x.Row.Payment.Reference.Id));
+    if (!dryRun && !string.Equals(presentedIds, idsHash, StringComparison.Ordinal))
+      return Mismatch(
+        "Confirm token was issued for a different set of credited payments on this page: "
+          + "the candidates changed since the dry run. Run a dry run again and echo its confirm token."
+      );
+
+    // 2. gateway reads + planning per wallet, bounded concurrency like "all";
+    //    apply reads fresh
+    var fresh = !dryRun;
+    var byWallet = page
+      .GroupBy(x => x.WalletId)
+      .Select(g => (WalletId: g.Key, Rows: (IReadOnlyList<SyncPaymentRow>)g.Select(x => x.Row).ToArray()))
+      .ToArray();
+    using var gate = new SemaphoreSlim(WalletConcurrency);
+    var works = await Task.WhenAll(
+      byWallet.Select(async w =>
+      {
+        await gate.WaitAsync(ct);
+        try
+        {
+          return await this.Plan(w.WalletId, w.Rows, fresh, ct, repairOnly: true);
+        }
+        finally
+        {
+          gate.Release();
+        }
+      })
+    );
+
+    var repairs = works
+      .SelectMany(Classify)
+      .OrderBy(r => r.IntentId, StringComparer.Ordinal)
+      .ThenBy(r => r.PaymentId)
+      .ToArray();
+    // only verified restores feed the hash, exactly as for "all"
+    var planHash = PaymentSync.PlanHash(repairs);
+    var syncedAt = this.Clock.GetUtcNow().UtcDateTime;
+    var verified = works.All(w => w.Verified);
+
+    if (dryRun)
+      return new ResyncReport
+      {
+        Scope = CreditedScope,
+        DryRun = true,
+        SyncedAt = syncedAt,
+        Verified = verified,
+        WalletsScanned = works.Length,
+        Repairs = repairs,
+        Applied = 0,
+        ConfirmToken = ResyncToken.Issue(
+          this.Clock.GetUtcNow(),
+          CreditedScope,
+          tokenCursor,
+          size,
+          $"{idsHash}.{planHash}"
+        ),
+        NextCursor = nextCursor,
+        PageSize = size,
+      };
+
+    if (!string.Equals(presentedPlan, planHash, StringComparison.Ordinal))
+      return Mismatch(
+        "Confirm token does not match a fresh plan of this page: the data changed since the dry run. "
+          + "Run a dry run again and echo its confirm token."
+      );
+    if (!ResyncToken.IsFresh(presented!, this.Clock.GetUtcNow()))
+      return Mismatch(
+        $"Confirm token expired while the page was being planned (older than {(int)ResyncToken.MaxAge.TotalMinutes} minutes): run a dry run again."
+      );
+
+    // 3. writes: the shared Apply (only IsApplicable restores of the plan)
+    var applied = 0;
+    var skipped = new List<SkippedRepair>();
+    foreach (var work in works)
+    {
+      var a = await this.Apply(work, ct);
+      if (!a.IsSuccess())
+        return a.FailureOrDefault()!;
+      applied += a.Get().Applied;
+      skipped.AddRange(a.Get().Skipped);
+    }
+
+    return new ResyncReport
+    {
+      Scope = CreditedScope,
+      DryRun = false,
+      SyncedAt = syncedAt,
+      Verified = verified,
+      WalletsScanned = works.Length,
+      Repairs = repairs,
+      Applied = applied,
+      Skipped = skipped,
+      ConfirmToken = confirm!.Trim(),
+      NextCursor = nextCursor,
+      PageSize = size,
+    };
+  }
+
+  // Every candidate of one wallet as exactly one report row: the plan's own
+  // repair (flagged unless it is a verified restore), or — when the plan has
+  // nothing for it — a synthesized report-only row saying why.
+  private static IEnumerable<PaymentRepair> Classify(WalletWork work)
+  {
+    var planned = work.Plan.Repairs.ToDictionary(r => r.PaymentId);
+    foreach (var row in work.Rows)
+    {
+      var id = row.Payment.Reference.Id;
+      var intent = row.Payment.Reference.ExternalReference;
+      var notFound = work.NotFound.Contains(intent);
+      if (planned.TryGetValue(id, out var repair))
+      {
+        yield return repair with { HumanLookReason = notFound ? HumanLookReasons.GatewayNotFound : ReasonFor(repair) };
+        continue;
+      }
+
+      work.Facts.TryGetValue(intent, out var fact);
+      var (kind, reason, verified, evidence) =
+        notFound ? (PaymentRepairKind.GatewayNotFound, HumanLookReasons.GatewayNotFound, true,
+          "gateway: intent not found (HTTP 404)")
+        : fact is null ? (PaymentRepairKind.Unverified, HumanLookReasons.Unverified, false,
+          "gateway: intent could not be read (timeout, error or rate limit)")
+        : !fact.Verified ? (PaymentRepairKind.Unverified, HumanLookReasons.Unverified, false,
+          $"gateway (last known, unverified): intent={fact.Status}")
+        : (PaymentRepairKind.GatewayNotPaid, HumanLookReasons.GatewayNotPaid, true,
+          $"gateway: intent={fact.Status}, no attempt took money");
+      var deposit = row.DepositAmount is { } d
+        ? d.ToString("0.00######", System.Globalization.CultureInfo.InvariantCulture)
+        : "none";
+      yield return new PaymentRepair
+      {
+        Kind = kind,
+        PaymentId = id,
+        IntentId = intent,
+        OldStatus = row.Payment.Record.Status,
+        OldCaptured = row.Payment.Record.CapturedAmount,
+        NewStatus = row.Payment.Record.Status,
+        NewCaptured = row.Payment.Record.CapturedAmount,
+        Evidence = $"{evidence} deposit={deposit}",
+        Verified = verified,
+        HumanLookReason = reason,
+      };
+    }
+  }
+
+  // null = a verified restore (written on apply); everything else needs a person
+  private static string? ReasonFor(PaymentRepair r) =>
+    r.IsApplicable ? null
+    : !r.Verified ? HumanLookReasons.Unverified
+    : r.Kind switch
+    {
+      PaymentRepairKind.AmountMismatch => HumanLookReasons.AmountMismatch,
+      PaymentRepairKind.UnexpectedState => HumanLookReasons.UnexpectedState,
+      PaymentRepairKind.MissedCredit => HumanLookReasons.MissedCredit,
+      _ => HumanLookReasons.Unverified,
+    };
+
+  // a hash of the page's exact candidate id set (order-independent)
+  public static string CandidateSetHash(IEnumerable<Guid> paymentIds)
+  {
+    var joined = string.Join(
+      '\n',
+      paymentIds.Select(x => x.ToString("D")).OrderBy(x => x, StringComparer.Ordinal)
+    );
+    var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(joined));
+    return Convert.ToHexString(hash)[..32].ToLowerInvariant();
+  }
+
+  private static bool TrySplitCreditedHash(string value, out string ids, out string plan)
+  {
+    ids = plan = string.Empty;
+    var parts = value.Split('.');
+    if (parts.Length != 2 || parts[0].Length == 0 || parts[1].Length == 0)
+      return false;
+    (ids, plan) = (parts[0], parts[1]);
+    return true;
   }
 
   private static ResyncConfirmMismatchException Mismatch(string message) => new(message);

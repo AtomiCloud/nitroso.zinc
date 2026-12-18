@@ -23,6 +23,7 @@ public class AirwallexPaymentSyncSourceTests
     public string ErrorBody = "";
     public Func<string, string?>? Body;
     public Func<string, HttpStatusCode> Status = _ => HttpStatusCode.OK;
+    public TimeSpan? RetryAfter;
 
     protected override async Task<HttpResponseMessage> SendAsync(
       HttpRequestMessage request,
@@ -50,6 +51,8 @@ public class AirwallexPaymentSyncSourceTests
         ),
       };
       response.Headers.Add("x-request-id", "req-abc-123");
+      if (this.RetryAfter is { } ra)
+        response.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(ra);
       return response;
     }
   }
@@ -369,5 +372,57 @@ public class AirwallexPaymentSyncSourceTests
     var r = await Source(handler).Fetch(Wallet, ["int_1"], fresh: true);
 
     r.Should().BeEmpty("incomplete refunds would overstate the refund room");
+  }
+
+  // ---- 404 vs failed read; 429 classification ----
+
+  [Fact]
+  public async Task A_404_intent_is_reported_as_not_found_and_a_500_is_not()
+  {
+    var handler = new StubHandler
+    {
+      Status = path =>
+        path.EndsWith("/int_gone") ? HttpStatusCode.NotFound
+        : path.EndsWith("/int_broken") ? HttpStatusCode.InternalServerError
+        : HttpStatusCode.OK,
+    };
+
+    var r = await Source(handler).FetchWithMisses(Wallet, ["int_gone", "int_broken", "int_1"], fresh: true);
+
+    r.NotFound.Should().BeEquivalentTo(["int_gone"]);
+    r.Facts.Keys.Should().BeEquivalentTo(["int_1"], "neither a 404 nor a 500 yields facts");
+    (await Source(handler).Fetch(Wallet, ["int_gone", "int_1"], fresh: true))
+      .Keys.Should().BeEquivalentTo(["int_1"], "Fetch is unchanged");
+  }
+
+  [Fact]
+  public async Task Client_GETs_return_a_rate_limited_exception_with_retry_after_on_429()
+  {
+    var handler = new StubHandler
+    {
+      Status = _ => HttpStatusCode.TooManyRequests,
+      RetryAfter = TimeSpan.FromSeconds(5),
+    };
+    var client = new AirWallexClient(new StubFactory(handler), new StubAuthenticator(), NullLogger<AirWallexClient>.Instance);
+
+    foreach (var failure in new Exception?[]
+    {
+      (await client.GetPaymentIntent("int_1")).FailureOrDefault(),
+      (await client.GetRefund("rf_1")).FailureOrDefault(),
+      (await client.ListFinancialTransactionsBySource("int_1")).FailureOrDefault(),
+      (await client.ListFinancialTransactionsByType("FEE", DateTime.UtcNow.AddDays(-1), DateTime.UtcNow)).FailureOrDefault(),
+      (await client.ListIssuingTransactions(DateTime.UtcNow.AddDays(-1), DateTime.UtcNow)).FailureOrDefault(),
+    })
+    {
+      var limited = failure.Should().BeOfType<Domain.Payment.GatewayRateLimitedException>().Subject;
+      limited.RetryAfter.Should().Be(TimeSpan.FromSeconds(5));
+      limited.StatusCode.Should().Be(HttpStatusCode.TooManyRequests);
+    }
+
+    // a non-429 failure keeps its old type
+    handler.Status = _ => HttpStatusCode.BadGateway;
+    (await client.GetRefund("rf_1")).FailureOrDefault().Should().BeOfType<HttpRequestException>();
+    (await client.GetPaymentIntent("int_1")).FailureOrDefault().Should().BeOfType<HttpRequestException>()
+      .Which.StatusCode.Should().Be(HttpStatusCode.BadGateway);
   }
 }

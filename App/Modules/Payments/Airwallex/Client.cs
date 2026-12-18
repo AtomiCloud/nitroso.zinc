@@ -4,6 +4,7 @@ using App.StartUp.Registry;
 using App.Utility;
 using CSharp_Result;
 using Domain.Exceptions;
+using Domain.Payment;
 
 namespace App.Modules.Payments.Airwallex;
 
@@ -42,18 +43,40 @@ public class AirWallexClient(
 
   // A failed GET as an exception that names only the HTTP status and the
   // Airwallex request id — never the response body, so whoever logs the
-  // exception message cannot leak provider text.
+  // exception message cannot leak provider text. A 429 comes back as the
+  // GatewayRateLimitedException subclass (same message and StatusCode) so the
+  // background jobs can back off; every other caller sees no difference.
   private static HttpRequestException GatewayFailure(string what, HttpResponseMessage response)
   {
     var requestId = RequestIdOf(response);
-    var e = new HttpRequestException(
+    var message =
       $"{what} failed (HTTP {(int)response.StatusCode}"
-        + (requestId is null ? string.Empty : $", request id {requestId}")
-        + ")",
-      null,
-      response.StatusCode
-    );
-    return e;
+      + (requestId is null ? string.Empty : $", request id {requestId}")
+      + ")";
+    if (response.StatusCode == global::System.Net.HttpStatusCode.TooManyRequests)
+      return new GatewayRateLimitedException(message, RetryAfterOf(response, DateTimeOffset.UtcNow));
+    return new HttpRequestException(message, null, response.StatusCode);
+  }
+
+  // A failed GET of the background-job lookups, keeping their historical
+  // message (and, like before, no StatusCode on non-429 failures). A 429 is
+  // the GatewayRateLimitedException subclass carrying the gateway's
+  // Retry-After, so the background jobs can back off and stop early.
+  private static HttpRequestException GetFailure(HttpResponseMessage response, string message) =>
+    response.StatusCode == global::System.Net.HttpStatusCode.TooManyRequests
+      ? new GatewayRateLimitedException(message, RetryAfterOf(response, DateTimeOffset.UtcNow))
+      : new HttpRequestException(message);
+
+  // The gateway's Retry-After as a wait from now: delta-seconds as given, an
+  // HTTP date as the time left until then (never negative); null when absent.
+  public static TimeSpan? RetryAfterOf(HttpResponseMessage response, DateTimeOffset now)
+  {
+    var header = response.Headers.RetryAfter;
+    if (header?.Delta is { } delta)
+      return delta < TimeSpan.Zero ? TimeSpan.Zero : delta;
+    if (header?.Date is { } date)
+      return date > now ? date - now : TimeSpan.Zero;
+    return null;
   }
 
   public Task<Result<AirwallexCreateIntentRes>> CreateIntent(AirwallexCreateIntentReq req)
@@ -286,7 +309,7 @@ public class AirWallexClient(
               body
             );
             return (Result<AirwallexRefundRes?>)
-              new HttpRequestException(
+              GetFailure(response,
                 $"Airwallex refund lookup failed ({(int)response.StatusCode}): {body}"
               );
           }
@@ -617,7 +640,7 @@ public class AirWallexClient(
                 body
               );
               return (Result<AirwallexFinancialTransactionRes[]>)
-                new HttpRequestException(
+                GetFailure(response,
                   $"Airwallex financial transaction listing failed ({(int)response.StatusCode}): {body}"
                 );
             }
@@ -691,7 +714,7 @@ public class AirWallexClient(
                 body
               );
               return (Result<AirwallexFinancialTransactionRes[]>)
-                new HttpRequestException(
+                GetFailure(response,
                   $"Airwallex financial transaction listing failed ({(int)response.StatusCode}): {body}"
                 );
             }
@@ -843,7 +866,7 @@ public class AirWallexClient(
                 body
               );
               return (Result<AirwallexIssuingTransactionRes[]>)
-                new HttpRequestException(
+                GetFailure(response,
                   $"Airwallex issuing transaction listing failed ({(int)response.StatusCode}): {body}"
                 );
             }

@@ -90,6 +90,32 @@ public class PaymentSyncServiceTests
           .ToArray()).ToResult()
       );
 
+    private IEnumerable<CreditedPaymentRow> Credited() =>
+      this.Rows.Values
+        .Where(x => x.Deposit is not null && !string.Equals(x.Row.Record.Status, "SUCCEEDED", StringComparison.OrdinalIgnoreCase))
+        .OrderBy(x => x.Row.Reference.Id)
+        .Select(x => new CreditedPaymentRow
+        {
+          WalletId = x.Wallet,
+          Row = new SyncPaymentRow { Payment = x.Row, DepositAmount = x.Deposit },
+        });
+
+    public Task<Result<IReadOnlyList<CreditedPaymentRow>>> CreditedCandidates(
+      Guid? after,
+      int take,
+      CancellationToken ct = default
+    ) =>
+      Task.FromResult(
+        ((IReadOnlyList<CreditedPaymentRow>)this
+          .Credited()
+          .Where(x => after is null || x.Row.Payment.Reference.Id.CompareTo(after.Value) > 0)
+          .Take(take)
+          .ToArray()).ToResult()
+      );
+
+    public Task<Result<int>> CountCreditedCandidates(CancellationToken ct = default) =>
+      Task.FromResult(this.Credited().Count().ToResult());
+
     public Task<Result<PaymentRestoreResult>> RestoreSucceeded(
       Guid paymentId,
       string expectedStatus,
@@ -121,6 +147,9 @@ public class PaymentSyncServiceTests
   private sealed class FakeSource : IPaymentSyncSource
   {
     public Dictionary<string, GatewayIntentFact> Facts = [];
+    // intents the gateway answers 404 for
+    public HashSet<string> NotFound = [];
+    public List<string> Read = [];
     public int Calls;
     public bool? LastFresh;
     public CancellationToken LastToken;
@@ -137,11 +166,34 @@ public class PaymentSyncServiceTests
       this.LastFresh = fresh;
       this.LastToken = ct;
       this.OnFetch?.Invoke(fresh);
+      this.Read.AddRange(intentIds);
       IReadOnlyDictionary<string, GatewayIntentFact> r = this.Facts
         .Where(x => intentIds.Contains(x.Key))
         .ToDictionary(x => x.Key, x => x.Value);
       return Task.FromResult(r);
     }
+  }
+
+  private sealed class FakeSourceWithMisses(FakeSource inner) : IPaymentSyncSource
+  {
+    public Task<IReadOnlyDictionary<string, GatewayIntentFact>> Fetch(
+      Guid walletId,
+      IReadOnlyCollection<string> intentIds,
+      bool fresh,
+      CancellationToken ct = default
+    ) => inner.Fetch(walletId, intentIds, fresh, ct);
+
+    public async Task<GatewayFetch> FetchWithMisses(
+      Guid walletId,
+      IReadOnlyCollection<string> intentIds,
+      bool fresh,
+      CancellationToken ct = default
+    ) =>
+      new()
+      {
+        Facts = await inner.Fetch(walletId, intentIds, fresh, ct),
+        NotFound = intentIds.Where(inner.NotFound.Contains).ToHashSet(StringComparer.Ordinal),
+      };
   }
 
   private sealed class FakeWallets(string userId, Guid walletId) : IWalletRepository
@@ -198,7 +250,12 @@ public class PaymentSyncServiceTests
     var store = new Store();
     var source = new FakeSource();
     var clock = new FakeClock();
-    var service = new PaymentSyncService(store, source, new FakeWallets("user-1", WalletA), clock);
+    var service = new PaymentSyncService(
+      store,
+      new FakeSourceWithMisses(source),
+      new FakeWallets("user-1", WalletA),
+      clock
+    );
     return (service, store, source, clock);
   }
 
@@ -643,5 +700,231 @@ public class PaymentSyncServiceTests
 
     store.Restores.Should().BeEmpty();
     store.Record(cancelled).Status.Should().Be("CANCELLED");
+  }
+
+  // ---- scope "credited" ----
+
+  private static GatewayIntentFact Unpaid(string intent) =>
+    new()
+    {
+      IntentId = intent,
+      Status = "REQUIRES_PAYMENT_METHOD",
+      CapturedAmount = 0m,
+      Attempts = [new GatewayAttemptFact { Status = "FAILED", CapturedAmount = 0m }],
+    };
+
+  [Fact]
+  public async Task Credited_reads_only_not_succeeded_payments_that_have_a_deposit()
+  {
+    var (service, store, source, _) = Make();
+    var regressed = store.Add(WalletA, "int_credited", "REQUIRES_PAYMENT_METHOD", 0m, deposit: 30m);
+    store.Add(WalletA, "int_succeeded", "SUCCEEDED", 30m, deposit: 30m);
+    store.Add(WalletB, "int_no_deposit", "REQUIRES_PAYMENT_METHOD", 0m, deposit: null);
+    store.Add(WalletB, "int_lower", "succeeded", 30m, deposit: 30m);
+    source.Facts["int_credited"] = Paid("int_credited");
+    source.Facts["int_no_deposit"] = Paid("int_no_deposit");
+
+    var r = (await service.Resync("credited", true, null)).Get();
+
+    source.Read.Should().Equal("int_credited");
+    r.Scope.Should().Be("credited");
+    r.WalletsScanned.Should().Be(1);
+    var repair = r.Repairs.Should().ContainSingle().Subject;
+    repair.PaymentId.Should().Be(regressed);
+    repair.Kind.Should().Be(PaymentRepairKind.RestoreSucceeded);
+    repair.NeedsHumanLook.Should().BeFalse();
+    repair.HumanLookReason.Should().BeNull();
+    (await service.CountCredited()).Get().Should().Be(1);
+  }
+
+  [Fact]
+  public async Task Credited_dry_run_then_apply_restores_only_verified_matching_rows()
+  {
+    var (service, store, source, _) = Make();
+    var restore = store.Add(WalletA, "int_ok", "REQUIRES_PAYMENT_METHOD", 0m, deposit: 30m);
+    var mismatch = store.Add(WalletA, "int_mismatch", "REQUIRES_PAYMENT_METHOD", 0m, deposit: 30m);
+    var missing = store.Add(WalletB, "int_404", "REQUIRES_CUSTOMER_ACTION", 0m, deposit: 25m);
+    var unpaid = store.Add(WalletB, "int_unpaid", "REQUIRES_PAYMENT_METHOD", 0m, deposit: 10m);
+    var unread = store.Add(WalletB, "int_unread", "REQUIRES_PAYMENT_METHOD", 0m, deposit: 10m);
+    var cancelled = store.Add(WalletB, "int_cancelled", "CANCELLED", 0m, deposit: 30m);
+    source.Facts["int_ok"] = Paid("int_ok");
+    source.Facts["int_mismatch"] = Paid("int_mismatch", captured: 29m);
+    source.NotFound.Add("int_404");
+    source.Facts["int_unpaid"] = Unpaid("int_unpaid");
+    source.Facts["int_cancelled"] = Paid("int_cancelled");
+    // int_unread: no fact at all (timeout / error)
+
+    var dry = (await service.Resync("credited", true, null, pageSize: 200)).Get();
+
+    dry.Repairs.Should().HaveCount(6, "every candidate is reported");
+    var byId = dry.Repairs.ToDictionary(x => x.PaymentId);
+    byId[restore].NeedsHumanLook.Should().BeFalse();
+    byId[mismatch].HumanLookReason.Should().Be("amount_mismatch");
+    byId[missing].HumanLookReason.Should().Be("gateway_not_found");
+    byId[missing].Kind.Should().Be(PaymentRepairKind.GatewayNotFound);
+    byId[missing].KindName.Should().Be("gateway-not-found");
+    byId[unpaid].HumanLookReason.Should().Be("gateway_not_paid");
+    byId[unread].HumanLookReason.Should().Be("unverified");
+    byId[unread].Verified.Should().BeFalse();
+    byId[cancelled].HumanLookReason.Should().Be("unexpected_state");
+    dry.Repairs.Where(x => x.NeedsHumanLook).Should().OnlyContain(x => !x.IsApplicable);
+    dry.Verified.Should().BeFalse("two intents could not be read freshly");
+
+    var applied = (await service.Resync("credited", false, dry.ConfirmToken, pageSize: 200)).Get();
+
+    applied.Applied.Should().Be(1);
+    store.Restores.Should().Equal(restore);
+    store.Record(restore).Status.Should().Be("SUCCEEDED");
+    store.Record(restore).CapturedAmount.Should().Be(30m);
+    foreach (var id in new[] { mismatch, missing, unpaid, unread, cancelled })
+      store.Record(id).Status.Should().NotBe("SUCCEEDED");
+    source.LastFresh.Should().BeTrue("the apply reads fresh");
+  }
+
+  [Fact]
+  public async Task Credited_pages_by_payment_id_with_a_cursor()
+  {
+    var (service, store, source, _) = Make();
+    var ids = Enumerable.Range(0, 5)
+      .Select(i =>
+      {
+        var intent = $"int_{i}";
+        source.Facts[intent] = Paid(intent);
+        return store.Add(i % 2 == 0 ? WalletA : WalletB, intent, "REQUIRES_PAYMENT_METHOD", 0m, deposit: 30m);
+      })
+      .OrderBy(x => x)
+      .ToArray();
+
+    var seen = new List<Guid>();
+    string? cursor = null;
+    var pages = 0;
+    do
+    {
+      var page = (await service.Resync("credited", true, null, cursor, pageSize: 2)).Get();
+      page.PageSize.Should().Be(2);
+      page.Repairs.Count.Should().BeLessThanOrEqualTo(2);
+      seen.AddRange(page.Repairs.Select(x => x.PaymentId).OrderBy(x => x));
+      cursor = page.NextCursor;
+      pages++;
+    } while (cursor is not null && pages < 10);
+
+    pages.Should().Be(3);
+    seen.Should().Equal(ids);
+  }
+
+  [Theory]
+  [InlineData(0)]
+  [InlineData(201)]
+  public async Task Credited_rejects_a_page_size_outside_1_to_200(int size)
+  {
+    var (service, _, _, _) = Make();
+    (await service.Resync("credited", true, null, pageSize: size))
+      .FailureOrDefault()
+      .Should()
+      .BeOfType<InvalidResyncRequestException>();
+  }
+
+  [Fact]
+  public async Task A_credited_token_is_bound_to_the_exact_candidate_set_of_the_page()
+  {
+    var (service, store, source, _) = Make();
+    store.Add(WalletA, "int_1", "REQUIRES_PAYMENT_METHOD", 0m, deposit: 30m);
+    source.Facts["int_1"] = Paid("int_1");
+    var token = (await service.Resync("credited", true, null)).Get().ConfirmToken;
+
+    // a new candidate that needs a human (so the plan of writes is the same)
+    // joins the page: the set changed, so the token is refused
+    store.Add(WalletB, "int_new", "REQUIRES_PAYMENT_METHOD", 0m, deposit: 30m);
+    source.NotFound.Add("int_new");
+
+    var r = await service.Resync("credited", false, token);
+
+    r.FailureOrDefault().Should().BeOfType<ResyncConfirmMismatchException>()
+      .Which.Message.Should().Contain("set of credited payments");
+    store.Restores.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task A_credited_token_is_refused_for_another_scope_cursor_or_page_size_and_vice_versa()
+  {
+    var (service, store, source, _) = Make();
+    store.Add(WalletA, "int_1", "REQUIRES_PAYMENT_METHOD", 0m, deposit: 30m);
+    source.Facts["int_1"] = Paid("int_1");
+    var credited = (await service.Resync("credited", true, null, pageSize: 100)).Get().ConfirmToken;
+    var all = (await service.Resync("all", true, null, pageSize: 100)).Get().ConfirmToken;
+    var calls = source.Calls;
+
+    (await service.Resync("all", false, credited, pageSize: 100)).FailureOrDefault()
+      .Should().BeOfType<ResyncConfirmMismatchException>();
+    (await service.Resync("credited", false, all, pageSize: 100)).FailureOrDefault()
+      .Should().BeOfType<ResyncConfirmMismatchException>();
+    (await service.Resync("credited", false, credited, pageSize: 50)).FailureOrDefault()
+      .Should().BeOfType<ResyncConfirmMismatchException>();
+    (await service.Resync("credited", false, credited, ResyncCursor.Encode(Guid.NewGuid()), 100))
+      .FailureOrDefault().Should().BeOfType<ResyncConfirmMismatchException>();
+    source.Calls.Should().Be(calls, "a mismatched token is refused before any gateway read");
+    store.Restores.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task A_credited_token_older_than_30_minutes_is_refused()
+  {
+    var (service, store, source, clock) = Make();
+    store.Add(WalletA, "int_1", "REQUIRES_PAYMENT_METHOD", 0m, deposit: 30m);
+    source.Facts["int_1"] = Paid("int_1");
+    var token = (await service.Resync("credited", true, null)).Get().ConfirmToken;
+
+    clock.Now = clock.Now.AddMinutes(31);
+
+    (await service.Resync("credited", false, token)).FailureOrDefault()
+      .Should().BeOfType<ResyncConfirmMismatchException>();
+    store.Restores.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task A_credited_plan_that_changed_since_the_dry_run_is_refused()
+  {
+    var (service, store, source, _) = Make();
+    store.Add(WalletA, "int_1", "REQUIRES_PAYMENT_METHOD", 0m, deposit: 30m);
+    source.Facts["int_1"] = Paid("int_1");
+    var token = (await service.Resync("credited", true, null)).Get().ConfirmToken;
+
+    // same candidate set, but the gateway's figure moved: the write would differ
+    source.Facts["int_1"] = Paid("int_1", captured: 29m);
+
+    (await service.Resync("credited", false, token)).FailureOrDefault()
+      .Should().BeOfType<ResyncConfirmMismatchException>()
+      .Which.Message.Should().Contain("fresh plan");
+    store.Restores.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task An_unverified_restore_in_the_credited_scope_needs_a_human_and_is_not_written()
+  {
+    var (service, store, source, _) = Make();
+    var id = store.Add(WalletA, "int_1", "REQUIRES_PAYMENT_METHOD", 0m, deposit: 30m);
+    source.Facts["int_1"] = Paid("int_1", verified: false);
+
+    var dry = (await service.Resync("credited", true, null)).Get();
+    var repair = dry.Repairs.Should().ContainSingle().Subject;
+    repair.HumanLookReason.Should().Be("unverified");
+    repair.IsApplicable.Should().BeFalse();
+
+    (await service.Resync("credited", false, dry.ConfirmToken)).Get().Applied.Should().Be(0);
+    store.Restores.Should().BeEmpty();
+    store.Record(id).Status.Should().Be("REQUIRES_PAYMENT_METHOD");
+  }
+
+  [Fact]
+  public async Task The_other_scopes_never_flag_rows_for_a_human()
+  {
+    var (service, store, source, _) = Make();
+    store.Add(WalletA, "int_1", "REQUIRES_PAYMENT_METHOD", 0m, deposit: 30m);
+    source.Facts["int_1"] = Paid("int_1", captured: 29m);
+
+    var all = (await service.Resync("all", true, null)).Get();
+    all.Repairs.Should().ContainSingle().Which.NeedsHumanLook.Should().BeFalse();
+    var user = (await service.Resync("user-1", true, null)).Get();
+    user.Repairs.Should().ContainSingle().Which.NeedsHumanLook.Should().BeFalse();
   }
 }

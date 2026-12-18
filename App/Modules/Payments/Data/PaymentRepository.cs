@@ -189,6 +189,100 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
     }
   }
 
+  // "credited" resync candidates: not SUCCEEDED (case-insensitive, as the
+  // plan compares) AND a linked TransactionType.Deposit ledger row. Raw SQL
+  // for the page of ids, so the uuid order and the "strictly after" cursor
+  // are Postgres's own (as in WalletIdsWithPayments); the rows are then read
+  // untracked with the same projection as ListForSync. The page keeps every
+  // selected id (so paging stays exact); a row that turned SUCCEEDED between
+  // the two reads is filtered out by the plan's own not-SUCCEEDED rule, and
+  // any write still re-checks everything under the row lock.
+  public async Task<Result<IReadOnlyList<CreditedPaymentRow>>> CreditedCandidates(
+    Guid? after,
+    int take,
+    CancellationToken ct = default
+  )
+  {
+    try
+    {
+      var deposit = (short)global::Domain.Transaction.TransactionType.Deposit;
+      var ids = after is null
+        ? await db
+          .Database.SqlQuery<Guid>(
+            $"""
+            SELECT p."Id" AS "Value" FROM "Payments" p
+            WHERE upper(p."Status") <> 'SUCCEEDED'
+              AND EXISTS (SELECT 1 FROM "Transactions" t WHERE t."PaymentId" = p."Id" AND t."TransactionType" = {deposit})
+            ORDER BY 1 LIMIT {take}
+            """
+          )
+          .ToArrayAsync(ct)
+        : await db
+          .Database.SqlQuery<Guid>(
+            $"""
+            SELECT p."Id" AS "Value" FROM "Payments" p
+            WHERE upper(p."Status") <> 'SUCCEEDED'
+              AND EXISTS (SELECT 1 FROM "Transactions" t WHERE t."PaymentId" = p."Id" AND t."TransactionType" = {deposit})
+              AND p."Id" > {after.Value}
+            ORDER BY 1 LIMIT {take}
+            """
+          )
+          .ToArrayAsync(ct);
+      if (ids.Length == 0)
+        return ((IReadOnlyList<CreditedPaymentRow>)[]).ToResult();
+
+      var rows = await db
+        .Payments.AsNoTracking()
+        .Where(x => ids.Contains(x.Id))
+        .Select(x => new
+        {
+          Data = x,
+          DepositAmount = x.Transaction != null && x.Transaction.TransactionType == deposit
+            ? (decimal?)x.Transaction.Amount
+            : null,
+        })
+        .ToArrayAsync(ct);
+      var byId = rows.ToDictionary(x => x.Data.Id);
+      var page = ids.Where(byId.ContainsKey)
+        .Select(id => byId[id])
+        .Select(x => new CreditedPaymentRow
+        {
+          WalletId = x.Data.WalletId,
+          Row = new SyncPaymentRow { Payment = x.Data.ToPrincipal(), DepositAmount = x.DepositAmount },
+        })
+        .ToArray();
+      return ((IReadOnlyList<CreditedPaymentRow>)page).ToResult();
+    }
+    catch (Exception e) when (e is not OperationCanceledException)
+    {
+      logger.LogError(e, "Failed listing credited resync candidates");
+      return e;
+    }
+  }
+
+  public async Task<Result<int>> CountCreditedCandidates(CancellationToken ct = default)
+  {
+    try
+    {
+      var deposit = (short)global::Domain.Transaction.TransactionType.Deposit;
+      var count = await db
+        .Database.SqlQuery<int>(
+          $"""
+          SELECT COUNT(*)::int AS "Value" FROM "Payments" p
+          WHERE upper(p."Status") <> 'SUCCEEDED'
+            AND EXISTS (SELECT 1 FROM "Transactions" t WHERE t."PaymentId" = p."Id" AND t."TransactionType" = {deposit})
+          """
+        )
+        .SingleAsync(ct);
+      return count;
+    }
+    catch (Exception e) when (e is not OperationCanceledException)
+    {
+      logger.LogError(e, "Failed counting credited resync candidates");
+      return e;
+    }
+  }
+
   // The sync's only write. Its own RepeatableRead transaction (RequiresNew: an
   // ambient caller transaction is never joined, so a skip can never doom it):
   // lock the payment row AND its Deposit ledger row, read both UNTRACKED after

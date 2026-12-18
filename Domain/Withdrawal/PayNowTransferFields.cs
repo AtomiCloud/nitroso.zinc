@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using System.Text.RegularExpressions;
 namespace Domain.Withdrawal;
 
@@ -68,4 +69,43 @@ public static class PayNowTransferFields
     return true;
   }
   public static string Mask(string? number) => number is { Length: >= 4 } ? "****" + number[^4..] : "****";
+
+  // Fee as a percentage of the amount withdrawn, at most 2 decimals: "4", "3.5".
+  public static string FeePercent(decimal gross, decimal fee) =>
+    gross == 0 ? "0" : Math.Round(fee / gross * 100m, 2, MidpointRounding.ToEven).ToString("0.##", CultureInfo.InvariantCulture);
+
+  // Customer-facing PayNow mobile: only the last 4 digits survive,
+  // "+65-91234567" -> "•••• 4567".
+  public static string MaskMobile(string? number)
+  {
+    var digits = new string((number ?? string.Empty).Where(char.IsAsciiDigit).ToArray());
+    return digits.Length >= 4 ? "•••• " + digits[^4..] : "••••";
+  }
+
+  // Customer-facing payee name: first word kept, every later word reduced to
+  // its initial, "Jane Ann Tan" -> "Jane A. T.". A single-word name (a
+  // mononym, or an unspaced name such as "陈伟明") would otherwise be shown in
+  // full, so it keeps only its first character: "陈•••". Words split on spaces
+  // and commas. Initials are whole grapheme clusters so combining marks
+  // (Devanagari, Tamil) are never split.
+  public static string MaskPayeeName(string? name)
+  {
+    var words = (NormalizePayeeName(name) ?? string.Empty)
+      .Split([' ', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+      // punctuation-only tokens ("Tan ." or "陈伟明 .") are not name words
+      .Where(w => w.EnumerateRunes().Any(Rune.IsLetter))
+      .ToArray();
+    if (words.Length == 0) return string.Empty;
+    // a single word is the whole legal name: never shown, even when one character long
+    if (words.Length == 1) return Initial(words[0]) is "•" ? "•••" : StringInfo.GetNextTextElement(words[0]) + "•••";
+    return string.Join(' ', words.Select((w, i) => i == 0 ? w : Initial(w)));
+  }
+
+  // A later word's initial, unless the initial would be the whole word ("陈 伟",
+  // "Jane A Tan"): then it is hidden too, so the full name never appears.
+  private static string Initial(string word)
+  {
+    var first = StringInfo.GetNextTextElement(word);
+    return word[first.Length..].EnumerateRunes().Any(Rune.IsLetter) ? first + "." : "•";
+  }
 }

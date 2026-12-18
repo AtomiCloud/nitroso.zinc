@@ -1,0 +1,25 @@
+{
+  "Issuer": "BUNNYBOOKER",
+  "IssuerAddress": [
+    "60 Paya Lebar Road, #07-54",
+    "Paya Lebar Square",
+    "Singapore 409051"
+  ],
+  "SupportEmail": "support@bunnybooker.com",
+  "Website": "bunnybooker.com",
+  "ReceiptNumber": "PR-20261218-0C3F9E215A7B",
+  "PaidAt": "18 Dec 2026 02:30:00 SGT",
+  "Status": "PAID",
+  "Currency": "SGD",
+  "AmountWithdrawnLabel": "Amount withdrawn (this payout)",
+  "AmountWithdrawn": "30.00",
+  "FeeLabel": "Withdrawal fee (4% of whole withdrawal, taken from this payout)",
+  "Fee": "-2.40",
+  "AmountPaidOut": "27.60",
+  "PayeeName": "Tan W. M.",
+  "PayNowMobile": "\u2022\u2022\u2022\u2022 4321",
+  "TransferReference": "BUNNYBOOKER WITHDRAWAL $30.00 MINUS 8% FEES 22a4d164-ce43-47de-b54d-d64d4c648c8c",
+  "WithdrawalId": "22a4d164-ce43-47de-b54d-d64d4c648c8c",
+  "AirwallexTransferId": "0c3f9e21-5a7b-4c1d-9e8f-112233445566",
+  "AirwallexRequestId": "22a4d164-ce43-47de-b54d-d64d4c648c8c-L3-1"
+}

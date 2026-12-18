@@ -86,7 +86,7 @@ public class WithdrawalLegEffects(
       Complete = new WithdrawalComplete { CompletedAt = leg.CompletedAt!.Value,
         CompleterId = null, Note = "PayNow leg settled.", Receipt = null },
     } };
-    var bytes = pdf.Render(projected, options.CurrentValue.SenderBusinessName);
+    var bytes = pdf.Render(projected, options.CurrentValue.SenderBusinessName, leg.GetRequestId());
     if (!IsPdf(bytes)) return new InvalidDataException("The payout renderer did not return a PDF.");
     using var stream = new MemoryStream(bytes, writable: false);
     var stored = await storage.SavePayoutReceipt(leg.Payout!.ConfirmationNumber!, stream);

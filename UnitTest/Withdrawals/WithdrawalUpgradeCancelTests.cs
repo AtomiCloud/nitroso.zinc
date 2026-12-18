@@ -101,7 +101,8 @@ public class WithdrawalUpgradeCancelTests
           if (++H.SearchCount == H.SiblingAtSearch) H.Store[H.Sibling!.Principal.Id] = H.Sibling!;
           if (H.SearchFails) return Task.FromResult<Result<IEnumerable<WithdrawalPrincipal>>>(new InvalidOperationException("search down"));
           return Task.FromResult<Result<IEnumerable<WithdrawalPrincipal>>>(
-            H.Store.Values.Where(x => x.User.Id == search.UserId && x.Principal.Status.Status == search.Status)
+            H.Store.Values.Where(x => x.User.Id == search.UserId && x.Principal.Status.Status == search.Status
+                && (search.Min == null || x.Principal.Record.Amount >= search.Min) && (search.Max == null || x.Principal.Record.Amount <= search.Max))
               .OrderBy(x => x.Principal.Id).Select(x => x.Principal).Skip(search.Skip).Take(search.Limit).ToArray());
         default: throw new InvalidOperationException("Unexpected service call " + m.Name);
       }
@@ -197,8 +198,20 @@ public class WithdrawalUpgradeCancelTests
     h.Cancels.Should().Equal(C);
   }
 
+  [Theory]
+  [InlineData(WithdrawStatus.Processing)]
+  [InlineData(WithdrawStatus.RequireManualIntervention)]
+  public async Task An_equal_amount_sibling_that_still_holds_a_reserve_makes_the_target_ambiguous(WithdrawStatus siblingStatus)
+  {
+    var h = Make(W(A, amountOrNull: 40), W(B, siblingStatus, amountOrNull: 40));
+    (await Dry(h, A)).Entries[0].Outcome.Should().Be(UpgradeCancelOutcome.AmbiguousLineage);
+    // settled siblings hold no reserve
+    var done = Make(W(A, amountOrNull: 40), W(B, WithdrawStatus.Completed, amountOrNull: 40), W(C, WithdrawStatus.Cancel, amountOrNull: 40));
+    (await Dry(done, A)).Entries[0].Outcome.Should().Be(UpgradeCancelOutcome.WouldCancel);
+  }
+
   [Fact]
-  public async Task A_sibling_beyond_the_first_page_of_pending_withdrawals_still_counts()
+  public async Task A_sibling_beyond_any_page_size_still_counts()
   {
     var h = Make(W(A, amountOrNull: 40));
     // 450 other pending rows with distinct amounts; the equal-amount sibling sorts last

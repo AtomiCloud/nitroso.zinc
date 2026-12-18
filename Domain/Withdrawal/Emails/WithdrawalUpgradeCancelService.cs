@@ -87,7 +87,7 @@ public class WithdrawalUpgradeCancelService(
   private TimeProvider Clock => clock ?? TimeProvider.System;
 
   public const string DeliveryFailed = "the notice email could not be delivered";
-  public const string AmbiguousReason = "ambiguous_lineage: the wallet has more than one Pending withdrawal of this amount";
+  public const string AmbiguousReason = "ambiguous_lineage: the wallet has another withdrawal of this amount still holding a reserve (Pending, Processing or parked)";
 
   private sealed record Plan(Guid Id, Withdrawal? Withdrawal, string? Error, bool Legacy = true, bool Ambiguous = false)
   {
@@ -169,29 +169,28 @@ public class WithdrawalUpgradeCancelService(
   private async Task<bool> IsAmbiguous(Withdrawal w) =>
     await scope.Run((withdrawals, _) => IsAmbiguous(withdrawals, w));
 
-  public const int PendingPageSize = 200;
-  private const int MaxPendingPages = 200;
+  // Statuses whose withdrawal still holds reserved slices: an equal-amount sibling in any of them
+  // could have had its request link swapped with the target's by the backfill inference.
+  private static readonly WithdrawStatus[] ReserveHolding =
+    [WithdrawStatus.Pending, WithdrawStatus.Processing, WithdrawStatus.RequireManualIntervention];
 
-  // pages through ALL of the user's Pending withdrawals (no silent cut-off)
+  // One filtered query per status (same user, exactly this amount; the filter runs in the database
+  // BEFORE any limit, so no page can hide a sibling). Fail closed on any error.
   private static async Task<bool> IsAmbiguous(IWithdrawalService withdrawals, Withdrawal w)
   {
     if (w.Principal.Status.Status != WithdrawStatus.Pending) return false;
     try
     {
-      var same = 0;
-      for (var page = 0; page < MaxPendingPages; page++)
+      foreach (var status in ReserveHolding)
       {
         var batch = await withdrawals.Search(new WithdrawalSearch
         {
-          UserId = w.User.Id, Status = WithdrawStatus.Pending, Limit = PendingPageSize, Skip = page * PendingPageSize,
+          UserId = w.User.Id, Status = status, Min = w.Principal.Record.Amount, Max = w.Principal.Record.Amount, Limit = 10,
         });
         if (batch.IsFailure()) return true;
-        var rows = batch.SuccessOrDefault()!.ToArray();
-        same += rows.Count(x => x.Record.Amount == w.Principal.Record.Amount);
-        if (same > 1) return true;
-        if (rows.Length < PendingPageSize) return false;
+        if (batch.SuccessOrDefault()!.Any(x => x.Id != w.Principal.Id)) return true;
       }
-      return true; // absurdly many pending rows: fail closed
+      return false;
     }
     catch (Exception) { return true; }
   }

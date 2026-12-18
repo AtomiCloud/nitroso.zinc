@@ -647,7 +647,6 @@ public partial class WithdrawalLegService
     // freeze a wallet). The read happens outside every lock; a gateway that cannot answer makes the event retry.
     if (outcome == PayoutOutcome.Settled && !verified)
     {
-      verified = true; // the body below must see that this event went through the check
       var peek = await withdrawals.Get(id, null);
       if (peek.IsFailure()) return peek.FailureOrDefault()!;
       if (peek.Get()?.Principal.Legs.SingleOrDefault(l => l.LegNo == legNo) is { } candidate
@@ -657,6 +656,7 @@ public partial class WithdrawalLegService
         if (read.IsFailure()) return read.FailureOrDefault()!;
         if (read.Get() is not { } confirmed || confirmed.RefundId != refundId)
           return StaleEvent<WithdrawalPrincipal>($"settled event for refund '{refundId}' but the gateway does not report it settled");
+        verified = true; // only a probe that CONFIRMED the settlement counts: the body below must see exactly that
       }
     }
     await using var held = payoutLock != null ? await payoutLock.Lock(id) : null;
@@ -817,6 +817,8 @@ public partial class WithdrawalLegService
       case PayoutOutcome.Settled when failed && leg.ManualClaimed:
         // an admin took this failed leg over to pay it by hand and the refund settled anyway: park it, never revive it
         return await ObserveRefundGuarded(id, leg.LegNo, leg.Attempt, seen, PayoutOutcome.Settled, status.GatewayStatus, status.AcquirerReferenceNumber, verified: true);
+      case PayoutOutcome.InFlight when failed && leg.ManualClaimed:
+        return await Current(id);   // a claimed leg is never reopened as Processing; its settlement is a late settlement
       case PayoutOutcome.Settled when failed:
       case PayoutOutcome.InFlight when failed:
         // A live gateway refund voids a recorded failure: money may still move, so manual payment must stay blocked.
@@ -890,6 +892,18 @@ public partial class WithdrawalLegService
         || current.Refund?.AirwallexRefundId is { } refunded && refunded != gatewayId)
         return w.Principal;
       var now = Now;
+      // an admin claimed this failed leg to pay it by hand (possibly between the unlocked gateway read and this lock):
+      // it is never revived, because a revived leg that later settles would complete and collect with no incident
+      if (current.ManualClaimed)
+      {
+        if (outcome != PayoutOutcome.Settled) return w.Principal;   // still moving: stays Failed + claimed, a later settlement parks as a late settlement
+        var claimedFragmentR = await refunds.GetByRequestId(current.RequestId);
+        if (claimedFragmentR.IsFailure()) return claimedFragmentR.FailureOrDefault();
+        var claimedFragment = claimedFragmentR.Get();
+        if (claimedFragment == null || claimedFragment.WithdrawalId != id || claimedFragment.AirwallexRefundId is { } held && held != gatewayId) return w.Principal;
+        var late = await RecordLateSettlement(w, current, claimedFragment, gatewayId, arn, now);
+        return late.IsFailure() ? late.FailureOrDefault() : late.Get().Principal;
+      }
       var word = gatewayStatus?.ToUpperInvariant();
       WithdrawalLeg next;
       if (current.Rail == WithdrawalLegRail.Card)

@@ -125,6 +125,9 @@ internal sealed class LegWorld
   public FeeSpec Fees { get; set; } = TwoAndHalf;
   public IWithdrawalLegService Svc { get; }
   public IWithdrawalPayoutLock? SendLock { get; set; }
+  // set in the seed to pace the late-settlement gateway reads like a background tick does
+  public Domain.Payment.GatewayCallPacer? Pacer { get; set; }
+  public ILateSettlementWatch LateWatch => new WorldLateWatch(this);
   public IWithdrawalLegEffects? Effects { get; set; }
   public bool ThrowReads { get; set; }
   public IWithdrawalPiecesService Pieces { get; }
@@ -150,12 +153,19 @@ internal sealed class LegWorld
     Svc = Build(fees, piecesRepo);
   }
 
+  // a second service over the SAME world with its own send lock: the test's interleaving point
+  public IWithdrawalLegService RebuildWithLock(IWithdrawalPayoutLock? sendLock)
+  {
+    SendLock = sendLock;
+    return Build(null!, new WorldPiecesRepo(this));
+  }
+
   private IWithdrawalLegService Build(IFeeCalculator _, WorldPiecesRepo piecesRepo)
   {
     var repo = new WorldLegRepo(this);
     return new WithdrawalLegService(repo, Pieces, piecesRepo, Sync, Config, new WorldWallet(this),
       new WorldTransactions(this), new TransactionGenerator(), new WorldManager(this), new WorldRefunds(this),
-      Gateway, Gateway, Gateway, new LegSettings(() => Settings), new WorldWithdrawals(this), new FixedClock(Now), effects: Effects, payoutLock: SendLock, lateWatch: new WorldLateWatch(this));
+      Gateway, Gateway, Gateway, new LegSettings(() => Settings), new WorldWithdrawals(this), new FixedClock(Now), effects: Effects, payoutLock: SendLock, lateWatch: new WorldLateWatch(this), pacer: Pacer);
   }
 
   // ----- funding

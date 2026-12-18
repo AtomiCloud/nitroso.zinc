@@ -1,6 +1,8 @@
 using App.Modules.Common;
 using App.StartUp.Options;
+using Domain.Payment;
 using Domain.Withdrawal;
+using Domain.Withdrawal.Pieces;
 using Microsoft.Extensions.Options;
 
 namespace App.Modules.Withdrawals;
@@ -11,7 +13,9 @@ namespace App.Modules.Withdrawals;
 // attempt inside the bounded watch window (WithdrawalLegService.LateWatchWindow) - a settled refund is parked
 // for finance, a still failed one is left alone - plus withdrawals already parked by a late settlement that
 // still have a card leg moving. Approve also reads a wallet's recent returns itself before any money moves.
-// Gateway reads only; every failure is logged and retried next tick.
+// Gateway reads only; every failure is logged and retried next tick. Inert while App:WalletPiecesEnabled is off
+// (nothing is listed, no gateway is called), and paced + 429-aware like the other background jobs (SingleRunnerJob /
+// GatewayCallPacer): the tick stops as soon as the gateway keeps answering 429.
 public class LateSettlementWatchWorker(
   IServiceScopeFactory scopeFactory,
   IOptionsMonitor<BackgroundSyncOption> options,
@@ -27,8 +31,14 @@ public class LateSettlementWatchWorker(
 
   protected override async Task Run(IServiceProvider services, CancellationToken ct)
   {
+    if (!services.GetRequiredService<IWithdrawalPiecesConfig>().Enabled)
+    {
+      logger.LogDebug("Late-settlement watch skipped: wallet pieces are disabled");
+      return;
+    }
     var watch = services.GetRequiredService<ILateSettlementWatch>();
     var legs = services.GetRequiredService<IWithdrawalLegService>();
+    var pacer = services.GetRequiredService<GatewayCallPacer>();
     var listed = await watch.RecentlyReturnedWithdrawalIds(DateTime.UtcNow - WithdrawalLegService.LateWatchWindow, MaxPerRun);
     if (listed.IsFailure())
     {
@@ -39,6 +49,11 @@ public class LateSettlementWatchWorker(
     foreach (var id in listed.Get())
     {
       ct.ThrowIfCancellationRequested();
+      if (pacer.Exhausted)
+      {
+        logger.LogWarning("Late-settlement watch stopped early: Airwallex kept answering HTTP 429; {Left} withdrawal(s) wait for the next tick", listed.Get().Count - checkedCount);
+        break;
+      }
       try
       {
         var result = await legs.Reconcile(id);

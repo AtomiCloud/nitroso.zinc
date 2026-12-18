@@ -78,11 +78,13 @@ public partial class WithdrawalLegService
     var fragment = fragmentR.Get();
     var refundId = fragment?.AirwallexRefundId ?? leg.Refund?.AirwallexRefundId ?? leg.Payout?.ConfirmationNumber;
     string? arn = null;
+    // a background run (the late-settlement watch) hands in a pacer: spacing between reads, 429 backoff, fail fast once exhausted
+    Task<Result<T>> Paced<T>(Func<Task<Result<T>>> call) => pacer == null ? call() : pacer.Call(call);
     if (refundId == null)
     {
       // the failure was proven by an intent listing: find the refund by its exact request key the same way
       if (fragment == null) return (LateProbe?)null;
-      var listed = await refundGateway.ListRefundsByPaymentIntent(fragment.PaymentIntentId);
+      var listed = await Paced(() => refundGateway.ListRefundsByPaymentIntent(fragment.PaymentIntentId));
       if (listed.IsFailure()) return listed.FailureOrDefault()!;
       var matches = listed.Get().Where(r => r.RequestId == fragment.RequestId).ToArray();
       if (matches.Length == 0) return (LateProbe?)null;
@@ -93,7 +95,7 @@ public partial class WithdrawalLegService
       refundId = matches[0].Id;
       arn = matches[0].AcquirerReferenceNumber;
     }
-    var lookup = await refundGateway.GetRefundStatus(refundId);
+    var lookup = await Paced(() => refundGateway.GetRefundStatus(refundId));
     if (lookup.IsFailure()) return lookup.FailureOrDefault()!;
     var status = lookup.Get();
     if (status.Outcome == PayoutOutcome.NotFound) return (LateProbe?)null;

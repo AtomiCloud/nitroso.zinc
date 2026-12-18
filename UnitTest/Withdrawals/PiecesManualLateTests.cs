@@ -317,6 +317,93 @@ public class PiecesManualLateTests
     w.Now_(p.Id).ManualReason.Should().Be("late_settlement_after_return");
   }
 
+  // runs once, right after the unlocked part of an observation / revive and before its locked body: the interleaving point
+  private sealed class OnceLock(Func<Task> hook) : IWithdrawalPayoutLock
+  {
+    private int calls;
+    private sealed class Lease : IAsyncDisposable { public ValueTask DisposeAsync() => ValueTask.CompletedTask; }
+    public async Task<IAsyncDisposable> Lock(Guid id)
+    {
+      if (Interlocked.Increment(ref calls) == 1) await hook();
+      return new Lease();
+    }
+  }
+
+  [Fact]
+  public async Task A_claimed_failed_leg_whose_refund_is_only_in_flight_is_never_reopened()
+  {
+    var (w, p, leg) = await FailedUnproven(payNowFunds: true);
+    w.Gateway.ConfirmFailedRefund(RefundOf(leg));
+    await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by bank"));
+    w.Gateway.RefundStatuses[RefundOf(leg)] = new RefundStatus { Outcome = PayoutOutcome.InFlight, ConfirmationNumber = RefundOf(leg), GatewayStatus = "IN_FLIGHT", AcquirerReferenceNumber = null };
+
+    await w.Ok(w.Svc.Reconcile(p.Id));
+
+    var held = w.Now_(p.Id).Legs.Single();
+    (held.Status, held.ManualClaimed).Should().Be((WithdrawalLegStatus.Failed, true), "a Processing leg that later settles would complete and collect with no incident");
+    // it settles afterwards: that is the double-payment incident, never a normal completion
+    w.Gateway.RefundStatuses[RefundOf(leg)] = SettledAnswer(RefundOf(leg));
+    await w.Ok(w.Svc.Reconcile(p.Id));
+    var read = w.Now_(p.Id);
+    (read.Status.Status, read.ManualReason, read.Legs.Single().LateSettlementOpen).Should().Be((WithdrawStatus.RequireManualIntervention, "late_settlement_after_return", true));
+    w.Count(TransactionType.WithdrawComplete).Should().Be(0);
+  }
+
+  [Fact]
+  public async Task An_admin_claim_that_lands_between_the_gateway_read_and_the_revive_is_still_a_double_payment_incident()
+  {
+    var (w, p, leg) = await FailedUnproven(payNowFunds: true);
+    w.Gateway.ConfirmFailedRefund(RefundOf(leg));
+    // reconcile reads the leg as failed + unclaimed and the gateway says SETTLED; the claim commits before the revive's lock
+    var svc = w.RebuildWithLock(new OnceLock(async () =>
+    {
+      w.Gateway.ConfirmFailedRefund(RefundOf(leg));
+      await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by bank"));
+      w.Gateway.RefundStatuses[RefundOf(leg)] = SettledAnswer(RefundOf(leg));
+    }));
+    w.Gateway.RefundStatuses[RefundOf(leg)] = SettledAnswer(RefundOf(leg));
+
+    await w.Ok(svc.Reconcile(p.Id));
+
+    var read = w.Now_(p.Id);
+    (read.Status.Status, read.ManualReason, read.ReserveCollectedAt).Should().Be((WithdrawStatus.RequireManualIntervention, "late_settlement_after_return", (DateTime?)null));
+    var flagged = read.Legs.Single();
+    (flagged.Status, flagged.ManualClaimed, flagged.LateSettlementOpen).Should().Be((WithdrawalLegStatus.Failed, true, true));
+    w.Count(TransactionType.WithdrawComplete).Should().Be(0);
+  }
+
+  [Fact]
+  public async Task A_settled_event_is_not_recorded_unverified_when_a_claim_lands_after_its_peek()
+  {
+    var (w, p, leg) = await FailedUnproven(payNowFunds: true);
+    // a stale SETTLED event for a still-failed, unclaimed leg: the peek sees no late target, so no gateway read happens
+    w.Gateway.ConfirmFailedRefund(RefundOf(leg));
+    var svc = w.RebuildWithLock(new OnceLock(async () => await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by bank"))));
+
+    var r = await svc.ObserveRefund(p.Id, 1, leg.Attempt, RefundOf(leg), PayoutOutcome.Settled, "SETTLED", "ARN-LATE");
+
+    Code(r).Should().Be("late_unverified", "the body must not record a late settlement nobody read at the gateway");
+    var read = w.Now_(p.Id);
+    (read.Legs.Single().LateSettledAt, read.ManualReason).Should().Be(((DateTime?)null, "manual_resolution_claimed"));
+    // retried, the event now goes through the gateway read: FAILED there, so it is stale and nothing is frozen
+    var retry = await svc.ObserveRefund(p.Id, 1, leg.Attempt, RefundOf(leg), PayoutOutcome.Settled, "SETTLED", "ARN-LATE");
+    retry.FailureOrDefault().Should().BeOfType<StalePayoutEventException>();
+    w.Now_(p.Id).Legs.Single().LateSettledAt.Should().BeNull();
+  }
+
+  [Fact]
+  public async Task A_claim_cannot_be_released_while_a_late_settlement_is_open_on_it()
+  {
+    var (w, p, leg) = await FailedUnproven(payNowFunds: true);
+    w.Gateway.ConfirmFailedRefund(RefundOf(leg));
+    await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by bank"));
+    w.Gateway.RefundStatuses[RefundOf(leg)] = SettledAnswer(RefundOf(leg));
+    await w.Ok(w.Svc.Reconcile(p.Id));
+
+    Code(await w.Svc.ReleaseManualResolution(p.Id, leg.Id, "admin-1")).Should().Be("late_settlement_open");
+    w.Now_(p.Id).Legs.Single().ManualClaimedBy.Should().Be("admin-1");
+  }
+
   [Fact]
   public async Task Reject_is_refused_while_a_leg_is_claimed_and_only_the_claimer_can_release_it()
   {

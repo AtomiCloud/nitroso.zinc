@@ -251,6 +251,9 @@ public partial class WithdrawalLegService
       var leg = p.Legs.SingleOrDefault(l => l.Id == legId);
       if (p.Flow != WithdrawalFlow.Pieces || p.ReserveCollectedAt != null || leg is not { ManualClaimed: true, Status: WithdrawalLegStatus.Failed } || leg.Receipt != null)
         return Problem("manual_claim_not_held", 409, "This leg is not held for manual resolution.");
+      // a refund that settled while the leg was claimed is a double-payment incident: the claim record stays until finance resolves it
+      if (leg.LateSettlementOpen)
+        return Problem("late_settlement_open", 409, "A refund of this leg settled while it was claimed; resolve the late settlement first.");
       // only the admin who claimed it may give it back: the claimer may already have paid it by hand
       if (leg.ManualClaimedBy != releasedBy)
         return Problem("manual_claim_held", 409, "Only the admin who claimed this leg can release it (or mark it paid).");

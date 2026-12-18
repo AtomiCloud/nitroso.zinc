@@ -23,8 +23,8 @@ public class CustomerLimitsOption
   // A wallet may hold at most this many UNPAID payment intents created within the window
   // (a paid or cancelled intent does not count). Abandoned intents age out of the window.
   [Range(1, 100)]
-  public int MaxOutstandingPaymentIntents { get; set; } = 5;
+  public int MaxOutstandingPaymentIntents { get; set; } = 10;
 
   [Range(1, 720)]
-  public int OutstandingPaymentIntentWindowHours { get; set; } = 24;
+  public int OutstandingPaymentIntentWindowHours { get; set; } = 1;
 }

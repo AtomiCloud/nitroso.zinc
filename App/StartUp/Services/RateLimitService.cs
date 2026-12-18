@@ -42,6 +42,10 @@ public static class RateLimitService
         await context.HttpContext.Response.WriteAsJsonAsync(
           new
           {
+            // `type` ends with the code, like every other problem (Argon reads the type suffix)
+            type = "rate_limited",
+            title = "Too Many Requests",
+            status = StatusCodes.Status429TooManyRequests,
             code = "rate_limited",
             detail = "Too many requests. Please wait a moment and try again.",
           },

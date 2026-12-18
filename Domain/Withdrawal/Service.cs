@@ -354,6 +354,12 @@ public class WithdrawalService(
       return read.FailureOrDefault();
     var current = read.SuccessOrDefault();
 
+    // a stored amount that is not whole positive cents cannot be paid out: reject it instead,
+    // before any gateway read or fragment release (the amount of a withdrawal never changes)
+    var storedAmount = Pieces.WithdrawalSources.CheckAmount(current.Principal.Record.Amount);
+    if (storedAmount.IsFailure())
+      return storedAmount.FailureOrDefault()!;
+
     // null = no card fragments were vetted (not a parked card withdrawal)
     List<WithdrawalRefundFragment>? release = null;
     if (IsParkedCardRefund(current))
@@ -390,10 +396,6 @@ public class WithdrawalService(
           .DoAwait(DoType.MapErrors, w => this.ReleaseVettedFragments(w, release))
           .ThenAwait(async w =>
           {
-            // a stored amount that is not whole positive cents cannot be paid out: reject it instead
-            var storedAmount = Pieces.WithdrawalSources.CheckAmount(w.Principal.Record.Amount);
-            if (storedAmount.IsFailure())
-              return (Result<WithdrawalPrincipal>)storedAmount.FailureOrDefault()!;
             // manual completion charges the same fee as the automated payout:
             // the admin pays out the net amount and the fee is collected into
             // the fee account, so both paths produce an identical ledger

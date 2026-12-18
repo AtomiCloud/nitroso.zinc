@@ -36,11 +36,11 @@ route rather than relaxing this one.
 |---|---|---|
 | `CreateRequestsPerMinute` | 10 | per account: payment intent create, withdrawal create (legacy + pieces) |
 | `ReadRequestsPerMinute` | 60 | per account: `quote`, `pieces`, `sources`, `refundable` (each may sync the gateway) |
-| `MaxOutstandingPaymentIntents` | 5 | unpaid intents a wallet may hold inside the window; checked before the gateway is called |
-| `OutstandingPaymentIntentWindowHours` | 24 | older unpaid intents stop counting (paid / cancelled never count) |
+| `MaxOutstandingPaymentIntents` | 10 | unpaid intents a wallet may hold inside the window; checked before the gateway is called |
+| `OutstandingPaymentIntentWindowHours` | 1 | older unpaid intents stop counting (paid / cancelled never count). Kept short on purpose: the deposit page creates a NEW intent on every submit and an abandoned or declined intent stays unpaid forever, so a long window would lock honest customers out |
 
 Requests over the rate limit get `429` + `Retry-After` and `{ "code": "rate_limited" }`. Too many unpaid intents get
 `429` with problem `too_many_outstanding_payments`. The request limiter is ASP.NET's fixed-window limiter keyed on the
 JWT subject and is **per pod** (in memory): with N replicas an account can send up to N times the figure, still bounded.
-The outstanding-intent cap is a soft DB check (two racing creates can overshoot by one; the rate limit bounds the burst).
+The outstanding-intent cap is a soft DB check (concurrent creates can overshoot it, bounded by the create rate limit).
 Admin/tin endpoints (approve, reconcile, sync, mark-paid, …) are not rate limited. The ingress / WAF stays the outer wall.

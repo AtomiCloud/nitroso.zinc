@@ -230,8 +230,8 @@ Withdrawal:
 CustomerLimits:
   CreateRequestsPerMinute: 10
   ReadRequestsPerMinute: 60
-  MaxOutstandingPaymentIntents: 5
-  OutstandingPaymentIntentWindowHours: 24
+  MaxOutstandingPaymentIntents: 10
+  OutstandingPaymentIntentWindowHours: 1
 
 Smtp:
   TRANSACTIONAL:

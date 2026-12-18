@@ -115,8 +115,8 @@ public class PaymentService(
   )
   {
     // Cap the wallet's UNPAID intents BEFORE the gateway is called, so an abusive caller
-    // cannot pile up gateway intents. A soft cap: two racing creates can overshoot by one;
-    // the per-user rate limit bounds the burst.
+    // cannot pile up gateway intents. A soft cap: concurrent creates can overshoot it, bounded
+    // by the per-user create rate limit (CreateRequestsPerMinute per pod).
     if (limits != null)
     {
       var outstanding = await repo.CountOutstanding(walletId, DateTime.UtcNow - limits.Window);
@@ -124,7 +124,7 @@ public class PaymentService(
         return outstanding.FailureOrDefault()!;
       if (outstanding.Get() >= limits.MaxOutstanding)
         return new TooManyOutstandingPaymentsException(
-          $"This wallet already has {outstanding.Get()} unpaid payment intents (the limit is {limits.MaxOutstanding}). Pay or cancel one, or wait for them to expire.",
+          $"This wallet already has {outstanding.Get()} unpaid payment intents (the limit is {limits.MaxOutstanding} within {limits.Window.TotalHours:0.#} hours). Finish one of them, or try again later.",
           limits.MaxOutstanding,
           outstanding.Get()
         );

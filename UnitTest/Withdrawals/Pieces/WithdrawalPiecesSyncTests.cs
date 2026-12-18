@@ -161,6 +161,33 @@ public class WithdrawalPiecesSyncTests
   }
 
   [Fact]
+  public async Task A_backwards_clock_step_does_not_make_an_older_fact_win()
+  {
+    var (sync, source, clock) = Make();
+    await sync.Sync(WalletId0, "u", One, false); // captured 10 at Now
+    clock[0] = Now.AddMinutes(-30); // the wall clock steps back
+    source.Behave = (ids, _) => Task.FromResult<IReadOnlyDictionary<string, GatewayIntentFact>>(ids.ToDictionary(i => i, i => Fact(i, 2m)));
+    var r = await sync.Sync(WalletId0, "u", One, false);
+    r.Facts["int_1"].CapturedAmount.Should().Be(2m); // the NEW read, not the cached 10
+    source.Calls.Should().Be(2);
+  }
+
+  [Fact]
+  public async Task A_caller_cancelling_mid_refresh_still_stops_the_old_fact_being_served_as_fresh()
+  {
+    var (sync, source, clock) = Make();
+    await sync.Sync(WalletId0, "u", One, false);
+    clock[0] = Now.AddSeconds(5);
+    source.Behave = async (_, ct) => { await Task.Delay(TimeSpan.FromSeconds(30), ct); return null!; };
+    using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(30));
+    var act = () => sync.Sync(WalletId0, "u", One, true, cts.Token);
+    await act.Should().ThrowAsync<OperationCanceledException>();
+    clock[0] = Now.AddSeconds(6);
+    source.Behave = (_, _) => throw new InvalidOperationException("down");
+    (await sync.Sync(WalletId0, "u", One, false)).Verified.Should().BeFalse();
+  }
+
+  [Fact]
   public async Task Facts_are_stamped_when_the_read_began_not_when_the_batch_ended()
   {
     var (sync, source, clock) = Make();

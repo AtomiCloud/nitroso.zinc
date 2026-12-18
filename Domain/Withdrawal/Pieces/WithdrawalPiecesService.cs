@@ -163,7 +163,12 @@ public class WithdrawalPiecesService(
       .ToDictionary(
         g => g.Key,
         g => new IntentBook(
-          g.Min(p => p.CapturedAmount),
+          // only rows that really hold the captured money state it: a duplicate
+          // row still at REQUIRES_PAYMENT_METHOD (captured 0) says nothing
+          g.Where(p => string.Equals(p.Status, "SUCCEEDED", StringComparison.OrdinalIgnoreCase) && p.CapturedAmount > 0m)
+            .Select(p => p.CapturedAmount)
+            .DefaultIfEmpty(0m)
+            .Min(),
           g.SelectMany(p => p.Fragments).DistinctBy(f => f.Id).ToArray()
         ),
         StringComparer.Ordinal

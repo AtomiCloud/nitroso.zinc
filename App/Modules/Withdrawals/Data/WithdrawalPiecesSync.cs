@@ -37,15 +37,19 @@ public class WithdrawalPiecesSync(
   private static readonly TimeSpan LastKnownFor = TimeSpan.FromHours(24);
 
   // A fact the gateway vouched for (Verified) and when its read STARTED.
-  // FailedAt: the start of the latest refresh of this intent that FAILED. A fact
+  // FailedSeq: the start of the latest refresh of this intent that FAILED. A fact
   // is vouched for only if no refresh that started after it has failed: then it
   // may be stale, so it is last-known (never fresh) until a newer read succeeds.
   // The failure is kept apart from the fact so it counts even when it happens
   // before the fact is published (a slower earlier read finishing afterwards).
-  private record Known(GatewayIntentFact Fact, DateTime ReadAt, DateTime? FailedAt = null)
+  // Order is decided by a process-wide sequence taken when a read STARTS, never
+  // by the wall clock (which may step backwards); the wall clock only ages a fact.
+  private record Known(GatewayIntentFact Fact, DateTime ReadAt, long Seq, long? FailedSeq = null)
   {
-    public bool Vouched => this.FailedAt is not { } f || f <= this.ReadAt;
+    public bool Vouched => this.FailedSeq is not { } f || f <= this.Seq;
   }
+
+  private static long sequence;
 
   // serialises every check-then-set
   private static readonly object Gate = new();
@@ -64,27 +68,27 @@ public class WithdrawalPiecesSync(
     lock (Gate)
       foreach (var id in intentIds)
         if (cache.TryGetValue(KnownKey(walletId, id), out Known? k) && k != null)
-          snap[id] = cache.TryGetValue(FailedKey(walletId, id), out DateTime failed) ? k with { FailedAt = failed } : k;
+          snap[id] = cache.TryGetValue(FailedKey(walletId, id), out long failed) ? k with { FailedSeq = failed } : k;
     return snap;
   }
 
   // keeps the newest read: an older batch finishing late cannot overwrite it
-  private void Remember(Guid walletId, string intentId, GatewayIntentFact fact, DateTime readAt)
+  private void Remember(Guid walletId, string intentId, GatewayIntentFact fact, DateTime readAt, long seq)
   {
     lock (Gate)
     {
       cache.TryGetValue(KnownKey(walletId, intentId), out Known? existing);
-      if (existing == null || existing.ReadAt <= readAt)
-        cache.Set(KnownKey(walletId, intentId), new Known(fact, readAt), LastKnownFor);
+      if (existing == null || existing.Seq <= seq)
+        cache.Set(KnownKey(walletId, intentId), new Known(fact, readAt, seq), LastKnownFor);
     }
   }
 
-  // a refresh of this intent that started at `startedAt` failed
-  private void Fail(Guid walletId, string intentId, DateTime startedAt)
+  // a refresh of this intent with sequence `seq` failed
+  private void Fail(Guid walletId, string intentId, long seq)
   {
     lock (Gate)
     {
-      var latest = cache.TryGetValue(FailedKey(walletId, intentId), out DateTime f) && f > startedAt ? f : startedAt;
+      var latest = cache.TryGetValue(FailedKey(walletId, intentId), out long f) && f > seq ? f : seq;
       cache.Set(FailedKey(walletId, intentId), latest, LastKnownFor);
     }
   }
@@ -131,6 +135,7 @@ public class WithdrawalPiecesSync(
   )
   {
     var start = this.Clock.GetUtcNow().UtcDateTime;
+    var seq = Interlocked.Increment(ref sequence);
     if (!fresh)
     {
       var snap = this.Snapshot(walletId, intentIds);
@@ -146,9 +151,9 @@ public class WithdrawalPiecesSync(
       var now = this.Clock.GetUtcNow().UtcDateTime;
       foreach (var id in intentIds)
         if (facts.TryGetValue(id, out var fact) && fact.Verified)
-          this.Remember(walletId, id, fact, start); // when the read began, not when it ended
+          this.Remember(walletId, id, fact, start, seq); // when the read began, not when it ended
         else
-          this.Fail(walletId, id, start);
+          this.Fail(walletId, id, seq);
       // every intent we hold a fact for: just read (verified) or last-known (flagged)
       return Assemble(
         this.Snapshot(walletId, intentIds),
@@ -157,7 +162,15 @@ public class WithdrawalPiecesSync(
         id => facts.TryGetValue(id, out var f) && f.Verified
       );
     }
-    catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
+    catch (Exception e) when (e is OperationCanceledException && ct.IsCancellationRequested)
+    {
+      // the caller gave up: nothing is answered, but a refresh that did not
+      // complete means these facts may be stale: they stop being fresh
+      foreach (var id in intentIds)
+        this.Fail(walletId, id, seq);
+      throw;
+    }
+    catch (Exception e)
     {
       // timeout (our budget) or a failure: last-known data, never "verified".
       // type only: an exception message may quote provider text
@@ -167,7 +180,7 @@ public class WithdrawalPiecesSync(
         e.GetType().Name
       );
       foreach (var id in intentIds)
-        this.Fail(walletId, id, start);
+        this.Fail(walletId, id, seq);
       return Assemble(this.Snapshot(walletId, intentIds), intentIds, this.Clock.GetUtcNow().UtcDateTime, _ => false);
     }
   }

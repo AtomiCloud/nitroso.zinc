@@ -291,6 +291,15 @@ public class WithdrawalPiecesServiceTests
   }
 
   [Fact]
+  public async Task A_lot_less_duplicate_row_that_never_captured_does_not_zero_the_room()
+  {
+    var ghost = Payment(2, 50m) with { Status = "REQUIRES_PAYMENT_METHOD", CapturedAmount = 0m, IntentId = "int_1" };
+    var snap = Snapshot([CardLot(1, 30m)], Payment(1, 50m), ghost);
+    var p = (await Service(snap, new FakePiecesSync(Synced(true, Fact("int_1", 50m)))).Pieces("u")).Get().Pieces.Single();
+    p.CardAmount.Should().Be(30m);
+  }
+
+  [Fact]
   public async Task A_card_lot_without_an_airwallex_payment_is_plain_paynow_with_nothing_to_verify()
   {
     var snap = Snapshot([new WalletLot(Id(1), WalletId0, LotSource.Card, null, Now.AddDays(-2), 10m, 10m, 0, 0)]);

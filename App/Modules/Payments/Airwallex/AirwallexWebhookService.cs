@@ -461,10 +461,12 @@ public partial class AirwallexWebhookService(
   // gateway object (redeliveries merge into the same row); an unresolved one freezes every withdrawal of
   // the wallet behind the intent until an admin resolves it. No balance is debited here. A DB failure is
   // returned so the controller answers 5xx and the gateway redelivers.
-  private async Task<Result<Unit>> RecordFundingLoss(AirwallexEvent evt, FundingLossKind kind, string? objectId)
+  // intent / amount / currency default to the event's; a caller that verified them on the gateway passes those.
+  private async Task<Result<Unit>> RecordFundingLoss(AirwallexEvent evt, FundingLossKind kind, string? objectId,
+    string? intentOverride = null, decimal? amountOverride = null, string? currencyOverride = null)
   {
     var payload = evt.Data.Payload;
-    var intent = payload.PaymentIntentId;
+    var intent = string.IsNullOrWhiteSpace(intentOverride) ? payload.PaymentIntentId : intentOverride;
     if (string.IsNullOrWhiteSpace(objectId) || string.IsNullOrWhiteSpace(intent))
     {
       logger.LogError(
@@ -479,8 +481,8 @@ public partial class AirwallexWebhookService(
       Kind = kind,
       GatewayObjectId = objectId,
       PaymentIntentId = intent,
-      Amount = payload.Amount,
-      Currency = payload.Currency ?? string.Empty,
+      Amount = amountOverride ?? payload.Amount,
+      Currency = currencyOverride ?? payload.Currency ?? string.Empty,
       Status = RefundEventStatus(evt),
       EventName = evt.Name,
       EventId = string.IsNullOrWhiteSpace(evt.Id) ? null : evt.Id,

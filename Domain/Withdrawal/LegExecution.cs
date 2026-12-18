@@ -213,6 +213,7 @@ public partial class WithdrawalLegService
     TimeSpan window, DateTime now, Dictionary<string, decimal> roomLeft, Dictionary<string, decimal> fundLeft)
   {
     var verified = true;
+    var railOpen = false; // a soft reason: every other slice (and this one's backing) is still checked
     var lots = snapshot.Lots.ToDictionary(l => l.Id);
     foreach (var slice in leg.Slices)
     {
@@ -240,13 +241,15 @@ public partial class WithdrawalLegService
         : createdAt + window <= now ? PieceReason.TooOld
         : eval.CardRefundFailed ? PieceReason.CardRefundFailed
         : null;
-      if (closed == null) return (true, PieceReason.CardRailAvailable);
+      if (closed == null) railOpen = true;
       if (!fundLeft.TryGetValue(intent, out var left))
         left = (roomLeft.TryGetValue(intent, out var afterCards) ? afterCards : eval.Room) - Owned(snapshot, intent);
       if (WithdrawalQuoter.Cents(left) < slice.Amount) return (true, PieceReason.FundingReversed);
       fundLeft[intent] = left - slice.Amount;
     }
-    return (verified, null);
+    // funding that is gone or unproven (returned above) outranks a reopened card rail, which only asks
+    // for a re-quote of a pending leg and does not stop the re-send of a claimed one
+    return (verified, railOpen ? PieceReason.CardRailAvailable : null);
   }
 
   private async Task<Exception?> RedriveFunding(Withdrawal w, LegFacts facts, IReadOnlyList<WithdrawalLeg> legs)

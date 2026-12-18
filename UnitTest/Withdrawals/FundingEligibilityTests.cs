@@ -208,6 +208,36 @@ public class FundingEligibilityTests
     w.Gateway.PayoutCalls[1].Should().BeEquivalentTo(w.Gateway.PayoutCalls[0]);
   }
 
+  [Theory]
+  [InlineData(true)]   // the card slice comes first
+  [InlineData(false)]  // the card slice comes last
+  public async Task F2_F6_a_reopened_card_rail_never_waves_through_the_other_slices_of_a_re_drive(bool cardFirst)
+  {
+    // one claimed PayNow leg, two slices: card money (refunds off) and PayNow money
+    var w = new LegWorld(x => { x.Card(1, 50m); x.PayNow(2, 30m); x.Settings = CardRefundsOff; });
+    var p = await w.Create(LegWorld.Picks((1, 50m), (2, 30m)));
+    var leg = p.Legs.Single();
+    leg.Rail.Should().Be(WithdrawalLegRail.PayNow);
+    leg.Slices.Should().HaveCount(2);
+    w.Store[p.Id] = w.Store[p.Id] with {
+      Legs = w.Store[p.Id].Legs.Select(l => l with {
+        Slices = (cardFirst ? l.Slices.OrderBy(s => s.LotId == Id(1) ? 0 : 1) : l.Slices.OrderBy(s => s.LotId == Id(1) ? 1 : 0)).ToArray(),
+      }).ToArray(),
+    };
+    w.Gateway.PayoutBehavior = _ => new TimeoutException("Synthetic lost transfer response");
+    (await w.Approve(p.Id)).IsFailure().Should().BeTrue();
+    w.Now_(p.Id).Legs.Single().Status.Should().Be(WithdrawalLegStatus.Processing);
+    w.Gateway.PayoutBehavior = null;
+
+    // the card rail reopens (soft: a claimed send may be repeated) while the OTHER slice's lot turns out
+    // to be of unknown origin (hard: it is not cash)
+    w.Settings = WithdrawalSettingsRecord.Default;
+    w.State = w.State with { Lots = w.State.Lots.Select(l => l.Id == Id(2) ? l with { Source = LotSource.Unknown } : l).ToImmutableArray() };
+
+    Code(await w.Approve(p.Id)).Should().Be("leg_rail_changed");
+    w.Gateway.PayoutCalls.Should().HaveCount(1, "the re-drive must not re-send cash for a slice that is not eligible");
+  }
+
   [Fact]
   public async Task F3_only_consistent_zinc_evidence_explains_a_gateway_refund()
   {

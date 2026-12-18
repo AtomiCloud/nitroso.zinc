@@ -148,6 +148,21 @@ public class AirWallexClient(
     catch (Exception ex) when (ex is JsonException or InvalidOperationException) { return false; }
   }
 
+  // Payout (transfer) calls pin the Airwallex API version. The account default
+  // is older than 2024-09-27, the version that introduced /transfers/* with
+  // transfer_currency / transfer_method: on the default, transfers/create
+  // rejected our body with "field [currency] is required" (BB staging,
+  // 2026-12-18), while POST /transfers/validate accepted the SAME body under
+  // 2024-09-27, 2026-02-27 and 2026-08-21. 2026-02-27 is the version
+  // SnatcherSeal ran real transfers with. Only transfer calls send it:
+  // payment intents, refunds and webhooks keep the account default.
+  // https://www.airwallex.com/docs/api/versioning
+  // Do NOT bump past 2026-06-30 without code changes: that version replaces
+  // the top-level failure_reason (read as FailureDescription) with a failure
+  // object, which would silently drop the payout error text.
+  public const string TransferApiVersion = "2026-02-27";
+  public const string ApiVersionHeader = "x-api-version";
+
   public Task<Result<AirwallexTransferRes>> CreateTransfer(AirwallexCreateTransferReq req)
   {
     return authenticator
@@ -161,6 +176,7 @@ public class AirWallexClient(
           Headers = { Authorization = new AuthenticationHeaderValue("Bearer", token) },
           Content = JsonContent.Create(req),
         };
+        request.Headers.Add(ApiVersionHeader, TransferApiVersion);
         // every failure below is returned as a failed Result, never thrown:
         // Approve's compensation logic must be able to classify it
         try
@@ -768,6 +784,7 @@ public class AirWallexClient(
           RequestUri = new Uri(path, UriKind.Relative),
           Headers = { Authorization = new AuthenticationHeaderValue("Bearer", token) },
         };
+        request.Headers.Add(ApiVersionHeader, TransferApiVersion);
         try
         {
           using var response = await this.HttpClient.SendAsync(request);

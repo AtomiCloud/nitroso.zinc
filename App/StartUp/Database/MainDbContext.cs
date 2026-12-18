@@ -33,6 +33,12 @@ public class MainDbContext(
 
   public DbSet<PaymentData> Payments { get; set; }
 
+  // immutable credited-payment markers (never deleted; see PaymentCreditData)
+  public DbSet<PaymentCreditData> PaymentCredits { get; set; }
+
+  // processed webhook event ids (replay fence; see WebhookEventData)
+  public DbSet<WebhookEventData> WebhookEvents { get; set; }
+
   // last-run timestamps of the background jobs (one row per job key)
   public DbSet<BackgroundJobRunData> BackgroundJobRuns { get; set; }
 
@@ -379,6 +385,12 @@ public class MainDbContext(
     // row (per booking CompletedAt in the analysis LATERAL)
     var ktmbFxRate = modelBuilder.Entity<KtmbFxRateData>();
     ktmbFxRate.HasIndex(x => x.EffectiveAt);
+
+    modelBuilder.Entity<PaymentCreditData>().HasKey(x => x.PaymentId);
+
+    var webhookEvents = modelBuilder.Entity<WebhookEventData>();
+    webhookEvents.HasKey(x => x.EventId);
+    webhookEvents.HasIndex(x => x.ReceivedAt);
 
     var payments = modelBuilder.Entity<PaymentData>();
     payments.HasIndex(x => x.ExternalReference);

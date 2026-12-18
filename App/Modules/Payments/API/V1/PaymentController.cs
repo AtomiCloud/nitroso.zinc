@@ -1,6 +1,4 @@
 using System.Net.Mime;
-using System.Text.Encodings.Web;
-using System.Text.Json;
 using App.Error.V1;
 using App.Modules.Common;
 using App.Modules.Payments.Airwallex;
@@ -140,33 +138,38 @@ public class PaymentController(
     return this.ReturnResult(p);
   }
 
-  // The body is read raw and NOT bound to AirwallexEvent by MVC: a typed bind
-  // rejects (400) any signed event whose shape drifted from our model (live
-  // payout events already did), and a 400 means the poke is lost. Payout
-  // events are reduced to name + event id (their ids are mined from the raw
-  // body later); other events keep the typed model, and a body that does not
-  // fit it is still a 400 as before.
+  // The body is read ONCE as raw bytes and never bound by MVC: the HMAC is
+  // computed over the exact bytes Airwallex sent (a re-serialized body would
+  // change key order / escapes / number formats), and only after it verifies
+  // is the body parsed. A typed bind would also reject (400) any signed event
+  // whose shape drifted from our model (live payout events already did), and a
+  // 400 means the poke is lost; payout events are reduced to name + event id.
+  // Beyond the signature the service enforces a timestamp window and drops
+  // exact replays by unique event id (see AirwallexWebhookService).
+  public const int MaxWebhookBodyBytes = 1024 * 1024;
+
   [HttpPost("webhook")]
   public async Task<ActionResult> Webhook()
   {
     this.Request.Headers.TryGetValue("x-timestamp", out var timestamp);
     this.Request.Headers.TryGetValue("x-signature", out var signature);
 
-    this.Request.Body.Seek(0, SeekOrigin.Begin);
-    using var stream = new StreamReader(this.HttpContext.Request.Body);
-    var body = await stream.ReadToEndAsync();
-    var evt = AirwallexEventAdapter.ParseWebhookEvent(body);
-    if (evt == null)
-      return this.BadRequest();
-    var o = body.ToObj<object>();
-    var payload = JsonSerializer.Serialize(
-      o,
-      new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping }
-    );
-    var r = await webhookService.ProcessEvent(
-      evt,
+    this.Request.EnableBuffering();
+    if (this.Request.Body.CanSeek)
+      this.Request.Body.Seek(0, SeekOrigin.Begin);
+    using var buffer = new MemoryStream();
+    var chunk = new byte[16 * 1024];
+    int read;
+    while ((read = await this.Request.Body.ReadAsync(chunk)) > 0)
+    {
+      if (buffer.Length + read > MaxWebhookBodyBytes)
+        return this.StatusCode(StatusCodes.Status413PayloadTooLarge);
+      buffer.Write(chunk, 0, read);
+    }
+
+    var r = await webhookService.ProcessRawWebhook(
       timestamp.ToString(),
-      payload,
+      buffer.ToArray(),
       signature.ToString()
     );
 

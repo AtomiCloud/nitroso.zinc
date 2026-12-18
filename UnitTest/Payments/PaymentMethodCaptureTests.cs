@@ -777,6 +777,9 @@ public class PaymentMethodCaptureTests
     public Task<Result<Payment?>> GetByRef(string id) => throw new NotSupportedException();
     public Task<Result<PaymentPrincipal>> Create(Guid w, PaymentReference r, PaymentRecord rec) => throw new NotSupportedException();
     public Task<Result<Payment?>> UpdateByRef(string r, PaymentRecord rec) => throw new NotSupportedException();
+    public Task<Result<bool>> TryMarkCredited(Guid paymentId, Guid walletId, decimal amount) =>
+      Task.FromResult<Result<bool>>(true);
+
     public Task<Result<Unit?>> DeleteById(Guid id) => throw new NotSupportedException();
     public Task<Result<Unit?>> DeleteByRef(string r) => throw new NotSupportedException();
   }

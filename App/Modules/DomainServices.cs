@@ -296,6 +296,7 @@ public static class DomainServices
     s.AddScoped<AirWallexClient>();
     s.AddScoped<AirwallexEventAdapter>();
     s.AddScoped<AirwallexHmacCalculator>();
+    s.AddScoped<IWebhookEventStore, WebhookEventStore>();
     s.AddScoped<AirwallexWebhookService>();
 
     // Booking Email Notifications

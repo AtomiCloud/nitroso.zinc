@@ -845,42 +845,71 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
     }
   }
 
-  public async Task<Result<Unit?>> DeleteById(Guid id)
+  // INSERT .. ON CONFLICT DO NOTHING: the claim is atomic and the marker is
+  // never updated or deleted. Joins the caller's (RepeatableRead) transaction,
+  // so the marker and the deposit commit or roll back together.
+  public async Task<Result<bool>> TryMarkCredited(Guid paymentId, Guid walletId, decimal amount)
   {
     try
     {
-      logger.LogInformation("Deleting Payment '{Id} (ID)'", id);
-      var a = await db.Payments.Where(x => x.Id == id).FirstOrDefaultAsync();
-      if (a == null)
-        return (Unit?)null;
-
-      db.Payments.Remove(a);
-      await db.SaveChangesAsync();
-      return new Unit();
+      var inserted = await db.Database.ExecuteSqlInterpolatedAsync(
+        $"INSERT INTO \"PaymentCredits\" (\"PaymentId\", \"WalletId\", \"Amount\", \"CreatedAt\") VALUES ({paymentId}, {walletId}, {amount}, {DateTime.UtcNow}) ON CONFLICT (\"PaymentId\") DO NOTHING"
+      );
+      return inserted == 1;
     }
     catch (Exception e)
     {
-      logger.LogError(e, "Failed to delete Payment with ID '{Id}", id);
+      logger.LogError(e, "Failed to claim the credit marker of Payment '{Id}'", paymentId);
       throw;
     }
   }
 
-  public async Task<Result<Unit?>> DeleteByRef(string reference)
+  public Task<Result<Unit?>> DeleteById(Guid id)
+  {
+    logger.LogInformation("Deleting Payment '{Id} (ID)'", id);
+    return DeleteWithoutMoney(x => x.Id == id, id.ToString());
+  }
+
+  public Task<Result<Unit?>> DeleteByRef(string reference)
+  {
+    logger.LogInformation("Deleting Payment '{Reference} (Reference)'", reference);
+    return DeleteWithoutMoney(x => x.ExternalReference == reference, reference);
+  }
+
+  // One atomic DELETE whose WHERE carries every money-evidence guard, so a
+  // credit that commits between a check and the delete can never be erased:
+  // the row's own status / captured amount are re-evaluated by Postgres after
+  // any row-lock wait. Nothing that ever held money is deletable.
+  private async Task<Result<Unit?>> DeleteWithoutMoney(
+    global::System.Linq.Expressions.Expression<Func<PaymentData, bool>> match,
+    string what
+  )
   {
     try
     {
-      logger.LogInformation("Deleting Payment '{Reference} (Reference)'", reference);
-      var a = await db.Payments.Where(x => x.ExternalReference == reference).FirstOrDefaultAsync();
-      if (a == null)
+      var deleted = await db
+        .Payments.Where(match)
+        .Where(x =>
+          x.Status != PaymentStatusGuard.Succeeded
+          && x.CapturedAmount == 0
+          && !db.Transactions.Any(t => t.PaymentId == x.Id)
+          && !db.PaymentCredits.Any(c => c.PaymentId == x.Id)
+          && !db.WalletLots.Any(l => l.PaymentId == x.Id)
+          && !db.WithdrawalRefunds.Any(f => f.PaymentId == x.Id)
+        )
+        .ExecuteDeleteAsync();
+      if (deleted > 0)
+        return new Unit();
+      if (!await db.Payments.AnyAsync(match))
         return (Unit?)null;
-
-      db.Payments.Remove(a);
-      await db.SaveChangesAsync();
-      return new Unit();
+      return new Domain.Exceptions.FinancialEvidenceProtectedException(
+        "Payment",
+        "This payment holds (or may hold) money evidence — it is captured, credited, or referenced by the ledger, lots or card refunds — and cannot be deleted."
+      );
     }
     catch (Exception e)
     {
-      logger.LogError(e, "Failed to delete Payment with Reference '{Reference}", reference);
+      logger.LogError(e, "Failed to delete Payment '{What}'", what);
       throw;
     }
   }

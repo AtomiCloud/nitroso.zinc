@@ -103,6 +103,18 @@ public class AtomiControllerBase(IAuthHelper h) : ControllerBase
         HttpStatusCode.Conflict,
         new EntityConflict(rcme.Message, typeof(Domain.Payment.Payment))
       ),
+      FinancialEvidenceProtectedException fepe => this.Error(
+        HttpStatusCode.Conflict,
+        new EntityConflict(
+          fepe.Message,
+          fepe.Entity switch
+          {
+            "Payment" => typeof(Domain.Payment.Payment),
+            "Withdrawal" => typeof(Domain.Withdrawal.Withdrawal),
+            _ => typeof(Domain.Transaction.Transaction),
+          }
+        )
+      ),
       UpgradeCancelConfirmMismatchException ucme => this.Error(
         HttpStatusCode.Conflict,
         new EntityConflict(ucme.Message, typeof(Domain.Withdrawal.Withdrawal))

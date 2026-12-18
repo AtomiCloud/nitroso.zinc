@@ -791,6 +791,27 @@ namespace App.Migrations
                     b.ToTable("KtmbTopups");
                 });
 
+            modelBuilder.Entity("App.Modules.Payments.Data.PaymentCreditData", b =>
+                {
+                    b.Property<Guid>("PaymentId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<decimal>("Amount")
+                        .HasPrecision(16, 8)
+                        .HasColumnType("numeric(16,8)");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("WalletId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("PaymentId");
+
+                    b.ToTable("PaymentCredits");
+                });
+
             modelBuilder.Entity("App.Modules.Payments.Data.PaymentData", b =>
                 {
                     b.Property<Guid>("Id")
@@ -861,6 +882,33 @@ namespace App.Migrations
                     b.HasIndex("WalletId");
 
                     b.ToTable("Payments");
+                });
+
+            modelBuilder.Entity("App.Modules.Payments.Data.WebhookEventData", b =>
+                {
+                    b.Property<string>("EventId")
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<DateTime>("ReceivedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<short>("State")
+                        .HasColumnType("smallint");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("EventId");
+
+                    b.HasIndex("ReceivedAt");
+
+                    b.ToTable("WebhookEvents");
                 });
 
             modelBuilder.Entity("App.Modules.Schedules.Data.ScheduleData", b =>

@@ -51,6 +51,14 @@ public record RefundStatus
   // progress; Outcome remains the only thing decisions are made on.
   // Defaulted so fakes need no change.
   public string? GatewayStatus { get; init; }
+
+  // The refund's identity as the gateway holds it: webhook handling checks these
+  // against the fragment before it first binds a refund id (an event may lack
+  // them). Null = the lookup did not say. Defaulted so fakes need no change.
+  public string? RequestId { get; init; }
+  public string? PaymentIntentId { get; init; }
+  public decimal? Amount { get; init; }
+  public string? Currency { get; init; }
 }
 
 // A refund as the GATEWAY knows it, listed by creation window rather than

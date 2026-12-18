@@ -37,11 +37,16 @@ public record WithdrawalLeg
   public WithdrawalRefundFragment? Refund { get; init; }
   public WithdrawalPayout? Payout { get; init; }
   public DateTime? CompletedAt { get; init; }
+  public string? CompleterId { get; init; }
   public string? Receipt { get; init; }
   public string? PayoutReceipt { get; init; }
   public string? PayNowFullName { get; init; }
   public string? PayNowPhone { get; init; }
   public bool PostSettlementFailure { get; init; }
+  // Set only for a proven synchronous refusal of the first create request;
+  // an ambiguous error is not durable evidence that no transfer exists.
+  public bool CreateRefused { get; init; }
+  public DateTime? DispatchStartedAt { get; init; }
   public bool DefinitivelyFailed => Status == WithdrawalLegStatus.Failed && !PostSettlementFailure && (Rail == WithdrawalLegRail.Card
     ? Refund?.Status == RefundFragmentStatus.Failed
     : Payout is { PostSettlementFailure: false } p && p.GatewayStatus?.ToUpperInvariant() is "FAILED" or "CANCELLED" or "REJECTED" or "RETURNED");

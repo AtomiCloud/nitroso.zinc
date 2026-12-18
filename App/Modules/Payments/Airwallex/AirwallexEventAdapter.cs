@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Domain.Payment;
+using Domain.Withdrawal;
 
 namespace App.Modules.Payments.Airwallex;
 
@@ -109,6 +110,14 @@ public class AirwallexEventAdapter
   ) ProcessRefundEvent(AirwallexEvent evt)
   {
     var requestId = evt.Data.Payload.RequestId ?? "";
+    if (WithdrawalLegRequestId.TryParse(requestId, out var legWithdrawalId, out _, out var legAttempt))
+    {
+      var legStatus = evt.Data.Payload.Status?.ToUpperInvariant() ?? "";
+      var legOutcome = AirwallexRefundStatuses.Settled.Contains(legStatus) ? TransferOutcome.Settled
+        : AirwallexRefundStatuses.Failed.Contains(legStatus) ? TransferOutcome.Failed : TransferOutcome.InFlight;
+      return (legWithdrawalId, requestId, evt.Data.Payload.Id, legAttempt, legOutcome,
+        string.IsNullOrWhiteSpace(evt.Data.Payload.AcquirerReferenceNumber) ? null : evt.Data.Payload.AcquirerReferenceNumber);
+    }
     Guid? withdrawalId = null;
     int? attempt = null;
     var parts = requestId.Split('-');
@@ -149,6 +158,13 @@ public class AirwallexEventAdapter
   ) ProcessTransferEvent(AirwallexEvent evt)
   {
     var requestId = evt.Data.Payload.RequestId ?? "";
+    if (WithdrawalLegRequestId.TryParse(requestId, out var legWithdrawalId, out _, out var legAttempt))
+    {
+      var legStatus = evt.Data.Payload.Status?.ToUpperInvariant() ?? "";
+      var legOutcome = SettledStatuses.Contains(legStatus) ? TransferOutcome.Settled
+        : FailedStatuses.Contains(legStatus) ? TransferOutcome.Failed : TransferOutcome.InFlight;
+      return (legWithdrawalId, evt.Data.Payload.Id, legAttempt, legOutcome);
+    }
     var cut = requestId.LastIndexOf('-');
     Guid? withdrawalId = null;
     int? attempt = null;

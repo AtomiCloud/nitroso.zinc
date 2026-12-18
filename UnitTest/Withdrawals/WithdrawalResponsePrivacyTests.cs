@@ -22,6 +22,75 @@ public class WithdrawalResponsePrivacyTests
   private const string UserId = "user-1";
   private const string RawError = "provider-body-with-private-payout-details";
 
+  // tin may approve a legacy CARD REFUND; a legacy PayNow payout and every
+  // pieces withdrawal need a human admin
+  [Theory]
+  [InlineData(WithdrawalFlow.Legacy, WithdrawalMethod.CardRefund, 200, 1)]
+  [InlineData(WithdrawalFlow.Legacy, WithdrawalMethod.PayNow, 403, 1)]
+  [InlineData(WithdrawalFlow.Pieces, WithdrawalMethod.PayNow, 403, 0)]
+  public async Task Tin_can_approve_legacy_card_refunds_but_paynow_and_pieces_require_a_human_admin(
+    WithdrawalFlow flow, WithdrawalMethod method, int status, int approveCalls)
+  {
+    var withdrawal = Example();
+    withdrawal = withdrawal with { Principal = withdrawal.Principal with {
+      Flow = flow,
+      Record = withdrawal.Principal.Record with { Method = method, PayNowNumber = method == WithdrawalMethod.PayNow ? "91234567" : null },
+    } };
+    var service = DispatchProxy.Create<IWithdrawalService, ServiceProxy>(); var proxy = (ServiceProxy)(object)service;
+    proxy.Withdrawal = withdrawal;
+    var c = new WithdrawalController(service, new(), new(), new(), new(), new(), new(),
+      new WithdrawalImageEnricher(new NoFilesStorage()), null!, null!, new Snapshot<WithdrawalOption>(new()), new Auth("tin")) {
+      ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext {
+        User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, "tin")], "test")),
+      } },
+    };
+    var result = await c.Approve(withdrawal.Principal.Id, new(null, []));
+    var actual = result.Result is ObjectResult body ? body.StatusCode : ((StatusCodeResult)result.Result!).StatusCode;
+    actual.Should().Be(status);
+    proxy.Calls.Count(x => x == nameof(IWithdrawalService.Approve)).Should().Be(approveCalls);
+    if (approveCalls > 0) proxy.ApproveByMachine.Should().BeTrue("tin is the machine identity");
+  }
+
+  // a token that carries tin is the machine even when it also carries admin:
+  // it may not approve a pieces withdrawal; a plain admin may
+  [Theory]
+  [InlineData(new[] { "admin", "tin" }, 403, 0)]
+  [InlineData(new[] { "admin" }, 200, 1)]
+  public async Task Pieces_approval_refuses_any_token_carrying_tin(string[] roles, int status, int approveCalls)
+  {
+    var withdrawal = Example();
+    withdrawal = withdrawal with { Principal = withdrawal.Principal with { Flow = WithdrawalFlow.Pieces } };
+    var service = DispatchProxy.Create<IWithdrawalService, ServiceProxy>(); var proxy = (ServiceProxy)(object)service;
+    proxy.Withdrawal = withdrawal;
+    var c = new WithdrawalController(service, new(), new(), new(), new(), new(), new(),
+      new WithdrawalImageEnricher(new NoFilesStorage()), null!, null!, new Snapshot<WithdrawalOption>(new()), new Auth(roles)) {
+      ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext {
+        User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, "caller")], "test")),
+      } },
+    };
+    var result = await c.Approve(withdrawal.Principal.Id, new(null, []));
+    var actual = result.Result is ObjectResult body ? body.StatusCode ?? 200 : ((StatusCodeResult)result.Result!).StatusCode;
+    actual.Should().Be(status);
+    proxy.Calls.Count(x => x == nameof(IWithdrawalService.Approve)).Should().Be(approveCalls);
+  }
+
+  [Fact]
+  public async Task A_null_approval_snapshot_element_returns_conflict_before_execution()
+  {
+    var service = DispatchProxy.Create<IWithdrawalService, ServiceProxy>();
+    var proxy = (ServiceProxy)(object)service;
+    var controller = new WithdrawalController(service, new(), new(), new(), new(), new(), new(),
+      new WithdrawalImageEnricher(new NoFilesStorage()), null!, null!, new Snapshot<WithdrawalOption>(new()), new Auth("admin")) {
+      ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext {
+        User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, UserId)], "test")),
+      } },
+    };
+    var req = JsonSerializer.Deserialize<ApproveWithdrawalReq>("{\"expectedLegs\":[null]}", new JsonSerializerOptions(JsonSerializerDefaults.Web));
+    var result = await controller.Approve(Guid.NewGuid(), req);
+    result.Result.Should().BeOfType<StatusCodeResult>().Which.StatusCode.Should().Be(409);
+    proxy.Calls.Should().BeEmpty();
+  }
+
   [Theory]
   [InlineData(false)]
   [InlineData(true)]
@@ -235,7 +304,8 @@ public class WithdrawalResponsePrivacyTests
       var method = targetMethod!.Name;
       Calls.Add(method);
       return method switch {
-        nameof(IWithdrawalService.Approve) => Approve((bool)args![3]!),
+        // both Approve overloads take byMachine as their LAST argument
+        nameof(IWithdrawalService.Approve) => Approve((bool)args![^1]!),
         nameof(IWithdrawalService.Create) when CreateFailure != null =>
           Task.FromResult<Result<WithdrawalPrincipal>>(CreateFailure),
         nameof(IWithdrawalService.Cancel) or nameof(IWithdrawalService.Create) =>
@@ -256,11 +326,11 @@ public class WithdrawalResponsePrivacyTests
     }
   }
 
-  private sealed class Auth(string role) : IAuthHelper
+  private sealed class Auth(params string[] roles) : IAuthHelper
   {
-    public IEnumerable<string> FieldToScope(ClaimsPrincipal? user, string field) => [role];
-    public bool HasAll(ClaimsPrincipal? user, string field, params string[] scopes) => scopes.All(x => x == role);
-    public bool HasAny(ClaimsPrincipal? user, string field, params string[] scopes) => scopes.Any(x => x == role);
+    public IEnumerable<string> FieldToScope(ClaimsPrincipal? user, string field) => roles;
+    public bool HasAll(ClaimsPrincipal? user, string field, params string[] scopes) => scopes.All(roles.Contains);
+    public bool HasAny(ClaimsPrincipal? user, string field, params string[] scopes) => scopes.Any(roles.Contains);
     public ILogger<IAuthHelper> Logger => NullLogger<IAuthHelper>.Instance;
   }
   private sealed class Snapshot<T>(T value) : IOptionsSnapshot<T> where T : class

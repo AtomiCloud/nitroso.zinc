@@ -8,10 +8,27 @@ public class AirwallexPayoutGateway(AirWallexClient client) : IPayoutGateway
 {
   private const string Currency = "SGD";
 
-  public Task<Result<PayoutConfirmation>> CreatePayout(PayoutRequest request)
+  public async Task<Result<PayoutConfirmation>> CreatePayout(PayoutRequest request)
   {
     var req = BuildRequest(request);
-    return client.CreateTransfer(req).Then(res => new PayoutConfirmation { Id = res.Id, LastError = res.FailureDescription, GatewayStatus = string.IsNullOrWhiteSpace(res.Status) ? null : res.Status }, Errors.MapNone);
+    var created = await client.CreateTransfer(req);
+    if (created.IsFailure()) return created.FailureOrDefault();
+    return Confirm(request, created.SuccessOrDefault());
+  }
+
+  // The create response must echo the request id before its transfer id is bound to the leg. The response
+  // exposes neither amount nor beneficiary, so the request id is the only echo there is to check. A mismatch is
+  // ambiguous (the transfer may or may not exist) and is NOT a definitive rejection.
+  public static Result<PayoutConfirmation> Confirm(PayoutRequest request, AirwallexTransferRes res)
+  {
+    if (string.IsNullOrWhiteSpace(res.Id) || !string.Equals(res.RequestId, request.RequestId, StringComparison.Ordinal))
+      return new InvalidOperationException("Airwallex returned a transfer that does not match this payout request; resolve by lookup.");
+    return new PayoutConfirmation
+    {
+      Id = res.Id,
+      LastError = res.FailureDescription,
+      GatewayStatus = string.IsNullOrWhiteSpace(res.Status) ? null : res.Status,
+    };
   }
 
   public static AirwallexCreateTransferReq BuildRequest(PayoutRequest request) => new()

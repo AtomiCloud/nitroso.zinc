@@ -23,6 +23,7 @@ public interface IWithdrawalLegService
   async Task<Result<CreatedPiecesWithdrawal>> CreateWithOutcome(string userId, CreatePiecesWithdrawal request, CancellationToken ct = default) =>
     (await Create(userId, request, ct)).Then(p => new CreatedPiecesWithdrawal(p, false), Errors.MapNone);
   Task<Result<WithdrawalPrincipal>> Approve(Guid id, string? payeeName = null);
+  Task<Result<WithdrawalPrincipal>> Approve(Guid id, string? payeeName, IReadOnlyList<ExpectedWithdrawalLeg>? expectedLegs) => Approve(id, payeeName);
   Task<Result<WithdrawalPrincipal>> Cancel(Guid id, string userId, string note);
   Task<Result<WithdrawalPrincipal>> Reject(Guid id, string completerId, string note);
   Task<Result<WithdrawalPrincipal>> Sync(Guid id);
@@ -30,6 +31,7 @@ public interface IWithdrawalLegService
   Task<Result<WithdrawalPrincipal>> SwitchToPayNow(Guid id, Guid legId);
   Task<Result<WithdrawalPrincipal>> MarkPaid(Guid id, Guid legId, string completerId, Stream receipt);
   Task<Result<WithdrawalPrincipal>> Reconcile(Guid id);
+  Task<Result<WithdrawalPrincipal>> Reconcile(Guid id, bool countInconclusive) => Reconcile(id);
   Task<Result<WithdrawalPrincipal>> ObserveRefund(Guid id, int legNo, int attempt, string refundId,
     PayoutOutcome outcome, string? status, string? arn = null);
   Task<Result<WithdrawalPrincipal>> ObservePayout(Guid id, int legNo, int attempt, string transferId,

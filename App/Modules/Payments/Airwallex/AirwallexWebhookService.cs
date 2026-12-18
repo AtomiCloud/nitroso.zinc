@@ -17,6 +17,7 @@ public class AirwallexWebhookService(
   AirwallexHmacCalculator airwallexHmacCalculator,
   ILogger<AirwallexWebhookService> logger,
   IServiceScopeFactory? scopeFactory = null,
+  IWithdrawalLegService? legService = null,
   IPaymentMethodLookup? methodLookup = null
 )
 {
@@ -39,10 +40,27 @@ public class AirwallexWebhookService(
           : new Unauthorized("Incorrect Signature", [], []).ToException()
       )
       .ThenAwait(_ =>
-        AirwallexEventAdapter.IsTransferEvent(evt) ? this.ProcessTransfer(evt, payload)
+        AirwallexEventAdapter.IsRefundEvent(evt)
+          && WithdrawalLegRequestId.TryParse(evt.Data.Payload.RequestId, out var withdrawalId, out var legNo, out var attempt)
+          ? this.ProcessCardLeg(evt, withdrawalId, legNo, attempt)
+        : AirwallexEventAdapter.IsTransferEvent(evt) ? this.ProcessTransfer(evt, payload)
         : AirwallexEventAdapter.IsRefundEvent(evt) ? this.ProcessRefund(evt)
         : this.ProcessPayment(evt)
       );
+  }
+
+  // Bind canonical leg keys before the legacy adapters: an L-key must never
+  // be acknowledged as a foreign transfer or handled as a legacy refund.
+  private async Task<Result<Unit>> ProcessCardLeg(AirwallexEvent evt, Guid id, int legNo, int attempt)
+  {
+    if (legService == null) return new InvalidOperationException("Withdrawal leg handling is unavailable; retry this event.");
+    var parsed = adapter.ProcessRefundEvent(evt);
+    var outcome = parsed.Outcome == TransferOutcome.Settled ? PayoutOutcome.Settled
+      : parsed.Outcome == TransferOutcome.Failed ? PayoutOutcome.Failed : PayoutOutcome.InFlight;
+    var result = await legService.ObserveRefund(id, legNo, attempt, parsed.RefundId,
+      outcome, evt.Data.Payload.Status, parsed.AcquirerReferenceNumber);
+    return result.IsFailure() && result.FailureOrDefault() is not StalePayoutEventException
+      ? result.FailureOrDefault() : new Unit();
   }
 
   // Constant-time compare of the hex digests; empty never matches.

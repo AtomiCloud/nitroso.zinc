@@ -432,6 +432,16 @@ public class WithdrawalService(
     );
   }
 
+  public async Task<Result<WithdrawalPrincipal>> Approve(Guid id, int refundWindowDays, string? payeeName,
+    IReadOnlyList<ExpectedWithdrawalLeg>? expectedLegs, bool byMachine = false)
+  {
+    var routed = await RouteLegs(id, s => s.Approve(id, payeeName, expectedLegs));
+    if (routed != null) return routed.Value;
+    // a legacy withdrawal keeps the owner rule: the machine identity (tin)
+    // may not approve a PayNow payout
+    return await Approve(id, refundWindowDays, payeeName, byMachine);
+  }
+
   public async Task<Result<WithdrawalPrincipal>> Approve(
     Guid id,
     int refundWindowDays = DefaultRefundWindowDays,
@@ -1276,7 +1286,7 @@ public class WithdrawalService(
   // moves money itself.
   public async Task<Result<WithdrawalPrincipal>> Reconcile(Guid id, bool countInconclusive = true)
   {
-    var routed = await RouteLegs(id, s => s.Reconcile(id));
+    var routed = await RouteLegs(id, s => s.Reconcile(id, countInconclusive));
     if (routed != null) return routed.Value;
     var read = await repo.Get(id, null).NullToError(id.ToString());
     if (read.IsFailure())

@@ -61,6 +61,9 @@ public interface IWithdrawalService
     bool byMachine = false
   );
 
+  Task<Result<WithdrawalPrincipal>> Approve(Guid id, int refundWindowDays, string? payeeName,
+    IReadOnlyList<ExpectedWithdrawalLeg>? expectedLegs, bool byMachine = false) => Approve(id, refundWindowDays, payeeName, byMachine);
+
   Task<Result<WithdrawalPrincipal>> RecordPayoutProgress(Guid id, int? attempt, string? transferId,
     string? gatewayStatus, string? lastError = null) => throw new NotImplementedException();
 

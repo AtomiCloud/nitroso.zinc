@@ -39,7 +39,9 @@ public record CreateWithdrawalReq(decimal Amount = 0, string? PayNowNumber = nul
   string? PayNowFullName = null, string? PayNowPhone = null, Guid? ClientRequestId = null,
   string? PayeeName = null);
 
-public record ApproveWithdrawalReq(string? PayeeName);
+public record ApproveWithdrawalReq(string? PayeeName, IReadOnlyList<ExpectedWithdrawalLegReq>? ExpectedLegs = null);
+public record ExpectedWithdrawalLegReq(Guid LegId, string Status, decimal Gross, decimal Net, ExpectedPayNowReq? PayNow = null);
+public record ExpectedPayNowReq(string FullName, string Phone);
 
 public record CancelWithdrawalReq(string Note);
 

@@ -37,11 +37,14 @@ public class WithdrawalLegData
   [MaxLength(1000)] public string? PayoutRemarks { get; set; }
   public DateTime? PayoutRequestedAt { get; set; }
   public DateTime? CompletedAt { get; set; }
+  public string? CompleterId { get; set; }
   [MaxLength(256)] public string? Receipt { get; set; }
   [MaxLength(256)] public string? PayoutReceipt { get; set; }
   [MaxLength(140)] public string? PayNowFullName { get; set; }
   [MaxLength(64)] public string? PayNowPhone { get; set; }
   public bool PostSettlementFailure { get; set; }
+  public bool CreateRefused { get; set; }
+  public DateTime? DispatchStartedAt { get; set; }
   public List<WithdrawalLegSliceData> Slices { get; set; } = [];
 }
 

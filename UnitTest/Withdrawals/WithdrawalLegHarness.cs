@@ -31,6 +31,11 @@ internal sealed class LegGateway : IRefundGateway, IPayoutGateway, IWithdrawalSt
   public List<PayoutRequest> PayoutCalls { get; } = [];
   public Func<RefundRequest, Result<RefundConfirmation>>? RefundBehavior { get; set; }
   public Func<PayoutRequest, Result<PayoutConfirmation>>? PayoutBehavior { get; set; }
+  public Func<string, Task<Result<RefundStatus>>>? RefundStatusAnswer { get; set; }
+  public Func<string, string?, Task<Result<PayoutStatus>>>? PayoutStatusAnswer { get; set; }
+  public Func<PayoutRequest, Task<Result<PayoutConfirmation>>>? AsyncPayoutBehavior { get; set; }
+  public Func<RefundRequest, Task<Result<RefundConfirmation>>>? AsyncRefundBehavior { get; set; }
+  public Func<string, Task<Result<List<GatewayRefund>>>>? ListRefundsAnswer { get; set; }
   public Dictionary<string, RefundStatus> RefundStatuses { get; } = [];
   public Dictionary<string, PayoutStatus> PayoutStatuses { get; } = [];
   // refund id -> request, i.e. what the gateway really holds (idempotent by request id)
@@ -46,6 +51,7 @@ internal sealed class LegGateway : IRefundGateway, IPayoutGateway, IWithdrawalSt
   public Task<Result<RefundConfirmation>> CreateRefund(RefundRequest request)
   {
     RefundCalls.Add(request);
+    if (AsyncRefundBehavior != null) return AsyncRefundBehavior(request);
     var forced = RefundBehavior?.Invoke(request);
     if (forced != null) return Task.FromResult(forced.Value);
     Refunds[RefundId(request.RequestId)] = request;
@@ -53,14 +59,14 @@ internal sealed class LegGateway : IRefundGateway, IPayoutGateway, IWithdrawalSt
   }
 
   public Task<Result<RefundStatus>> GetRefundStatus(string refundId) =>
-    Task.FromResult<Result<RefundStatus>>(RefundStatuses.TryGetValue(refundId, out var s) ? s
+    RefundStatusAnswer?.Invoke(refundId) ?? Task.FromResult<Result<RefundStatus>>(RefundStatuses.TryGetValue(refundId, out var s) ? s
       : new RefundStatus { Outcome = PayoutOutcome.InFlight, ConfirmationNumber = refundId, AcquirerReferenceNumber = null });
 
   public Task<Result<List<GatewayRefund>>> ListRefunds(DateTime fromUtc, DateTime toUtc) =>
     Task.FromResult<Result<List<GatewayRefund>>>(new List<GatewayRefund>());
 
   public Task<Result<List<GatewayRefund>>> ListRefundsByPaymentIntent(string paymentIntentId) =>
-    Task.FromResult<Result<List<GatewayRefund>>>(Refunds.Where(r => r.Value.PaymentIntentId == paymentIntentId)
+    ListRefundsAnswer?.Invoke(paymentIntentId) ?? Task.FromResult<Result<List<GatewayRefund>>>(Refunds.Where(r => r.Value.PaymentIntentId == paymentIntentId)
       .Select(r => new GatewayRefund {
         Id = r.Key, PaymentIntentId = paymentIntentId, Amount = r.Value.Amount, Outcome = PayoutOutcome.InFlight,
         AcquirerReferenceNumber = null, CreatedAt = Now, UpdatedAt = Now, RequestId = r.Value.RequestId,
@@ -69,13 +75,14 @@ internal sealed class LegGateway : IRefundGateway, IPayoutGateway, IWithdrawalSt
   public Task<Result<PayoutConfirmation>> CreatePayout(PayoutRequest request)
   {
     PayoutCalls.Add(request);
+    if (AsyncPayoutBehavior != null) return AsyncPayoutBehavior(request);
     var forced = PayoutBehavior?.Invoke(request);
     if (forced != null) return Task.FromResult(forced.Value);
     return Task.FromResult<Result<PayoutConfirmation>>(new PayoutConfirmation { Id = TransferId(request.RequestId), GatewayStatus = "PROCESSING" });
   }
 
   public Task<Result<PayoutStatus>> GetPayoutStatus(string requestId, string? confirmationNumber) =>
-    Task.FromResult<Result<PayoutStatus>>(PayoutStatuses.TryGetValue(requestId, out var s) ? s
+    PayoutStatusAnswer?.Invoke(requestId, confirmationNumber) ?? Task.FromResult<Result<PayoutStatus>>(PayoutStatuses.TryGetValue(requestId, out var s) ? s
       : new PayoutStatus { Outcome = PayoutOutcome.InFlight, ConfirmationNumber = confirmationNumber });
 
   public Task<Result<string>> Save(Stream stream) { Saved++; return Task.FromResult<Result<string>>($"receipt-{Saved}"); }
@@ -83,10 +90,11 @@ internal sealed class LegGateway : IRefundGateway, IPayoutGateway, IWithdrawalSt
   public Task<Result<string>> Get(string key, TimeSpan expiry) => Get(key);
 }
 
-internal sealed class LegSettings(WithdrawalSettingsRecord? record) : IWithdrawalSettingsRepository
+internal sealed class LegSettings(Func<WithdrawalSettingsRecord?> read) : IWithdrawalSettingsRepository
 {
+  public LegSettings(WithdrawalSettingsRecord? record) : this(() => record) { }
   public Task<Result<WithdrawalSettingsPrincipal?>> GetCurrent() =>
-    Task.FromResult<Result<WithdrawalSettingsPrincipal?>>(record == null ? null : new WithdrawalSettingsPrincipal {
+    Task.FromResult<Result<WithdrawalSettingsPrincipal?>>(read() is not { } record ? null : new WithdrawalSettingsPrincipal {
       Id = Guid.NewGuid(), CreatedAt = Now, Record = record,
     });
   public Task<Result<WithdrawalSettingsPrincipal>> Create(WithdrawalSettingsRecord r) => throw new NotSupportedException();
@@ -115,9 +123,10 @@ internal sealed class LegWorld
   public string? ExternalRefundIntent { get; set; }
   public WithdrawalSettingsRecord? Settings { get; set; }
   public FeeSpec Fees { get; set; } = TwoAndHalf;
+  public IWithdrawalLegService Svc { get; }
+  public IWithdrawalPayoutLock? SendLock { get; set; }
   public IWithdrawalLegEffects? Effects { get; set; }
   public bool ThrowReads { get; set; }
-  public IWithdrawalLegService Svc { get; }
   public IWithdrawalPiecesService Pieces { get; }
   private readonly SemaphoreSlim gate = new(1, 1);
 
@@ -137,7 +146,7 @@ internal sealed class LegWorld
             ? [new GatewayRefundFact { Amount = ExternalRefunded, Status = "SUCCEEDED", Id = "rfd_manual", RequestId = null }] : []).ToArray(),
       }),
     };
-    Pieces = new WithdrawalPiecesService(piecesRepo, Sync, new LegSettings(Settings), fees, Config, new FixedClock(Now));
+    Pieces = new WithdrawalPiecesService(piecesRepo, Sync, new LegSettings(() => Settings), fees, Config, new FixedClock(Now));
     Svc = Build(fees, piecesRepo);
   }
 
@@ -146,7 +155,7 @@ internal sealed class LegWorld
     var repo = new WorldLegRepo(this);
     return new WithdrawalLegService(repo, Pieces, piecesRepo, Sync, Config, new WorldWallet(this),
       new WorldTransactions(this), new TransactionGenerator(), new WorldManager(this), new WorldRefunds(this),
-      Gateway, Gateway, Gateway, new LegSettings(Settings), new WorldWithdrawals(this), new FixedClock(Now), Effects);
+      Gateway, Gateway, Gateway, new LegSettings(() => Settings), new WorldWithdrawals(this), new FixedClock(Now), effects: Effects, payoutLock: SendLock);
   }
 
   // ----- funding
@@ -337,9 +346,11 @@ internal sealed class LegWorld
     public Task<Result<IReadOnlyList<Guid>>> OpenPayNowPayoutIds(int limit) => Task.FromResult<Result<IReadOnlyList<Guid>>>(
       w.Store.Values.Where(p => p.Status.Status == WithdrawStatus.Processing || p.Legs.Any(l => l.Rail == WithdrawalLegRail.PayNow && l.Status == WithdrawalLegStatus.Processing))
         .OrderBy(p => p.CreatedAt).Take(limit).Select(p => p.Id).ToArray());
-    public Task<Result<DomainWithdrawal?>> Get(Guid id, string? userId) =>
-      w.ThrowReads ? throw new InvalidOperationException("synthetic refresh failure")
-        : Task.FromResult<Result<DomainWithdrawal?>>(w.Store.TryGetValue(id, out var p) ? w.Read(p) : null);
+    public Task<Result<DomainWithdrawal?>> Get(Guid id, string? userId)
+    {
+      if (w.ThrowReads) throw new InvalidOperationException("synthetic post-commit read failure");
+      return Task.FromResult<Result<DomainWithdrawal?>>(w.Store.TryGetValue(id, out var p) ? w.Read(p) : null);
+    }
     public Task<Result<IEnumerable<WithdrawalPrincipal>>> Search(WithdrawalSearch search) => throw new NotSupportedException();
     public Task<Result<WithdrawalPrincipal>> Create(Guid walletId, WithdrawalRecord record, Guid? id = null) => throw new NotSupportedException();
     public Task<Result<WithdrawalPrincipal?>> Update(string? userId, Guid id, WithdrawalRecord? record, WithdrawalStatus? status,

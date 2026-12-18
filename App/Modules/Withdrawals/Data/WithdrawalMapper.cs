@@ -143,8 +143,8 @@ public static class WithdrawalMapper
       LastError = data.PayoutLastError, Reference = data.PayoutReference, Remarks = data.PayoutRemarks,
       RequestedAt = data.PayoutRequestedAt,
     },
-    CompletedAt = data.CompletedAt, Receipt = data.Receipt, PayoutReceipt = data.PayoutReceipt, PayNowFullName = data.PayNowFullName,
-    PayNowPhone = data.PayNowPhone, PostSettlementFailure = data.PostSettlementFailure,
+    CompletedAt = data.CompletedAt, CompleterId = data.CompleterId, Receipt = data.Receipt, PayoutReceipt = data.PayoutReceipt, PayNowFullName = data.PayNowFullName,
+    PayNowPhone = data.PayNowPhone, PostSettlementFailure = data.PostSettlementFailure, CreateRefused = data.CreateRefused, DispatchStartedAt = data.DispatchStartedAt,
     Slices = data.Slices.OrderBy(x => x.PieceCreatedAt).ThenBy(x => x.LotId).Select(x => x.ToDomain()).ToArray(),
   };
 
@@ -171,9 +171,12 @@ public static class WithdrawalMapper
     data.PayoutLastError = leg.Payout?.LastError; data.PayoutReference = leg.Payout?.Reference;
     data.PayoutRemarks = leg.Payout?.Remarks; data.PayoutRequestedAt = leg.Payout?.RequestedAt;
     data.CompletedAt = leg.CompletedAt; data.Receipt = leg.Receipt;
+    data.CompleterId = leg.CompleterId;
     data.PayoutReceipt = leg.PayoutReceipt;
     data.PayNowFullName = leg.PayNowFullName; data.PayNowPhone = leg.PayNowPhone;
     data.PostSettlementFailure = leg.PostSettlementFailure;
+    data.CreateRefused = leg.CreateRefused;
+    data.DispatchStartedAt = leg.DispatchStartedAt;
     return data;
   }
 

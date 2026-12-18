@@ -9,6 +9,7 @@ using App.Utility;
 using Asp.Versioning;
 using CSharp_Result;
 using Domain;
+using Domain.Exceptions;
 using Domain.Wallet;
 using Domain.Withdrawal;
 using Domain.Withdrawal.Pieces;
@@ -327,8 +328,23 @@ public partial class WithdrawalController(
     Guid id,
     [FromBody(EmptyBodyBehavior = Microsoft.AspNetCore.Mvc.ModelBinding.EmptyBodyBehavior.Allow)] ApproveWithdrawalReq? req = null)
   {
+    // pieces approval is for a human admin only: refuse non-admins AND the
+    // machine identity (a token carrying tin, even alongside admin)
+    if (!this.CanSeePayoutDiagnostics || this.IsMachineCaller)
+    {
+      var current = await service.Get(id, null);
+      if (current.IsFailure()) return await OperationResponse(current.FailureOrDefault()!);
+      if (current.Get()?.Principal.Flow == WithdrawalFlow.Pieces)
+        return this.ReturnUnitResult((Result<Unit>)new App.Error.V1.Unauthorized(
+          "Pieces withdrawals require a human administrator to approve.", [], [new App.Error.Common.Scope(AuthRoles.Field, AuthRoles.Admin)]).ToException());
+    }
+    if (req?.ExpectedLegs?.Any(l => l == null) == true)
+      return await OperationResponse(new WithdrawalPiecesException("legs_changed", 409,
+        "The approval snapshot contains an invalid leg. Reload and review the current legs."));
     var x = await service
-      .Approve(id, this.RefundWindowDays, req?.PayeeName, this.IsMachineCaller);
+      .Approve(id, this.RefundWindowDays, req?.PayeeName, req?.ExpectedLegs?.Select(l => new ExpectedWithdrawalLeg(
+        l.LegId, Enum.TryParse<WithdrawalLegStatus>(l.Status, out var status) && Enum.IsDefined(status) ? status : (WithdrawalLegStatus)(-1),
+        l.Gross, l.Net, l.PayNow is { } beneficiary ? new ExpectedPayNow(beneficiary.FullName, beneficiary.Phone) : null)).ToArray(), this.IsMachineCaller);
     return await OperationResponse(x);
   }
 

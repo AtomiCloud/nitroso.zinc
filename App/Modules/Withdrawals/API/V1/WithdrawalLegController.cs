@@ -67,6 +67,26 @@ public partial class WithdrawalController
     return this.ReturnResult(await FullLegResponse(result));
   }
 
+  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/sync")]
+  public async Task<ActionResult<WithdrawalRes>> SyncPieces(Guid id, [FromServices] IWithdrawalLegService legs) =>
+    this.ReturnResult(await FullLegResponse(await legs.Sync(id)));
+
+  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/switch-to-paynow")]
+  public async Task<ActionResult<WithdrawalRes>> SwitchLegToPayNow(Guid id, Guid legId,
+    [FromServices] IWithdrawalLegService legs) =>
+    this.ReturnResult(await FullLegResponse(await legs.SwitchToPayNow(id, legId)));
+
+  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/mark-paid")]
+  [Consumes(MediaTypeNames.Multipart.FormData)]
+  public async Task<ActionResult<WithdrawalRes>> MarkLegPaid(Guid id, Guid legId, IFormFile file,
+    [FromServices] IWithdrawalLegService legs)
+  {
+    using var stream = new MemoryStream();
+    await file.CopyToAsync(stream);
+    stream.Position = 0;
+    return this.ReturnResult(await FullLegResponse(await legs.MarkPaid(id, legId, this.Sub()!, stream)));
+  }
+
   private Task<Result<WithdrawalRes>> FullLegResponse(Result<WithdrawalPrincipal> principal) =>
     principal.ToAsyncResult().ThenAwait(p => service.Get(p.Id, null).NullToError(p.Id.ToString()))
       .Then(w => w.ToRes(this.CanSeePayoutDiagnostics), Errors.MapNone).ThenAwait(enrich.Enrich);

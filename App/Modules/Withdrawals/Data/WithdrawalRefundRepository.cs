@@ -104,8 +104,10 @@ public class WithdrawalRefundRepository(
   {
     try
     {
+      // no-tracking: a callback commits through other contexts, and a tracked copy would hand back stale state
       var row = await db
-        .WithdrawalRefunds.Where(x => x.RequestId == requestId)
+        .WithdrawalRefunds.AsNoTracking()
+        .Where(x => x.RequestId == requestId)
         .FirstOrDefaultAsync();
       return row?.ToDomain();
     }
@@ -396,13 +398,19 @@ public class WithdrawalRefundRepository(
   {
     try
     {
-      var row = await db.WithdrawalRefunds.Where(x => x.Id == id).FirstOrDefaultAsync();
-      if (row == null)
-        return (WithdrawalRefundFragment?)null;
-      row.LastError = error.Length > MaxErrorLength ? error[..MaxErrorLength] : error;
-      var updated = db.WithdrawalRefunds.Update(row);
-      await db.SaveChangesAsync();
-      return updated.Entity.ToDomain();
+      var message = error.Length > MaxErrorLength ? error[..MaxErrorLength] : error;
+      var created = (byte)RefundFragmentStatus.Created;
+      // One conditional, column-only UPDATE: only a fragment that is still Created and holds no gateway
+      // refund id may take a create diagnostic. A callback that already bound an id or decided the refund
+      // keeps its id, status, ARN and timestamps; a whole-row save from a stale tracked entity could not.
+      await db
+        .WithdrawalRefunds.Where(x => x.Id == id && x.Status == created && x.AirwallexRefundId == null)
+        .ExecuteUpdateAsync(s => s.SetProperty(x => x.LastError, message));
+      var tracked = db.ChangeTracker.Entries<WithdrawalRefundData>().FirstOrDefault(e => e.Entity.Id == id);
+      if (tracked != null)
+        await tracked.ReloadAsync();
+      var row = await db.WithdrawalRefunds.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id);
+      return row?.ToDomain();
     }
     catch (Exception e)
     {

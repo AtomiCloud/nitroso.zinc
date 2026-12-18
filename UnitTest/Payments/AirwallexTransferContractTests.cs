@@ -132,6 +132,24 @@ public class AirwallexTransferContractTests
     rec.Calls.Should().BeEmpty();
   }
 
+  [Theory]
+  [InlineData("1.005")]
+  [InlineData("0")]
+  public async Task A_refund_with_sub_cent_or_non_positive_amount_is_refused_before_anything_is_sent(string stored)
+  {
+    var (client, rec) = Make();
+    var result = await new AirwallexRefundGateway(client).CreateRefund(new RefundRequest
+    {
+      RequestId = "rf-1", PaymentIntentId = "int_1", Amount = decimal.Parse(stored, System.Globalization.CultureInfo.InvariantCulture),
+    });
+    result.IsFailure().Should().BeTrue();
+    rec.Calls.Should().BeEmpty();
+  }
+
+  [Fact]
+  public void The_converter_refuses_sub_cent_amounts_instead_of_rounding() =>
+    FluentActions.Invoking(() => AirwallexMoney.Format(1.005m)).Should().Throw<InvalidOperationException>();
+
   [Fact]
   public async Task Transfer_lookups_use_the_same_pinned_version()
   {

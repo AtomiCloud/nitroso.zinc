@@ -15,7 +15,7 @@ public static class AirwallexMoney
 {
   public static bool IsWireSafe(decimal amount) => amount > 0 && decimal.Round(amount, 2) == amount;
 
-  // exactly two decimals: Round caps the scale at 2, adding 0.00m raises it to at least 2
+  // the value with the scale capped at 2 (the wire text itself comes from Format, which always prints 2)
   public static decimal ToWire(decimal amount)
   {
     if (decimal.Round(amount, 2) != amount)

@@ -32,6 +32,62 @@ public class WithdrawalCardRefundTests
     h.Repo.StatusWrites.Should().BeEmpty();
   }
 
+  // #8: a legacy reserve that promotional credit may back is never approved —
+  // not by an admin, not by tin's machine sweep, on the card rail too
+  [Theory]
+  [InlineData(20, 10, null)] // pieces off: SGD 20 promo cannot fit in SGD 10 usable
+  [InlineData(0, 1000, 5)]   // pieces recorded SGD 5 of this reserve from a promo lot
+  public async Task Card_refund_approve_never_pays_a_promo_backed_reserve(int promo, int usable, int? reservedFromPromo)
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    var h = Make(w);
+    h.Refunds.FundingPayments = [Payment(200m, 10, "int_A")];
+    h.Repo.Funding = new LegacyFunding(promo, usable, Amount, reservedFromPromo);
+
+    var result = await h.Service.Approve(w.Principal.Id, byMachine: true);
+
+    result.IsFailure().Should().BeTrue();
+    h.Gateway.Requests.Should().BeEmpty();
+    h.Repo.StatusWrites.Should().BeEmpty();
+  }
+
+  // a re-drive resends a payout that was already approved: ordinary spending
+  // since then must not strand the money in flight
+  [Fact]
+  public async Task Card_refund_redrive_is_not_blocked_by_the_promo_gate()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Processing, WithdrawalMethod.CardRefund,
+      new WithdrawalPayout { ConfirmationNumber = null, Fee = Fee, Attempt = 1, RequestedAt = DateTime.UtcNow });
+    var h = Make(w);
+    h.Refunds.FundingPayments = [Payment(200m, 10, "int_A")];
+    h.Repo.Funding = new LegacyFunding(20m, 0m, Amount, null);
+
+    var result = await h.Service.Approve(w.Principal.Id, byMachine: true);
+
+    result.IsSuccess().Should().BeTrue(result.FailureOrDefault()?.ToString());
+    h.Gateway.Requests.Should().ContainSingle();
+  }
+
+  [Fact]
+  public void Legacy_promo_rule_without_provenance_assumes_promo_is_spent_last()
+  {
+    // usable 50 + promo 10 = 60 held: only SGD 50 may be reserved
+    var f = new LegacyFunding(10m, 60m, 0m, null);
+    LegacyPromoRule.CanCreate(f, 50m).Should().BeTrue();
+    LegacyPromoRule.CanCreate(f, 50.01m).Should().BeFalse();
+    // after a 50 reserve, the 10 left is promo
+    var reserved = new LegacyFunding(10m, 10m, 50m, null);
+    LegacyPromoRule.CanApprove(reserved).Should().BeTrue();
+    LegacyPromoRule.CanCreate(reserved, 0.01m).Should().BeFalse();
+    // usable later spent below the promo total: unprovable, refused
+    LegacyPromoRule.CanApprove(reserved with { Usable = 5m }).Should().BeFalse();
+    // recorded provenance vetoes but never exempts: promo a past payout carried
+    // still counts wallet-wide (10 promo owed, 0 usable, 10 reserved -> refuse)
+    LegacyPromoRule.CanApprove(reserved with { Usable = 0m, WithdrawReserve = 10m, ReservedFromPromo = 0m }).Should().BeFalse();
+    LegacyPromoRule.CanApprove(reserved with { ReservedFromPromo = 0m }).Should().BeTrue();
+    LegacyPromoRule.CanApprove(reserved with { ReservedFromPromo = 0.01m }).Should().BeFalse();
+  }
+
   // ---- harness ----
 
   private sealed class Harness
@@ -1487,7 +1543,8 @@ public class WithdrawalCardRefundTests
 
     (await h.Service.Reconcile(w.Principal.Id)).IsSuccess().Should().BeTrue();
 
-    h.Repo.LastPayoutWritten.Should().BeSameAs(before);
+    // no strike: only the sweep's last-look stamp may change
+    h.Repo.LastPayoutWritten.Should().BeEquivalentTo(before, o => o.Excluding(p => p.GatewayCheckedAt));
   }
 
   [Fact]
@@ -1520,7 +1577,8 @@ public class WithdrawalCardRefundTests
 
     (await h.Service.Reconcile(id)).IsSuccess().Should().BeTrue();
 
-    h.Repo.LastPayoutWritten.Should().BeSameAs(before);
+    // no strike: only the sweep's last-look stamp may change
+    h.Repo.LastPayoutWritten.Should().BeEquivalentTo(before, o => o.Excluding(p => p.GatewayCheckedAt));
     h.Repo.StatusWrites.Should().NotContain(s => s.Status == WithdrawStatus.Completed);
     h.Refunds.Fragments[0].GatewayStatus.Should().BeNull("settled evidence is never rewritten");
   }
@@ -1995,8 +2053,13 @@ public class WithdrawalCardRefundTests
     public Task<Result<Guid?>> FindIdByTransferId(string transferId) =>
       throw new NotImplementedException();
 
-    public Task<Result<IReadOnlyList<Guid>>> OpenPayNowPayoutIds(int limit) =>
+    public Task<Result<IReadOnlyList<Guid>>> OpenPayoutIds(int limit) =>
       throw new NotImplementedException();
+
+    public Task<Result<int>> TouchGatewayCheckedAt(Guid id, int attempt) => Task.FromResult<Result<int>>(0);
+    public LegacyFunding Funding { get; set; } = new(0m, 1_000_000m, 0m, null);
+    public Task<Result<LegacyFunding>> LegacyFunding(Guid walletId, Guid? withdrawalId) =>
+      Task.FromResult<Result<LegacyFunding>>(Funding);
 
     // mirrors the real conditional single-column UPDATE
     public Task<Result<int>> ClearReconcileAttempts(Guid id, int attempt)

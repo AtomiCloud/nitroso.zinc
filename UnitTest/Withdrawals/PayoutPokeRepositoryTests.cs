@@ -44,7 +44,7 @@ public class PayoutPokeRepositoryTests(WalletPiecesLivePostgres postgres)
   }
 
   [LocalPostgresFact]
-  public async Task Open_payouts_are_processing_paynow_with_a_payout_oldest_first_and_capped()
+  public async Task Open_payouts_are_processing_payouts_paynow_first_then_legacy_card_refunds_oldest_first_and_capped()
   {
     // own rows only: the fixture database is shared inside this class
     await using (var clean = postgres.Context())
@@ -53,32 +53,44 @@ public class PayoutPokeRepositoryTests(WalletPiecesLivePostgres postgres)
     var newest = await Withdrawal(WithdrawStatus.Processing, t0.AddHours(3));
     var oldest = await Withdrawal(WithdrawStatus.Processing, t0.AddHours(1));
     var middle = await Withdrawal(WithdrawStatus.Processing, t0.AddHours(2));
-    // excluded: other status, card refund, never approved (no payout)
+    // legacy card refunds in flight are reconciled too (they were never swept)
+    var cardNew = await Withdrawal(WithdrawStatus.Processing, t0.AddHours(5), method: WithdrawalMethod.CardRefund);
+    var cardOld = await Withdrawal(WithdrawStatus.Processing, t0.AddHours(4), method: WithdrawalMethod.CardRefund);
+    // excluded: other status, never approved (no payout), on either rail
     await Withdrawal(WithdrawStatus.Pending, t0);
     await Withdrawal(WithdrawStatus.Completed, t0);
     await Withdrawal(WithdrawStatus.RequireManualIntervention, t0);
-    await Withdrawal(WithdrawStatus.Processing, t0, method: WithdrawalMethod.CardRefund);
     await Withdrawal(WithdrawStatus.Processing, t0, fee: null);
+    await Withdrawal(WithdrawStatus.RequireManualIntervention, t0, method: WithdrawalMethod.CardRefund);
+    await Withdrawal(WithdrawStatus.Pending, t0, method: WithdrawalMethod.CardRefund);
+    await Withdrawal(WithdrawStatus.Processing, t0, method: WithdrawalMethod.CardRefund, fee: null);
 
     await using var db = postgres.Context();
     var repo = new WithdrawalRepository(db, NullLogger<WithdrawalRepository>.Instance);
 
-    var allRes = await repo.OpenPayNowPayoutIds(50);
+    var allRes = await repo.OpenPayoutIds(50);
     allRes.IsSuccess().Should().BeTrue();
     var all = allRes.SuccessOrDefault()!;
-    all.Should().Equal(oldest, middle, newest);
+    all.Should().Equal(oldest, cardOld, middle, cardNew, newest);
 
-    var cappedRes = await repo.OpenPayNowPayoutIds(2);
+    // bounded: card refunds take at most half of the cap, oldest first, interleaved
+    var cappedRes = await repo.OpenPayoutIds(2);
     cappedRes.IsSuccess().Should().BeTrue();
     var capped = cappedRes.SuccessOrDefault()!;
-    capped.Should().Equal(oldest, middle);
+    capped.Should().Equal(oldest, cardOld);
+    (await repo.OpenPayoutIds(1)).SuccessOrDefault()!.Should().Equal(oldest);
 
     // a recently re-checked payout moves behind never-checked / staler ones
     await using (var stamp = postgres.Context())
       await stamp.Withdrawals.Where(x => x.Id == oldest).ExecuteUpdateAsync(s => s.SetProperty(x => x.GatewayCheckedAt, DateTime.UtcNow));
-    var rotated = await repo.OpenPayNowPayoutIds(50);
+    var rotated = await repo.OpenPayoutIds(50);
     rotated.IsSuccess().Should().BeTrue();
-    rotated.SuccessOrDefault()!.Should().Equal(middle, newest, oldest);
+    rotated.SuccessOrDefault()!.Should().Equal(middle, cardOld, newest, cardNew, oldest);
+
+    // card refunds rotate by their own last look too
+    await using (var stamp = postgres.Context())
+      await stamp.Withdrawals.Where(x => x.Id == cardOld).ExecuteUpdateAsync(s => s.SetProperty(x => x.GatewayCheckedAt, DateTime.UtcNow));
+    (await repo.OpenPayoutIds(50)).SuccessOrDefault()!.Should().Equal(middle, cardNew, newest, cardOld, oldest);
   }
 
   [LocalPostgresFact]

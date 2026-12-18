@@ -3,6 +3,7 @@ using App.StartUp.Database;
 using App.Utility;
 using CSharp_Result;
 using Domain;
+using Domain.Transaction;
 using Domain.Wallet;
 using Domain.Withdrawal;
 using EntityFramework.Exceptions.Common;
@@ -265,6 +266,27 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
     }
   }
 
+  public async Task<Result<int>> TouchGatewayCheckedAt(Guid id, int attempt)
+  {
+    try
+    {
+      var processing = (byte)WithdrawStatus.Processing;
+      var now = DateTime.UtcNow;
+      var changed = await db
+        .Withdrawals.Where(x => x.Id == id && x.Status == processing && x.PayoutAttempt == attempt)
+        .ExecuteUpdateAsync(s => s.SetProperty(x => x.GatewayCheckedAt, now));
+      var tracked = db.ChangeTracker.Entries<WithdrawalData>().FirstOrDefault(e => e.Entity.Id == id);
+      if (tracked != null)
+        await tracked.ReloadAsync();
+      return changed;
+    }
+    catch (Exception e)
+    {
+      logger.LogError(e, "Failed stamping the last gateway check of Withdrawal '{Id}'", id);
+      return e;
+    }
+  }
+
   public async Task<Result<int>> ClearReconcileAttempts(Guid id, int attempt)
   {
     try
@@ -317,40 +339,138 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
     }
   }
 
-  // Open automated PayNow payouts (Processing with payout bookkeeping),
-  // least-recently-checked first (oldest first within ties), capped.
-  public async Task<Result<IReadOnlyList<Guid>>> OpenPayNowPayoutIds(int limit)
+  // Open automated payouts, capped at `limit`: PayNow payouts (Processing with
+  // payout bookkeeping) and legacy card-refund withdrawals still Processing
+  // with payout bookkeeping — their refunds were never swept, so ones whose
+  // create response was lost sat unresolved. Each list is least-recently-
+  // checked first (every card re-check stamps the withdrawal's
+  // GatewayCheckedAt), oldest first within ties. Card refunds take at most
+  // half of the cap and the two lists are interleaved, so neither rail can
+  // starve the other in a capped, time-boxed sweep.
+  public async Task<Result<IReadOnlyList<Guid>>> OpenPayoutIds(int limit)
   {
     try
     {
-      var processing = (byte)WithdrawStatus.Processing;
-      var payNow = (byte)WithdrawalMethod.PayNow;
-      var pieces = (byte)WithdrawalFlow.Pieces;
-      var legProcessing = (byte)WithdrawalLegStatus.Processing;
-      var payNowRail = (byte)WithdrawalLegRail.PayNow;
-      var ids = await db
-        .Withdrawals.AsNoTracking()
-        .Where(x => x.Status == processing && x.Method == payNow && x.Fee != null
-          || x.Flow == pieces && (x.Status == processing || x.Status == (byte)WithdrawStatus.RequireManualIntervention)
-            && x.Legs.Any(l => l.Rail == payNowRail && l.Status == legProcessing && l.Attempt > 0))
-        .Select(x => new { x.Id, x.CreatedAt, Checked = x.Flow == pieces
-          ? x.Legs.Where(l => l.Rail == payNowRail && l.Status == legProcessing).Min(l => l.GatewayCheckedAt)
-          : x.GatewayCheckedAt })
-        // never-checked first, then least recently checked (each re-check
-        // stamps GatewayCheckedAt), oldest first within ties: a few stuck
-        // old payouts can never starve the rest of a capped, time-boxed sweep
-        .OrderBy(x => x.Checked != null)
-        .ThenBy(x => x.Checked)
-        .ThenBy(x => x.CreatedAt)
-        .ThenBy(x => x.Id)
-        .Take(limit)
-        .Select(x => x.Id)
-        .ToListAsync();
-      return ids;
+      var cards = await this.OpenLegacyCardRefundIds(limit / 2);
+      var payNow = await this.OpenPayNowIds(limit - cards.Count);
+      var merged = new List<Guid>(payNow.Count + cards.Count);
+      for (var i = 0; i < Math.Max(payNow.Count, cards.Count); i++)
+      {
+        if (i < payNow.Count) merged.Add(payNow[i]);
+        if (i < cards.Count) merged.Add(cards[i]);
+      }
+      return merged;
     }
     catch (Exception e)
     {
-      logger.LogError(e, "Failed listing open PayNow payouts");
+      logger.LogError(e, "Failed listing open payouts");
+      return e;
+    }
+  }
+
+  private async Task<List<Guid>> OpenLegacyCardRefundIds(int limit)
+  {
+    if (limit <= 0) return [];
+    var processing = (byte)WithdrawStatus.Processing;
+    var card = (byte)WithdrawalMethod.CardRefund;
+    var legacy = (byte)WithdrawalFlow.Legacy;
+    return await db
+      .Withdrawals.AsNoTracking()
+      .Where(x => x.Flow == legacy && x.Status == processing && x.Method == card && x.Fee != null)
+      .OrderBy(x => x.GatewayCheckedAt != null)
+      .ThenBy(x => x.GatewayCheckedAt)
+      .ThenBy(x => x.CreatedAt)
+      .ThenBy(x => x.Id)
+      .Take(limit)
+      .Select(x => x.Id)
+      .ToListAsync();
+  }
+
+  private async Task<List<Guid>> OpenPayNowIds(int limit)
+  {
+    if (limit <= 0) return [];
+    var processing = (byte)WithdrawStatus.Processing;
+    var payNow = (byte)WithdrawalMethod.PayNow;
+    var pieces = (byte)WithdrawalFlow.Pieces;
+    var legProcessing = (byte)WithdrawalLegStatus.Processing;
+    var payNowRail = (byte)WithdrawalLegRail.PayNow;
+    var ids = await db
+      .Withdrawals.AsNoTracking()
+      .Where(x => x.Status == processing && x.Method == payNow && x.Fee != null
+        || x.Flow == pieces && (x.Status == processing || x.Status == (byte)WithdrawStatus.RequireManualIntervention)
+          && x.Legs.Any(l => l.Rail == payNowRail && l.Status == legProcessing && l.Attempt > 0))
+      .Select(x => new { x.Id, x.CreatedAt, Checked = x.Flow == pieces
+        ? x.Legs.Where(l => l.Rail == payNowRail && l.Status == legProcessing).Min(l => l.GatewayCheckedAt)
+        : x.GatewayCheckedAt })
+      // never-checked first, then least recently checked (each re-check
+      // stamps GatewayCheckedAt), oldest first within ties: a few stuck
+      // old payouts can never starve the rest of a capped, time-boxed sweep
+      .OrderBy(x => x.Checked != null)
+      .ThenBy(x => x.Checked)
+      .ThenBy(x => x.CreatedAt)
+      .ThenBy(x => x.Id)
+      .Take(limit)
+      .Select(x => x.Id)
+      .ToListAsync();
+    return ids;
+  }
+
+  public async Task<Result<LegacyFunding>> LegacyFunding(Guid walletId, Guid? withdrawalId)
+  {
+    try
+    {
+      var promotional = (short)TransactionType.Promotional;
+      var wallet = await db.Wallets.AsNoTracking().Where(w => w.Id == walletId)
+        .Select(w => new { w.Usable, w.BookingReserve, w.WithdrawReserve }).SingleOrDefaultAsync();
+      if (wallet == null) return new EntityNotFound("Wallet not found", typeof(WalletPrincipal), walletId.ToString()).ToException();
+      var promo = await db.Transactions.AsNoTracking()
+        .Where(t => t.WalletId == walletId && t.TransactionType == promotional && t.To == Accounts.Usable.DisplayName)
+        .SumAsync(t => (decimal?)t.Amount) ?? 0m;
+      decimal? reservedFromPromo = null;
+      if (withdrawalId is { } id)
+      {
+        // the lots this withdrawal's request moved into the withdrawal reserve
+        var request = (short)TransactionType.WithdrawRequest;
+        var reserve = (short)Domain.Wallet.Lots.LotContainer.WithdrawReserve;
+        var slices = await db.LotMovements.AsNoTracking()
+          .Where(m => m.Transaction.WithdrawalId == id && m.Transaction.TransactionType == request && m.ToContainer == reserve)
+          .Select(m => new { m.Amount, m.Lot.Source }).ToListAsync();
+        if (slices.Count > 0)
+          reservedFromPromo = slices.Where(s => s.Source == (short)Domain.Wallet.Lots.LotSource.Promo).Sum(s => s.Amount);
+      }
+      // Promotional credit still counted against withdrawals. Persisted lots and
+      // movements are never trusted for this (their history cannot prove its own
+      // completeness); only a replay of the wallet's LEDGER — the source of
+      // truth — with the same pure LedgerReplay the pieces cutover uses, and
+      // only when it reports NO issue at all (no unmatched reversal, no
+      // ambiguity, no metadata problem), holds no Unknown-origin piece (a
+      // reversal whose promo lineage was lost) and equals the wallet's balances
+      // exactly. Promo only stops counting when a booking, fee or outflow
+      // consumed it: promo pieces still in any container count, AND promo the
+      // replay shows leaving through a withdrawal (oldest-first attribution of
+      // a historical payout) keeps counting, so it can never be withdrawn a
+      // second time as the cash it displaced. Otherwise the lifetime total
+      // above stands (the conservative fallback).
+      var balance = new WalletRecord { Usable = wallet.Usable, BookingReserve = wallet.BookingReserve, WithdrawReserve = wallet.WithdrawReserve };
+      var fromPieces = false;
+      var loaded = await App.Modules.Wallets.Data.Lots.WalletPiecesReplay.Load(db, walletId);
+      if (loaded.Replay.Succeeded && loaded.Replay.Issues.IsEmpty && loaded.MetadataIssues.Count == 0
+          && loaded.Replay.State.Lots.All(l => l.Source != Domain.Wallet.Lots.LotSource.Unknown)
+          && Domain.Wallet.Lots.LotEngine.Matches(loaded.Replay.State, balance))
+      {
+        var promoLots = loaded.Replay.State.Lots.Where(l => l.Source == Domain.Wallet.Lots.LotSource.Promo).ToList();
+        var promoIds = promoLots.Select(l => l.Id).ToHashSet();
+        var paidOut = loaded.Replay.Movements
+          .Where(m => promoIds.Contains(m.LotId) && m.From == Domain.Wallet.Lots.LotContainer.WithdrawReserve && m.To == null)
+          .Sum(m => m.Amount);
+        promo = promoLots.Sum(l => l.Usable + l.BookingReserve + l.WithdrawReserve) + paidOut;
+        fromPieces = true;
+      }
+      return new LegacyFunding(promo, wallet.Usable, wallet.WithdrawReserve, reservedFromPromo, fromPieces);
+    }
+    catch (Exception e)
+    {
+      logger.LogError(e, "Failed reading the legacy funding of wallet {WalletId}", walletId);
       return e;
     }
   }

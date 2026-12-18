@@ -17,7 +17,7 @@ public class WithdrawalLegPokeProxy : DispatchProxy
     nameof(IWithdrawalService.Reconcile) => Reconcile((Guid)args![0]!, (bool)args[1]!),
     nameof(IWithdrawalService.FindIdByTransferId) => Task.FromResult<Result<Guid?>>(World.Store.Values.FirstOrDefault(p =>
       p.Legs.Any(l => l.Rail == WithdrawalLegRail.PayNow && l.Payout?.ConfirmationNumber == (string)args![0]!))?.Id),
-    nameof(IWithdrawalService.OpenPayNowPayoutIds) => Task.FromResult<Result<IReadOnlyList<Guid>>>(World.Store.Values
+    nameof(IWithdrawalService.OpenPayoutIds) => Task.FromResult<Result<IReadOnlyList<Guid>>>(World.Store.Values
       .Where(p => p.Legs.Any(l => l.Rail == WithdrawalLegRail.PayNow && l.Status == WithdrawalLegStatus.Processing)).Select(p => p.Id).ToArray()),
     _ => throw new InvalidOperationException("Unexpected poke service call: " + targetMethod.Name),
   };

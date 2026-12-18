@@ -134,12 +134,15 @@ public interface IWithdrawalService
   // countInconclusive = false (webhook pokes): an inconclusive lookup leaves
   // the withdrawal untouched — a poke can never advance the strike counter or
   // park it. Settle/fail decisions always come from the gateway GET.
-  Task<Result<WithdrawalPrincipal>> Reconcile(Guid id, bool countInconclusive = true);
+  // openPayoutSweep = true: the poke's sweep of OpenPayoutIds, which also
+  // re-checks legacy card refunds (a single payout event naming a card
+  // withdrawal is still ignored).
+  Task<Result<WithdrawalPrincipal>> Reconcile(Guid id, bool countInconclusive = true, bool openPayoutSweep = false);
 
   // Webhook poke helpers (see AirwallexWebhookService)
   Task<Result<Guid?>> FindIdByTransferId(string transferId);
 
-  Task<Result<IReadOnlyList<Guid>>> OpenPayNowPayoutIds(int limit);
+  Task<Result<IReadOnlyList<Guid>>> OpenPayoutIds(int limit);
 
   // Admin only: RequireManualIntervention -> Pending, after verifying at the
   // gateway that no live transfer exists

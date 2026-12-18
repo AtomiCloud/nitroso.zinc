@@ -250,7 +250,7 @@ public partial class AirwallexWebhookService(
 
   private async Task<Result<Unit>> PokeAllOpen(AirwallexEvent evt)
   {
-    var open = await withdrawalService.OpenPayNowPayoutIds(MaxSweepPerPoke);
+    var open = await withdrawalService.OpenPayoutIds(MaxSweepPerPoke);
     if (open.IsFailure())
     {
       logger.LogError(
@@ -287,7 +287,7 @@ public partial class AirwallexWebhookService(
         );
         break;
       }
-      var (r, _) = await PokeOneInOwnScope(evt, ids[i], "open payout sweep");
+      var (r, _) = await PokeOneInOwnScope(evt, ids[i], "open payout sweep", openPayoutSweep: true);
       if (r.IsFailure())
         infraFailure ??= r.FailureOrDefault();
     }
@@ -300,17 +300,19 @@ public partial class AirwallexWebhookService(
   private async Task<(Result<Unit> Outcome, bool Handled)> PokeOneInOwnScope(
     AirwallexEvent evt,
     Guid withdrawalId,
-    string hint
+    string hint,
+    bool openPayoutSweep = false
   )
   {
     if (scopeFactory == null)
-      return await PokeOne(withdrawalService, evt, withdrawalId, hint);
+      return await PokeOne(withdrawalService, evt, withdrawalId, hint, openPayoutSweep);
     using var scope = scopeFactory.CreateScope();
     return await PokeOne(
       scope.ServiceProvider.GetRequiredService<IWithdrawalService>(),
       evt,
       withdrawalId,
-      hint
+      hint,
+      openPayoutSweep
     );
   }
 
@@ -326,7 +328,8 @@ public partial class AirwallexWebhookService(
     IWithdrawalService service,
     AirwallexEvent evt,
     Guid withdrawalId,
-    string hint
+    string hint,
+    bool openPayoutSweep = false
   )
   {
     Result<WithdrawalPrincipal> result;
@@ -334,7 +337,7 @@ public partial class AirwallexWebhookService(
     {
       // countInconclusive: false => a poke can never advance the strike
       // counter or park a withdrawal
-      result = await service.Reconcile(withdrawalId, countInconclusive: false);
+      result = await service.Reconcile(withdrawalId, countInconclusive: false, openPayoutSweep: openPayoutSweep);
     }
     catch (Exception e)
     {

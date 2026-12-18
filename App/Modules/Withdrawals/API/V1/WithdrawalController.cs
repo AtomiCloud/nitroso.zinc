@@ -9,6 +9,7 @@ using App.Utility;
 using Asp.Versioning;
 using CSharp_Result;
 using Domain;
+using Domain.Exceptions;
 using Domain.Wallet;
 using Domain.Withdrawal;
 using Domain.Withdrawal.Pieces;
@@ -323,6 +324,9 @@ public partial class WithdrawalController(
         return this.ReturnUnitResult((Result<Unit>)new App.Error.V1.Unauthorized(
           "Pieces withdrawals require a human administrator to approve.", [], [new App.Error.Common.Scope(AuthRoles.Field, AuthRoles.Admin)]).ToException());
     }
+    if (req?.ExpectedLegs?.Any(l => l == null) == true)
+      return await OperationResponse(new WithdrawalPiecesException("legs_changed", 409,
+        "The approval snapshot contains an invalid leg. Reload and review the current legs."));
     var x = await service
       .Approve(id, this.RefundWindowDays, req?.PayeeName, req?.ExpectedLegs?.Select(l => new ExpectedWithdrawalLeg(
         l.LegId, Enum.TryParse<WithdrawalLegStatus>(l.Status, out var status) && Enum.IsDefined(status) ? status : (WithdrawalLegStatus)(-1),

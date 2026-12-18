@@ -40,6 +40,23 @@ public class WithdrawalResponsePrivacyTests
     proxy.Calls.Count(x => x == nameof(IWithdrawalService.Approve)).Should().Be(flow == WithdrawalFlow.Legacy ? 1 : 0);
   }
 
+  [Fact]
+  public async Task A_null_approval_snapshot_element_returns_conflict_before_execution()
+  {
+    var service = DispatchProxy.Create<IWithdrawalService, ServiceProxy>();
+    var proxy = (ServiceProxy)(object)service;
+    var controller = new WithdrawalController(service, new(), new(), new(), new(), new(), new(),
+      new WithdrawalImageEnricher(new NoFilesStorage()), null!, null!, new Snapshot<WithdrawalOption>(new()), new Auth("admin")) {
+      ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext {
+        User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, UserId)], "test")),
+      } },
+    };
+    var req = JsonSerializer.Deserialize<ApproveWithdrawalReq>("{\"expectedLegs\":[null]}", new JsonSerializerOptions(JsonSerializerDefaults.Web));
+    var result = await controller.Approve(Guid.NewGuid(), req);
+    result.Result.Should().BeOfType<StatusCodeResult>().Which.StatusCode.Should().Be(409);
+    proxy.Calls.Should().BeEmpty();
+  }
+
   [Theory]
   [InlineData(false)]
   [InlineData(true)]

@@ -133,6 +133,34 @@ public class WithdrawalPiecesSyncTests
   }
 
   [Fact]
+  public async Task A_slow_success_cannot_clear_the_failure_of_a_refresh_that_started_after_it()
+  {
+    var (sync, source, clock) = Make();
+    var release = new TaskCompletionSource();
+    var first = true;
+    source.Behave = async (ids, _) =>
+    {
+      if (first)
+      {
+        first = false;
+        await release.Task; // read A: started at Now, publishes late, pre-refund fact
+        return ids.ToDictionary(i => i, i => Fact(i, 50m));
+      }
+      throw new InvalidOperationException("the gateway failed"); // read B
+    };
+    var a = sync.Sync(WalletId0, "u", One, true);
+    clock[0] = Now.AddSeconds(10);
+    (await sync.Sync(WalletId0, "u", One, true)).Verified.Should().BeFalse(); // B failed
+    release.SetResult();
+    await a;
+    clock[0] = Now.AddSeconds(11);
+    source.Behave = (_, _) => throw new InvalidOperationException("still down");
+    var served = await sync.Sync(WalletId0, "u", One, false);
+    served.Verified.Should().BeFalse(); // the old SGD 50 is not served as fresh
+    served.Facts["int_1"].Verified.Should().BeFalse();
+  }
+
+  [Fact]
   public async Task Facts_are_stamped_when_the_read_began_not_when_the_batch_ended()
   {
     var (sync, source, clock) = Make();

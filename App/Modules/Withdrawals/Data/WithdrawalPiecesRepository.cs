@@ -47,12 +47,17 @@ public class WithdrawalPiecesRepository(MainDbContext db, ILogger<WithdrawalPiec
     var paymentIds = lots.Where(l => l.PaymentId != null).Select(l => l.PaymentId!.Value).Distinct().ToArray();
     // only THIS wallet's payments: a lot pointing at someone else's payment
     // must never borrow that payment's card details or refund room
-    var payments = await db.Payments.AsNoTracking().Where(p => p.WalletId == wallet.Id && paymentIds.Contains(p.Id))
+    var linked = await db.Payments.AsNoTracking().Where(p => p.WalletId == wallet.Id && paymentIds.Contains(p.Id))
+      .Select(p => p.ExternalReference).Distinct().ToArrayAsync(ct);
+    // every payment row of THIS wallet on those gateway intents, with or without
+    // a lot of its own: their refund fragments claim the same intent's room
+    var payments = await db.Payments.AsNoTracking().Where(p => p.WalletId == wallet.Id && linked.Contains(p.ExternalReference))
       .Select(p => new
       {
         p.Id, p.ExternalReference, p.Gateway, p.Status, p.CapturedAmount, p.CardBrand, p.CardLast4,
       }).ToArrayAsync(ct);
-    var fragments = await db.WithdrawalRefunds.AsNoTracking().Where(f => paymentIds.Contains(f.PaymentId))
+    var allPaymentIds = payments.Select(p => p.Id).ToArray();
+    var fragments = await db.WithdrawalRefunds.AsNoTracking().Where(f => allPaymentIds.Contains(f.PaymentId))
       .ToArrayAsync(ct);
     if (tx != null)
       await tx.CommitAsync(ct);

@@ -1134,6 +1134,18 @@ public class WalletPiecesLiveTests(WalletPiecesLivePostgres postgres)
     quote.PayNowLeg!.Parts.Single().Amount.Should().Be(5m);
     (await repo.Load("nobody-" + wallet)).Get().Should().BeNull();
 
+    // a same-wallet sibling payment row on the same intent WITHOUT a lot is still read
+    var sibling = Guid.NewGuid();
+    db.Payments.Add(Payment(wallet, sibling, LotSource.Card, DateTime.UtcNow));
+    await db.SaveChangesAsync();
+    await db.Payments.Where(p => p.Id == sibling).ExecuteUpdateAsync(s => s
+      .SetProperty(p => p.Gateway, "Airwallex").SetProperty(p => p.ExternalReference, "int_live")
+      .SetProperty(p => p.Status, "SUCCEEDED").SetProperty(p => p.CapturedAmount, 50m));
+    (await repo.Load(user)).Get()!.Payments.Should().ContainKey(sibling);
+    await db.Payments.Where(p => p.Id == sibling).ExecuteUpdateAsync(s => s.SetProperty(p => p.ExternalReference, "int_other"));
+    (await repo.Load(user)).Get()!.Payments.Should().NotContainKey(sibling);
+    db.ChangeTracker.Clear();
+
     // inside a caller's transaction (Z6 create) the snapshot is reused, no nested transaction
     await using (var caller = await db.Database.BeginTransactionAsync(global::System.Data.IsolationLevel.RepeatableRead))
     {

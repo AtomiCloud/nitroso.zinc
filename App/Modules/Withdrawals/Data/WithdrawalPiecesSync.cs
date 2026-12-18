@@ -36,57 +36,88 @@ public class WithdrawalPiecesSync(
   public static readonly TimeSpan FreshFor = TimeSpan.FromSeconds(60);
   private static readonly TimeSpan LastKnownFor = TimeSpan.FromHours(24);
 
-  // a fact the gateway vouched for (Verified) and when we read it
-  private record Known(GatewayIntentFact Fact, DateTime ReadAt, bool Suspect = false);
+  // A fact the gateway vouched for (Verified) and when its read STARTED.
+  // FailedAt: the start of the latest refresh of this intent that FAILED. A fact
+  // is vouched for only if no refresh that started after it has failed: then it
+  // may be stale, so it is last-known (never fresh) until a newer read succeeds.
+  // The failure is kept apart from the fact so it counts even when it happens
+  // before the fact is published (a slower earlier read finishing afterwards).
+  private record Known(GatewayIntentFact Fact, DateTime ReadAt, DateTime? FailedAt = null)
+  {
+    public bool Vouched => this.FailedAt is not { } f || f <= this.ReadAt;
+  }
 
-  // serialises the check-then-set of a fact
+  // serialises every check-then-set
   private static readonly object Gate = new();
 
   private TimeProvider Clock => clock ?? TimeProvider.System;
 
   private static string KnownKey(Guid walletId, string intentId) => $"pieces-sync:known:{walletId}:{intentId}";
 
-  private Known? Recall(Guid walletId, string intentId) =>
-    cache.TryGetValue(KnownKey(walletId, intentId), out Known? k) ? k : null;
+  private static string FailedKey(Guid walletId, string intentId) => $"pieces-sync:failed:{walletId}:{intentId}";
+
+  // ONE consistent look at what is known: decisions and the answer are made
+  // from this snapshot, never from separate re-reads of the cache
+  private Dictionary<string, Known> Snapshot(Guid walletId, IReadOnlyCollection<string> intentIds)
+  {
+    var snap = new Dictionary<string, Known>(StringComparer.Ordinal);
+    lock (Gate)
+      foreach (var id in intentIds)
+        if (cache.TryGetValue(KnownKey(walletId, id), out Known? k) && k != null)
+          snap[id] = cache.TryGetValue(FailedKey(walletId, id), out DateTime failed) ? k with { FailedAt = failed } : k;
+    return snap;
+  }
 
   // keeps the newest read: an older batch finishing late cannot overwrite it
   private void Remember(Guid walletId, string intentId, GatewayIntentFact fact, DateTime readAt)
   {
     lock (Gate)
     {
-      var existing = this.Recall(walletId, intentId);
+      cache.TryGetValue(KnownKey(walletId, intentId), out Known? existing);
       if (existing == null || existing.ReadAt <= readAt)
         cache.Set(KnownKey(walletId, intentId), new Known(fact, readAt), LastKnownFor);
     }
   }
 
-  // a refresh of this intent failed: keep the fact as last-known, stop serving it as fresh
-  private void Suspect(Guid walletId, string intentId, DateTime startedAt)
+  // a refresh of this intent that started at `startedAt` failed
+  private void Fail(Guid walletId, string intentId, DateTime startedAt)
   {
     lock (Gate)
     {
-      var existing = this.Recall(walletId, intentId);
-      if (existing != null && existing.ReadAt <= startedAt && !existing.Suspect)
-        cache.Set(KnownKey(walletId, intentId), existing with { Suspect = true }, LastKnownFor);
+      var latest = cache.TryGetValue(FailedKey(walletId, intentId), out DateTime f) && f > startedAt ? f : startedAt;
+      cache.Set(FailedKey(walletId, intentId), latest, LastKnownFor);
     }
   }
 
-  // the facts we hold for these intents; `isFresh` says which were just vouched
-  // for (they stay Verified), the rest are last-known (flagged unverified)
-  private PiecesSyncResult FromKnown(Guid walletId, IReadOnlyCollection<string> intentIds, DateTime now, Func<string, bool> isFresh)
+  // The facts we hold for these intents, from one snapshot. `justRead` says
+  // which intents a read just vouched for; everything else (and any fact with a
+  // later failed refresh) is last-known and flagged unverified.
+  private static PiecesSyncResult Assemble(
+    Dictionary<string, Known> snap,
+    IReadOnlyCollection<string> intentIds,
+    DateTime now,
+    Func<string, bool> justRead
+  )
   {
     var facts = new Dictionary<string, GatewayIntentFact>(StringComparer.Ordinal);
     var times = new List<DateTime>();
+    var verified = true;
     foreach (var id in intentIds)
-      if (this.Recall(walletId, id) is { } k)
+    {
+      if (!snap.TryGetValue(id, out var k))
       {
-        facts[id] = isFresh(id) ? k.Fact : k.Fact with { Verified = false };
-        times.Add(k.ReadAt);
+        verified = false;
+        continue;
       }
+      var ok = justRead(id) && k.Vouched;
+      facts[id] = ok ? k.Fact : k.Fact with { Verified = false };
+      verified &= ok;
+      times.Add(k.ReadAt);
+    }
     return new PiecesSyncResult
     {
       SyncedAt = times.Count == 0 ? now : times.Min(),
-      Verified = intentIds.All(id => isFresh(id) && facts.ContainsKey(id)),
+      Verified = verified,
       Facts = facts,
     };
   }
@@ -100,11 +131,12 @@ public class WithdrawalPiecesSync(
   )
   {
     var start = this.Clock.GetUtcNow().UtcDateTime;
-    if (
-      !fresh
-      && intentIds.All(id => this.Recall(walletId, id) is { Suspect: false } k && start - k.ReadAt < FreshFor && start >= k.ReadAt)
-    )
-      return this.FromKnown(walletId, intentIds, start, _ => true);
+    if (!fresh)
+    {
+      var snap = this.Snapshot(walletId, intentIds);
+      if (intentIds.All(id => snap.TryGetValue(id, out var k) && k.Vouched && start >= k.ReadAt && start - k.ReadAt < FreshFor))
+        return Assemble(snap, intentIds, start, _ => true);
+    }
 
     using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
     budget.CancelAfter(config.SyncTimeout);
@@ -116,9 +148,14 @@ public class WithdrawalPiecesSync(
         if (facts.TryGetValue(id, out var fact) && fact.Verified)
           this.Remember(walletId, id, fact, start); // when the read began, not when it ended
         else
-          this.Suspect(walletId, id, start);
+          this.Fail(walletId, id, start);
       // every intent we hold a fact for: just read (verified) or last-known (flagged)
-      return this.FromKnown(walletId, intentIds, now, id => facts.TryGetValue(id, out var f) && f.Verified && this.Recall(walletId, id) is { Suspect: false } k && k.ReadAt >= start);
+      return Assemble(
+        this.Snapshot(walletId, intentIds),
+        intentIds,
+        now,
+        id => facts.TryGetValue(id, out var f) && f.Verified
+      );
     }
     catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
     {
@@ -130,8 +167,8 @@ public class WithdrawalPiecesSync(
         e.GetType().Name
       );
       foreach (var id in intentIds)
-        this.Suspect(walletId, id, start);
-      return this.FromKnown(walletId, intentIds, this.Clock.GetUtcNow().UtcDateTime, _ => false);
+        this.Fail(walletId, id, start);
+      return Assemble(this.Snapshot(walletId, intentIds), intentIds, this.Clock.GetUtcNow().UtcDateTime, _ => false);
     }
   }
 }

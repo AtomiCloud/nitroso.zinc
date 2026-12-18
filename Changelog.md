@@ -1,3 +1,10 @@
+## [1.85.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.85.0...v1.85.1) (2026-12-18)
+
+
+### 🐛 Bug Fixes 🐛
+
+* send every Airwallex amount with exactly two decimals (PayNow 011) ([#103](https://github.com/AtomiCloud/nitroso.zinc/issues/103)) ([7d395f5](https://github.com/AtomiCloud/nitroso.zinc/commit/7d395f52a9230294f9c621b0b7e48fd6fc3bef12))
+
 ## [1.85.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.84.0...v1.85.0) (2026-12-18)
 
 

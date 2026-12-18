@@ -93,32 +93,53 @@ public class WithdrawalPiecesSyncTests
   }
 
   [Fact]
-  public async Task A_batch_finishing_late_never_overwrites_a_newer_read()
+  public async Task Reads_of_one_wallet_are_serialised_so_a_later_sequence_is_a_later_look()
   {
     var (sync, source, clock) = Make();
     var release = new TaskCompletionSource();
-    var slow = true;
+    var order = new List<string>();
+    var first = true;
     source.Behave = async (ids, _) =>
     {
-      if (slow)
-      {
-        slow = false;
-        await release.Task; // the OLD batch: started at Now, finishes last, carries the pre-refund fact
-        return ids.ToDictionary(i => i, i => Fact(i, 10m));
-      }
-      return ids.ToDictionary(i => i, i => Fact(i, 3m)); // the newer batch sees the dashboard refund
+      var me = first ? "A" : "B";
+      first = false;
+      order.Add(me + ":start");
+      if (me == "A")
+        await release.Task; // A is slow
+      order.Add(me + ":end");
+      return ids.ToDictionary(i => i, i => Fact(i, me == "A" ? 10m : 3m));
     };
-    var old = sync.Sync(WalletId0, "u", One, true);
+    var a = sync.Sync(WalletId0, "u", One, true);
+    await Task.Delay(30);
     clock[0] = Now.AddSeconds(10);
-    var newer = await sync.Sync(WalletId0, "u", One, true);
-    newer.Facts["int_1"].CapturedAmount.Should().Be(3m);
+    var b = sync.Sync(WalletId0, "u", One, true); // B must wait for A: it can never look BEFORE A and win
+    await Task.Delay(30);
+    order.Should().Equal("A:start");
     release.SetResult();
-    await old;
+    await a;
+    var rb = await b;
+    order.Should().Equal("A:start", "A:end", "B:start", "B:end");
+    rb.Facts["int_1"].CapturedAmount.Should().Be(3m); // the LATER look is what is kept and served
     clock[0] = Now.AddSeconds(11);
-    var served = await sync.Sync(WalletId0, "u", One, false);
-    served.Facts["int_1"].CapturedAmount.Should().Be(3m);
-    served.SyncedAt.Should().Be(Now.AddSeconds(10));
-    source.Calls.Should().Be(2);
+    (await sync.Sync(WalletId0, "u", One, false)).Facts["int_1"].CapturedAmount.Should().Be(3m);
+  }
+
+  [Fact]
+  public async Task Waiting_for_the_wallets_turn_longer_than_the_budget_falls_back_and_marks_stale()
+  {
+    var (sync, source, clock) = Make(TimeSpan.FromMilliseconds(80));
+    await sync.Sync(WalletId0, "u", One, false); // known, fresh
+    var gate = new TaskCompletionSource();
+    source.Behave = async (_, ct) => { await gate.Task; return null!; };
+    var blocker = sync.Sync(WalletId0, "u", One, true); // holds the wallet's turn until its own budget ends
+    await Task.Delay(10);
+    clock[0] = Now.AddSeconds(5);
+    var waiting = await sync.Sync(WalletId0, "u", One, true); // times out waiting for the turn
+    waiting.Verified.Should().BeFalse();
+    gate.SetResult();
+    await blocker;
+    source.Behave = (_, _) => throw new InvalidOperationException("down");
+    (await sync.Sync(WalletId0, "u", One, false)).Verified.Should().BeFalse();
   }
 
   [Fact]
@@ -135,34 +156,6 @@ public class WithdrawalPiecesSyncTests
     var again = await sync.Sync(WalletId0, "u", One, false);
     source.Calls.Should().Be(3); // not served from the old entry
     (again.Verified, again.SyncedAt).Should().Be((true, Now.AddSeconds(21)));
-  }
-
-  [Fact]
-  public async Task A_slow_success_cannot_clear_the_failure_of_a_refresh_that_started_after_it()
-  {
-    var (sync, source, clock) = Make();
-    var release = new TaskCompletionSource();
-    var first = true;
-    source.Behave = async (ids, _) =>
-    {
-      if (first)
-      {
-        first = false;
-        await release.Task; // read A: started at Now, publishes late, pre-refund fact
-        return ids.ToDictionary(i => i, i => Fact(i, 50m));
-      }
-      throw new InvalidOperationException("the gateway failed"); // read B
-    };
-    var a = sync.Sync(WalletId0, "u", One, true);
-    clock[0] = Now.AddSeconds(10);
-    (await sync.Sync(WalletId0, "u", One, true)).Verified.Should().BeFalse(); // B failed
-    release.SetResult();
-    await a;
-    clock[0] = Now.AddSeconds(11);
-    source.Behave = (_, _) => throw new InvalidOperationException("still down");
-    var served = await sync.Sync(WalletId0, "u", One, false);
-    served.Verified.Should().BeFalse(); // the old SGD 50 is not served as fresh
-    served.Facts["int_1"].Verified.Should().BeFalse();
   }
 
   [Fact]

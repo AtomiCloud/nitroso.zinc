@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Domain.Payment;
 using Domain.Withdrawal.Pieces;
 using Microsoft.Extensions.Caching.Memory;
@@ -131,6 +132,11 @@ public class WithdrawalPiecesSync(
     };
   }
 
+  // reads of one wallet go through the gateway ONE AT A TIME, so the order in
+  // which their sequence numbers are taken IS the order the gateway was
+  // observed in (a later sequence is a later look, never an older one)
+  private static readonly ConcurrentDictionary<Guid, SemaphoreSlim> ReadLocks = new();
+
   public async Task<PiecesSyncResult> Sync(
     Guid walletId,
     string userId,
@@ -139,20 +145,25 @@ public class WithdrawalPiecesSync(
     CancellationToken ct = default
   )
   {
-    var start = this.Clock.GetUtcNow().UtcDateTime;
-    var stamp = this.Clock.GetTimestamp();
-    var seq = Interlocked.Increment(ref sequence);
-    if (!fresh)
-    {
-      var snap = this.Snapshot(walletId, intentIds);
-      if (intentIds.All(id => snap.TryGetValue(id, out var k) && k.Vouched && this.Age(k.Stamp, stamp) is { } age && age >= TimeSpan.Zero && age < FreshFor))
-        return Assemble(snap, intentIds, start, _ => true);
-    }
+    if (!fresh && this.TryServeFresh(walletId, intentIds) is { } hit)
+      return hit;
 
     using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
     budget.CancelAfter(config.SyncTimeout);
+    var readLock = ReadLocks.GetOrAdd(walletId, _ => new SemaphoreSlim(1, 1));
+    var held = false;
+    long seq = 0;
     try
     {
+      await readLock.WaitAsync(budget.Token);
+      held = true;
+      // somebody may have refreshed while we waited for our turn
+      if (!fresh && this.TryServeFresh(walletId, intentIds) is { } meanwhile)
+        return meanwhile;
+
+      var start = this.Clock.GetUtcNow().UtcDateTime;
+      var stamp = this.Clock.GetTimestamp();
+      seq = Interlocked.Increment(ref sequence);
       var facts = await source.Fetch(walletId, intentIds, true, budget.Token);
       var now = this.Clock.GetUtcNow().UtcDateTime;
       foreach (var id in intentIds)
@@ -172,8 +183,7 @@ public class WithdrawalPiecesSync(
     {
       // the caller gave up: nothing is answered, but a refresh that did not
       // complete means these facts may be stale: they stop being fresh
-      foreach (var id in intentIds)
-        this.Fail(walletId, id, seq);
+      this.FailAll(walletId, intentIds, seq);
       throw;
     }
     catch (Exception e)
@@ -185,9 +195,32 @@ public class WithdrawalPiecesSync(
         walletId,
         e.GetType().Name
       );
-      foreach (var id in intentIds)
-        this.Fail(walletId, id, seq);
+      this.FailAll(walletId, intentIds, seq);
       return Assemble(this.Snapshot(walletId, intentIds), intentIds, this.Clock.GetUtcNow().UtcDateTime, _ => false);
     }
+    finally
+    {
+      if (held)
+        readLock.Release();
+    }
+  }
+
+  // seq 0 = the read never started (e.g. waiting for its turn timed out): the
+  // failure then takes the next number, which is later than every read finished so far
+  private void FailAll(Guid walletId, IReadOnlyCollection<string> intentIds, long seq)
+  {
+    var at = seq != 0 ? seq : Interlocked.Increment(ref sequence);
+    foreach (var id in intentIds)
+      this.Fail(walletId, id, at);
+  }
+
+  private PiecesSyncResult? TryServeFresh(Guid walletId, IReadOnlyCollection<string> intentIds)
+  {
+    var now = this.Clock.GetUtcNow().UtcDateTime;
+    var stamp = this.Clock.GetTimestamp();
+    var snap = this.Snapshot(walletId, intentIds);
+    return intentIds.All(id => snap.TryGetValue(id, out var k) && k.Vouched && this.Age(k.Stamp, stamp) is { } age && age >= TimeSpan.Zero && age < FreshFor)
+      ? Assemble(snap, intentIds, now, _ => true)
+      : null;
   }
 }

@@ -23,8 +23,10 @@ public class DatabaseServiceTests
     var b = new NpgsqlConnectionStringBuilder(DatabaseService.ConnectionString(Opts()));
     b.ConnectionIdleLifetime.Should().Be(60);
     b.ConnectionPruningInterval.Should().Be(10);
+    b.MinPoolSize.Should().Be(0);
+    // an idle pool drains within ~2 x IdleLifetime (+ one pruning tick);
     // Neon suspends an idle compute after 300 s by default
-    (b.ConnectionIdleLifetime + b.ConnectionPruningInterval).Should().BeLessThan(300);
+    (2 * b.ConnectionIdleLifetime + b.ConnectionPruningInterval).Should().BeLessThan(300);
   }
 
   [Fact]

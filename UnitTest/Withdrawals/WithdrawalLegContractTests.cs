@@ -118,5 +118,9 @@ public class WithdrawalLegContractTests
     var lateFailure = paynow with { PayoutReceipt = "old.pdf", Payout = paynow.Payout! with { GatewayStatus = "RETURNED" } };
     lateFailure.ToRes().Receipt.Should().BeNull();
     (lateFailure with { Receipt = "manual-proof.png" }).ToRes().Receipt!.Key.Should().Be("manual-proof.png");
+    var paidByHand = lateFailure with { Status = WithdrawalLegStatus.Completed, Receipt = "manual-proof.png" };
+    paidByHand.ToRes().DefinitivelyFailed.Should().BeFalse();
+    paidByHand.ToRes().Payout!.DefinitivelyFailed.Should().BeFalse();
+    paidByHand.ToRes().Payout!.GatewayStatus.Should().Be("RETURNED", "raw gateway audit remains available");
   }
 }

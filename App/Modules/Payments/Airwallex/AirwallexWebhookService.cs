@@ -250,7 +250,7 @@ public partial class AirwallexWebhookService(
 
   private async Task<Result<Unit>> PokeAllOpen(AirwallexEvent evt)
   {
-    var open = await withdrawalService.OpenPayNowPayoutIds(MaxSweepPerPoke);
+    var open = await withdrawalService.OpenPayoutIds(MaxSweepPerPoke);
     if (open.IsFailure())
     {
       logger.LogError(

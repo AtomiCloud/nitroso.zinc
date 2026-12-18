@@ -420,8 +420,12 @@ public class UserWipeServiceTests
     public Task<Result<Guid?>> FindIdByTransferId(string transferId) =>
       throw new NotImplementedException();
 
-    public Task<Result<IReadOnlyList<Guid>>> OpenPayNowPayoutIds(int limit) =>
+    public Task<Result<IReadOnlyList<Guid>>> OpenPayoutIds(int limit) =>
       throw new NotImplementedException();
+
+    public LegacyFunding Funding { get; set; } = new(0m, 1_000_000m, 0m, null);
+    public Task<Result<LegacyFunding>> LegacyFunding(Guid walletId, Guid? withdrawalId) =>
+      Task.FromResult<Result<LegacyFunding>>(Funding);
 
     public Task<Result<int>> ClearReconcileAttempts(Guid id, int attempt) =>
       throw new NotImplementedException();

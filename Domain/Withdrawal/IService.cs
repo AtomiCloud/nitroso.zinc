@@ -139,7 +139,7 @@ public interface IWithdrawalService
   // Webhook poke helpers (see AirwallexWebhookService)
   Task<Result<Guid?>> FindIdByTransferId(string transferId);
 
-  Task<Result<IReadOnlyList<Guid>>> OpenPayNowPayoutIds(int limit);
+  Task<Result<IReadOnlyList<Guid>>> OpenPayoutIds(int limit);
 
   // Admin only: RequireManualIntervention -> Pending, after verifying at the
   // gateway that no live transfer exists

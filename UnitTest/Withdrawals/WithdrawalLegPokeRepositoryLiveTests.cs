@@ -35,10 +35,10 @@ public class WithdrawalLegPokeRepositoryLiveTests(WalletPiecesLivePostgres postg
     var transfer = (await rig.Read(mixed.Id)).Legs.Single(l => l.Rail == WithdrawalLegRail.PayNow).Payout!.ConfirmationNumber!;
     (await repo.FindIdByTransferId(transfer)).Get().Should().Be(mixed.Id);
     (await repo.FindIdByTransferId(cardLeg.Refund!.AirwallexRefundId!)).Get().Should().BeNull();
-    (await repo.OpenPayNowPayoutIds(2)).Get().Should().Equal(mixed.Id, other.Id).And.NotContain(pending.Id);
+    (await repo.OpenPayoutIds(2)).Get().Should().Equal(mixed.Id, other.Id).And.NotContain(pending.Id);
     rig.Gateway.RefundStatusAnswer = _ => throw new InvalidOperationException("payout pokes must not fetch cards");
     (await rig.Run(s => s.Reconcile(mixed.Id, false))).IsSuccess().Should().BeTrue();
-    (await repo.OpenPayNowPayoutIds(2)).Get().Should().Equal(other.Id, mixed.Id);
+    (await repo.OpenPayoutIds(2)).Get().Should().Equal(other.Id, mixed.Id);
     (await rig.Read(mixed.Id)).Legs.Single(l => l.Rail == WithdrawalLegRail.PayNow).Payout!.ReconcileAttempts.Should().Be(0);
     await kit.AssertInvariant(rig.Wallet);
   }

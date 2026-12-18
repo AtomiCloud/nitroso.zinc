@@ -1303,8 +1303,8 @@ public class WithdrawalService(
   public Task<Result<Guid?>> FindIdByTransferId(string transferId) =>
     repo.FindIdByTransferId(transferId);
 
-  public Task<Result<IReadOnlyList<Guid>>> OpenPayNowPayoutIds(int limit) =>
-    repo.OpenPayNowPayoutIds(limit);
+  public Task<Result<IReadOnlyList<Guid>>> OpenPayoutIds(int limit) =>
+    repo.OpenPayoutIds(limit);
 
   // Reconciliation: asks the gateway what actually happened to a Processing
   // withdrawal's payout — the PayNow transfer, or each still-pending refund

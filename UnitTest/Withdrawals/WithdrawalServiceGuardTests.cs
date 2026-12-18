@@ -1452,7 +1452,11 @@ public class WithdrawalServiceGuardTests
         withdrawal != null && payout?.ConfirmationNumber == transferId ? withdrawal.Principal.Id : (Guid?)null));
     }
 
-    public Task<Result<IReadOnlyList<Guid>>> OpenPayNowPayoutIds(int limit)
+    public LegacyFunding Funding { get; set; } = new(0m, 1_000_000m, 0m, null);
+    public Task<Result<LegacyFunding>> LegacyFunding(Guid walletId, Guid? withdrawalId) =>
+      Task.FromResult<Result<LegacyFunding>>(Funding);
+
+    public Task<Result<IReadOnlyList<Guid>>> OpenPayoutIds(int limit)
     {
       LastOpenLimit = limit;
       var status = current ?? withdrawal?.Principal.Status.Status;

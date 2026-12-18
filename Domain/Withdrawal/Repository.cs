@@ -20,11 +20,19 @@ public interface IWithdrawalRepository
   );
 
   // Webhook poke lookups: the withdrawal whose payout carries this gateway
-  // transfer id (null = none), and the ids of open automated PayNow payouts
-  // (Processing with payout bookkeeping), oldest first, at most `limit`.
+  // transfer id (null = none), and the ids of open automated payouts, at most
+  // `limit`: PayNow payouts (Processing with payout bookkeeping, pieces PayNow
+  // legs included) least-recently-checked first, then legacy card-refund
+  // withdrawals still Processing (at most half the limit, oldest first) so
+  // their refunds are reconciled too.
   Task<Result<Guid?>> FindIdByTransferId(string transferId);
 
-  Task<Result<IReadOnlyList<Guid>>> OpenPayNowPayoutIds(int limit);
+  Task<Result<IReadOnlyList<Guid>>> OpenPayoutIds(int limit);
+
+  // The promotional exposure of a legacy withdrawal reserve (see
+  // LegacyPromoRule), read inside the caller's money transaction.
+  // `withdrawalId` null = no reserve yet (a create).
+  Task<Result<LegacyFunding>> LegacyFunding(Guid walletId, Guid? withdrawalId);
 
   Task<Result<Unit?>> Delete(Guid id);
 

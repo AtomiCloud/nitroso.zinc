@@ -3,6 +3,7 @@ using App.StartUp.Database;
 using App.Utility;
 using CSharp_Result;
 using Domain;
+using Domain.Transaction;
 using Domain.Wallet;
 using Domain.Withdrawal;
 using EntityFramework.Exceptions.Common;
@@ -319,7 +320,7 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
 
   // Open automated PayNow payouts (Processing with payout bookkeeping),
   // least-recently-checked first (oldest first within ties), capped.
-  public async Task<Result<IReadOnlyList<Guid>>> OpenPayNowPayoutIds(int limit)
+  public async Task<Result<IReadOnlyList<Guid>>> OpenPayoutIds(int limit)
   {
     try
     {
@@ -351,6 +352,38 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
     catch (Exception e)
     {
       logger.LogError(e, "Failed listing open PayNow payouts");
+      return e;
+    }
+  }
+
+  public async Task<Result<LegacyFunding>> LegacyFunding(Guid walletId, Guid? withdrawalId)
+  {
+    try
+    {
+      var promotional = (short)TransactionType.Promotional;
+      var wallet = await db.Wallets.AsNoTracking().Where(w => w.Id == walletId)
+        .Select(w => new { w.Usable, w.WithdrawReserve }).SingleOrDefaultAsync();
+      if (wallet == null) return new EntityNotFound("Wallet not found", typeof(WalletPrincipal), walletId.ToString()).ToException();
+      var promo = await db.Transactions.AsNoTracking()
+        .Where(t => t.WalletId == walletId && t.TransactionType == promotional && t.To == Accounts.Usable.DisplayName)
+        .SumAsync(t => (decimal?)t.Amount) ?? 0m;
+      decimal? reservedFromPromo = null;
+      if (withdrawalId is { } id)
+      {
+        // the lots this withdrawal's request moved into the withdrawal reserve
+        var request = (short)TransactionType.WithdrawRequest;
+        var reserve = (short)Domain.Wallet.Lots.LotContainer.WithdrawReserve;
+        var slices = await db.LotMovements.AsNoTracking()
+          .Where(m => m.Transaction.WithdrawalId == id && m.Transaction.TransactionType == request && m.ToContainer == reserve)
+          .Select(m => new { m.Amount, m.Lot.Source }).ToListAsync();
+        if (slices.Count > 0)
+          reservedFromPromo = slices.Where(s => s.Source == (short)Domain.Wallet.Lots.LotSource.Promo).Sum(s => s.Amount);
+      }
+      return new LegacyFunding(promo, wallet.Usable, wallet.WithdrawReserve, reservedFromPromo);
+    }
+    catch (Exception e)
+    {
+      logger.LogError(e, "Failed reading the legacy funding of wallet {WalletId}", walletId);
       return e;
     }
   }

@@ -42,6 +42,10 @@ public interface ITransactionGenerator
   // (a card refund definitively failed)
   public TransactionRecord ReturnWithdrawalPart(WithdrawalRecord record, decimal amount, string destination);
 
+  // single-source withdrawal settled with a smaller fair-share fee than was reserved:
+  // `amount` of the reserved fee went back to Usable
+  public TransactionRecord ReturnWithdrawalFeeAdjustment(WithdrawalRecord record, decimal amount);
+
   public TransactionRecord Deposit(PaymentPrincipal principal);
 
   public TransactionRecord DepositFeeCharge(PaymentPrincipal principal, decimal fee);
@@ -284,6 +288,23 @@ public class TransactionGenerator : ITransactionGenerator
         $"SGD {amount:0.00} of your withdrawal request of SGD {gross:0.00} could not be refunded to "
         + $"{destination}. SGD {amount:0.00} has been moved back to your Usable Account from your "
         + $"Withdraw Reserve Account; you can withdraw it by PayNow.",
+      Amount = amount,
+      Type = TransactionType.WithdrawReturned,
+      From = Accounts.WithdrawReserve.DisplayName,
+      To = Accounts.Usable.DisplayName,
+    };
+  }
+
+  public TransactionRecord ReturnWithdrawalFeeAdjustment(WithdrawalRecord record, decimal amount)
+  {
+    var gross = record.Amount;
+    return new TransactionRecord
+    {
+      Name = "Withdrawal Fee Adjusted",
+      Description =
+        $"SGD {amount:0.00} of the fee reserved for your withdrawal request of SGD {gross:0.00} was not "
+        + $"due, because part of it could not be refunded. SGD {amount:0.00} has been moved back to your "
+        + $"Usable Account from your Withdraw Reserve Account.",
       Amount = amount,
       Type = TransactionType.WithdrawReturned,
       From = Accounts.WithdrawReserve.DisplayName,

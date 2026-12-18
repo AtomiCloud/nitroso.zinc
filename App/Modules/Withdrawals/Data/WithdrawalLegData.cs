@@ -47,6 +47,8 @@ public class WithdrawalLegData
   public DateTime? DispatchStartedAt { get; set; }
   // single-source: when the gross went back to the wallet (status ReturnedToWallet)
   public DateTime? ReturnedAt { get; set; }
+  // single-source: part of the returned gross kept in the reserve as fair-share fee
+  [Precision(16, 8)] public decimal FeeRetained { get; set; }
   // at-most-once claim of the "card refund failed, withdraw by PayNow" email
   public DateTime? ReturnEmailClaimedAt { get; set; }
   public List<WithdrawalLegSliceData> Slices { get; set; } = [];

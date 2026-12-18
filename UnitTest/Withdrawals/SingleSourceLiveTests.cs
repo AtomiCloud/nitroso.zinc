@@ -80,30 +80,30 @@ public class SingleSourceLiveTests(WalletPiecesLivePostgres postgres)
     leg.ReturnedAt.Should().NotBeNull();
     leg.Refund!.Status.Should().Be(RefundFragmentStatus.Failed, "the failed fragment stays as evidence");
 
-    // exact books: 20 refunded, 30 (with its 1.25 fee) back on piece 2, no fee charged
+    // exact books (fair-share fee): 20 refunded, fee 2.5% of the 20 paid = 0.50 held back, 29.50 back on piece 2
     (await Sum(rig.Wallet, TransactionType.WithdrawComplete)).Should().Be(20m);
-    (await Sum(rig.Wallet, TransactionType.WithdrawFee)).Should().Be(0m);
-    (await Sum(rig.Wallet, TransactionType.WithdrawReturned)).Should().Be(30m);
+    (await Sum(rig.Wallet, TransactionType.WithdrawFee)).Should().Be(0.50m);
+    (await Sum(rig.Wallet, TransactionType.WithdrawReturned)).Should().Be(29.50m);
     (await kit.Books(rig.Wallet)).Rows.Single(t => t.TransactionType == (short)TransactionType.WithdrawReturned)
       .WithdrawalId.Should().Be(p.Id);
-    (await Wallet(rig.Wallet)).Should().Be((35m, 0m));
+    (await Wallet(rig.Wallet)).Should().Be((34.50m, 0m));
     var lots = (await kit.Lots(rig.Wallet)).ToDictionary(l => l.Id);
-    (lots[first.Lot].Usable, lots[second.Lot].Usable, lots[deposit.Lot].Usable).Should().Be((0m, 30m, 5m));
+    (lots[first.Lot].Usable, lots[second.Lot].Usable, lots[deposit.Lot].Usable).Should().Be((0m, 29.50m, 5m));
     lots.Values.Should().OnlyContain(l => l.WithdrawReserve == 0m);
     await kit.AssertInvariant(rig.Wallet);
 
     var sources = (await rig.Sources()).Sources;
-    sources.Select(s => (s.Key, s.Available)).Should().Equal(("paynow", 35m));
+    sources.Select(s => (s.Key, s.Available)).Should().Equal(("paynow", 34.50m));
     sources.Single().Reasons.Should().Contain("card_refund_failed");
 
     // the next money operation re-hydrates the pieces from movements incl. the return
-    var again = await rig.CreateSource("paynow", 35m);
+    var again = await rig.CreateSource("paynow", 34.50m);
     again.Legs.Single().Slices.Select(s => s.LotId).Should().BeEquivalentTo(new[] { second.Lot, deposit.Lot });
     await kit.AssertInvariant(rig.Wallet);
-    (await Wallet(rig.Wallet)).Should().Be((0m, 35m));
+    (await Wallet(rig.Wallet)).Should().Be((0m, 34.50m));
     var cancelled = await rig.Do(s => s.Cancel(again.Id, rig.User, "changed my mind"));
     cancelled.Status.Status.Should().Be(WithdrawStatus.Cancel);
-    (await Wallet(rig.Wallet)).Should().Be((35m, 0m));
+    (await Wallet(rig.Wallet)).Should().Be((34.50m, 0m));
     await kit.AssertInvariant(rig.Wallet);
   }
 

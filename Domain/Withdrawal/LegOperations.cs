@@ -42,8 +42,9 @@ public partial class WithdrawalLegService
         || p.Legs.Any(l => l.PostSettlementFailure || l.Status is WithdrawalLegStatus.Processing or WithdrawalLegStatus.Completed
           || (l.Attempt > 0 && !l.DefinitivelyFailed && l.Status is not (WithdrawalLegStatus.SwitchedToPayNow or WithdrawalLegStatus.ReturnedToWallet))))
         return Problem("withdrawal_in_flight", 409, "The reserve cannot be released while any leg has settled or may still move money.");
-      // Legs already returned to the wallet released their own slices: only the rest is still reserved.
-      var reserved = p.Record.Amount - p.Legs.Where(l => l.Status == WithdrawalLegStatus.ReturnedToWallet).Sum(l => l.Gross);
+      // Legs already returned to the wallet released their own slices (but for the fair-share fee they
+      // hold back, FeeRetained): only the rest is still reserved.
+      var reserved = p.Record.Amount - p.Legs.Where(l => l.Status == WithdrawalLegStatus.ReturnedToWallet).Sum(l => l.Gross - l.FeeRetained);
       if (reserved <= 0)
         return Problem("withdrawal_in_flight", 409, "Nothing of this withdrawal is still reserved.");
       var released = p.Record with { Amount = reserved };
@@ -56,7 +57,8 @@ public partial class WithdrawalLegService
       return await legsRepo.Save(p with {
         Status = new WithdrawalStatus { Status = reject ? WithdrawStatus.Rejected : WithdrawStatus.Cancel },
         Complete = new WithdrawalComplete { CompletedAt = Now, CompleterId = completerId, Note = note, Receipt = null },
-        Legs = p.Legs.Select(l => l.Status is WithdrawalLegStatus.SwitchedToPayNow or WithdrawalLegStatus.ReturnedToWallet ? l
+        // a reject/cancel also releases what returned legs still held back as fee
+        Legs = p.Legs.Select(l => l.Status is WithdrawalLegStatus.ReturnedToWallet ? l with { FeeRetained = 0 } : l.Status is WithdrawalLegStatus.SwitchedToPayNow ? l
           : l with { Status = WithdrawalLegStatus.Cancelled }).ToArray(), ManualReason = null,
       });
     });
@@ -241,7 +243,8 @@ public partial class WithdrawalLegService
       : returnStuck ? "card_refund_return_stuck" : returning ? "card_refund_returning" : null;
     if (p.ReserveCollectedAt == null && allReturned)
     {
-      if (legs.Sum(l => l.Gross) != p.Record.Amount)
+      // every returned leg gave back what it held: nothing may still be reserved as fee
+      if (legs.Sum(l => l.Gross) != p.Record.Amount || legs.Any(l => l.FeeRetained != 0))
         return Problem("pieces_unavailable", 409, "Returned legs do not match the withdrawal.");
       // Accounting fence: the whole reserve went back to the wallet, leg by leg.
       p = p with { ReserveCollectedAt = Now, Complete = new WithdrawalComplete {
@@ -251,16 +254,47 @@ public partial class WithdrawalLegService
     }
     if (p.ReserveCollectedAt == null && status == WithdrawStatus.Completed)
     {
-      // Legs returned to the wallet already released their own gross (fee included).
+      // Legs returned to the wallet already released their own gross, except what they hold back
+      // as fair-share fee (FeeRetained, see LegReturn): that is still reserved.
       var kept = legs.Where(l => !Returned(l)).ToArray();
       var returned = legs.Where(Returned).Sum(l => l.Gross);
-      var totalFee = kept.Sum(l => l.Fee);
+      var holders = NewestFirst(legs.Where(l => Returned(l) && l.FeeRetained > 0)).ToArray();
+      var retained = holders.Sum(l => l.FeeRetained);
+      var quotedFee = kept.Sum(l => l.Fee);
       var totalNet = kept.Where(l => l.Status != WithdrawalLegStatus.SwitchedToPayNow).Sum(l => l.Net);
+      // Fair share: the configured rate of what was actually paid out (kept legs, absorbed ones
+      // included, so all-succeed charges exactly the quote). A withdrawal without a persisted spec
+      // (created before the fair-share fee) collects its quoted fees as they are.
+      var totalFee = p.FeeSpec is { } spec && legs.Any(Returned) ? spec.Fee(kept.Sum(l => l.Gross)) : quotedFee;
+      var excess = quotedFee + retained - totalFee; // reserved for fee, but not due
       var netSlices = SumSlices(kept.SelectMany(l => l.Slices).Select(s => new LotSlice(s.LotId, s.Amount - s.Fee)));
-      var feeSlices = SumSlices(kept.SelectMany(l => l.Slices).Select(s => new LotSlice(s.LotId, s.Fee)));
-      if (totalFee + totalNet + returned != p.Record.Amount || netSlices.Sum(s => s.Amount) != totalNet || feeSlices.Sum(s => s.Amount) != totalFee)
+      // the fee money: held-back slices first (newest leg first), then the kept legs' own fee slices
+      var feePool = holders.SelectMany(RetainedSlices)
+        .Concat(kept.SelectMany(l => l.Slices).OrderByDescending(s => s.PieceCreatedAt).ThenBy(s => s.LotId)
+          .Select(s => new LotSlice(s.LotId, s.Fee)).Where(s => s.Amount > 0)).ToArray();
+      if (excess < 0 || quotedFee + totalNet + returned != p.Record.Amount
+        || netSlices.Sum(s => s.Amount) != totalNet || feePool.Sum(s => s.Amount) != quotedFee + retained)
         return Problem("pieces_unavailable", 409, "Leg amounts and reserved funding slices do not match the withdrawal.");
+      // the surplus goes back to the wallet first, from the front of the pool; the rest is the fee
+      var surplus = new List<LotSlice>();
+      var feeParts = new List<LotSlice>();
+      var toRelease = excess;
+      foreach (var s in feePool)
+      {
+        var back = Math.Min(toRelease, s.Amount);
+        if (back > 0) surplus.Add(new LotSlice(s.LotId, back));
+        toRelease -= back;
+        if (s.Amount - back > 0) feeParts.Add(new LotSlice(s.LotId, s.Amount - back));
+      }
       var collectedRecord = p.Record with { Amount = totalNet + totalFee };
+      if (excess > 0)
+      {
+        var ledger = generator.ReturnWithdrawalFeeAdjustment(p.Record, excess) with { WithdrawalId = p.Id };
+        var released = await walletRepo.CancelWithdraw(w.Wallet.Id, excess, new WalletMutation(ledger) { Slices = SumSlices(surplus) }).NullToError(w.Wallet.Id.ToString());
+        if (released.IsFailure()) return released.FailureOrDefault();
+        var recorded = await transactions.Create(w.Wallet.Id, ledger);
+        if (recorded.IsFailure()) return recorded.FailureOrDefault();
+      }
       if (totalNet > 0)
       {
         var ledger = generator.CompleteWithdrawalRequest(collectedRecord, totalFee) with { WithdrawalId = p.Id };
@@ -272,12 +306,17 @@ public partial class WithdrawalLegService
       if (totalFee > 0)
       {
         var ledger = generator.WithdrawalFeeCharge(collectedRecord, totalFee) with { WithdrawalId = p.Id };
-        var collected = await walletRepo.Withdraw(w.Wallet.Id, totalFee, new WalletMutation(ledger) { Slices = feeSlices }).NullToError(w.Wallet.Id.ToString());
+        var collected = await walletRepo.Withdraw(w.Wallet.Id, totalFee, new WalletMutation(ledger) { Slices = SumSlices(feeParts) }).NullToError(w.Wallet.Id.ToString());
         if (collected.IsFailure()) return collected.FailureOrDefault();
         var recorded = await transactions.Create(w.Wallet.Id, ledger);
         if (recorded.IsFailure()) return recorded.FailureOrDefault();
       }
-      p = p with { ReserveCollectedAt = Now, Complete = new WithdrawalComplete {
+      // a returned leg's FeeRetained ends as the part of it that was kept as fee
+      var giveBack = Math.Min(excess, retained);
+      var left = new Dictionary<Guid, decimal>();
+      foreach (var l in holders) { var back = Math.Min(giveBack, l.FeeRetained); left[l.Id] = l.FeeRetained - back; giveBack -= back; }
+      legs = legs.Select(l => left.TryGetValue(l.Id, out var kept0) ? l with { FeeRetained = kept0 } : l).ToArray();
+      p = p with { ReserveCollectedAt = Now, FinalFee = totalFee, Complete = new WithdrawalComplete {
         CompletedAt = Now, CompleterId = null, Note = "All withdrawal legs completed.", Receipt = null,
       } };
     }

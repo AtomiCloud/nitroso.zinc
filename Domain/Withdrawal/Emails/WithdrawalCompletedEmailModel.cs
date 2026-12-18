@@ -41,7 +41,7 @@ public record WithdrawalCompletedEmailModel
       var open = legs.Any(l => !l.AbsorbedByFee && l.Status is WithdrawalEmailLegStatus.Pending
         or WithdrawalEmailLegStatus.Processing or WithdrawalEmailLegStatus.Failed);
       if (absorbed.Length == 0 || open) return null;
-      var fee0 = absorbed.Sum(l => l.Fee);
+      var fee0 = withdrawal.Principal.FinalFee ?? absorbed.Sum(l => l.Fee);
       return new WithdrawalCompletedEmailModel
       {
         CardLegs = [], PayNowLegs = [], Fee = Money(fee0), Total = Money(0), Gross = Money(fee0), FeeOnly = true,
@@ -61,8 +61,9 @@ public record WithdrawalCompletedEmailModel
     // fee of every leg that was paid, swallowed by the fee, or switched to PayNow
     // (contract v1.3: a switched card leg keeps its audit gross/fee/net but only
     // its fee stays reserved; its money is the NEW PayNow leg, so its gross and
-    // net are ignored here). Cancelled and skipped legs carry no fee.
-    var fee = legs
+    // net are ignored here). Cancelled and skipped legs carry no fee. A settled pieces withdrawal
+    // states the fee it actually collected (FinalFee: the fair share when a leg was returned).
+    var fee = withdrawal.Principal.FinalFee ?? legs
       .Where(l => l.Status is WithdrawalEmailLegStatus.Completed or WithdrawalEmailLegStatus.SwitchedToPayNow
         || l.AbsorbedByFee)
       .Sum(l => l.Fee);

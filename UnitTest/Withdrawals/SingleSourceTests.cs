@@ -187,22 +187,23 @@ public class SingleSourceTests
     returned.ReturnedAt.Should().Be(Now);
     returned.DefinitivelyFailed.Should().BeFalse("a returned leg is terminal; there is nothing left to mark paid");
     after.Status.Status.Should().Be(WithdrawStatus.Completed, "leg 1 was paid; leg 2 is back in the wallet");
-    // exact money: 20 paid by card, 30 (incl. its 1.25 fee) back on piece 2, no fee charged
+    // exact money (fair-share fee): 20 paid by card; the fee is 2.5% of the 20 that was paid (0.50), held
+    // back from the failed 30, so 29.50 is back on piece 2
     (w.Sum(TransactionType.WithdrawComplete), w.Sum(TransactionType.WithdrawFee), w.Sum(TransactionType.WithdrawReturned))
-      .Should().Be((20m, 0m, 30m));
-    Wallet(w).Should().Be((35m, 0m));
-    (w.Lot(1).Usable, w.Lot(2).Usable, w.Lot(3).Usable).Should().Be((0m, 30m, 5m));
+      .Should().Be((20m, 0.50m, 29.50m));
+    Wallet(w).Should().Be((34.50m, 0m));
+    (w.Lot(1).Usable, w.Lot(2).Usable, w.Lot(3).Usable).Should().Be((0m, 29.50m, 5m));
     w.State.Lots.Should().OnlyContain(l => l.WithdrawReserve == 0m);
     Exact(w);
 
     var sources = (await w.Sources()).Sources;
-    sources.Select(s => (s.Key, s.Available)).Should().Equal(("paynow", 35m));
+    sources.Select(s => (s.Key, s.Available)).Should().Equal(("paynow", 34.50m));
     sources[0].Reasons.Should().Equal("paynow_deposit", "card_refund_failed");
     var pieces = (await w.Pieces.Pieces(LegWorld.UserId, true)).Get();
     pieces.Pieces.Single(x => x.LotId == Id(2)).PayNowReason.Should().Be("card_refund_failed");
 
     // the returned money is withdrawable again, by PayNow only
-    var again = await w.CreateSource("paynow", 35m);
+    var again = await w.CreateSource("paynow", 34.50m);
     again.Legs.Single().Slices.Select(s => s.LotId).Should().BeEquivalentTo(new[] { Id(2), Id(3) });
     Exact(w);
   }

@@ -303,6 +303,8 @@ public class MainDbContext(
       t.HasCheckConstraint("CK_WithdrawalLegs_PayoutFee", "\"PayoutFee\" IS NULL OR (\"PayoutFee\" >= 0 AND \"PayoutFee\" = \"Fee\")");
       // ReturnedToWallet (7) is a card-rail terminal state that always records when it happened
       t.HasCheckConstraint("CK_WithdrawalLegs_Returned", "\"Status\" <> 7 OR (\"Rail\" = 0 AND \"ReturnedAt\" IS NOT NULL)");
+      // fair-share fee: only a returned leg may hold part of its gross back, never more than the gross
+      t.HasCheckConstraint("CK_WithdrawalLegs_FeeRetained", "\"FeeRetained\" >= 0 AND \"FeeRetained\" <= \"Gross\" AND (\"FeeRetained\" = 0 OR \"Status\" = 7)");
     });
     var slice = modelBuilder.Entity<WithdrawalLegSliceData>();
     slice.HasKey(x => new { x.LegId, x.LotId });

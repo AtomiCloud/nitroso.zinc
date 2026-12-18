@@ -84,7 +84,8 @@ public static class WithdrawalMapper
       w.Flow.ToString(), w.QuoteHash, w.SyncedAt, w.Verified,
       includePayoutDiagnostics ? w.SyncDiff.Select(d => new WithdrawalSyncDiffRes(d.LotId, d.Field, d.Before, d.After)).ToArray() : null,
       w.Record.PayeeName, w.Record.PayNowNumber, w.ManualReason, w.ClientRequestId,
-      w.Source.ToRes()
+      w.Source.ToRes(),
+      w.FinalFee is { } finalFee ? WithdrawalPiecesMapper.Money(finalFee) : null
     );
 
   public static WithdrawalRes ToRes(this Withdrawal w, bool includePayoutDiagnostics = false) =>
@@ -107,7 +108,8 @@ public static class WithdrawalMapper
       leg.DefinitivelyFailed, leg.CompletedAt, LegReceipt(leg),
       leg.RailChanged, leg.RailChangedReason, leg.IsExecutable(DateTime.UtcNow), leg.RedrivableUntil(),
       leg.PostSettlementFailure || leg.Payout?.PostSettlementFailure == true,
-      leg.Rail == WithdrawalLegRail.PayNow ? new PayNowBeneficiaryRes(leg.PayNowFullName ?? record?.PayeeName, leg.PayNowPhone ?? record?.PayNowNumber) : null);
+      leg.Rail == WithdrawalLegRail.PayNow ? new PayNowBeneficiaryRes(leg.PayNowFullName ?? record?.PayeeName, leg.PayNowPhone ?? record?.PayNowNumber) : null,
+      WithdrawalPiecesMapper.Money(leg.FeeRetained));
 
   private static PayoutReceiptRes? LegReceipt(WithdrawalLeg leg)
   {

@@ -248,6 +248,29 @@ public class WithdrawalPiecesServiceTests
   }
 
   [Fact]
+  public async Task The_fee_is_read_after_the_gateway_sync_not_before()
+  {
+    var order = new List<string>();
+    var sync = new FakePiecesSync(Synced(true, Fact("int_1", 10m)));
+    sync.Answer = _ => { order.Add("sync"); return Synced(true, Fact("int_1", 10m)); };
+    var svc = new WithdrawalPiecesService(
+      new FakePiecesRepo(Snapshot([CardLot(1, 10m)], Payment(1, 10m))), sync, new FakeWithdrawalSettingsRepository(null),
+      new OrderedFees(order), new FakePiecesConfig(), new FixedClock(Now));
+    await svc.Pieces("u");
+    order.Should().Equal("sync", "fee");
+  }
+
+  private sealed class OrderedFees(List<string> order) : Domain.IFeeCalculator
+  {
+    public Task<CSharp_Result.Result<Domain.FeeSpec>> Current(Domain.FeeType type)
+    {
+      order.Add("fee");
+      return Task.FromResult<CSharp_Result.Result<Domain.FeeSpec>>(TwoAndHalf);
+    }
+    public Task<CSharp_Result.Result<decimal>> Compute(Domain.FeeType type, decimal amount) => throw new NotSupportedException();
+  }
+
+  [Fact]
   public async Task Quote_fee_and_fee_spec_come_from_one_read()
   {
     var spec = new Domain.FeeSpec { Percentage = 2.5m, FlatAmount = 0.30m, Cap = 1m };

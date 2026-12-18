@@ -125,12 +125,13 @@ public class WithdrawalPiecesService(
       CardRefundSafetyDays = config.CardRefundSafetyDays,
     };
 
-    var specR = await feeCalculator.Current(FeeType.Withdrawal);
-    if (specR.IsFailure())
-      return specR.FailureOrDefault()!;
-
     if (snapshot == null)
-      return new Context([], this.Clock.GetUtcNow().UtcDateTime, true, specR.Get());
+    {
+      var emptySpec = await feeCalculator.Current(FeeType.Withdrawal);
+      if (emptySpec.IsFailure())
+        return emptySpec.FailureOrDefault()!;
+      return new Context([], this.Clock.GetUtcNow().UtcDateTime, true, emptySpec.Get());
+    }
 
     // Only the payments behind Card pieces that still hold usable money are
     // synced and given a refund room
@@ -149,7 +150,11 @@ public class WithdrawalPiecesService(
       ? new PiecesSyncResult { SyncedAt = this.Clock.GetUtcNow().UtcDateTime, Verified = true, Facts = new Dictionary<string, GatewayIntentFact>() }
       : await sync.Sync(snapshot.WalletId, userId, intentIds, fresh, ct);
 
-    // AFTER the reads: the age rule is judged at the moment the answer is built
+    // AFTER the reads: the fee in force and the age rule are judged at the moment
+    // the answer is built, not before a slow gateway sync
+    var specR = await feeCalculator.Current(FeeType.Withdrawal);
+    if (specR.IsFailure())
+      return specR.FailureOrDefault()!;
     var now = this.Clock.GetUtcNow().UtcDateTime;
 
     // The refund room belongs to the gateway INTENT, not to a payment row nor a

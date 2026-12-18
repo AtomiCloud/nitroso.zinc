@@ -164,13 +164,32 @@ public class WithdrawalPiecesSync(
       var start = this.Clock.GetUtcNow().UtcDateTime;
       var stamp = this.Clock.GetTimestamp();
       seq = Interlocked.Increment(ref sequence);
-      var facts = await source.Fetch(walletId, intentIds, true, budget.Token);
+      // One intent at a time (the source serialises per wallet anyway), each on
+      // its own: when the budget runs out, the intents already read are KEPT
+      // instead of being thrown away with the one that timed out.
+      var facts = new Dictionary<string, GatewayIntentFact>(StringComparer.Ordinal);
+      foreach (var id in intentIds)
+      {
+        try
+        {
+          var one = await source.Fetch(walletId, [id], true, budget.Token);
+          if (one.TryGetValue(id, out var f))
+            facts[id] = f;
+        }
+        catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+          logger.LogWarning("Withdrawal pieces sync could not read an intent of wallet '{WalletId}': {ErrorType}", walletId, e.GetType().Name);
+          if (budget.IsCancellationRequested)
+            break; // out of time: the rest is not read
+        }
+      }
       var now = this.Clock.GetUtcNow().UtcDateTime;
       foreach (var id in intentIds)
         if (facts.TryGetValue(id, out var fact) && fact.Verified)
           this.Remember(walletId, id, fact, start, stamp, seq); // when the read began, not when it ended
         else
           this.Fail(walletId, id, seq);
+      ct.ThrowIfCancellationRequested(); // the caller gave up: what was read is kept, nothing is answered
       // every intent we hold a fact for: just read (verified) or last-known (flagged)
       return Assemble(
         this.Snapshot(walletId, intentIds),

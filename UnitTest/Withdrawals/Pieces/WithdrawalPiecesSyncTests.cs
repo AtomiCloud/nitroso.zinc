@@ -178,6 +178,26 @@ public class WithdrawalPiecesSyncTests
   }
 
   [Fact]
+  public async Task When_the_budget_runs_out_the_intents_already_read_are_kept()
+  {
+    var (sync, source, _) = Make(TimeSpan.FromMilliseconds(80));
+    source.Behave = async (ids, ct) =>
+    {
+      if (ids.Single() == "int_B")
+        await Task.Delay(TimeSpan.FromSeconds(30), ct); // B never answers in time
+      return ids.ToDictionary(i => i, i => Fact(i, 7m));
+    };
+    var r = await sync.Sync(WalletId0, "u", ["int_A", "int_B"], false);
+    r.Verified.Should().BeFalse();
+    r.Facts["int_A"].Should().Match<GatewayIntentFact>(f => f.Verified && f.CapturedAmount == 7m); // A was read: kept, verified
+    r.Facts.Should().NotContainKey("int_B");
+
+    source.Behave = (ids, _) => Task.FromResult<IReadOnlyDictionary<string, GatewayIntentFact>>(ids.ToDictionary(i => i, i => Fact(i, 1m)));
+    var onlyA = await sync.Sync(WalletId0, "u", ["int_A"], false); // A is still fresh from that partial read
+    (onlyA.Verified, onlyA.Facts["int_A"].CapturedAmount).Should().Be((true, 7m));
+  }
+
+  [Fact]
   public async Task A_caller_cancelling_mid_refresh_still_stops_the_old_fact_being_served_as_fresh()
   {
     var (sync, source, clock) = Make();
@@ -206,7 +226,7 @@ public class WithdrawalPiecesSyncTests
     clock[0] = Now.AddSeconds(62);
     source.Behave = (ids, _) => Task.FromResult<IReadOnlyDictionary<string, GatewayIntentFact>>(ids.ToDictionary(i => i, i => Fact(i, 10m)));
     await sync.Sync(WalletId0, "u", ["int_A"], false);
-    source.Calls.Should().Be(2); // 62 s after the START: A is no longer fresh
+    source.Calls.Should().Be(3); // 62 s after the START: A is no longer fresh
   }
 
   [Fact]
@@ -226,7 +246,7 @@ public class WithdrawalPiecesSyncTests
     var (sync, source, _) = Make();
     await sync.Sync(WalletId0, "u", One, false);
     var two = await sync.Sync(WalletId0, "u", ["int_1", "int_2"], false);
-    source.Calls.Should().Be(2);
+    source.Calls.Should().Be(3); // 1, then both of the new set
     two.Facts.Keys.Should().BeEquivalentTo("int_1", "int_2");
   }
 
@@ -277,7 +297,7 @@ public class WithdrawalPiecesSyncTests
     var r = await sync.Sync(WalletId0, "u", ["int_1", "int_2"], false);
     r.Verified.Should().BeFalse();
     await sync.Sync(WalletId0, "u", ["int_1", "int_2"], false);
-    source.Calls.Should().Be(2); // never serve an unverified read as a cache hit
+    source.Calls.Should().Be(4); // never serve an unverified read as a cache hit (2 intents x 2 syncs)
   }
 
   [Fact]

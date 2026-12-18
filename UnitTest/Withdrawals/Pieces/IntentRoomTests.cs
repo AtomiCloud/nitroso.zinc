@@ -79,6 +79,14 @@ public class IntentRoomTests
   }
 
   [Fact]
+  public void Failed_and_cancelled_gateway_refunds_hold_no_money_like_the_refund_adapter_says()
+  {
+    foreach (var status in new[] { "FAILED", "CANCELLED", "cancelled" })
+      Eval(Fact("int_1", 100m, true, new GatewayRefundFact { Amount = 30m, Status = status }), Payment(1, 100m)).Room.Should().Be(100m);
+    Eval(Fact("int_1", 100m, true, new GatewayRefundFact { Amount = 30m, Status = "ACCEPTED" }), Payment(1, 100m)).Room.Should().Be(70m);
+  }
+
+  [Fact]
   public void Money_the_gateway_does_not_show_is_no_room()
   {
     var notPaid = new GatewayIntentFact { IntentId = "int_1", Status = "REQUIRES_PAYMENT_METHOD", CapturedAmount = 0m, Verified = true };

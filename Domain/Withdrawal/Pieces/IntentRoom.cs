@@ -81,6 +81,9 @@ public static class IntentRoom
     };
   }
 
+  // FAILED and CANCELLED hold no money: the same classification as the existing
+  // refund adapter (AirwallexRefundStatuses.Failed) that the refund planner uses
   private static bool IsFailed(GatewayRefundFact r) =>
-    string.Equals(r.Status, PaymentSync.FailedRefund, StringComparison.OrdinalIgnoreCase);
+    string.Equals(r.Status, PaymentSync.FailedRefund, StringComparison.OrdinalIgnoreCase)
+    || string.Equals(r.Status, "CANCELLED", StringComparison.OrdinalIgnoreCase);
 }

@@ -126,6 +126,14 @@ public class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres) : ICla
 
     public Task Promo(decimal amount) => Credit(amount, Generator.Promotional(amount, "Synthetic promotional credit"), null);
 
+    // a booking refund the replay cannot match to any booking: credited as an
+    // Unknown-origin piece (its promo lineage, if any, is lost)
+    public Task UnmatchedBookingRefund(decimal amount) => Credit(amount, new TransactionRecord
+    {
+      Name = "Booking refund", Description = "Synthetic refund for a booking with no recorded lineage", Type = TransactionType.BookingRefund,
+      Amount = amount, From = Accounts.BookingReserve.DisplayName, To = Accounts.Usable.DisplayName,
+    }, null);
+
     // an admin outflow: the replay collects it from the OLDEST pieces first
     public async Task Outflow(decimal amount)
     {
@@ -703,6 +711,22 @@ public class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres) : ICla
 
     (await rig.CreatePayNow(10)).IsFailure().Should().BeTrue("SGD 50 of cash was already paid out; the SGD 10 left is promo");
     (await rig.CreatePayNow(0.01m)).IsFailure().Should().BeTrue();
+  }
+
+  // a replay that had to guess (an unmatched reversal became an Unknown piece)
+  // never reduces the promo still owed: the lifetime total applies
+  [LocalPostgresFact]
+  public async Task Legacy_create_ignores_a_replay_with_an_unmatched_reversal()
+  {
+    var rig = await NewRig();
+    await rig.Promo(10);
+    await rig.PayNowDeposit(50);
+    await rig.Outflow(10);               // a clean replay would say the promo is spent
+    await rig.UnmatchedBookingRefund(10); // ...but this credit's lineage is unknown
+    (await rig.Books()).Should().Be((60m, 0m));
+
+    (await rig.CreatePayNow(50.01m)).IsFailure().Should().BeTrue("lifetime promo SGD 10 still counts: 60 - 10");
+    Rig.Ok(await rig.CreatePayNow(50));
   }
 
   [LocalPostgresFact]

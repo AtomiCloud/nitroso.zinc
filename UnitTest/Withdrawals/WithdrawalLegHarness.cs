@@ -373,6 +373,7 @@ internal sealed class LegWorld
     public Task<Result<Guid?>> FindIdByTransferId(string transferId) => Task.FromResult<Result<Guid?>>(
       w.Store.Values.FirstOrDefault(p => p.Payout?.ConfirmationNumber == transferId
         || p.Legs.Any(l => l.Rail == WithdrawalLegRail.PayNow && l.Payout?.ConfirmationNumber == transferId))?.Id);
+    public Task<Result<int>> TouchGatewayCheckedAt(Guid id, int attempt) => Task.FromResult<Result<int>>(0);
     public Task<Result<LegacyFunding>> LegacyFunding(Guid walletId, Guid? withdrawalId) =>
       Task.FromResult<Result<LegacyFunding>>(new LegacyFunding(0m, 1_000_000m, 0m, null));
     public Task<Result<IReadOnlyList<Guid>>> OpenPayoutIds(int limit) => Task.FromResult<Result<IReadOnlyList<Guid>>>(

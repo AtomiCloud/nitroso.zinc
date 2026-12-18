@@ -423,6 +423,7 @@ public class UserWipeServiceTests
     public Task<Result<IReadOnlyList<Guid>>> OpenPayoutIds(int limit) =>
       throw new NotImplementedException();
 
+    public Task<Result<int>> TouchGatewayCheckedAt(Guid id, int attempt) => Task.FromResult<Result<int>>(0);
     public LegacyFunding Funding { get; set; } = new(0m, 1_000_000m, 0m, null);
     public Task<Result<LegacyFunding>> LegacyFunding(Guid walletId, Guid? withdrawalId) =>
       Task.FromResult<Result<LegacyFunding>>(Funding);

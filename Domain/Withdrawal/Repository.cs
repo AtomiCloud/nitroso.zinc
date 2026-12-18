@@ -43,4 +43,9 @@ public interface IWithdrawalRepository
   // failed back into Processing. Returns the rows changed (0 = state moved on
   // or nothing to clear).
   Task<Result<int>> ClearReconcileAttempts(Guid id, int attempt);
+
+  // One conditional single-column UPDATE: stamp when the payout was last
+  // looked at, only while still Processing on attempt `attempt`. Never a
+  // whole-row save, so it can never flush other tracked state.
+  Task<Result<int>> TouchGatewayCheckedAt(Guid id, int attempt);
 }

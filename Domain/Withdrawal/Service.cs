@@ -2032,21 +2032,10 @@ public class WithdrawalService(
 
   // Best-effort: when the open-payout sweep last looked at this card
   // withdrawal (it orders by it, so a row whose fragments cannot be looked up
-  // never hogs the head of the list). Fresh read, still this Processing
-  // attempt; a concurrent change wins and the stamp is skipped.
-  private async Task StampCardCheck(Guid id, int attempt)
-  {
-    await transactionManager.Start<int>(async () =>
-    {
-      var read = await repo.Get(id, null).NullToError(id.ToString());
-      if (read.IsFailure()) return read.FailureOrDefault();
-      var p = read.SuccessOrDefault().Principal;
-      if (p.Status.Status != WithdrawStatus.Processing || p.Payout is not { } payout || payout.Attempt != attempt)
-        return 0;
-      var saved = await repo.Update(null, id, null, null, null, payout with { GatewayCheckedAt = DateTime.UtcNow });
-      return saved.IsFailure() ? saved.FailureOrDefault() : 1;
-    });
-  }
+  // never hogs the head of the list). A conditional single-column update
+  // (still this Processing attempt): never flushes other tracked state.
+  private async Task StampCardCheck(Guid id, int attempt) =>
+    await repo.TouchGatewayCheckedAt(id, attempt);
 
   // The final send fence, re-read immediately before a refund POST: the
   // withdrawal must still be this Processing, unconfirmed attempt inside the

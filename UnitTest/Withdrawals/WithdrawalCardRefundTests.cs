@@ -81,8 +81,10 @@ public class WithdrawalCardRefundTests
     LegacyPromoRule.CanCreate(reserved, 0.01m).Should().BeFalse();
     // usable later spent below the promo total: unprovable, refused
     LegacyPromoRule.CanApprove(reserved with { Usable = 5m }).Should().BeFalse();
-    // provenance wins over the ledger rule
-    LegacyPromoRule.CanApprove(reserved with { Usable = 0m, ReservedFromPromo = 0m }).Should().BeTrue();
+    // recorded provenance vetoes but never exempts: promo a past payout carried
+    // still counts wallet-wide (10 promo owed, 0 usable, 10 reserved -> refuse)
+    LegacyPromoRule.CanApprove(reserved with { Usable = 0m, WithdrawReserve = 10m, ReservedFromPromo = 0m }).Should().BeFalse();
+    LegacyPromoRule.CanApprove(reserved with { ReservedFromPromo = 0m }).Should().BeTrue();
     LegacyPromoRule.CanApprove(reserved with { ReservedFromPromo = 0.01m }).Should().BeFalse();
   }
 
@@ -2054,6 +2056,7 @@ public class WithdrawalCardRefundTests
     public Task<Result<IReadOnlyList<Guid>>> OpenPayoutIds(int limit) =>
       throw new NotImplementedException();
 
+    public Task<Result<int>> TouchGatewayCheckedAt(Guid id, int attempt) => Task.FromResult<Result<int>>(0);
     public LegacyFunding Funding { get; set; } = new(0m, 1_000_000m, 0m, null);
     public Task<Result<LegacyFunding>> LegacyFunding(Guid walletId, Guid? withdrawalId) =>
       Task.FromResult<Result<LegacyFunding>>(Funding);

@@ -1452,6 +1452,7 @@ public class WithdrawalServiceGuardTests
         withdrawal != null && payout?.ConfirmationNumber == transferId ? withdrawal.Principal.Id : (Guid?)null));
     }
 
+    public Task<Result<int>> TouchGatewayCheckedAt(Guid id, int attempt) => Task.FromResult<Result<int>>(0);
     public LegacyFunding Funding { get; set; } = new(0m, 1_000_000m, 0m, null);
     public Task<Result<LegacyFunding>> LegacyFunding(Guid walletId, Guid? withdrawalId) =>
       Task.FromResult<Result<LegacyFunding>>(Funding);

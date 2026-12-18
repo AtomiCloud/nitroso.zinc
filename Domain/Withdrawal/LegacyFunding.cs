@@ -17,8 +17,8 @@ public record LegacyFunding(decimal Promotional, decimal Usable, decimal Withdra
 // never leave the wallet as money, on either rail (a card refund of a promo
 // balance is promo cash-out too). Rules:
 //   - Recorded provenance: a reserve holding ANY promotional slice is never
-//     approved.
-//   - Otherwise an aggregate rule, never an attribution of pieces to one
+//     approved (a veto only — never an exemption from the rule below).
+//   - Always an aggregate rule, never an attribution of pieces to one
 //     withdrawal: promotional credit still held is assumed to sit in Usable /
 //     WithdrawReserve (the worst place for a withdrawal), so the non-promo
 //     money that may back withdrawal reserves is
@@ -44,8 +44,10 @@ public static class LegacyPromoRule
   public static bool CanCreate(LegacyFunding f, decimal amount) =>
     f.WithdrawReserve + amount <= CashBacking(f);
 
+  // BOTH: recorded provenance can veto a reserve, but never exempt it from
+  // the wallet-wide rule (promo a past payout carried still counts there)
   public static bool CanApprove(LegacyFunding f) =>
-    f.ReservedFromPromo is { } promo ? promo <= 0m : f.WithdrawReserve <= CashBacking(f);
+    (f.ReservedFromPromo is not { } promo || promo <= 0m) && f.WithdrawReserve <= CashBacking(f);
 }
 
 // Airwallex documents request-id deduplication for seven days on transfers;

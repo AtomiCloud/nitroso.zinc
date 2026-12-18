@@ -453,6 +453,9 @@ public class WithdrawalUpgradeCancelTests
       var claims = new WithdrawalEmailClaimRepository(db);
       (await claims.Claim(completed, WithdrawalEmailKind.Completed)).Should().BeTrue();
       (await claims.Claim(completed, WithdrawalEmailKind.Completed)).Should().BeFalse("replays never double-claim");
+      await db.Withdrawals.Where(x => x.Id == manual).ExecuteUpdateAsync(s => s.SetProperty(x => x.ManualReason, "leg_failed"));
+      (await claims.Claim(manual, WithdrawalEmailKind.PayNowDetailsRequired)).Should().BeFalse("another manual reason must not send a stale details notice");
+      await db.Withdrawals.Where(x => x.Id == manual).ExecuteUpdateAsync(s => s.SetProperty(x => x.ManualReason, "paynow_details_required"));
       (await claims.Claim(manual, WithdrawalEmailKind.PayNowDetailsRequired)).Should().BeTrue();
       (await claims.Claim(manual, WithdrawalEmailKind.PayNowDetailsRequired)).Should().BeFalse();
       (await claims.Claim(cancelled, WithdrawalEmailKind.CancelledUpgrade)).Should().BeTrue();

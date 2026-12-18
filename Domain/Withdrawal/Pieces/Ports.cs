@@ -53,6 +53,10 @@ public record PiecesSyncResult
 
   // per intent id; an intent missing here has never been read
   public required IReadOnlyDictionary<string, GatewayIntentFact> Facts { get; init; }
+
+  // per intent: when its fact was read (wall time). Each intent keeps its own
+  // 60 s freshness; refreshing one never invalidates another.
+  public IReadOnlyDictionary<string, DateTime> FetchedAt { get; init; } = new Dictionary<string, DateTime>();
 }
 
 // The per-user Airwallex sync (Z2 IPaymentSyncSource, GET only) with a 60 s
@@ -60,12 +64,20 @@ public record PiecesSyncResult
 // on failure / timeout it answers the last-known facts with Verified = false.
 public interface IWithdrawalPiecesSync
 {
+  // intentIds: sync ONLY these (approve passes just the intents of its executable
+  // card legs). fresh = re-read every one of them; otherwise an intent read less
+  // than 60 s ago (by anyone, e.g. earlier in the same approve) is reused and only
+  // the rest is read. exhaustive = no overall deadline: every requested intent is
+  // read, four at a time, each backed by its own timeout (approve: a long list
+  // must be able to verify). Customer reads (pieces / quote) stay time-boxed to
+  // SyncTimeoutSeconds and rotate through a long list over repeated requests.
   Task<PiecesSyncResult> Sync(
     Guid walletId,
     string userId,
     IReadOnlyCollection<string> intentIds,
     bool fresh,
-    CancellationToken ct = default
+    CancellationToken ct = default,
+    bool exhaustive = false
   );
 
 }
@@ -104,6 +116,7 @@ public interface IWithdrawalPiecesService
     string userId,
     IEnumerable<QuotePick> picks,
     bool fresh = false,
-    CancellationToken ct = default
+    CancellationToken ct = default,
+    bool exhaustive = false
   );
 }

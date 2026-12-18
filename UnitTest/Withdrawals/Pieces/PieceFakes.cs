@@ -38,7 +38,7 @@ internal sealed class FakePiecesSync(PiecesSyncResult? result = null) : IWithdra
   public List<string[]> Calls { get; } = [];
   public Func<IReadOnlyCollection<string>, PiecesSyncResult>? Answer { get; set; }
 
-  public Task<PiecesSyncResult> Sync(Guid walletId, string userId, IReadOnlyCollection<string> intentIds, bool fresh, CancellationToken ct = default)
+  public Task<PiecesSyncResult> Sync(Guid walletId, string userId, IReadOnlyCollection<string> intentIds, bool fresh, CancellationToken ct = default, bool exhaustive = false)
   {
     Calls.Add(intentIds.ToArray());
     return Task.FromResult(Answer?.Invoke(intentIds) ?? result!);

@@ -132,6 +132,7 @@ public class WithdrawalPiecesSync(
       SyncedAt = times.Count == 0 ? now : times.Min(),
       Verified = verified,
       Facts = facts,
+      FetchedAt = snap.Where(kv => facts.ContainsKey(kv.Key)).ToDictionary(kv => kv.Key, kv => kv.Value.ReadAt, StringComparer.Ordinal),
     };
   }
 
@@ -140,12 +141,18 @@ public class WithdrawalPiecesSync(
   // observed in (a later sequence is a later look, never an older one)
   private static readonly ConcurrentDictionary<Guid, SemaphoreSlim> ReadLocks = new();
 
+  // intents read in parallel per source call, and the multiple of SyncTimeout
+  // one such call may take at most (an intent is up to three sequential gateway calls)
+  private const int ReadConcurrency = 4;
+  private const int ChunkBackstop = 4;
+
   public async Task<PiecesSyncResult> Sync(
     Guid walletId,
     string userId,
     IReadOnlyCollection<string> intentIds,
     bool fresh,
-    CancellationToken ct = default
+    CancellationToken ct = default,
+    bool exhaustive = false
   )
   {
     if (!fresh && this.TryServeFresh(walletId, intentIds) is { } hit)
@@ -165,7 +172,10 @@ public class WithdrawalPiecesSync(
     {
       await readLock.WaitAsync(waiting.Token);
       held = true;
-      budget.CancelAfter(config.SyncTimeout);
+      // customer reads are time-boxed as a whole; an exhaustive (approve) read has
+      // no overall deadline, every chunk has its own backstop instead
+      if (!exhaustive)
+        budget.CancelAfter(config.SyncTimeout);
       // somebody may have refreshed while we waited for our turn
       if (!fresh && this.TryServeFresh(walletId, intentIds) is { } meanwhile)
         return meanwhile;
@@ -191,22 +201,30 @@ public class WithdrawalPiecesSync(
         .ThenBy(id => before.TryGetValue(id, out var k) ? k.Stamp : long.MinValue)
         .ToArray();
       var facts = new Dictionary<string, GatewayIntentFact>(StringComparer.Ordinal);
-      foreach (var id in order)
+      // Four intents at a time: the source reads the intents of ONE call in
+      // parallel (its own gate of 4, each gateway call under its own 5 s timeout,
+      // an unreadable intent comes back unverified, never as an exception). The
+      // chunk's own deadline is only a backstop for a source that hangs outright.
+      foreach (var chunk in order.Chunk(ReadConcurrency))
       {
-        cache.Set(AttemptKey(walletId, id), Interlocked.Increment(ref sequence), LastKnownFor);
+        foreach (var id in chunk)
+          cache.Set(AttemptKey(walletId, id), Interlocked.Increment(ref sequence), LastKnownFor);
+        using var chunkBudget = CancellationTokenSource.CreateLinkedTokenSource(budget.Token);
+        chunkBudget.CancelAfter(config.SyncTimeout * ChunkBackstop);
         try
         {
-          var one = await source.Fetch(walletId, [id], true, budget.Token);
-          if (one.TryGetValue(id, out var f))
-          {
-            facts[id] = f;
-            if (f.Verified)
-              this.Remember(walletId, id, f, start, stamp, seq); // when the read began, not when it ended
-          }
+          var got = await source.Fetch(walletId, chunk, true, chunkBudget.Token);
+          foreach (var id in chunk)
+            if (got.TryGetValue(id, out var f))
+            {
+              facts[id] = f;
+              if (f.Verified)
+                this.Remember(walletId, id, f, start, stamp, seq); // when the read began, not when it ended
+            }
         }
         catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
         {
-          logger.LogWarning("Withdrawal pieces sync could not read an intent of wallet '{WalletId}': {ErrorType}", walletId, e.GetType().Name);
+          logger.LogWarning("Withdrawal pieces sync could not read intents of wallet '{WalletId}': {ErrorType}", walletId, e.GetType().Name);
           if (budget.IsCancellationRequested)
             break; // out of time: the rest is not read
         }

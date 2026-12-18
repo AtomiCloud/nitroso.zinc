@@ -70,7 +70,8 @@ public class WithdrawalPiecesService(
     string userId,
     IEnumerable<QuotePick> picks,
     bool fresh = false,
-    CancellationToken ct = default
+    CancellationToken ct = default,
+    bool exhaustive = false
   )
   {
     if (!config.Enabled)
@@ -80,7 +81,7 @@ public class WithdrawalPiecesService(
     if (normalised.IsFailure())
       return normalised.FailureOrDefault()!;
 
-    var ctx = await this.Build(userId, fresh, ct);
+    var ctx = await this.Build(userId, fresh, ct, exhaustive);
     if (ctx.IsFailure())
       return ctx.FailureOrDefault()!;
     var c = ctx.Get();
@@ -104,7 +105,7 @@ public class WithdrawalPiecesService(
   private static Result<T> NotEnabled<T>() =>
     new WithdrawalPiecesException(PiecesProblem.NotEnabled, 400, "Withdrawal by pieces is not enabled.");
 
-  private async Task<Result<Context>> Build(string userId, bool fresh, CancellationToken ct)
+  private async Task<Result<Context>> Build(string userId, bool fresh, CancellationToken ct, bool exhaustive = false)
   {
     if (!config.Enabled)
       return NotEnabled<Context>();
@@ -148,7 +149,7 @@ public class WithdrawalPiecesService(
 
     var synced = intentIds.Length == 0
       ? new PiecesSyncResult { SyncedAt = this.Clock.GetUtcNow().UtcDateTime, Verified = true, Facts = new Dictionary<string, GatewayIntentFact>() }
-      : await sync.Sync(snapshot.WalletId, userId, intentIds, fresh, ct);
+      : await sync.Sync(snapshot.WalletId, userId, intentIds, fresh, ct, exhaustive);
 
     // AFTER the reads: the fee in force and the age rule are judged at the moment
     // the answer is built, not before a slow gateway sync

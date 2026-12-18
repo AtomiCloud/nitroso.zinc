@@ -183,14 +183,14 @@ public class WithdrawalPiecesSyncTests
     var (sync, source, _) = Make(TimeSpan.FromMilliseconds(80));
     source.Behave = async (ids, ct) =>
     {
-      if (ids.Single() == "int_B")
-        await Task.Delay(TimeSpan.FromSeconds(30), ct); // B never answers in time
+      if (ids.Contains("int_E"))
+        await Task.Delay(TimeSpan.FromSeconds(30), ct); // the second chunk never answers in time
       return ids.ToDictionary(i => i, i => Fact(i, 7m));
     };
-    var r = await sync.Sync(WalletId0, "u", ["int_A", "int_B"], false);
+    var r = await sync.Sync(WalletId0, "u", ["int_A", "int_B", "int_C", "int_D", "int_E"], false);
     r.Verified.Should().BeFalse();
-    r.Facts["int_A"].Should().Match<GatewayIntentFact>(f => f.Verified && f.CapturedAmount == 7m); // A was read: kept, verified
-    r.Facts.Should().NotContainKey("int_B");
+    r.Facts.Keys.Should().BeEquivalentTo("int_A", "int_B", "int_C", "int_D"); // the first chunk of four: kept, verified
+    r.Facts.Values.Should().OnlyContain(f => f.Verified && f.CapturedAmount == 7m);
 
     source.Behave = (ids, _) => Task.FromResult<IReadOnlyDictionary<string, GatewayIntentFact>>(ids.ToDictionary(i => i, i => Fact(i, 1m)));
     var onlyA = await sync.Sync(WalletId0, "u", ["int_A"], false); // A is still fresh from that partial read
@@ -204,14 +204,14 @@ public class WithdrawalPiecesSyncTests
     using var cts = new CancellationTokenSource();
     source.Behave = async (ids, ct) =>
     {
-      if (ids.Single() == "int_B")
+      if (ids.Contains("int_E"))
       {
-        cts.Cancel(); // the caller leaves while B is in flight
+        cts.Cancel(); // the caller leaves while the second chunk is in flight
         await Task.Delay(TimeSpan.FromSeconds(30), ct);
       }
       return ids.ToDictionary(i => i, i => Fact(i, 4m)); // A: a reduced room
     };
-    var act = () => sync.Sync(WalletId0, "u", ["int_A", "int_B"], true, cts.Token);
+    var act = () => sync.Sync(WalletId0, "u", ["int_A", "int_B", "int_C", "int_D", "int_E"], true, cts.Token);
     await act.Should().ThrowAsync<OperationCanceledException>();
     source.Behave = (_, _) => throw new InvalidOperationException("down");
     clock[0] = Now.AddSeconds(100);
@@ -223,20 +223,71 @@ public class WithdrawalPiecesSyncTests
   public async Task Repeated_requests_make_progress_through_a_long_list_instead_of_rereading_its_head()
   {
     var (sync, source, clock) = Make(TimeSpan.FromMilliseconds(250));
-    var read = new List<string>();
     source.Behave = async (ids, ct) =>
     {
-      read.Add(ids.Single());
-      await Task.Delay(100, ct); // three intents cannot all fit in the 250 ms budget
+      await Task.Delay(100, ct); // every chunk of four takes 100 ms: nine intents cannot fit in 250 ms
       return ids.ToDictionary(i => i, i => Fact(i, 5m));
     };
-    string[] all = ["int_A", "int_B", "int_C"];
+    var all = Enumerable.Range(1, 9).Select(i => $"int_{i}").ToArray();
     var first = await sync.Sync(WalletId0, "u", all, false);
-    first.Verified.Should().BeFalse(); // C ran out of time
+    first.Verified.Should().BeFalse(); // the last chunk ran out of time
     clock[0] = Now.AddSeconds(1);
     var second = await sync.Sync(WalletId0, "u", all, false);
-    second.Verified.Should().BeTrue(); // A and B are still fresh and skipped: C got its turn
+    second.Verified.Should().BeTrue(); // the first eight are still fresh and skipped: the ninth got its turn
     second.Facts.Keys.Should().BeEquivalentTo(all);
+  }
+
+  [Fact]
+  public async Task An_exhaustive_sync_reads_every_intent_four_at_a_time_without_an_overall_deadline()
+  {
+    var (sync, source, _) = Make(TimeSpan.FromMilliseconds(150));
+    var chunks = new List<int>();
+    var running = 0;
+    var maxRunning = 0;
+    source.Behave = async (ids, ct) =>
+    {
+      chunks.Add(ids.Count);
+      var now = Interlocked.Add(ref running, ids.Count);
+      maxRunning = Math.Max(maxRunning, now);
+      await Task.Delay(100, ct);
+      Interlocked.Add(ref running, -ids.Count);
+      return ids.ToDictionary(i => i, i => Fact(i, 5m));
+    };
+    var all = Enumerable.Range(1, 10).Select(i => $"int_{i}").ToArray(); // 3 chunks x 100 ms > the 150 ms customer budget
+    var r = await sync.Sync(WalletId0, "u", all, true, exhaustive: true);
+    r.Verified.Should().BeTrue();
+    r.Facts.Keys.Should().BeEquivalentTo(all);
+    chunks.Should().Equal(4, 4, 2);
+    maxRunning.Should().BeLessThanOrEqualTo(4);
+    r.FetchedAt.Keys.Should().BeEquivalentTo(all);
+    r.FetchedAt.Values.Should().OnlyContain(t => t == Now);
+
+    // the same list time-boxed (customer) does not finish
+    var (boxed, boxedSource, _) = Make(TimeSpan.FromMilliseconds(150));
+    boxedSource.Behave = source.Behave;
+    (await boxed.Sync(WalletId0, "u", all, true)).Verified.Should().BeFalse();
+  }
+
+  [Fact]
+  public async Task An_exhaustive_sync_reuses_what_was_read_less_than_sixty_seconds_ago_and_refreshing_one_intent_spares_the_others()
+  {
+    var (sync, source, clock) = Make();
+    string[] all = ["int_A", "int_B", "int_C"];
+    await sync.Sync(WalletId0, "u", all, true, exhaustive: true); // all read at Now
+    clock[0] = Now.AddSeconds(30);
+    var seen = new List<string>();
+    source.Behave = (ids, _) =>
+    {
+      seen.AddRange(ids);
+      return Task.FromResult<IReadOnlyDictionary<string, GatewayIntentFact>>(ids.ToDictionary(i => i, i => Fact(i, 9m)));
+    };
+    await sync.Sync(WalletId0, "u", ["int_B"], true); // a forced refresh of B only
+    seen.Should().Equal("int_B");
+    clock[0] = Now.AddSeconds(45);
+    seen.Clear();
+    var r = await sync.Sync(WalletId0, "u", all, false, exhaustive: true); // A and C are 45 s old, B is 15 s: all fresh
+    seen.Should().BeEmpty();
+    (r.Verified, r.FetchedAt["int_A"], r.FetchedAt["int_B"]).Should().Be((true, Now, Now.AddSeconds(30)));
   }
 
   [Fact]
@@ -257,23 +308,24 @@ public class WithdrawalPiecesSyncTests
   }
 
   [Fact]
-  public async Task An_intent_that_keeps_timing_out_does_not_starve_the_ones_behind_it()
+  public async Task An_intent_the_gateway_cannot_answer_does_not_spoil_its_chunk_mates_and_is_retried_alone()
   {
-    var (sync, source, clock) = Make(TimeSpan.FromMilliseconds(120));
-    var read = new List<string>();
-    source.Behave = async (ids, ct) =>
+    var (sync, source, clock) = Make();
+    var calls = new List<string[]>();
+    source.Behave = (ids, _) =>
     {
-      read.Add(ids.Single());
-      if (ids.Single() == "int_A")
-        await Task.Delay(TimeSpan.FromSeconds(30), ct); // A never answers
-      return ids.ToDictionary(i => i, i => Fact(i, 5m));
+      calls.Add(ids.OrderBy(i => i).ToArray());
+      // the source answers an unreadable intent as an UNVERIFIED last-known fact, never an exception
+      return Task.FromResult<IReadOnlyDictionary<string, GatewayIntentFact>>(
+        ids.ToDictionary(i => i, i => Fact(i, 5m, verified: i != "int_A")));
     };
-    string[] all = ["int_A", "int_B"];
-    await sync.Sync(WalletId0, "u", all, false); // A first (never attempted), eats the budget; B not reached
+    var first = await sync.Sync(WalletId0, "u", ["int_A", "int_B", "int_C", "int_D", "int_E"], false);
+    first.Verified.Should().BeFalse();
+    first.Facts["int_B"].Verified.Should().BeTrue();
+    first.Facts.Keys.Should().BeEquivalentTo("int_B", "int_C", "int_D", "int_E"); // the unreadable one has no usable fact
     clock[0] = Now.AddSeconds(1);
-    var second = await sync.Sync(WalletId0, "u", all, false); // B goes first now: A was attempted more recently
-    second.Facts["int_B"].Verified.Should().BeTrue();
-    read.Should().Equal("int_A", "int_B", "int_A");
+    await sync.Sync(WalletId0, "u", ["int_A", "int_B", "int_C", "int_D", "int_E"], false); // the four healthy ones are fresh: only A is retried, alone
+    calls.Last().Should().Equal("int_A");
   }
 
   [Fact]
@@ -310,7 +362,7 @@ public class WithdrawalPiecesSyncTests
     var (sync, source, clock) = Make();
     source.Behave = (ids, _) =>
     {
-      if (ids.Single() == "int_B")
+      if (ids.Contains("int_B"))
         clock[0] = Now.AddSeconds(61); // the batch drags on
       return Task.FromResult<IReadOnlyDictionary<string, GatewayIntentFact>>(ids.ToDictionary(i => i, i => Fact(i, 5m)));
     };
@@ -348,7 +400,7 @@ public class WithdrawalPiecesSyncTests
     clock[0] = Now.AddSeconds(62);
     source.Behave = (ids, _) => Task.FromResult<IReadOnlyDictionary<string, GatewayIntentFact>>(ids.ToDictionary(i => i, i => Fact(i, 10m)));
     await sync.Sync(WalletId0, "u", ["int_A"], false);
-    source.Calls.Should().Be(3); // 62 s after the START: A is no longer fresh
+    source.Calls.Should().Be(2); // 62 s after the START: A is no longer fresh
   }
 
   [Fact]
@@ -419,7 +471,7 @@ public class WithdrawalPiecesSyncTests
     var r = await sync.Sync(WalletId0, "u", ["int_1", "int_2"], false);
     r.Verified.Should().BeFalse();
     await sync.Sync(WalletId0, "u", ["int_1", "int_2"], false);
-    source.Calls.Should().Be(4); // never serve an unverified read as a cache hit (2 intents x 2 syncs)
+    source.Calls.Should().Be(2); // never serve an unverified read as a cache hit (one chunk per sync)
   }
 
   [Fact]

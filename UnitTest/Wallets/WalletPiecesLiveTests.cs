@@ -1189,7 +1189,7 @@ public class WalletPiecesLiveTests(WalletPiecesLivePostgres postgres)
   private sealed class LiveSync(GatewayIntentFact fact) : Domain.Withdrawal.Pieces.IWithdrawalPiecesSync
   {
     public Task<Domain.Withdrawal.Pieces.PiecesSyncResult> Sync(Guid walletId, string userId,
-      IReadOnlyCollection<string> intentIds, bool fresh, CancellationToken ct = default) =>
+      IReadOnlyCollection<string> intentIds, bool fresh, CancellationToken ct = default, bool exhaustive = false) =>
       Task.FromResult(new Domain.Withdrawal.Pieces.PiecesSyncResult
       {
         SyncedAt = DateTime.UtcNow, Verified = true,

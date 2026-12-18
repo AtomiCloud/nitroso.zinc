@@ -7,6 +7,15 @@ namespace App.Modules.Withdrawals.Data;
 
 public class WithdrawalData
 {
+  public byte Flow { get; set; }
+  [MaxLength(256)] public string? QuoteHash { get; set; }
+  public DateTime? SyncedAt { get; set; }
+  public bool Verified { get; set; }
+  public string SyncDiff { get; set; } = "[]";
+  [MaxLength(4096)] public string? ManualReason { get; set; }
+  public DateTime? ReserveCollectedAt { get; set; }
+  public List<WithdrawalLegData> Legs { get; set; } = [];
+
   public Guid Id { get; set; }
 
   public DateTime CreatedAt { get; set; }

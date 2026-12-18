@@ -1,6 +1,9 @@
+using System.Text.Json;
 using App.Modules.Users.Data;
 using App.Modules.Wallets.Data;
 using Domain.Withdrawal;
+using Domain.Wallet.Lots;
+using Domain.Withdrawal.Pieces;
 
 namespace App.Modules.Withdrawals.Data;
 
@@ -57,7 +60,15 @@ public static class WithdrawalMapper
     new()
     {
       Id = data.Id,
-      PayoutReceipt = data.PayoutReceipt,
+      Flow = (WithdrawalFlow)data.Flow,
+      QuoteHash = data.QuoteHash,
+      SyncedAt = data.SyncedAt,
+      Verified = data.Verified,
+      SyncDiff = JsonSerializer.Deserialize<WithdrawalSyncDiff[]>(data.SyncDiff) ?? [],
+      ManualReason = data.ManualReason,
+      ReserveCollectedAt = data.ReserveCollectedAt,
+      Legs = data.Legs.OrderBy(x => x.LegNo).Select(x => x.ToDomain()).ToArray(),
+      PayoutReceipt = data.Flow == (byte)WithdrawalFlow.Pieces ? null : data.PayoutReceipt,
       PayoutEmailClaimedAt = data.PayoutEmailClaimedAt,
       Record = data.ToRecord(),
       Complete = data.ToComplete(),
@@ -80,6 +91,96 @@ public static class WithdrawalMapper
     };
 
   // Domain -> Data
+  public static WithdrawalData Update(this WithdrawalData data, WithdrawalPrincipal principal)
+  {
+    data.Update(principal.Record).Update(principal.Status);
+    data.CreatedAt = principal.CreatedAt;
+    data.Flow = (byte)principal.Flow;
+    data.QuoteHash = principal.QuoteHash;
+    data.SyncedAt = principal.SyncedAt;
+    data.Verified = principal.Verified;
+    data.SyncDiff = JsonSerializer.Serialize(principal.SyncDiff);
+    data.ManualReason = principal.ManualReason;
+    data.ReserveCollectedAt = principal.ReserveCollectedAt;
+    data.PayoutReceipt = principal.Flow == WithdrawalFlow.Pieces ? null : principal.PayoutReceipt;
+    data.PayoutEmailClaimedAt = principal.PayoutEmailClaimedAt;
+    data.CompletedAt = principal.Complete?.CompletedAt;
+    data.CompleterId = principal.Complete?.CompleterId;
+    data.Note = principal.Complete?.Note;
+    data.Receipt = principal.Complete?.Receipt;
+    data.ConfirmationNumber = principal.Payout?.ConfirmationNumber;
+    data.Fee = principal.Payout?.Fee;
+    data.PayoutAttempt = principal.Payout?.Attempt ?? 0;
+    data.PostSettlementFailure = principal.Payout?.PostSettlementFailure ?? false;
+    data.ReconcileAttempts = principal.Payout?.ReconcileAttempts ?? 0;
+    data.GatewayStatus = principal.Payout?.GatewayStatus;
+    data.GatewayCheckedAt = principal.Payout?.GatewayCheckedAt;
+    data.PayoutLastError = principal.Payout?.LastError;
+    data.PayoutReference = principal.Payout?.Reference;
+    data.PayoutRemarks = principal.Payout?.Remarks;
+    data.PayoutRequestedAt = principal.Payout?.RequestedAt;
+    return data;
+  }
+
+  public static WithdrawalLeg ToDomain(this WithdrawalLegData data) => new()
+  {
+    Id = data.Id, WithdrawalId = data.WithdrawalId, LegNo = data.LegNo,
+    Rail = (WithdrawalLegRail)data.Rail, RailChanged = data.RailChanged,
+    RailChangedReason = data.RailChangedReason, Gross = data.Gross, Fee = data.Fee, Net = data.Net,
+    AbsorbedByFee = data.AbsorbedByFee, Verified = data.Verified,
+    Status = (WithdrawalLegStatus)data.Status, Attempt = data.Attempt,
+    Card = data.HasCard ? new PieceCard(data.CardBrand, data.CardLast4) : null,
+    RefundFragmentId = data.RefundFragmentId, Refund = data.Refund?.ToDomain(),
+    Payout = data.PayoutFee is not decimal fee ? null : new WithdrawalPayout
+    {
+      ConfirmationNumber = data.ConfirmationNumber, Fee = fee, Attempt = data.PayoutAttempt,
+      ReconcileAttempts = data.ReconcileAttempts, PostSettlementFailure = data.PayoutPostSettlementFailure,
+      GatewayStatus = data.GatewayStatus, GatewayCheckedAt = data.GatewayCheckedAt,
+      LastError = data.PayoutLastError, Reference = data.PayoutReference, Remarks = data.PayoutRemarks,
+      RequestedAt = data.PayoutRequestedAt,
+    },
+    CompletedAt = data.CompletedAt, Receipt = data.Receipt, PayoutReceipt = data.PayoutReceipt, PayNowFullName = data.PayNowFullName,
+    PayNowPhone = data.PayNowPhone, PostSettlementFailure = data.PostSettlementFailure,
+    Slices = data.Slices.OrderBy(x => x.PieceCreatedAt).ThenBy(x => x.LotId).Select(x => x.ToDomain()).ToArray(),
+  };
+
+  public static WithdrawalLegSlice ToDomain(this WithdrawalLegSliceData data) => new(
+    data.LotId, data.Amount, data.Fee, (LotSource)data.Source, data.PieceCreatedAt, data.PaymentId, data.PaymentIntentId);
+
+  public static WithdrawalLegData Update(this WithdrawalLegData data, WithdrawalLeg leg)
+  {
+    data.WithdrawalId = leg.WithdrawalId;
+    data.LegNo = leg.LegNo;
+    data.Rail = (byte)leg.Rail;
+    data.RailChanged = leg.RailChanged;
+    data.RailChangedReason = leg.RailChangedReason;
+    data.Gross = leg.Gross; data.Fee = leg.Fee; data.Net = leg.Net;
+    data.AbsorbedByFee = leg.AbsorbedByFee; data.Verified = leg.Verified;
+    data.Status = (byte)leg.Status; data.Attempt = leg.Attempt;
+    data.HasCard = leg.Card != null; data.CardBrand = leg.Card?.Brand; data.CardLast4 = leg.Card?.Last4;
+    data.RefundFragmentId = leg.RefundFragmentId;
+    data.ConfirmationNumber = leg.Payout?.ConfirmationNumber;
+    data.PayoutFee = leg.Payout?.Fee; data.PayoutAttempt = leg.Payout?.Attempt ?? 0;
+    data.ReconcileAttempts = leg.Payout?.ReconcileAttempts ?? 0;
+    data.PayoutPostSettlementFailure = leg.Payout?.PostSettlementFailure ?? false;
+    data.GatewayStatus = leg.Payout?.GatewayStatus; data.GatewayCheckedAt = leg.Payout?.GatewayCheckedAt;
+    data.PayoutLastError = leg.Payout?.LastError; data.PayoutReference = leg.Payout?.Reference;
+    data.PayoutRemarks = leg.Payout?.Remarks; data.PayoutRequestedAt = leg.Payout?.RequestedAt;
+    data.CompletedAt = leg.CompletedAt; data.Receipt = leg.Receipt;
+    data.PayoutReceipt = leg.PayoutReceipt;
+    data.PayNowFullName = leg.PayNowFullName; data.PayNowPhone = leg.PayNowPhone;
+    data.PostSettlementFailure = leg.PostSettlementFailure;
+    return data;
+  }
+
+  public static WithdrawalLegSliceData Update(this WithdrawalLegSliceData data, WithdrawalLegSlice slice)
+  {
+    data.Amount = slice.Amount; data.Fee = slice.Fee; data.Source = (short)slice.Source;
+    data.PieceCreatedAt = slice.PieceCreatedAt; data.PaymentId = slice.PaymentId;
+    data.PaymentIntentId = slice.PaymentIntentId;
+    return data;
+  }
+
   public static WithdrawalData Update(this WithdrawalData data, WithdrawalRecord record)
   {
     data.Amount = record.Amount;

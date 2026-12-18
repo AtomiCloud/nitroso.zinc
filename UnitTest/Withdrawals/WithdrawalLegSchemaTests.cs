@@ -1,0 +1,249 @@
+using System.Reflection;
+using App.Modules.Withdrawals.Data;
+using App.StartUp.Database;
+using App.StartUp.Options;
+using CSharp_Result;
+using Domain.Wallet.Lots;
+using Domain.Withdrawal;
+using Domain.Withdrawal.Pieces;
+using FluentAssertions;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Metadata;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+
+namespace UnitTest.Withdrawals;
+
+// These checks build the real PostgreSQL model and SQL without opening a
+// connection. No application configuration, secrets or gateway is loaded.
+public class WithdrawalLegSchemaTests
+{
+  [Fact]
+  public void Pieces_audit_leg_money_lineage_beneficiaries_and_receipts_round_trip()
+  {
+    var principal = Example();
+    var row = ToData(principal);
+    row.ToPrincipal().Should().BeEquivalentTo(principal with { PayoutReceipt = null });
+    row.PayoutReceipt.Should().BeNull("pieces receipts belong to individual legs");
+    row.ToPrincipal().Legs.Single().Card.Should().NotBeNull("an unknown card snapshot still exists");
+  }
+
+  [Fact]
+  public void Refund_evidence_round_trips_on_its_linked_card_leg()
+  {
+    var p = Example();
+    var leg = p.Legs.Single();
+    var refund = new WithdrawalRefundFragment
+    {
+      Id = Guid.NewGuid(), WithdrawalId = p.Id, PaymentId = leg.Slices.Single().PaymentId!.Value,
+      PaymentIntentId = "intent-offline", RequestId = leg.RequestId, Amount = leg.Net,
+      AirwallexRefundId = "refund-id", AcquirerReferenceNumber = "arn", Status = RefundFragmentStatus.Settled,
+      CreatedAt = p.CreatedAt, SettledAt = p.CreatedAt, LastError = null,
+      GatewayStatus = "SETTLED", GatewayCheckedAt = p.CreatedAt,
+    };
+    p = p with { Legs = [leg with { RefundFragmentId = refund.Id, Refund = refund }] };
+    var row = ToData(p);
+    row.Legs.Single().Refund = refund.ToData();
+    row.ToPrincipal().Legs.Single().Should().BeEquivalentTo(p.Legs.Single());
+  }
+
+  [Fact]
+  public void Legacy_defaults_and_parent_receipt_remain_unchanged()
+  {
+    var row = new WithdrawalData { PayoutReceipt = "legacy-pdf" };
+    var p = row.ToPrincipal();
+    p.Flow.Should().Be(WithdrawalFlow.Legacy);
+    p.Legs.Should().BeEmpty();
+    p.SyncDiff.Should().BeEmpty();
+    p.PayoutReceipt.Should().Be("legacy-pdf");
+    p.Record.PayNowNumber.Should().BeNull();
+  }
+
+  [Fact]
+  public async Task Money_locks_and_writes_require_an_enclosing_transaction()
+  {
+    using var db = Context();
+    var repo = Repository(db);
+    var p = Example();
+    (await repo.LockWallet("offline-user")).FailureOrDefault().Should().BeOfType<InvalidOperationException>();
+    (await repo.Lock(p.Id)).FailureOrDefault().Should().BeOfType<InvalidOperationException>();
+    (await repo.Create(Guid.NewGuid(), p)).FailureOrDefault().Should().BeOfType<InvalidOperationException>();
+    (await repo.Save(p)).FailureOrDefault().Should().BeOfType<InvalidOperationException>();
+    db.Database.GetDbConnection().State.Should().Be(global::System.Data.ConnectionState.Closed);
+  }
+
+  [Fact]
+  public void Writes_reject_legacy_duplicate_identity_and_inconsistent_money()
+  {
+    var p = Example();
+    var leg = p.Legs.Single();
+    var slice = leg.Slices.Single();
+    Valid(p).Should().BeTrue("card legs also retain payout attempt bookkeeping");
+    Valid(p with { Flow = WithdrawalFlow.Legacy }).Should().BeFalse();
+    Valid(p with { Legs = [leg, leg] }).Should().BeFalse();
+    Valid(p with { Legs = [leg, leg with { Id = Guid.NewGuid() }] }).Should().BeFalse("leg numbers are unique");
+    Valid(p with { Legs = [leg with { WithdrawalId = Guid.NewGuid() }] }).Should().BeFalse();
+    Valid(p with { Legs = [leg with { Net = 8 }] }).Should().BeFalse();
+    Valid(p with { Legs = [leg with { Slices = [slice with { Fee = 0 }] }] }).Should().BeFalse();
+    Valid(p with { Legs = [leg with { Slices = [slice with { Amount = 9 }] }] }).Should().BeFalse();
+    Valid(p with { Legs = [leg with { Slices = [slice, slice] }] }).Should().BeFalse();
+    Valid(p with { Legs = [leg with { Payout = leg.Payout! with { Fee = 2 } }] }).Should().BeFalse();
+    Valid(p with { Legs = [leg with { Gross = 10.000000001m, Net = 9.000000001m }] }).Should().BeFalse();
+    Valid(p with { Legs = [leg with { Gross = -10, Fee = -1, Net = -9 }] }).Should().BeFalse();
+    Valid(p with { Legs = [leg with { RefundFragmentId = Guid.NewGuid(), Rail = WithdrawalLegRail.PayNow }] }).Should().BeFalse();
+  }
+
+  [Fact]
+  public void Switching_retains_quoted_audit_money_but_only_fee_slices()
+  {
+    var p = Example();
+    var leg = p.Legs.Single();
+    var slice = leg.Slices.Single();
+    var switched = leg with { Status = WithdrawalLegStatus.SwitchedToPayNow, Slices = [slice with { Amount = slice.Fee }] };
+    Valid(p with { Legs = [switched] }).Should().BeTrue();
+    Valid(p with { Legs = [switched with { Fee = 0, Net = 10, Payout = null, Slices = [] }] }).Should().BeTrue();
+    Valid(p with { Legs = [switched with { Slices = [slice] }] }).Should().BeFalse();
+    Valid(p with { Legs = [switched with { Rail = WithdrawalLegRail.PayNow }] }).Should().BeFalse();
+    var netLeg = leg with { Id = Guid.NewGuid(), LegNo = 2, Rail = WithdrawalLegRail.PayNow,
+      Gross = 9, Fee = 0, Net = 9, Payout = null, Slices = [slice with { Amount = 9, Fee = 0 }] };
+    Valid(p with { Legs = [switched, netLeg] }).Should().BeTrue("service accounting owns aggregate totals after switching");
+  }
+
+  [Fact]
+  public void Schema_enforces_money_unique_links_and_relational_lineage()
+  {
+    using var db = Context();
+    var model = db.GetService<IDesignTimeModel>().Model;
+    var legs = model.FindEntityType(typeof(WithdrawalLegData))!;
+    var slices = model.FindEntityType(typeof(WithdrawalLegSliceData))!;
+    var withdrawals = model.FindEntityType(typeof(WithdrawalData))!;
+    legs.GetTableName().Should().Be("WithdrawalLegs");
+    slices.GetTableName().Should().Be("WithdrawalLegSlices");
+    slices.FindPrimaryKey()!.Properties.Select(x => x.Name).Should().Equal("LegId", "LotId");
+    legs.GetIndexes().Should().Contain(x => x.IsUnique
+      && x.Properties.Select(p => p.Name).SequenceEqual(new[] { "WithdrawalId", "LegNo" }));
+    legs.GetIndexes().Should().Contain(x => x.IsUnique && x.Properties.Count == 1 && x.Properties[0].Name == "RefundFragmentId");
+    legs.FindProperty("RefundFragmentId")!.IsNullable.Should().BeTrue();
+    legs.GetForeignKeys().Should().ContainSingle(x => x.PrincipalEntityType.ClrType == typeof(WithdrawalData));
+    legs.GetForeignKeys().Should().ContainSingle(x => x.PrincipalEntityType.ClrType == typeof(WithdrawalRefundData)
+      && x.DeleteBehavior == DeleteBehavior.Restrict);
+    slices.GetForeignKeys().Should().HaveCount(2);
+    slices.GetForeignKeys().Should().ContainSingle(x => x.Properties.Single().Name == "LotId"
+      && x.DeleteBehavior == DeleteBehavior.Restrict);
+    legs.GetCheckConstraints().Should().Contain(x => x.Name == "CK_WithdrawalLegs_Money");
+    slices.GetCheckConstraints().Should().Contain(x => x.Name == "CK_WithdrawalLegSlices_Money");
+    withdrawals.FindProperty("Flow")!.GetDefaultValue().Should().Be((byte)WithdrawalFlow.Legacy);
+    withdrawals.FindProperty("SyncDiff")!.GetColumnType().Should().Be("jsonb");
+    withdrawals.FindProperty("SyncDiff")!.GetDefaultValueSql().Should().Be("'[]'::jsonb");
+    var sql = db.Withdrawals.AsNoTracking().Include(x => x.Legs).ThenInclude(x => x.Slices)
+      .Include(x => x.Legs).ThenInclude(x => x.Refund).ToQueryString();
+    sql.Should().Contain("WithdrawalLegSlices").And.Contain("WithdrawalRefunds");
+    db.Database.GetDbConnection().State.Should().Be(global::System.Data.ConnectionState.Closed);
+  }
+
+  [Fact]
+  public void Fresh_rows_replace_stale_tracked_scalars_without_attaching_the_old_graph()
+  {
+    using var db = Context();
+    var repo = Repository(db);
+    var p = Example();
+    var stale = new WithdrawalData { Id = p.Id, Flow = 1, Amount = 1 };
+    db.Entry(stale).State = EntityState.Unchanged;
+    var fresh = ToData(p);
+    var row = TrackFresh(repo, fresh);
+    row.Should().BeSameAs(stale);
+    row.Amount.Should().Be(10);
+    row.Verified.Should().BeTrue();
+    var child = TrackFresh(repo, fresh.Legs.Single());
+    child.Withdrawal.Should().BeSameAs(stale);
+    db.Entry(fresh).State.Should().Be(EntityState.Detached);
+    db.ChangeTracker.Entries<WithdrawalLegData>().Should().ContainSingle();
+    db.ChangeTracker.Entries<WithdrawalLegSliceData>().Should().BeEmpty();
+  }
+
+  [Theory]
+  [InlineData(1, 1)]
+  [InlineData(12, 3)]
+  [InlineData(int.MaxValue, int.MaxValue)]
+  public void Request_ids_are_canonical_round_trip_and_fit_gateway_limit(int legNo, int attempt)
+  {
+    var id = Guid.Parse("abcdef12-3456-4789-abcd-0123456789ab");
+    var request = WithdrawalLegRequestId.Format(id, legNo, attempt);
+    request.Length.Should().BeLessThanOrEqualTo(64);
+    WithdrawalLegRequestId.TryParse(request, out var parsedId, out var parsedLeg, out var parsedAttempt).Should().BeTrue();
+    parsedId.Should().Be(id); parsedLeg.Should().Be(legNo); parsedAttempt.Should().Be(attempt);
+    request.Should().Be($"{id:D}-L{legNo}-{attempt}");
+  }
+
+  [Theory]
+  [InlineData(null)]
+  [InlineData("")]
+  [InlineData("abcdef12-3456-4789-abcd-0123456789ab-L01-1")]
+  [InlineData("abcdef12-3456-4789-abcd-0123456789ab-L1-01")]
+  [InlineData("abcdef12-3456-4789-abcd-0123456789ab-L0-1")]
+  [InlineData("abcdef12-3456-4789-abcd-0123456789ab-L1-0")]
+  [InlineData("abcdef12-3456-4789-abcd-0123456789ab-L1--1")]
+  [InlineData("abcdef12-3456-4789-abcd-0123456789ab-L1-1-extra")]
+  [InlineData("ABCDEF12-3456-4789-ABCD-0123456789AB-L1-1")]
+  [InlineData("abcdef12-3456-4789-abcd-0123456789ab-L1-1 ")]
+  [InlineData("abcdef12-3456-4789-abcd-0123456789ab-L2147483648-1")]
+  public void Request_id_parser_rejects_noncanonical_and_invalid_keys(string? key) =>
+    WithdrawalLegRequestId.TryParse(key, out _, out _, out _).Should().BeFalse();
+
+  private static WithdrawalPrincipal Example()
+  {
+    var id = Guid.NewGuid(); var lot = Guid.NewGuid();
+    var now = new DateTime(2026, 12, 18, 0, 0, 0, DateTimeKind.Utc);
+    var payout = new WithdrawalPayout { Fee = 1, Attempt = 2, ConfirmationNumber = "refund-offline",
+      GatewayStatus = "FAILED", GatewayCheckedAt = now, ReconcileAttempts = 3, LastError = "refused",
+      RequestedAt = now, Reference = "ref", Remarks = "notes", PostSettlementFailure = true };
+    var leg = new WithdrawalLeg { Id = Guid.NewGuid(), WithdrawalId = id, LegNo = 1,
+      Rail = WithdrawalLegRail.Card, Gross = 10, Fee = 1, Net = 9,
+      Slices = [new(lot, 10, 1, LotSource.Card, now, Guid.NewGuid(), "intent-offline")],
+      Card = new PieceCard(null, null), RailChanged = true, RailChangedReason = "window", Payout = payout,
+      Status = WithdrawalLegStatus.Failed, PayNowFullName = "Name Snapshot", PayNowPhone = "+65-81234567",
+      Receipt = "manual", PayoutReceipt = "pdf", CompletedAt = now, PostSettlementFailure = true, Verified = true, Attempt = 2 };
+    return new() { Id = id, CreatedAt = now, Flow = WithdrawalFlow.Pieces,
+      Record = new() { Amount = 10, Method = WithdrawalMethod.Pieces, PayeeName = "Name", PayNowNumber = null },
+      Status = new() { Status = WithdrawStatus.Pending }, Complete = null, Payout = payout, Legs = [leg],
+      QuoteHash = "hash", SyncedAt = now, SyncDiff = [new(lot, "Usable", 10, 9)], ManualReason = "check",
+      ReserveCollectedAt = now, Verified = true, PayoutReceipt = "must-not-leak" };
+  }
+
+  private static WithdrawalData ToData(WithdrawalPrincipal p)
+  {
+    var row = new WithdrawalData { Id = p.Id }.Update(p);
+    row.Legs = p.Legs.Select(l => {
+      var data = new WithdrawalLegData { Id = l.Id }.Update(l);
+      data.Slices = l.Slices.Select(s => new WithdrawalLegSliceData { LegId = l.Id, LotId = s.LotId }.Update(s)).ToList();
+      return data;
+    }).ToList();
+    return row;
+  }
+
+  private static bool Valid(WithdrawalPrincipal p)
+  {
+    try
+    {
+      typeof(WithdrawalLegRepository).GetMethod("Validate", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, [p]);
+      return true;
+    }
+    catch (TargetInvocationException e) when (e.InnerException is InvalidOperationException) { return false; }
+  }
+
+  private static T TrackFresh<T>(WithdrawalLegRepository repo, T row) where T : class =>
+    (T)typeof(WithdrawalLegRepository).GetMethod("TrackFresh", BindingFlags.NonPublic | BindingFlags.Instance)!
+      .MakeGenericMethod(typeof(T)).Invoke(repo, [row])!;
+
+  private static MainDbContext Context() => new(new OfflineOptions(), NullLoggerFactory.Instance);
+  private static WithdrawalLegRepository Repository(MainDbContext db) => new(db, NullLogger<WithdrawalLegRepository>.Instance);
+  private sealed class OfflineOptions : IOptionsMonitor<Dictionary<string, DatabaseOption>>
+  {
+    public Dictionary<string, DatabaseOption> CurrentValue => new() {
+      [MainDbContext.Key] = new() { Host = "127.0.0.1", Port = 1, User = "offline", Password = "", Database = "offline", AutoMigrate = false },
+    };
+    public Dictionary<string, DatabaseOption> Get(string? name) => CurrentValue;
+    public IDisposable? OnChange(Action<Dictionary<string, DatabaseOption>, string?> listener) => null;
+  }
+}

@@ -15,9 +15,15 @@ public class WithdrawalCompletedEmail(
     var w = withdrawal.Principal;
     var p = w.Payout!;
     var o = options.CurrentValue;
+    var net = WithdrawalCompletedEmailModel.Money(w.Record.Amount - p.Fee);
+    // Same receipt-style layout as the leg-by-leg email: one PayNow line.
+    // Payee and phone are masked exactly as on the attached PDF.
     var html = await renderer.RenderEmail("withdrawal-completed", new
     {
       hasLegs = false,
+      hasLines = true,
+      feeOnly = false,
+      hasReceipts = true,
       baseUrl = o.BaseUrl,
       whatsappUrl = o.WhatsAppUrl,
       telegramUrl = o.TelegramUrl,
@@ -25,13 +31,20 @@ public class WithdrawalCompletedEmail(
       userName = withdrawal.User.Record.Username,
       userEmail = withdrawal.User.Record.Email,
       withdrawalId = w.Id,
-      amount = w.Record.Amount.ToString("0.00", global::System.Globalization.CultureInfo.InvariantCulture),
-      fee = p.Fee.ToString("0.00", global::System.Globalization.CultureInfo.InvariantCulture),
-      net = (w.Record.Amount - p.Fee).ToString("0.00", global::System.Globalization.CultureInfo.InvariantCulture),
-      payeeName = w.Record.PayeeName,
-      payNowNumber = PayNowTransferFields.Mask(w.Record.PayNowNumber),
-      reference = p.Reference,
-      remarks = p.Remarks,
+      cardLegs = Array.Empty<object>(),
+      payNowLegs = new[]
+      {
+        new
+        {
+          payee = PayNowTransferFields.MaskPayeeName(w.Record.PayeeName),
+          phone = PayNowTransferFields.MaskMobile(w.Record.PayNowNumber),
+          amount = net,
+        },
+      },
+      gross = WithdrawalCompletedEmailModel.Money(w.Record.Amount),
+      fee = WithdrawalCompletedEmailModel.Money(p.Fee),
+      feeLabel = $"Withdrawal fee ({PayNowTransferFields.FeePercent(w.Record.Amount, p.Fee)}%)",
+      total = net,
       date = PayNowPayoutReceipt.DateSgt(w.Complete!.CompletedAt),
     });
     if (html.IsFailure()) return html.FailureOrDefault();

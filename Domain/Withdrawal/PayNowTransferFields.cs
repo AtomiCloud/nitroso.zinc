@@ -68,4 +68,27 @@ public static class PayNowTransferFields
     return true;
   }
   public static string Mask(string? number) => number is { Length: >= 4 } ? "****" + number[^4..] : "****";
+
+  // Fee as a percentage of the amount withdrawn, at most 2 decimals: "4", "3.5".
+  public static string FeePercent(decimal gross, decimal fee) =>
+    gross == 0 ? "0" : Math.Round(fee / gross * 100m, 2, MidpointRounding.ToEven).ToString("0.##", CultureInfo.InvariantCulture);
+
+  // Customer-facing PayNow mobile: only the last 4 digits survive,
+  // "+65-91234567" -> "•••• 4567".
+  public static string MaskMobile(string? number)
+  {
+    var digits = new string((number ?? string.Empty).Where(char.IsAsciiDigit).ToArray());
+    return digits.Length >= 4 ? "•••• " + digits[^4..] : "••••";
+  }
+
+  // Customer-facing payee name: first word kept, every later word reduced to
+  // its initial, "Jane Ann Tan" -> "Jane A. T.". Initials are whole grapheme
+  // clusters so combining marks (Devanagari, Tamil) are never split.
+  public static string MaskPayeeName(string? name)
+  {
+    var words = (NormalizePayeeName(name) ?? string.Empty)
+      .Split(' ', StringSplitOptions.RemoveEmptyEntries);
+    if (words.Length == 0) return string.Empty;
+    return string.Join(' ', words.Select((w, i) => i == 0 ? w : StringInfo.GetNextTextElement(w) + "."));
+  }
 }

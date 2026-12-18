@@ -63,6 +63,8 @@ public class WithdrawalEmailService(
       var vars = new Dictionary<string, object?>(this.Common(withdrawal))
       {
         ["hasLegs"] = true,
+        ["hasLines"] = model.HasLegs,
+        ["feeLabel"] = model.FeeLabel,
         ["feeOnly"] = model.FeeOnly,
         // the email only mentions attached receipts when there really are some
         ["hasReceipts"] = receipts.Length > 0,

@@ -80,11 +80,11 @@ public class WithdrawalLegEmailTests
   }
 
   [Fact]
-  public void PayNow_only_masks_the_phone_and_keeps_the_full_name()
+  public void PayNow_only_masks_the_phone_and_the_legal_name()
   {
     var m = WithdrawalCompletedEmailModel.From(W(), [PayNow(24.85m, 1.15m)])!;
     m.CardLegs.Should().BeEmpty();
-    m.PayNowLegs.Should().ContainSingle().Which.Should().Be(new PayNowLegLine("TAN AH KOW", "+65-****4567", "24.85"));
+    m.PayNowLegs.Should().ContainSingle().Which.Should().Be(new PayNowLegLine("TAN A. K.", "•••• 4567", "24.85"));
     (m.Fee, m.Total, m.Gross).Should().Be(("1.15", "24.85", "26.00"));
   }
 
@@ -146,19 +146,19 @@ public class WithdrawalLegEmailTests
     var m = WithdrawalCompletedEmailModel.From(W(), [PayNow(24.85m, 1.15m), PayNow(20m, 0m, name: null, phone: null)])!;
     m.PayNowLegs.Should().HaveCount(2);
     // second leg falls back to the withdrawal record's payee/phone
-    m.PayNowLegs[1].Should().Be(new PayNowLegLine("TAN AH KOW", "+65-****4567", "20.00"));
+    m.PayNowLegs[1].Should().Be(new PayNowLegLine("TAN A. K.", "•••• 4567", "20.00"));
     (m.Fee, m.Total).Should().Be(("1.15", "44.85"));
   }
 
   [Theory]
-  [InlineData("+65-91234567", "+65-****4567")]
-  [InlineData("91234567", "+65-****4567")]
-  [InlineData("+6591234567", "+65-****4567")]
-  [InlineData(null, "+65-****")]
-  [InlineData("12", "+65-****")]
+  [InlineData("+65-91234567", "•••• 4567")]
+  [InlineData("91234567", "•••• 4567")]
+  [InlineData("+6591234567", "•••• 4567")]
+  [InlineData(null, "••••")]
+  [InlineData("12", "••••")]
   public void Phone_is_always_masked_to_the_last_four_digits(string? stored, string expected)
   {
-    WithdrawalCompletedEmailModel.MaskPhone(stored).Should().Be(expected);
+    PayNowTransferFields.MaskMobile(stored).Should().Be(expected);
     if (stored is { Length: >= 8 }) expected.Should().NotContain("9123");
   }
 
@@ -402,17 +402,21 @@ public class WithdrawalLegEmailTests
   public async Task Template_card_only()
   {
     var t = Text(await RenderCompleted(W(), Card(20)));
-    t.Should().Contain("Visa •••• 4242 — SGD 20.00").And.Contain(Statement)
-      .And.Contain("Fee: SGD 0.00").And.Contain("Total paid: SGD 20.00")
-      .And.NotContain("PayNow to").And.NotContain("receipt PDF");
+    t.Should().Contain("Your withdrawal is paid").And.Contain("PAID")
+      .And.Contain("Card refund · Visa •••• 4242").And.Contain(Statement)
+      .And.Contain("Amount withdrawn SGD 20.00").And.Contain("Withdrawal fee (0%) -SGD 0.00")
+      .And.Contain("Total paid out SGD 20.00")
+      .And.NotContain("PayNow ·").And.NotContain("receipt PDF");
   }
 
   [EmailTemplateFact]
-  public async Task Template_paynow_only_has_masked_phone_and_receipt_note()
+  public async Task Template_paynow_only_has_masked_phone_and_name_and_receipt_note()
   {
     var t = Text(await RenderCompleted(W(), PayNow(24.85m, 1.15m)));
-    t.Should().Contain("PayNow to TAN AH KOW, +65-****4567 — SGD 24.85").And.Contain("Fee: SGD 1.15")
-      .And.Contain("Total paid: SGD 24.85").And.Contain("receipt PDF").And.NotContain("91234567").And.NotContain(Statement);
+    t.Should().Contain("PayNow · TAN A. K. Mobile ending •••• 4567 SGD 24.85")
+      .And.Contain("Amount withdrawn SGD 26.00").And.Contain("Withdrawal fee (4.42%) -SGD 1.15")
+      .And.Contain("Total paid out SGD 24.85").And.Contain("receipt PDF")
+      .And.NotContain("91234567").And.NotContain("AH KOW").And.NotContain(Statement);
   }
 
   [EmailTemplateFact]
@@ -420,8 +424,8 @@ public class WithdrawalLegEmailTests
   {
     var absorbed = Card(0, "amex", "0005", fee: 0.5m, status: WithdrawalEmailLegStatus.Skipped, absorbed: true);
     var t = Text(await RenderCompleted(W(), Card(20, fee: 0.25m), absorbed, PayNow(24.85m, 1.15m)));
-    t.Should().Contain("Visa •••• 4242 — SGD 20.00").And.Contain("PayNow to TAN AH KOW")
-      .And.Contain("Fee: SGD 1.90").And.Contain("Total paid: SGD 44.85").And.NotContain("0005").And.NotContain("American");
+    t.Should().Contain("Card refund · Visa •••• 4242").And.Contain("PayNow · TAN A. K.")
+      .And.Contain("-SGD 1.90").And.Contain("Total paid out SGD 44.85").And.NotContain("0005").And.NotContain("American");
     Regex(t, "Visa").Should().Be(1);
   }
 
@@ -429,7 +433,7 @@ public class WithdrawalLegEmailTests
   public async Task Template_mentions_attached_receipts_only_when_there_are_attachments()
   {
     var byHand = Text(await RenderCompleted(W(), PayNow(10, paidByHand: true)));
-    byHand.Should().Contain("PayNow to TAN AH KOW").And.NotContain("receipt PDF");
+    byHand.Should().Contain("PayNow · TAN A. K.").And.NotContain("receipt PDF");
     Text(await RenderCompleted(W(), PayNow(10))).Should().Contain("receipt PDF");
   }
 
@@ -439,15 +443,16 @@ public class WithdrawalLegEmailTests
     var a = Card(0, fee: 0.40m, status: WithdrawalEmailLegStatus.Skipped, absorbed: true);
     var t = Text(await RenderCompleted(W(), a));
     t.Should().Contain("Your withdrawal is complete").And.Contain("covered by the withdrawal fee, so nothing was paid out")
-      .And.Contain("Fee: SGD 0.40").And.Contain("Total paid: SGD 0.00").And.NotContain("Refunded to your card");
+      .And.Contain("Withdrawal fee -SGD 0.40").And.Contain("Total paid out SGD 0.00")
+      .And.NotContain("Card refund").And.NotContain("Paid to").And.NotContain("Your withdrawal is paid");
   }
 
   [EmailTemplateFact]
   public async Task Template_lists_every_PayNow_leg_after_failover()
   {
     var t = Text(await RenderCompleted(W(), PayNow(24.85m, 1.15m), PayNow(10m, name: "LIM BEE", phone: "+65-81112222")));
-    t.Should().Contain("PayNow to TAN AH KOW, +65-****4567 — SGD 24.85")
-      .And.Contain("PayNow to LIM BEE, +65-****2222 — SGD 10.00");
+    t.Should().Contain("PayNow · TAN A. K. Mobile ending •••• 4567 SGD 24.85")
+      .And.Contain("PayNow · LIM B. Mobile ending •••• 2222 SGD 10.00");
   }
 
   [EmailTemplateFact]
@@ -461,17 +466,43 @@ public class WithdrawalLegEmailTests
   }
 
   [EmailTemplateFact]
-  public async Task Template_legacy_single_method_rendering_is_unchanged()
+  public async Task Template_legacy_single_PayNow_email_uses_the_same_receipt_layout_masked()
   {
-    var html = await Render("withdrawal-completed", new
+    var email = new WithdrawalCompletedEmail(null!, new EmailRenderer(NullLogger<EmailRenderer>.Instance),
+      new Monitor<DomainOptions>(new() { SupportEmail = "support@bunnybooker.com" }));
+    var message = (await email.Prepare(PayNowReceiptDesignTests.Sample(100m, 4m), "%PDF-x"u8.ToArray())).SuccessOrDefault()!;
+    var t = Text(message.Body);
+    t.Should().Contain("Your withdrawal is paid").And.Contain("PayNow · Jane A. T. Mobile ending •••• 4567 SGD 96.00")
+      .And.Contain("Amount withdrawn SGD 100.00").And.Contain("Withdrawal fee (4%) -SGD 4.00")
+      .And.Contain("Total paid out SGD 96.00").And.Contain("receipt PDF").And.Contain("18 Dec 2026 02:30:00 SGT")
+      .And.NotContain("Ann Tan").And.NotContain("91234567").And.NotContain(Statement);
+    message.Attachments.Should().ContainSingle().Which.FileName.Should().EndWith(".pdf");
+  }
+
+  // Writes review samples of the completed email when RECEIPT_SAMPLES_DIR is set.
+  [EmailTemplateFact]
+  public async Task Write_completed_email_samples_for_review()
+  {
+    var dir = Environment.GetEnvironmentVariable("RECEIPT_SAMPLES_DIR");
+    if (string.IsNullOrEmpty(dir)) return;
+    Directory.CreateDirectory(dir);
+    var options = new Monitor<DomainOptions>(new()
     {
-      hasLegs = false, baseUrl = "https://x", whatsappUrl = "w", telegramUrl = "t", supportEmail = "s@x", userName = "Jane",
-      userEmail = "jane@example.com", withdrawalId = "id", amount = "100.00", fee = "4.00", net = "96.00",
-      payeeName = "Jane Tan", payNowNumber = "****4567", reference = "REF", remarks = "REM", date = "d",
+      BaseUrl = "https://bunnybooker.com", SupportEmail = "support@bunnybooker.com",
+      WhatsAppUrl = "https://wa.me/", TelegramUrl = "https://t.me/",
     });
-    var t = Text(html);
-    t.Should().Contain("SGD 96.00 has been paid to Jane Tan via PayNow").And.Contain("****4567").And.Contain("Reference: REF")
-      .And.NotContain("Total paid").And.NotContain(Statement);
+    var legacy = new WithdrawalCompletedEmail(null!, new EmailRenderer(NullLogger<EmailRenderer>.Instance), options);
+    foreach (var (name, gross, fee) in new[] { ("s1", 1m, 0.04m), ("s48-fee4pct", 48m, 1.92m) })
+    {
+      var m = (await legacy.Prepare(PayNowReceiptDesignTests.Sample(gross, fee), "%PDF-x"u8.ToArray())).SuccessOrDefault()!;
+      await File.WriteAllTextAsync(Path.Combine(dir, $"email-{name}.html"), m.Body);
+    }
+    // S$60 withdrawn: two card refunds + a PayNow leg that carries the 4% fee
+    var h = Harness(options.CurrentValue);
+    await h.Service.SendWithdrawalCompleted(W(), [Card(20, fee: 0m), Card(10, "mastercard", "1111", fee: 0m),
+      PayNow(27.60m, 2.40m, name: "Tan Wei Ming", phone: "+65-87654321")]);
+    var multi = await Render("withdrawal-completed", h.Renderer.LastVariables!);
+    await File.WriteAllTextAsync(Path.Combine(dir, "email-multi-leg-card-and-paynow.html"), multi);
   }
 
   [EmailTemplateFact]
@@ -497,10 +528,10 @@ public class WithdrawalLegEmailTests
 
   // ---------- fakes ----------
 
-  private static (WithdrawalEmailService Service, Renderer Renderer, Smtp Smtp, Claims Claims) Harness()
+  private static (WithdrawalEmailService Service, Renderer Renderer, Smtp Smtp, Claims Claims) Harness(DomainOptions? options = null)
   {
     var renderer = new Renderer(); var smtp = new Smtp(); var claims = new Claims();
-    return (new WithdrawalEmailService(smtp, renderer, new Monitor<DomainOptions>(new()), claims), renderer, smtp, claims);
+    return (new WithdrawalEmailService(smtp, renderer, new Monitor<DomainOptions>(options ?? new()), claims), renderer, smtp, claims);
   }
 
   private sealed class Claims : IWithdrawalEmailClaimRepository

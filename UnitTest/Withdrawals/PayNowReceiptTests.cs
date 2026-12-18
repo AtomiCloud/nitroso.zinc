@@ -89,8 +89,9 @@ public class PayNowReceiptTests
     h.Repo.Withdrawal.Principal.PayoutReceipt.Should().Contain("9b16d1d4");
     h.Renderer.Template.Should().Be("withdrawal-completed");
     var vars = global::System.Text.Json.JsonSerializer.Serialize(h.Renderer.Variables);
-    vars.Should().Contain("****4567").And.NotContain("91234567");
-    vars.Should().Contain("Jane Ann Tan").And.Contain("18 Dec 2026 02:30:00 SGT");
+    vars.Should().Contain("4567").And.NotContain("91234567").And.NotContain("1234567");
+    vars.Should().Contain("Jane A. T.").And.NotContain("Ann Tan").And.Contain("18 Dec 2026 02:30:00 SGT")
+      .And.Contain("Withdrawal fee (4%)");
   }
 
   [Fact]
@@ -197,7 +198,7 @@ public class PayNowReceiptTests
   private sealed class Pdf : IPayNowPayoutReceipt
   {
     public int Calls; public bool Fail; public byte[] Bytes { get; } = "%PDF-fake"u8.ToArray();
-    public byte[] Render(Withdrawal w, string sender) { Calls++; if (Fail) throw new IOException("render failed"); return Bytes; }
+    public byte[] Render(Withdrawal w, string sender, string? requestId = null) { Calls++; if (Fail) throw new IOException("render failed"); return Bytes; }
   }
   private sealed class Storage : IWithdrawalStorage
   {

@@ -338,6 +338,7 @@
   <ItemGroup>
     <EmbeddedResource Include="Templates\Email\templates\*.html"/>
     <EmbeddedResource Include="Modules\Withdrawals\Fonts\*.ttf"/>
+    <EmbeddedResource Include="Modules\Withdrawals\Assets\*.png"/>
   </ItemGroup>
 
 </Project>

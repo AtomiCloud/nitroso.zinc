@@ -5,6 +5,7 @@ namespace Domain.Withdrawal;
 
 public record CardLegLine(string Label, string Amount, string StatementNote);
 
+// PayeeName is masked ("Jane A. T."), MaskedPhone is "•••• 4567".
 public record PayNowLegLine(string PayeeName, string MaskedPhone, string Amount);
 
 // What the completed email says, computed once and independent of the
@@ -22,6 +23,8 @@ public record WithdrawalCompletedEmailModel
   public required string Fee { get; init; }
   public required string Total { get; init; }
   public required string Gross { get; init; }
+  // "Withdrawal fee (4%)"; the percentage is of the amount withdrawn
+  public required string FeeLabel { get; init; }
 
   // every leg was swallowed by the fee: nothing was paid out
   public bool FeeOnly { get; init; }
@@ -45,6 +48,7 @@ public record WithdrawalCompletedEmailModel
       return new WithdrawalCompletedEmailModel
       {
         CardLegs = [], PayNowLegs = [], Fee = Money(fee0), Total = Money(0), Gross = Money(fee0), FeeOnly = true,
+        FeeLabel = "Withdrawal fee",
       };
     }
     var cardLegs = paid
@@ -54,8 +58,8 @@ public record WithdrawalCompletedEmailModel
     var payNowLegs = paid
       .Where(l => l.Rail == WithdrawalEmailLegRail.PayNow)
       .Select(l => new PayNowLegLine(
-        (l.PayNowFullName ?? withdrawal.Principal.Record.PayeeName)?.Trim() ?? string.Empty,
-        MaskPhone(l.PayNowPhone ?? withdrawal.Principal.Record.PayNowNumber),
+        PayNowTransferFields.MaskPayeeName(l.PayNowFullName ?? withdrawal.Principal.Record.PayeeName),
+        PayNowTransferFields.MaskMobile(l.PayNowPhone ?? withdrawal.Principal.Record.PayNowNumber),
         Money(l.Net)))
       .ToArray();
     // fee of every leg that was paid, swallowed by the fee, or switched to PayNow
@@ -75,6 +79,7 @@ public record WithdrawalCompletedEmailModel
       Fee = Money(fee),
       Total = Money(total),
       Gross = Money(total + fee),
+      FeeLabel = $"Withdrawal fee ({PayNowTransferFields.FeePercent(total + fee, fee)}%)",
     };
   }
 
@@ -116,12 +121,5 @@ public record WithdrawalCompletedEmailModel
       "diners" or "dinersclub" => "Diners Club",
       _ => char.ToUpperInvariant(clean[0]) + clean[1..].ToLowerInvariant(),
     };
-  }
-
-  // stored "+65-91234567" (or a legacy bare number) -> "+65-****4567"
-  public static string MaskPhone(string? stored)
-  {
-    var digits = new string((stored ?? string.Empty).Where(char.IsAsciiDigit).ToArray());
-    return digits.Length >= 4 ? "+65-****" + digits[^4..] : "+65-****";
   }
 }

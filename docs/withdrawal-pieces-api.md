@@ -1,6 +1,6 @@
 # Withdrawal by pieces — API contract (Z5 / Z6 / Z7 / A1)
 
-Status: **contract v1.9** — the source of truth for the zinc implementation
+Status: **contract v1.10** — the source of truth for the zinc implementation
 (Z5 quote, Z6 mixed-leg withdrawals, Z7 emails) and the argon screens (A1).
 Change it only by PR, and bump the version line.
 
@@ -283,7 +283,7 @@ the admin paid by hand.
       "payout": { …WithdrawalPayoutRes… },             // PAYNOW legs only, once created, else null (lastError admin-only)
       "receipt": null,                  // PayNow legs: {key, url} once PAID; principal.payoutReceipt is null for Pieces
       "definitivelyFailed": false,     // THE failure signal for both rails (server-computed); false once the leg is Completed (incl. mark-paid)
-      "railChanged": false, "railChangedReason": null,   // too_old | no_refund_room | card_refund_disabled
+      "railChanged": false, "railChangedReason": null,   // too_old | no_refund_room | card_refund_disabled | card_refund_failed
       "completedAt": null
     }
   ],

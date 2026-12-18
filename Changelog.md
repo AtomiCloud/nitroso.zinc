@@ -1,3 +1,10 @@
+## [1.87.3](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.87.2...v1.87.3) (2026-12-18)
+
+
+### 🐛 Bug Fixes 🐛
+
+* harden legacy withdrawal reject, approve, re-drive and promo paths ([#4](https://github.com/AtomiCloud/nitroso.zinc/issues/4) [#5](https://github.com/AtomiCloud/nitroso.zinc/issues/5) [#7](https://github.com/AtomiCloud/nitroso.zinc/issues/7) [#8](https://github.com/AtomiCloud/nitroso.zinc/issues/8)) ([#110](https://github.com/AtomiCloud/nitroso.zinc/issues/110)) ([969eba1](https://github.com/AtomiCloud/nitroso.zinc/commit/969eba143edce62b854954def7dbec027060b0a6))
+
 ## [1.87.2](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.87.1...v1.87.2) (2026-12-18)
 
 

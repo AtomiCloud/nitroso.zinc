@@ -158,6 +158,14 @@ public static class OptionsExtensions
     services.RegisterOption<TerminatorOption>(TerminatorOption.Key);
     services.RegisterOption<KtmbCheckOption>(KtmbCheckOption.Key);
 
+    // Airwallex background jobs: single runner, jitter, gateway pacing
+    services
+      .RegisterOption<BackgroundSyncOption>(BackgroundSyncOption.Key)
+      .Validate(
+        o => o.InitialDelayMinSeconds <= o.InitialDelayMaxSeconds,
+        "BackgroundSync.InitialDelayMinSeconds must be <= InitialDelayMaxSeconds"
+      );
+
     // Register Recovery Options
     services.RegisterOption<RecoveryOption>(RecoveryOption.Key);
 

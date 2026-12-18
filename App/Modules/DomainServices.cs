@@ -1,4 +1,5 @@
 using App.Modules.Bookings;
+using App.Modules.Common;
 using App.Modules.Bookings.API.V1;
 using App.Modules.Bookings.Data;
 using App.Modules.Costs.Data;
@@ -19,6 +20,7 @@ using App.Modules.Wallets.Data.Lots;
 using App.Modules.Withdrawals;
 using App.Modules.Withdrawals.API.V1;
 using App.Modules.Withdrawals.Data;
+using App.StartUp.Options;
 using App.StartUp.Services;
 using Domain;
 using Domain.Admin;
@@ -35,6 +37,7 @@ using Domain.Transaction;
 using Domain.User;
 using Domain.Wallet;
 using Domain.Withdrawal;
+using Microsoft.Extensions.Options;
 
 namespace App.Modules;
 
@@ -259,6 +262,18 @@ public static class DomainServices
 
     // recurring sync so fee data accrues without the manual endpoint
     s.AddHostedService<GatewayFeeSyncWorker>();
+
+    // Airwallex background jobs: one pod per tick (advisory lock + shared
+    // last-run time), and one pacer per scope for spacing + 429 backoff. The
+    // pacer is taken by the gateway-fee sync service (so BOTH the hourly
+    // worker and the admin POST payment/gateway-fees/sync endpoint are paced,
+    // per request), the account-fee and KTMB top-up sweeps, and the refund ARN
+    // backfill. Deposits, payouts and webhooks call the client directly and
+    // are unchanged.
+    s.AddScoped<IBackgroundJobLock, PostgresBackgroundJobLock>();
+    s.AddScoped(sp => new GatewayCallPacer(
+      sp.GetRequiredService<IOptions<BackgroundSyncOption>>().Value.ToPacing()
+    ));
 
     s.AddScoped<AirWallexClient>();
     s.AddScoped<AirwallexEventAdapter>();

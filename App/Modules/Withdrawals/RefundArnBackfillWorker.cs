@@ -1,5 +1,8 @@
+using App.Modules.Common;
+using App.StartUp.Options;
 using CSharp_Result;
 using Domain.Withdrawal;
+using Microsoft.Extensions.Options;
 
 namespace App.Modules.Withdrawals;
 
@@ -10,58 +13,45 @@ namespace App.Modules.Withdrawals;
 // Each tick drains a bounded slice of that backlog with sequential gateway
 // lookups, so the first runs after a deploy fill in history over a few hours.
 // Every failure is logged and retried next tick — this worker must never take
-// the API down.
+// the API down. One pod per tick, jittered, paced and 429-aware (see
+// SingleRunnerJob / GatewayCallPacer).
 public class RefundArnBackfillWorker(
   IServiceScopeFactory scopeFactory,
+  IOptionsMonitor<BackgroundSyncOption> options,
   ILogger<RefundArnBackfillWorker> logger
-) : BackgroundService
+) : SingleRunnerJob(scopeFactory, options, logger)
 {
-  public static readonly TimeSpan Interval = TimeSpan.FromHours(1);
+  public const string LockKey = "refund-arn-backfill";
 
-  protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+  public static readonly TimeSpan BaseInterval = TimeSpan.FromHours(1);
+
+  protected override string JobKey => LockKey;
+
+  protected override TimeSpan Interval => BaseInterval;
+
+  protected override async Task Run(IServiceProvider services, CancellationToken ct)
   {
-    // yield so host startup never waits on the first drain
-    await Task.Yield();
-    using var timer = new PeriodicTimer(Interval);
-    do
+    var runner = services.GetRequiredService<RefundArnBackfillRunner>();
+    var run = await runner.Drain(DateTime.UtcNow, RefundArnBackfillRunner.MaxBatchesPerRun, ct);
+    if (run.IsSuccess())
     {
-      try
-      {
-        // the repository stack is scoped (DbContext), so each run gets a
-        // fresh scope
-        await using var scope = scopeFactory.CreateAsyncScope();
-        var runner = scope.ServiceProvider.GetRequiredService<RefundArnBackfillRunner>();
-        var run = await runner.Drain(
-          DateTime.UtcNow,
-          RefundArnBackfillRunner.MaxBatchesPerRun,
-          stoppingToken
-        );
-        if (run.IsSuccess())
-        {
-          var report = run.SuccessOrDefault();
-          logger.LogInformation(
-            "Refund ARN backfill complete: {Captured} captured of {Scanned} scanned over "
-              + "{Batches} batch(es), {Pending} still awaiting an ARN, {Unbackfillable} "
-              + "permanently unbackfillable (settled beyond the gateway's retention window)",
-            report.Captured,
-            report.Scanned,
-            report.Batches,
-            report.Pending,
-            report.Unbackfillable
-          );
-        }
-        else
-        {
-          logger.LogError(
-            run.FailureOrDefault(),
-            "Refund ARN backfill run failed; retrying next tick"
-          );
-        }
-      }
-      catch (Exception e)
-      {
-        logger.LogError(e, "Refund ARN backfill run crashed; retrying next tick");
-      }
-    } while (await timer.WaitForNextTickAsync(stoppingToken));
+      var report = run.SuccessOrDefault();
+      logger.LogInformation(
+        "Refund ARN backfill complete: {Captured} captured of {Scanned} scanned over "
+          + "{Batches} batch(es), {Pending} still awaiting an ARN, {Unbackfillable} "
+          + "permanently unbackfillable (settled beyond the gateway's retention window), "
+          + "rate limited: {RateLimited}",
+        report.Captured,
+        report.Scanned,
+        report.Batches,
+        report.Pending,
+        report.Unbackfillable,
+        report.RateLimited
+      );
+    }
+    else
+    {
+      logger.LogError(run.FailureOrDefault(), "Refund ARN backfill run failed; retrying next tick");
+    }
   }
 }

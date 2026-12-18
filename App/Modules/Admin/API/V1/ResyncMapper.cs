@@ -24,7 +24,9 @@ public static class ResyncMapper
       !r.IsApplicable ? "report-only"
         : dryRun ? "planned"
         : skipped.TryGetValue(r.PaymentId, out var why) ? $"skipped: {why}"
-        : "applied"
+        : "applied",
+      r.NeedsHumanLook,
+      r.HumanLookReason
     );
 
   public static ResyncPaymentsRes ToRes(this ResyncReport r)
@@ -59,7 +61,14 @@ public static class ResyncMapper
     "disposition",
   ];
 
+  // appended for scope "credited" only, so the CSV of the other scopes keeps
+  // its exact shape
+  public static readonly string[] CreditedCsvColumns = ["needsHumanLook", "needsHumanLookReason"];
+
   public static string CsvHeader => string.Join(",", CsvColumns.Select(CsvCell));
+
+  public static string CreditedCsvHeader =>
+    string.Join(",", CsvColumns.Concat(CreditedCsvColumns).Select(CsvCell));
 
   // RFC 4180 quoting of EVERY cell, plus a leading apostrophe on cells a
   // spreadsheet would read as a formula (= + - @ tab CR LF; evidence carries
@@ -75,25 +84,31 @@ public static class ResyncMapper
   public static string ToCsv(this ResyncPaymentsRes r)
   {
     var inv = CultureInfo.InvariantCulture;
+    var credited = string.Equals(r.Scope, PaymentSyncService.CreditedScope, StringComparison.Ordinal);
     var sb = new StringBuilder();
-    sb.Append(CsvHeader).Append("\r\n");
+    sb.Append(credited ? CreditedCsvHeader : CsvHeader).Append("\r\n");
     foreach (var x in r.Repairs)
-      sb.Append(
-          string.Join(
-            ",",
-            CsvCell(x.Kind),
-            CsvCell(x.PaymentId.ToString()),
-            CsvCell(x.IntentId),
-            CsvCell(x.OldStatus),
-            CsvCell(x.OldCaptured.ToString("0.00######", inv)),
-            CsvCell(x.NewStatus),
-            CsvCell(x.NewCaptured.ToString("0.00######", inv)),
-            CsvCell(x.Verified ? "true" : "false"),
-            CsvCell(x.Evidence),
-            CsvCell(x.Disposition)
-          )
-        )
-        .Append("\r\n");
+    {
+      var cells = new List<string>
+      {
+        CsvCell(x.Kind),
+        CsvCell(x.PaymentId.ToString()),
+        CsvCell(x.IntentId),
+        CsvCell(x.OldStatus),
+        CsvCell(x.OldCaptured.ToString("0.00######", inv)),
+        CsvCell(x.NewStatus),
+        CsvCell(x.NewCaptured.ToString("0.00######", inv)),
+        CsvCell(x.Verified ? "true" : "false"),
+        CsvCell(x.Evidence),
+        CsvCell(x.Disposition),
+      };
+      if (credited)
+      {
+        cells.Add(CsvCell(x.NeedsHumanLook ? "true" : "false"));
+        cells.Add(CsvCell(x.NeedsHumanLookReason ?? string.Empty));
+      }
+      sb.Append(string.Join(",", cells)).Append("\r\n");
+    }
     return sb.ToString();
   }
 }

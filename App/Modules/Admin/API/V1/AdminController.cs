@@ -70,6 +70,11 @@ public class AdminController(
   // The token is integrity + freshness, not authentication (this endpoint is
   // admin-only). Scope "all" is paged by wallet: pass the response's nextCursor
   // back as cursor (pageSize 1..200, default 100); a user id scope is one page.
+  // Scope "credited" is the cheap targeted repair: only payments that are NOT
+  // SUCCEEDED but have a Deposit ledger row, paged by payment id (same cursor /
+  // pageSize / confirm mechanics; the token also binds the page's exact
+  // candidate set). Every row it cannot safely restore carries
+  // needsHumanLook=true + needsHumanLookReason and is never written.
   // Only restore-succeeded repairs are ever written, and only when the gateway's
   // captured amount equals the Deposit ledger row; missed credits and amount
   // mismatches are reported, never auto-credited. The row is re-checked under
@@ -160,5 +165,18 @@ public class AdminController(
       return this.Content(res.ToCsv(), "text/csv");
     }
     return json;
+  }
+
+  // Read-only: how many payments the "credited" resync scope would examine
+  // (not SUCCEEDED, with a Deposit ledger row). DB only, no gateway call.
+  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpGet("payments/resync/credited/count")]
+  public async Task<ActionResult<ResyncCreditedCountRes>> CountCreditedResync(
+    [FromServices] IPaymentSyncService syncService
+  )
+  {
+    var x = await syncService
+      .CountCredited(this.HttpContext.RequestAborted)
+      .Then(n => new ResyncCreditedCountRes(n), Errors.MapNone);
+    return this.ReturnResult(x);
   }
 }

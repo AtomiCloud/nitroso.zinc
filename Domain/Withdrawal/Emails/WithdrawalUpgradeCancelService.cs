@@ -166,15 +166,32 @@ public class WithdrawalUpgradeCancelService(
 
   // More than one Pending withdrawal of the same amount in one wallet (counting ones outside this
   // request): fail closed, also when the wallet's pending list cannot be read.
-  private async Task<bool> IsAmbiguous(Withdrawal w)
+  private async Task<bool> IsAmbiguous(Withdrawal w) =>
+    await scope.Run((withdrawals, _) => IsAmbiguous(withdrawals, w));
+
+  public const int PendingPageSize = 200;
+  private const int MaxPendingPages = 200;
+
+  // pages through ALL of the user's Pending withdrawals (no silent cut-off)
+  private static async Task<bool> IsAmbiguous(IWithdrawalService withdrawals, Withdrawal w)
   {
     if (w.Principal.Status.Status != WithdrawStatus.Pending) return false;
     try
     {
-      var pending = await scope.Run((withdrawals, _) => withdrawals.Search(
-        new WithdrawalSearch { UserId = w.User.Id, Status = WithdrawStatus.Pending, Limit = 500 }));
-      if (pending.IsFailure()) return true;
-      return pending.SuccessOrDefault()!.Count(x => x.Record.Amount == w.Principal.Record.Amount) > 1;
+      var same = 0;
+      for (var page = 0; page < MaxPendingPages; page++)
+      {
+        var batch = await withdrawals.Search(new WithdrawalSearch
+        {
+          UserId = w.User.Id, Status = WithdrawStatus.Pending, Limit = PendingPageSize, Skip = page * PendingPageSize,
+        });
+        if (batch.IsFailure()) return true;
+        var rows = batch.SuccessOrDefault()!.ToArray();
+        same += rows.Count(x => x.Record.Amount == w.Principal.Record.Amount);
+        if (same > 1) return true;
+        if (rows.Length < PendingPageSize) return false;
+      }
+      return true; // absurdly many pending rows: fail closed
     }
     catch (Exception) { return true; }
   }
@@ -226,6 +243,9 @@ public class WithdrawalUpgradeCancelService(
       // user cancel makes it fail here instead of double-moving money.
       return await scope.Run(async (withdrawals, mail) =>
       {
+        // a sibling may have returned to Pending (requeue, rejected payout) since the plan
+        if (await IsAmbiguous(withdrawals, w))
+          return Describe(p, UpgradeCancelOutcome.AmbiguousLineage, AmbiguousReason);
         var cancelled = await withdrawals.Cancel(p.Id, w.User.Id, Note);
         if (cancelled.IsFailure())
           return Describe(p, UpgradeCancelOutcome.Failed, cancelled.FailureOrDefault()!.Message);

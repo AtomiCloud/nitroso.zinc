@@ -62,6 +62,9 @@ public class WithdrawalUpgradeCancelTests
     public Clock Time { get; } = new();
     public IWithdrawalUpgradeCancelService Service = null!;
     public bool SearchFails;
+    public int SearchCount;
+    public int SiblingAtSearch;
+    public Withdrawal? Sibling;
     public string? EmailThrows;
     public int Scopes;
     public int OpenScopes;
@@ -95,10 +98,11 @@ public class WithdrawalUpgradeCancelTests
           return Task.FromResult<Result<WithdrawalPrincipal>>(done.Principal);
         case nameof(IWithdrawalService.Search):
           var search = (WithdrawalSearch)a![0]!;
+          if (++H.SearchCount == H.SiblingAtSearch) H.Store[H.Sibling!.Principal.Id] = H.Sibling!;
           if (H.SearchFails) return Task.FromResult<Result<IEnumerable<WithdrawalPrincipal>>>(new InvalidOperationException("search down"));
           return Task.FromResult<Result<IEnumerable<WithdrawalPrincipal>>>(
             H.Store.Values.Where(x => x.User.Id == search.UserId && x.Principal.Status.Status == search.Status)
-              .Select(x => x.Principal).ToArray());
+              .OrderBy(x => x.Principal.Id).Select(x => x.Principal).Skip(search.Skip).Take(search.Limit).ToArray());
         default: throw new InvalidOperationException("Unexpected service call " + m.Name);
       }
     }
@@ -191,6 +195,35 @@ public class WithdrawalUpgradeCancelTests
       [A] = UpgradeCancelOutcome.AmbiguousLineage, [B] = UpgradeCancelOutcome.AmbiguousLineage, [C] = UpgradeCancelOutcome.Cancelled,
     });
     h.Cancels.Should().Equal(C);
+  }
+
+  [Fact]
+  public async Task A_sibling_beyond_the_first_page_of_pending_withdrawals_still_counts()
+  {
+    var h = Make(W(A, amountOrNull: 40));
+    // 450 other pending rows with distinct amounts; the equal-amount sibling sorts last
+    for (var i = 0; i < 450; i++)
+    {
+      var id = Guid.Parse($"00000000-0000-0000-0000-{i + 1000:D12}");
+      h.Store[id] = W(id, amountOrNull: 1000 + i);
+    }
+    var sibling = Guid.Parse("ffffffff-0000-0000-0000-000000000001");
+    h.Store[sibling] = W(sibling, amountOrNull: 40);
+    var r = await Dry(h, A);
+    r.Entries[0].Outcome.Should().Be(UpgradeCancelOutcome.AmbiguousLineage);
+  }
+
+  [Fact]
+  public async Task A_sibling_that_returns_to_pending_after_the_plan_is_caught_just_before_the_cancel()
+  {
+    var h = Make(W(A, amountOrNull: 40));
+    var token = (await Dry(h, A)).ConfirmToken;
+    h.SearchCount = 0;
+    h.SiblingAtSearch = 2; // search 1 = the apply-time plan, search 2 = the check right before Cancel
+    h.Sibling = W(B, amountOrNull: 40);
+    var e = (await h.Service.Run([A], false, token)).SuccessOrDefault()!.Entries[0];
+    e.Outcome.Should().Be(UpgradeCancelOutcome.AmbiguousLineage);
+    h.Cancels.Should().BeEmpty();
   }
 
   [Fact]

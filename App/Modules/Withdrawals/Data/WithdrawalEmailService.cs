@@ -143,7 +143,10 @@ public class WithdrawalEmailService(
 
   private async Task<Result<EmailSendOutcome>> ClaimAndSend(Withdrawal w, WithdrawalEmailKind kind, SmtpEmailMessage message)
   {
-    // resolve the client first: a missing mailbox must not burn the once-only claim
+    // everything that can fail locally happens BEFORE the once-only claim: a malformed stored
+    // address or a missing mailbox must not burn it (after it, delivery may be uncertain)
+    if (!global::System.Net.Mail.MailAddress.TryCreate(message.To, out _))
+      return new FormatException("the recipient address is not a valid email address");
     var client = smtp.Get(SmtpProviders.Transactional);
     if (!await claims.Claim(w.Principal.Id, kind)) return EmailSendOutcome.SkippedAlreadySent;
     var sent = await client.SendAsync(message);

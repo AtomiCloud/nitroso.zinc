@@ -271,6 +271,15 @@ public class WithdrawalLegEmailTests
   }
 
   [Fact]
+  public async Task A_malformed_stored_address_fails_before_the_claim_is_consumed()
+  {
+    var h = Harness();
+    (await h.Service.SendCancelledUpgrade(W(email: "not an address", status: WithdrawStatus.Cancel))).IsFailure().Should().BeTrue();
+    h.Claims.Claimed.Should().BeEmpty();
+    h.Smtp.Messages.Should().BeEmpty();
+  }
+
+  [Fact]
   public async Task Nothing_paid_sends_nothing()
   {
     var h = Harness();

@@ -18,7 +18,9 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
     try
     {
       logger.LogInformation("Searching for Withdrawal with '{@Search}'", search.ToJson());
-      var query = db.Withdrawals.AsNoTracking();
+      var query = db.Withdrawals.AsNoTracking()
+        .Include(x => x.Legs).ThenInclude(x => x.Slices)
+        .Include(x => x.Legs).ThenInclude(x => x.Refund).AsQueryable();
       if (!string.IsNullOrWhiteSpace(search.UserId))
         query = query.Include(x => x.Wallet);
       query = this.Filter(query, search);
@@ -60,6 +62,8 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
         .ThenInclude(x => x.User)
         .Include(x => x.Completer)
         .Include(x => x.Refunds)
+        .Include(x => x.Legs).ThenInclude(x => x.Slices)
+        .Include(x => x.Legs).ThenInclude(x => x.Refund)
         // One statement keeps each page and its refund evidence on the same snapshot.
         .OrderBy(x => x.CreatedAt)
         .ThenBy(x => x.Id)
@@ -125,6 +129,8 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
         .ThenInclude(x => x.User)
         .Include(x => x.Completer)
         .Include(x => x.Refunds)
+        .Include(x => x.Legs).ThenInclude(x => x.Slices)
+        .Include(x => x.Legs).ThenInclude(x => x.Refund)
         .Where(x => x.Id == id && (userId == null || userId == x.Wallet.UserId))
         .FirstOrDefaultAsync();
       return wallet?.ToDomain();

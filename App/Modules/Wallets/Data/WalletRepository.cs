@@ -40,6 +40,17 @@ public class WalletRepository(MainDbContext db, ILogger<WalletRepository> logger
     return await pieces.EnsureLots(wallet);
   }
 
+  private void GuardExact(WalletMutation? mutation)
+  {
+    if (mutation?.Strict != true && mutation?.Picks == null && mutation?.Slices == null) return;
+    if (!PiecesEnabled)
+      throw new Domain.Exceptions.WithdrawalPiecesException("pieces_not_enabled", 400,
+        "An exact piece operation requires wallet pieces to be enabled.");
+    if (global::System.Transactions.Transaction.Current == null && db.Database.CurrentTransaction == null)
+      throw new Domain.Exceptions.WithdrawalPiecesException("pieces_unavailable", 409,
+        "An exact piece operation requires an enclosing money transaction.");
+  }
+
   private async Task FinishMoney(WalletData wallet, LotState? state, WalletMutation? mutation, string operation, decimal amount, decimal collect = 0)
   {
     if (PiecesEnabled) await pieces.Apply(wallet, state, mutation, operation, amount, collect);
@@ -118,6 +129,7 @@ public class WalletRepository(MainDbContext db, ILogger<WalletRepository> logger
       if (PiecesEnabled) amount = decimal.Round(amount, 8, MidpointRounding.AwayFromZero);
 
       logger.LogInformation("Preparing withdrawal wallet with Id '{id}' with {amount}", id, amount);
+      GuardExact(mutation);
       var wallet = await LoadForMoney(id);
       if (wallet is null)
         return wallet?.ToPrincipal();
@@ -161,6 +173,7 @@ public class WalletRepository(MainDbContext db, ILogger<WalletRepository> logger
       if (PiecesEnabled) amount = decimal.Round(amount, 8, MidpointRounding.AwayFromZero);
 
       logger.LogInformation("Withdrawing from wallet with Id '{id}' with {amount}", id, amount);
+      GuardExact(mutation);
       var wallet = await LoadForMoney(id);
       if (wallet is null)
         return wallet?.ToPrincipal();
@@ -201,6 +214,7 @@ public class WalletRepository(MainDbContext db, ILogger<WalletRepository> logger
       if (PiecesEnabled) amount = decimal.Round(amount, 8, MidpointRounding.AwayFromZero);
 
       logger.LogInformation("Reverting withdraw from wallet '{id}' with {amount}", id, amount);
+      GuardExact(mutation);
       var wallet = await LoadForMoney(id);
       if (wallet is null)
         return wallet?.ToPrincipal();
@@ -237,6 +251,7 @@ public class WalletRepository(MainDbContext db, ILogger<WalletRepository> logger
       if (PiecesEnabled) amount = decimal.Round(amount, 8, MidpointRounding.AwayFromZero);
 
       logger.LogInformation("Depositing into wallet with Id '{id}' with {amount}", id, amount);
+      GuardExact(mutation);
       var wallet = await LoadForMoney(id);
       if (wallet is null)
         return wallet?.ToPrincipal();
@@ -259,6 +274,7 @@ public class WalletRepository(MainDbContext db, ILogger<WalletRepository> logger
       if (PiecesEnabled) amount = decimal.Round(amount, 8, MidpointRounding.AwayFromZero);
 
       logger.LogInformation("Collecting from wallet with Id '{id}' with {amount}", id, amount);
+      GuardExact(mutation);
       var wallet = await LoadForMoney(id);
       if (wallet is null)
         return wallet?.ToPrincipal();
@@ -291,6 +307,7 @@ public class WalletRepository(MainDbContext db, ILogger<WalletRepository> logger
       if (PiecesEnabled) amount = decimal.Round(amount, 8, MidpointRounding.AwayFromZero);
 
       logger.LogInformation("Start Booking with wallet '{id}' with {amount}", id, amount);
+      GuardExact(mutation);
       var wallet = await LoadForMoney(id);
       if (wallet is null)
         return wallet?.ToPrincipal();
@@ -330,6 +347,7 @@ public class WalletRepository(MainDbContext db, ILogger<WalletRepository> logger
         revert,
         collect
       );
+      GuardExact(mutation);
       var wallet = await LoadForMoney(id);
       if (wallet is null)
         return wallet?.ToPrincipal();

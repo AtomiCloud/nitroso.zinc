@@ -144,6 +144,18 @@ public static class LotEngine
     var remaining = Remaining(slices, taken);
     return Move(state, tx, taken, LotContainer.WithdrawReserve, null).Then(c => c with { State = c.State with { Withdrawals = remaining.IsEmpty ? state.Withdrawals.Remove(id) : state.Withdrawals.SetItem(id, remaining) } }, Errors.MapAll);
   }
+  // Consumes exactly the named slices of this withdrawal's reservation (e.g. the net
+  // payout, then the fee). Other ownership stays reserved. Invalid input changes nothing.
+  public static Result<LotChange> WithdrawSlices(LotState state, Guid tx, Guid withdrawalId, IEnumerable<LotSlice> slices)
+  {
+    if (!state.Withdrawals.TryGetValue(withdrawalId, out var owned)) return Fail("Withdrawal reserve not found");
+    var taken = slices.ToImmutableArray();
+    if (taken.IsEmpty || taken.Any(s => s.Amount <= 0) || taken.Select(s => s.LotId).Distinct().Count() != taken.Length
+      || taken.Any(s => owned.Where(o => o.LotId == s.LotId).Sum(o => o.Amount) < s.Amount))
+      return Fail("Invalid withdrawal slices");
+    var remaining = Remaining(owned, taken);
+    return Move(state, tx, taken, LotContainer.WithdrawReserve, null).Then(c => c with { State = c.State with { Withdrawals = remaining.IsEmpty ? state.Withdrawals.Remove(withdrawalId) : state.Withdrawals.SetItem(withdrawalId, remaining) } }, Errors.MapAll);
+  }
   public static Result<LotChange> CancelWithdraw(LotState state, Guid tx, Guid id)
   {
     if (!state.Withdrawals.TryGetValue(id, out var slices)) return Fail("Withdrawal reserve not found");

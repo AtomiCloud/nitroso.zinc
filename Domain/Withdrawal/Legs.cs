@@ -1,0 +1,84 @@
+using CSharp_Result;
+using Domain.Wallet;
+using Domain.Wallet.Lots;
+using Domain.Withdrawal.Pieces;
+
+namespace Domain.Withdrawal;
+
+public enum WithdrawalFlow { Legacy = 0, Pieces = 1 }
+public enum WithdrawalLegRail { Card = 0, PayNow = 1 }
+public enum WithdrawalLegStatus { Pending = 0, Processing = 1, Completed = 2, Failed = 3, SwitchedToPayNow = 4, Cancelled = 5, Skipped = 6 }
+
+public record WithdrawalSyncDiff(Guid LotId, string Field, decimal Before, decimal After);
+
+// Relational slices retain the exact funding lineage and the fee allocation.
+// Neither later rail-policy changes nor FIFO may choose different money.
+public record WithdrawalLegSlice(Guid LotId, decimal Amount, decimal Fee, LotSource Source,
+  DateTime PieceCreatedAt, Guid? PaymentId = null, string? PaymentIntentId = null);
+
+public record WithdrawalLeg
+{
+  public required Guid Id { get; init; }
+  public required Guid WithdrawalId { get; init; }
+  public int LegNo { get; init; }
+  public bool RailChanged { get; init; }
+  public string? RailChangedReason { get; init; }
+  public required WithdrawalLegRail Rail { get; init; }
+  public required decimal Gross { get; init; }
+  public required decimal Fee { get; init; }
+  public required decimal Net { get; init; }
+  public bool AbsorbedByFee { get; init; }
+  public bool Verified { get; init; }
+  public WithdrawalLegStatus Status { get; init; } = WithdrawalLegStatus.Pending;
+  public int Attempt { get; init; }
+  public IReadOnlyList<WithdrawalLegSlice> Slices { get; init; } = [];
+  public PieceCard? Card { get; init; }
+  public Guid? RefundFragmentId { get; init; }
+  public WithdrawalRefundFragment? Refund { get; init; }
+  public WithdrawalPayout? Payout { get; init; }
+  public DateTime? CompletedAt { get; init; }
+  public string? Receipt { get; init; }
+  public string? PayoutReceipt { get; init; }
+  public string? PayNowFullName { get; init; }
+  public string? PayNowPhone { get; init; }
+  public bool PostSettlementFailure { get; init; }
+  public bool DefinitivelyFailed => Status == WithdrawalLegStatus.Failed && !PostSettlementFailure && (Rail == WithdrawalLegRail.Card
+    ? Refund?.Status == RefundFragmentStatus.Failed
+    : Payout is { PostSettlementFailure: false } p && p.GatewayStatus?.ToUpperInvariant() is "FAILED" or "CANCELLED" or "REJECTED" or "RETURNED");
+  public string? RequestId => LegNo > 0 && Attempt > 0 ? GetRequestId() : null;
+  public string GetRequestId() => WithdrawalLegRequestId.Format(WithdrawalId, LegNo, Attempt);
+}
+
+public static class WithdrawalLegRequestId
+{
+  public static string Format(Guid id, int legNo, int attempt)
+  {
+    if (id == Guid.Empty) throw new ArgumentException("A withdrawal identity is required.", nameof(id));
+    if (legNo <= 0) throw new ArgumentOutOfRangeException(nameof(legNo));
+    if (attempt <= 0) throw new ArgumentOutOfRangeException(nameof(attempt));
+    return $"{id:D}-L{legNo}-{attempt}";
+  }
+  public static bool TryParse(string? value, out Guid id, out int legNo, out int attempt)
+  {
+    id = default; legNo = default; attempt = default;
+    if (value == null || value.Length < 41 || value[36] != '-' || value[37] != 'L'
+      || !Guid.TryParseExact(value[..36], "D", out id) || id == Guid.Empty) return false;
+    var separator = value.IndexOf('-', 38);
+    return separator > 38 && int.TryParse(value[38..separator], out legNo) && legNo > 0
+      && int.TryParse(value[(separator + 1)..], out attempt) && attempt > 0
+      && value == Format(id, legNo, attempt);
+  }
+}
+
+public interface IWithdrawalLegRepository
+{
+  // Both methods require an enclosing money transaction. Lock order is
+  // wallet, then withdrawal; gateway calls must happen outside these locks.
+  Task<Result<WalletPrincipal?>> LockWallet(string userId);
+  Task<Result<Withdrawal?>> Lock(Guid id, string? userId = null);
+  // Requires the caller's money transaction and an already-held wallet lock.
+  // Returns the original stored aggregate, including all leg/refund evidence.
+  Task<Result<Withdrawal?>> FindByClientRequestId(Guid walletId, Guid key);
+  Task<Result<WithdrawalPrincipal>> Create(Guid walletId, WithdrawalPrincipal principal);
+  Task<Result<WithdrawalPrincipal>> Save(WithdrawalPrincipal principal);
+}

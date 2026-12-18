@@ -20,6 +20,7 @@ using Domain.Transaction;
 using Domain.Wallet;
 using Domain.Wallet.Lots;
 using Domain.Withdrawal;
+using Domain.Withdrawal.Pieces;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -1087,6 +1088,84 @@ public class WalletPiecesLiveTests(WalletPiecesLivePostgres postgres)
     public Task<Result<RefundStatus>> GetRefundStatus(string refundId) => throw Unexpected();
     public Task<Result<List<GatewayRefund>>> ListRefunds(DateTime fromUtc, DateTime toUtc) => throw Unexpected();
     public Task<Result<List<GatewayRefund>>> ListRefundsByPaymentIntent(string paymentIntentId) => throw Unexpected();
+  }
+
+  [LocalPostgresFact]
+  public async Task Withdrawal_pieces_repository_reads_pieces_payments_and_refuses_broken_wallets()
+  {
+    var wallet = await NewWallet();
+    var payNow = await Fund(wallet, 7, LotSource.PayNow);
+    var card = await Fund(wallet, 50, LotSource.Card);
+    await Fund(wallet, 3, LotSource.Promo);
+    await using var db = postgres.Context();
+    var user = await db.Wallets.Where(w => w.Id == wallet).Select(w => w.UserId).SingleAsync();
+    var cardPayment = await db.WalletLots.Where(l => l.WalletId == wallet && l.Source == (short)LotSource.Card)
+      .Select(l => l.PaymentId!.Value).SingleAsync();
+    await db.Payments.Where(p => p.Id == cardPayment).ExecuteUpdateAsync(s => s
+      .SetProperty(p => p.Gateway, "Airwallex").SetProperty(p => p.ExternalReference, "int_live")
+      .SetProperty(p => p.Status, "SUCCEEDED").SetProperty(p => p.CapturedAmount, 50m)
+      .SetProperty(p => p.CardBrand, "visa").SetProperty(p => p.CardLast4, "4242"));
+
+    var repo = new WithdrawalPiecesRepository(db, NullLogger<WithdrawalPiecesRepository>.Instance);
+    var snapshot = (await repo.Load(user)).Get()!;
+    snapshot.WalletId.Should().Be(wallet);
+    snapshot.Lots.Select(l => (l.Source, l.Usable)).Should().Equal(
+      (LotSource.PayNow, 7m), (LotSource.Card, 50m), (LotSource.Promo, 3m));
+    snapshot.Payments[cardPayment].Should().Match<PiecePayment>(p => p.IntentId == "int_live" && p.CardLast4 == "4242"
+      && p.CapturedAmount == 50m && p.Fragments.Count == 0);
+
+    // the whole read path, with the gateway answering a 30 refund already issued
+    var config = new App.Modules.Withdrawals.Data.WithdrawalPiecesConfig(Options.Create(new AppOption { WalletPiecesEnabled = true }),
+      new LiveSnapshot(new WithdrawalOption()));
+    var sync = new LiveSync(new GatewayIntentFact
+    {
+      IntentId = "int_live", Status = "SUCCEEDED", CapturedAmount = 50m,
+      Refunds = [new GatewayRefundFact { Amount = 30m, Status = "SETTLED" }],
+    });
+    var service = new WithdrawalPiecesService(repo, sync, new EnabledWithdrawalSettings(),
+      new App.Modules.Withdrawals.FeeCalculator(new FeeRepository(db, NullLogger<FeeRepository>.Instance)), config);
+    var view = (await service.Pieces(user)).Get();
+    view.Verified.Should().BeTrue();
+    view.Pieces.Select(p => (p.Source, p.CardAmount, p.PayNowAmount, p.BlockedAmount)).Should().Equal(
+      (LotSource.PayNow, 0m, 7m, 0m), (LotSource.Card, 20m, 30m, 0m), (LotSource.Promo, 0m, 0m, 3m));
+    var pick = new QuotePick(snapshot.Lots.Single(l => l.Source == LotSource.Card).Id, 25m);
+    var quote = (await service.Quote(user, [pick])).Get();
+    quote.CardLegs.Single().Gross.Should().Be(20m);
+    quote.PayNowLeg!.Parts.Single().Amount.Should().Be(5m);
+    (await repo.Load("nobody-" + wallet)).Get().Should().BeNull();
+
+    // pieces that do not add up to the wallet are never offered
+    await db.WalletLots.Where(l => l.WalletId == wallet && l.Source == (short)LotSource.PayNow)
+      .ExecuteUpdateAsync(s => s.SetProperty(l => l.Usable, 6m));
+    var mismatch = await repo.Load(user);
+    mismatch.IsFailure().Should().BeTrue();
+    ((Domain.Exceptions.WithdrawalPiecesException)mismatch.FailureOrDefault()!).Code.Should().Be("pieces_unavailable");
+    await db.WalletLots.Where(l => l.WalletId == wallet && l.Source == (short)LotSource.PayNow)
+      .ExecuteUpdateAsync(s => s.SetProperty(l => l.Usable, 7m));
+    (await repo.Load(user)).IsSuccess().Should().BeTrue();
+
+    await db.Wallets.Where(w => w.Id == wallet).ExecuteUpdateAsync(s => s.SetProperty(w => w.PiecesBroken, true));
+    var broken = await repo.Load(user);
+    ((Domain.Exceptions.WithdrawalPiecesException)broken.FailureOrDefault()!).Status.Should().Be(409);
+    payNow.Should().NotBeNull();
+    card.Should().NotBeNull();
+  }
+
+  private sealed class LiveSnapshot(WithdrawalOption value) : IOptionsSnapshot<WithdrawalOption>
+  {
+    public WithdrawalOption Value => value;
+    public WithdrawalOption Get(string? name) => value;
+  }
+
+  private sealed class LiveSync(GatewayIntentFact fact) : Domain.Withdrawal.Pieces.IWithdrawalPiecesSync
+  {
+    public Task<Domain.Withdrawal.Pieces.PiecesSyncResult> Sync(Guid walletId, string userId,
+      IReadOnlyCollection<string> intentIds, bool fresh, CancellationToken ct = default) =>
+      Task.FromResult(new Domain.Withdrawal.Pieces.PiecesSyncResult
+      {
+        SyncedAt = DateTime.UtcNow, Verified = true,
+        Facts = new Dictionary<string, GatewayIntentFact> { [fact.IntentId] = fact },
+      });
   }
 
   private async Task<Guid> NewWallet()

@@ -45,28 +45,33 @@ public class AirwallexEventAdapter
       using var doc = JsonDocument.Parse(body);
       if (doc.RootElement.ValueKind != JsonValueKind.Object)
         return null;
-      var name =
-        doc.RootElement.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String
-          ? n.GetString() ?? ""
-          : "";
+      // envelope keys are matched case-insensitively, like MVC's web defaults
+      var name = RootString(doc.RootElement, "name") ?? "";
       var shell = new AirwallexEvent { Name = name };
       if (IsTransferEvent(shell))
       {
-        shell.Id =
-          doc.RootElement.TryGetProperty("id", out var i) && i.ValueKind == JsonValueKind.String
-            ? i.GetString() ?? ""
-            : "";
+        shell.Id = RootString(doc.RootElement, "id") ?? "";
         return shell;
       }
-      return JsonSerializer.Deserialize<AirwallexEvent>(
+      var typed = JsonSerializer.Deserialize<AirwallexEvent>(
         body,
         new JsonSerializerOptions(JsonSerializerDefaults.Web)
       );
+      // what MVC's required-member validation used to reject with a 400
+      return typed?.Data == null ? null : typed;
     }
     catch (JsonException)
     {
       return null;
     }
+  }
+
+  private static string? RootString(JsonElement root, string key)
+  {
+    foreach (var prop in root.EnumerateObject())
+      if (prop.Name.Equals(key, StringComparison.OrdinalIgnoreCase) && prop.Value.ValueKind == JsonValueKind.String)
+        return prop.Value.GetString();
+    return null;
   }
 
   // True for payout (transfer.*) events, which resolve a Withdrawal instead

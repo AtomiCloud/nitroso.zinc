@@ -1284,7 +1284,9 @@ public class WithdrawalService(
         if (observed.IsFailure()) return observed.FailureOrDefault();
         switch (gateway.Outcome)
         {
-          case PayoutOutcome.Settled:
+          // a PAID answer with no transfer id is not proof of anything we can
+          // record: treat it as inconclusive rather than collect
+          case PayoutOutcome.Settled when !string.IsNullOrWhiteSpace(gateway.ConfirmationNumber):
             return await this.CompletePayout(id, gateway.ConfirmationNumber!, payout.Attempt);
           case PayoutOutcome.Failed:
             return await this.FailPayout(
@@ -1297,8 +1299,17 @@ public class WithdrawalService(
             && new[] { "IN_APPROVAL", "SCHEDULED", "PROCESSING", "SENT" }.Contains(gateway.GatewayStatus?.ToUpperInvariant()))
           return observed;
       }
-      else if (countInconclusive)
-        // a webhook poke writes nothing when the lookup fails: no state change
+      else if (!countInconclusive)
+      {
+        // A poke that could not look the transfer up writes nothing. For a
+        // Processing withdrawal the 6-hourly tin sweep is the safety net; for
+        // Completed / parked ones (a late RETURNED, a late PAID) nothing else
+        // would ever look, so surface the failure and let the gateway redeliver.
+        if (w.Principal.Status.Status != WithdrawStatus.Processing)
+          return lookup.FailureOrDefault();
+      }
+      else
+        // sweep / admin refresh: record the failed refresh for the admin page
         await this.RecordPayoutProgress(id, payout.Attempt, null, null, "Could not refresh Airwallex transfer status. Try reconcile again.");
     }
 

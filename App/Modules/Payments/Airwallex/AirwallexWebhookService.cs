@@ -116,11 +116,14 @@ public class AirwallexWebhookService(
 
     // every candidate request id is tried: an early shallow "request_id" can
     // belong to something else while ours sits deeper
-    var byRequest = body
-      .RequestIds.Select(PayoutPokeBody.ParseOurWithdrawalId)
-      .FirstOrDefault(x => x != null);
-    if (byRequest != null)
-      return await PokeOne(withdrawalService, evt, byRequest.Value, "request id");
+    // A candidate that parses as ours but is stale / missing / ineligible must
+    // not mask a later candidate: keep going until one is actually re-checked.
+    foreach (var byRequest in body.RequestIds.Select(PayoutPokeBody.ParseOurWithdrawalId).Where(x => x != null).Distinct())
+    {
+      var (outcome, handled) = await PokeOne(withdrawalService, evt, byRequest!.Value, "request id");
+      if (handled || outcome.IsFailure())
+        return outcome;
+    }
 
     foreach (var transferId in body.TransferIds)
     {
@@ -137,7 +140,11 @@ public class AirwallexWebhookService(
       }
       var withdrawalId = found.SuccessOrDefault();
       if (withdrawalId != null)
-        return await PokeOne(withdrawalService, evt, withdrawalId.Value, "transfer id");
+      {
+        var (outcome, handled) = await PokeOne(withdrawalService, evt, withdrawalId.Value, "transfer id");
+        if (handled || outcome.IsFailure())
+          return outcome;
+      }
     }
 
     // A request id in the documented payout field that is not ours (and whose
@@ -199,16 +206,16 @@ public class AirwallexWebhookService(
       }
       Result<Unit> r;
       if (scopeFactory == null)
-        r = await PokeOne(withdrawalService, evt, ids[i], "open payout sweep");
+        r = (await PokeOne(withdrawalService, evt, ids[i], "open payout sweep")).Outcome;
       else
       {
         using var scope = scopeFactory.CreateScope();
-        r = await PokeOne(
+        r = (await PokeOne(
           scope.ServiceProvider.GetRequiredService<IWithdrawalService>(),
           evt,
           ids[i],
           "open payout sweep"
-        );
+        )).Outcome;
       }
       if (r.IsFailure())
         infraFailure ??= r.FailureOrDefault();
@@ -222,7 +229,9 @@ public class AirwallexWebhookService(
   // failures without writing anything) and a failure only for our own
   // DB/infra trouble, which a redelivery could fix. Failures are logged by
   // TYPE only: their messages can carry gateway response bodies or row data.
-  private async Task<Result<Unit>> PokeOne(
+  // Handled = the withdrawal was actually re-checked (false: not found /
+  // not reconcilable / stale, so the caller may try another hint)
+  private async Task<(Result<Unit> Outcome, bool Handled)> PokeOne(
     IWithdrawalService service,
     AirwallexEvent evt,
     Guid withdrawalId,
@@ -251,7 +260,7 @@ public class AirwallexWebhookService(
         withdrawalId,
         result.SuccessOrDefault().Status.Status
       );
-      return new Unit();
+      return (new Unit(), true);
     }
 
     var failure = result.FailureOrDefault();
@@ -267,7 +276,7 @@ public class AirwallexWebhookService(
         withdrawalId,
         failure.GetType().Name
       );
-      return new Unit();
+      return (new Unit(), false);
     }
 
     logger.LogError(
@@ -277,7 +286,7 @@ public class AirwallexWebhookService(
       evt.Id,
       failure.GetType().Name
     );
-    return failure;
+    return (failure, false);
   }
 
   // Card refunds: refund.* events resolve a fragment of a card-refund

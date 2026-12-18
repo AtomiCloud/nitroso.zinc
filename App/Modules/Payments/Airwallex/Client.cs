@@ -750,14 +750,14 @@ public class AirWallexClient(
             return (Result<AirwallexTransferRes?>)(AirwallexTransferRes?)null;
           if (!response.IsSuccessStatusCode)
           {
+            // status only: the error body can describe the beneficiary / account
             logger.LogError(
-              "Failed to look up Airwallex transfer, Status: {Status}, Response: {Body}",
-              (int)response.StatusCode,
-              body
+              "Failed to look up Airwallex transfer, Status: {Status}",
+              (int)response.StatusCode
             );
             return (Result<AirwallexTransferRes?>)
               new HttpRequestException(
-                $"Airwallex transfer lookup failed ({(int)response.StatusCode}): {body}"
+                $"Airwallex transfer lookup failed ({(int)response.StatusCode})"
               );
           }
           if (!isList)

@@ -674,4 +674,70 @@ public class PayoutWebhookPokeTests
     gateway.LookupCount.Should().Be(0);
     repo.UpdateCalls.Should().Be(0);
   }
+
+  // ---- second review round ----
+
+  [Theory]
+  [InlineData(WithdrawStatus.Completed)]
+  [InlineData(WithdrawStatus.RequireManualIntervention)]
+  public async Task Failed_GET_for_a_completed_or_parked_payout_is_not_acknowledged_so_it_is_redelivered(WithdrawStatus status)
+  {
+    var w = WithdrawalWith(status, new WithdrawalPayout { ConfirmationNumber = "transfer-9", Fee = 4m, Attempt = 1 });
+    var (service, repo, _, _, gateway) = Make(w);
+    gateway.LookupResult = null; // transport error
+    var id = w.Principal.Id;
+    var result = await Send(service, "payout.transfer.failed", Flat(id, "payout.transfer.failed", "RETURNED", $"{id}-1"));
+    result.IsFailure().Should().BeTrue("nothing else ever re-checks these states");
+    repo.UpdateCalls.Should().Be(0);
+  }
+
+  [Fact]
+  public async Task Paid_answer_without_a_transfer_id_is_never_settled()
+  {
+    var w = Processing(transferId: null);
+    var (service, repo, wallet, _, gateway) = Make(w);
+    gateway.LookupResult = new PayoutStatus { Outcome = PayoutOutcome.Settled, ConfirmationNumber = null, GatewayStatus = "PAID" };
+    var id = w.Principal.Id;
+    var result = await Send(service, "payout.transfer.paid", Flat(id, "payout.transfer.paid", "PAID", $"{id}-1"));
+    result.IsSuccess().Should().BeTrue();
+    repo.StatusWrites.Should().BeEmpty();
+    wallet.WithdrawCalls.Should().Be(0);
+  }
+
+  [Fact]
+  public async Task A_stale_request_id_candidate_does_not_mask_the_real_one()
+  {
+    var w = Processing();
+    var (service, repo, _, _, gateway) = Make(w);
+    gateway.LookupResult = Processing_;
+    var stale = Guid.NewGuid();
+    var body = JsonSerializer.Serialize(new
+    {
+      id = "evt-10",
+      name = "payout.transfer.processing",
+      meta = new { request_id = $"{stale}-1" },
+      data = new { @object = new { request_id = $"{w.Principal.Id}-1" } },
+    });
+    // the documented field comes first, but make the stale one come first too
+    var body2 = JsonSerializer.Serialize(new
+    {
+      id = "evt-10",
+      name = "payout.transfer.processing",
+      data = new { request_id = $"{stale}-1", @object = new { request_id = $"{w.Principal.Id}-1" } },
+    });
+    foreach (var b in new[] { body, body2 })
+    {
+      gateway.ResetCounts();
+      (await Send(service, "payout.transfer.processing", b)).IsSuccess().Should().BeTrue();
+      gateway.LookupCount.Should().Be(1);
+    }
+  }
+
+  [Fact]
+  public void Envelope_keys_are_case_insensitive_and_null_data_is_still_a_400()
+  {
+    AirwallexEventAdapter.ParseWebhookEvent("""{"Id":"e","Name":"payout.transfer.paid","data":"x"}""")
+      .Should().Match<AirwallexEvent>(e => e.Name == "payout.transfer.paid" && e.Id == "e");
+    AirwallexEventAdapter.ParseWebhookEvent("""{"id":"e","name":"payment_intent.succeeded","data":null}""").Should().BeNull();
+  }
 }

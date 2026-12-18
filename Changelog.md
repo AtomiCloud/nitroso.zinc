@@ -1,3 +1,10 @@
+## [1.87.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.86.0...v1.87.0) (2026-12-18)
+
+
+### ✨ Features ✨
+
+* **withdrawals:** professional branded PayNow payout receipt + matching email ([#105](https://github.com/AtomiCloud/nitroso.zinc/issues/105)) ([82e9d24](https://github.com/AtomiCloud/nitroso.zinc/commit/82e9d245b3381044919d6244007d1d02e33ae66f))
+
 ## [1.86.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.85.1...v1.86.0) (2026-12-18)
 
 

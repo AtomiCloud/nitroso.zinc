@@ -757,7 +757,9 @@ public class AirWallexClient(
             );
             return (Result<AirwallexTransferRes?>)
               new HttpRequestException(
-                $"Airwallex transfer lookup failed ({(int)response.StatusCode})"
+                $"Airwallex transfer lookup failed ({(int)response.StatusCode})",
+                null,
+                response.StatusCode
               );
           }
           if (!isList)

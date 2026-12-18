@@ -114,25 +114,19 @@ public class AirwallexWebhookService(
       return new Unit();
     }
 
-    // Every distinct request-id candidate (bounded) is re-checked: an early
-    // generic one that is merely a stale / older-attempt / other withdrawal
-    // must not hide the real one. Each is decided by its own gateway GET.
-    var anyHandled = false;
-    Result<Unit> firstFailure = new Unit();
+    // Every hint is re-checked, not just the first: the distinct withdrawals
+    // named by our-shaped request-id candidates AND those whose payout carries
+    // a candidate transfer id (bounded: 8 candidates per key). An early
+    // generic hint that merely names some other withdrawal must not hide the
+    // real one, and each withdrawal is decided by its own gateway GET anyway.
+    var targets = new List<(Guid Id, string Hint)>();
     foreach (
       var byRequest in body
         .RequestIds.Select(PayoutPokeBody.ParseOurWithdrawalId)
         .Where(x => x != null)
         .Distinct()
     )
-    {
-      var (outcome, handled) = await PokeOne(withdrawalService, evt, byRequest!.Value, "request id");
-      anyHandled |= handled;
-      if (outcome.IsFailure() && firstFailure.IsSuccess())
-        firstFailure = outcome;
-    }
-    if (firstFailure.IsFailure() || anyHandled)
-      return firstFailure;
+      targets.Add((byRequest!.Value, "request id"));
 
     foreach (var transferId in body.TransferIds)
     {
@@ -145,16 +139,24 @@ public class AirwallexWebhookService(
           evt.Id,
           found.FailureOrDefault().GetType().Name
         );
-        return found.FailureOrDefault();
+        return new PayoutPokeInfraException(found.FailureOrDefault().GetType().Name);
       }
       var withdrawalId = found.SuccessOrDefault();
-      if (withdrawalId != null)
-      {
-        var (outcome, handled) = await PokeOne(withdrawalService, evt, withdrawalId.Value, "transfer id");
-        if (handled || outcome.IsFailure())
-          return outcome;
-      }
+      if (withdrawalId != null && targets.All(t => t.Id != withdrawalId.Value))
+        targets.Add((withdrawalId.Value, "transfer id"));
     }
+
+    var anyHandled = false;
+    Result<Unit> firstFailure = new Unit();
+    foreach (var (targetId, hint) in targets)
+    {
+      var (outcome, handled) = await PokeOneInOwnScope(evt, targetId, hint);
+      anyHandled |= handled;
+      if (outcome.IsFailure() && firstFailure.IsSuccess())
+        firstFailure = outcome;
+    }
+    if (firstFailure.IsFailure() || anyHandled)
+      return firstFailure;
 
     // A request id in the documented payout field that is not ours (and whose
     // transfer id matches nothing of ours) is a transfer we did not mint:
@@ -185,7 +187,7 @@ public class AirwallexWebhookService(
         evt.Id,
         open.FailureOrDefault().GetType().Name
       );
-      return open.FailureOrDefault();
+      return new PayoutPokeInfraException(open.FailureOrDefault().GetType().Name);
     }
     var ids = open.SuccessOrDefault();
     logger.LogInformation(
@@ -213,23 +215,31 @@ public class AirwallexWebhookService(
         );
         break;
       }
-      Result<Unit> r;
-      if (scopeFactory == null)
-        r = (await PokeOne(withdrawalService, evt, ids[i], "open payout sweep")).Outcome;
-      else
-      {
-        using var scope = scopeFactory.CreateScope();
-        r = (await PokeOne(
-          scope.ServiceProvider.GetRequiredService<IWithdrawalService>(),
-          evt,
-          ids[i],
-          "open payout sweep"
-        )).Outcome;
-      }
+      var (r, _) = await PokeOneInOwnScope(evt, ids[i], "open payout sweep");
       if (r.IsFailure())
         infraFailure ??= r.FailureOrDefault();
     }
     return infraFailure != null ? infraFailure : new Unit();
+  }
+
+  // Each re-check gets its OWN DI scope (so its own EF context and change
+  // tracker): a failed settlement must never leave tracked entity state
+  // behind that a later withdrawal's SaveChanges could flush.
+  private async Task<(Result<Unit> Outcome, bool Handled)> PokeOneInOwnScope(
+    AirwallexEvent evt,
+    Guid withdrawalId,
+    string hint
+  )
+  {
+    if (scopeFactory == null)
+      return await PokeOne(withdrawalService, evt, withdrawalId, hint);
+    using var scope = scopeFactory.CreateScope();
+    return await PokeOne(
+      scope.ServiceProvider.GetRequiredService<IWithdrawalService>(),
+      evt,
+      withdrawalId,
+      hint
+    );
   }
 
   // Re-check one withdrawal from the gateway. Returns success for anything
@@ -295,7 +305,10 @@ public class AirwallexWebhookService(
       evt.Id,
       failure.GetType().Name
     );
-    return (failure, false);
+    // our own failure, whatever its type: it must surface as a 5xx so the
+    // gateway redelivers (domain problems such as an inconsistent reserve
+    // would otherwise be mapped to a 4xx by the generic API error mapper)
+    return (new PayoutPokeInfraException(failure.GetType().Name), false);
   }
 
   // Card refunds: refund.* events resolve a fragment of a card-refund
@@ -407,3 +420,8 @@ public class AirwallexWebhookService(
     return (dot >= 0 ? evt.Name[(dot + 1)..] : evt.Name).ToUpperInvariant();
   }
 }
+
+// A payout poke that failed on OUR side (DB / invariant / infra). Deliberately
+// not a domain problem: the webhook answers 5xx so the gateway redelivers.
+public class PayoutPokeInfraException(string cause)
+  : Exception($"Payout poke failed locally ({cause})");

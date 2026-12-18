@@ -1318,7 +1318,7 @@ public class WithdrawalService(
           w.Principal.Status.Status != WithdrawStatus.Processing
           && w.Principal.Complete?.Receipt == null
           && !payout.PostSettlementFailure
-          && lookup.FailureOrDefault() is not InvalidOperationException
+          && IsTransientLookupFailure(lookup.FailureOrDefault())
         )
           return lookup.FailureOrDefault();
       }
@@ -1366,6 +1366,19 @@ public class WithdrawalService(
           })
     );
   }
+
+  // Only a lookup failure that a later retry could plausibly fix is worth a
+  // redelivery: transport errors, timeouts, 408/429 and 5xx. A deterministic
+  // 4xx, an identity mismatch or an unparseable body would fail every retry
+  // the same way.
+  private static bool IsTransientLookupFailure(Exception e) =>
+    e switch
+    {
+      HttpRequestException h => h.StatusCode is null or System.Net.HttpStatusCode.RequestTimeout
+        or System.Net.HttpStatusCode.TooManyRequests or >= System.Net.HttpStatusCode.InternalServerError,
+      TaskCanceledException or TimeoutException => true,
+      _ => false,
+    };
 
   // Clear the strike counter after a confirmed-healthy sweep. Delegated to
   // one conditional single-column UPDATE (still Processing, same attempt) so

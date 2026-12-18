@@ -130,7 +130,7 @@ public class PayoutWebhookPokeTests
     result.IsSuccess().Should().BeTrue();
     gateway.LastLookup.Should().NotBeNull("the GET is what decides");
     repo.LastOpenLimit.Should().BeNull("resolved by request id, not by the sweep");
-    repo.FindByTransferCalls.Should().Be(0);
+    gateway.LookupCount.Should().Be(1, "request id and transfer id name the same withdrawal: one re-check");
     repo.StatusWrites.Should().ContainSingle(s => s.Status == WithdrawStatus.Completed);
     wallet.WithdrawCalls.Should().Be(2);
   }
@@ -189,7 +189,7 @@ public class PayoutWebhookPokeTests
     gateway.LastLookup.Should().NotBeNull();
     gateway.LookupCount.Should().Be(1);
     repo.LastOpenLimit.Should().BeNull("found by request id, not the sweep");
-    repo.FindByTransferCalls.Should().Be(0);
+    gateway.LookupCount.Should().Be(1, "request id and transfer id name the same withdrawal: one re-check");
   }
 
   [Theory]
@@ -349,6 +349,7 @@ public class PayoutWebhookPokeTests
     var id = w.Principal.Id;
     var result = await Send(service, "payout.transfer.paid", Flat(id, "payout.transfer.paid", "PAID", $"{id}-1"));
     result.IsFailure().Should().BeTrue();
+    result.FailureOrDefault().Should().BeOfType<PayoutPokeInfraException>("never a domain problem the API mapper would turn into a 4xx");
   }
 
   [Theory]
@@ -808,5 +809,40 @@ public class PayoutWebhookPokeTests
     (await Send(service, "payout.transfer.sent", body)).IsSuccess().Should().BeTrue();
     gateway.LookupCount.Should().Be(1);
     repo.LastOpenLimit.Should().BeNull("resolved by request id, not the sweep");
+  }
+
+  // ---- fourth review round ----
+
+  [Theory]
+  [InlineData(400, false)]
+  [InlineData(404, false)]
+  [InlineData(429, true)]
+  [InlineData(503, true)]
+  public async Task Only_transient_gateway_failures_are_redelivered_for_completed_payouts(int status, bool redelivered)
+  {
+    var w = WithdrawalWith(WithdrawStatus.Completed, new WithdrawalPayout { ConfirmationNumber = "transfer-9", Fee = 4m, Attempt = 1 });
+    var (service, _, _, _, gateway) = Make(w);
+    gateway.ThrowOnLookup = new HttpRequestException("x", null, (System.Net.HttpStatusCode)status);
+    var id = w.Principal.Id;
+    var result = await Send(service, "payout.transfer.failed", Flat(id, "payout.transfer.failed", "RETURNED", $"{id}-1"));
+    result.IsFailure().Should().Be(redelivered);
+  }
+
+  [Fact]
+  public async Task Transfer_id_hint_is_checked_even_when_a_request_id_candidate_names_another_withdrawal()
+  {
+    var w = Processing("transfer-9");
+    var (service, repo, _, _, gateway) = Make(w);
+    gateway.LookupResult = Processing_;
+    var body = JsonSerializer.Serialize(new
+    {
+      id = "evt-12",
+      name = "payout.transfer.failed",
+      data = new { id = "transfer-9", request_id = $"{Guid.NewGuid()}-1" },
+    });
+    (await Send(service, "payout.transfer.failed", body)).IsSuccess().Should().BeTrue();
+    repo.FindByTransferCalls.Should().Be(1);
+    gateway.LookupCount.Should().Be(1, "the withdrawal that owns the transfer was re-checked");
+    repo.LastOpenLimit.Should().BeNull();
   }
 }

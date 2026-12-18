@@ -1,3 +1,10 @@
+## [1.87.2](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.87.1...v1.87.2) (2026-12-18)
+
+
+### 🐛 Bug Fixes 🐛
+
+* minimum withdrawal, strict legacy amounts, deposit intents bound to the caller, per-user limits ([#107](https://github.com/AtomiCloud/nitroso.zinc/issues/107)) ([63edeb6](https://github.com/AtomiCloud/nitroso.zinc/commit/63edeb616051dd96e01a0e920a888ca3c961829b)), closes [#10](https://github.com/AtomiCloud/nitroso.zinc/issues/10) [#12](https://github.com/AtomiCloud/nitroso.zinc/issues/12) [#16](https://github.com/AtomiCloud/nitroso.zinc/issues/16) [#10](https://github.com/AtomiCloud/nitroso.zinc/issues/10) [#16](https://github.com/AtomiCloud/nitroso.zinc/issues/16) [#12](https://github.com/AtomiCloud/nitroso.zinc/issues/12)
+
 ## [1.87.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.87.0...v1.87.1) (2026-12-18)
 
 

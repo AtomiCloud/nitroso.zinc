@@ -1,3 +1,20 @@
+## [1.84.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.83.0...v1.84.0) (2026-12-18)
+
+
+### ✨ Features ✨
+
+* **withdrawals:** leg-by-leg withdrawal emails and the upgrade cancel tool ([d244675](https://github.com/AtomiCloud/nitroso.zinc/commit/d2446758150fa5f595cfeebc503b75efe39feb6c))
+
+
+### 🐛 Bug Fixes 🐛
+
+* **withdrawals:** ambiguity check queries equal-amount siblings in every reserve-holding status ([0f36ef2](https://github.com/AtomiCloud/nitroso.zinc/commit/0f36ef26abd5d3daca2abd099cf589e0650270ef))
+* **withdrawals:** ambiguity guard reads every reserve-holding status in one query ([6319e2b](https://github.com/AtomiCloud/nitroso.zinc/commit/6319e2b91876695db7da2ecf134abe5b6a805b49))
+* **withdrawals:** ambiguity guard, final-snapshot check and email polish for the upgrade cancel ([c99a85b](https://github.com/AtomiCloud/nitroso.zinc/commit/c99a85bda163b2c1932c019edbc6fb04ca0d3dbd))
+* **withdrawals:** fee-only completion, notice to current address, receipt wording ([5e22104](https://github.com/AtomiCloud/nitroso.zinc/commit/5e22104eb5a58ca87b3e73ae75c405ca16b81acf))
+* **withdrawals:** page all pending rows for the ambiguity check, recheck before cancel, validate recipient before claim ([5ccb9b0](https://github.com/AtomiCloud/nitroso.zinc/commit/5ccb9b0a47fe031e2dee5d633976a47e8f1e795a))
+* **withdrawals:** strict piece mode, per-id scopes and receipt guard for the upgrade cancel ([7848204](https://github.com/AtomiCloud/nitroso.zinc/commit/7848204ea5a198e03d3f7612bd9f5be7a4bd0eb6))
+
 ## [1.83.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.82.0...v1.83.0) (2026-12-18)
 
 

@@ -51,11 +51,51 @@ public class WithdrawalPiecesSyncTests
     var b = await sync.Sync(WalletId0, "u", One, false);
     source.Calls.Should().Be(1);
     (a.Verified, a.SyncedAt).Should().Be((true, Now));
-    b.Should().BeSameAs(a);
+    b.Should().BeEquivalentTo(a);
 
     await sync.Sync(WalletId0, "u", One, true);
     source.Calls.Should().Be(2);
     source.Fresh.Should().OnlyContain(f => f); // the source's own cache is never stacked under this one
+  }
+
+  [Fact]
+  public async Task The_cache_lasts_sixty_seconds_by_the_clock()
+  {
+    var (sync, source, clock) = Make();
+    await sync.Sync(WalletId0, "u", One, false);
+    clock[0] = Now.AddSeconds(59);
+    await sync.Sync(WalletId0, "u", One, false);
+    source.Calls.Should().Be(1);
+    clock[0] = Now.AddSeconds(61);
+    var r = await sync.Sync(WalletId0, "u", One, false);
+    source.Calls.Should().Be(2);
+    r.SyncedAt.Should().Be(Now.AddSeconds(61));
+  }
+
+  [Fact]
+  public async Task A_newer_read_of_one_set_is_never_undone_by_an_older_answer_for_another_set()
+  {
+    var (sync, source, clock) = Make();
+    await sync.Sync(WalletId0, "u", ["int_A"], false); // A at Now: captured 10
+    clock[0] = Now.AddSeconds(30);
+    source.Behave = (ids, _) => Task.FromResult<IReadOnlyDictionary<string, GatewayIntentFact>>(
+      ids.ToDictionary(i => i, i => Fact(i, i == "int_A" ? 4m : 10m))); // a dashboard refund on A shows up
+    await sync.Sync(WalletId0, "u", ["int_A", "int_B"], false);
+    clock[0] = Now.AddSeconds(40);
+    var back = await sync.Sync(WalletId0, "u", ["int_A"], false); // back to {A} inside the 60 s
+    back.Facts["int_A"].CapturedAmount.Should().Be(4m); // the newest read, not the stale {A} answer
+    back.SyncedAt.Should().Be(Now.AddSeconds(30));
+  }
+
+  [Fact]
+  public async Task A_fact_only_the_source_vouches_for_carries_no_time_so_it_is_not_used()
+  {
+    var (sync, source, _) = Make();
+    source.Behave = (_, _) => Task.FromResult<IReadOnlyDictionary<string, GatewayIntentFact>>(
+      new Dictionary<string, GatewayIntentFact> { ["int_1"] = Fact("int_1", 10m, verified: false) });
+    var r = await sync.Sync(WalletId0, "u", One, false);
+    (r.Verified, r.Facts.Count).Should().Be((false, 0));
+    r.SyncedAt.Should().Be(Now); // the time of the attempt, nothing was read
   }
 
   [Fact]
@@ -148,6 +188,7 @@ public class WithdrawalPiecesSyncTests
     r.Verified.Should().BeFalse();
     r.Facts["int_1"].Should().Match<GatewayIntentFact>(f => f.Verified && f.CapturedAmount == 11m);
     r.Facts["int_2"].Should().Match<GatewayIntentFact>(f => !f.Verified && f.CapturedAmount == 10m); // OUR last-known, not the source's
+    r.Facts["int_1"].Verified.Should().BeTrue(); // the intent that was read stays verified
     r.SyncedAt.Should().Be(Now); // the oldest fact used
   }
 

@@ -52,6 +52,18 @@ public static class WithdrawalQuoter
       .ThenBy(p => p.LotId)
       .ToImmutableArray();
 
+  // Why a Card piece is wholly off the card rail (null = the card rail is open
+  // for it). The one place the precedence lives; the service uses it too, so a
+  // piece that cannot use the card never claims a share of its intent's room.
+  public static string? WholePieceReason(PieceSettings settings, WalletLot lot, bool priorCardLegFailed, DateTime now) =>
+    !settings.CardRefundEnabled
+      ? PieceReason.CardRefundDisabled
+      : now >= lot.CreatedAt + settings.CardRailWindow
+        ? PieceReason.TooOld
+        : priorCardLegFailed
+          ? PieceReason.CardRefundFailed
+          : null;
+
   public static WithdrawablePiece Piece(PieceInput input, PieceSettings settings, DateTime now)
   {
     var lot = input.Lot;
@@ -84,13 +96,7 @@ public static class WithdrawalQuoter
         break;
       case LotSource.Card:
         cardRailUntil = lot.CreatedAt + settings.CardRailWindow;
-        var wholeReason = !settings.CardRefundEnabled
-          ? PieceReason.CardRefundDisabled
-          : now >= cardRailUntil
-            ? PieceReason.TooOld
-            : input.PriorCardLegFailed
-              ? PieceReason.CardRefundFailed
-              : null;
+        var wholeReason = WholePieceReason(settings, lot, input.PriorCardLegFailed, now);
         if (wholeReason != null)
         {
           payNow = available;

@@ -151,9 +151,21 @@ public class WithdrawalPiecesService(
       ? new PiecesSyncResult { SyncedAt = now, Verified = true, Facts = new Dictionary<string, GatewayIntentFact>() }
       : await sync.Sync(snapshot.WalletId, userId, intentIds, fresh, ct);
 
-    // One intent's refund room is ONE budget: when several lots hang off the
-    // same payment they share it (oldest lot first), never one budget each.
-    var roomLeft = new Dictionary<Guid, decimal>();
+    // The refund room belongs to the gateway INTENT, not to a payment row nor a
+    // lot: several lots (or, in bad data, several payment rows) on one intent
+    // share ONE budget, the oldest lot first, and only a lot that can really
+    // use the card rail draws on it.
+    var books = payments
+      .GroupBy(p => p.IntentId, StringComparer.Ordinal)
+      .ToDictionary(
+        g => g.Key,
+        g => new IntentBook(
+          g.Min(p => p.CapturedAmount),
+          g.SelectMany(p => p.Fragments).DistinctBy(f => f.Id).ToArray()
+        ),
+        StringComparer.Ordinal
+      );
+    var roomLeft = new Dictionary<string, decimal>(StringComparer.Ordinal);
     var inputs = snapshot
       .Lots.OrderBy(l => l.CreatedAt)
       .ThenBy(l => l.Id)
@@ -165,18 +177,20 @@ public class WithdrawalPiecesService(
         var card = new PieceCard(payment?.CardBrand, payment?.CardLast4);
         if (l.Usable <= 0m || payment is not { Gateway: Airwallex })
           return new PieceInput { Lot = l, Card = card, RefundRoom = 0m, Verified = true };
-        var (room, verified, gatewayFailed) = Room(payment, synced);
-        if (!roomLeft.TryGetValue(payment.PaymentId, out var left))
+        var book = books[payment.IntentId];
+        var (room, verified, gatewayFailed) = Room(payment.IntentId, book, synced);
+        var failed = gatewayFailed || book.Fragments.Any(f => f.Status == RefundFragmentStatus.Failed);
+        if (!roomLeft.TryGetValue(payment.IntentId, out var left))
           left = room;
-        var mine = Math.Min(left, WithdrawalQuoter.Cents(l.Usable));
-        roomLeft[payment.PaymentId] = left - mine;
+        if (WithdrawalQuoter.WholePieceReason(settings, l, failed, now) == null)
+          roomLeft[payment.IntentId] = left - Math.Min(left, WithdrawalQuoter.Cents(l.Usable));
         return new PieceInput
         {
           Lot = l,
           Card = card,
           RefundRoom = left,
           Verified = verified,
-          PriorCardLegFailed = gatewayFailed || payment.Fragments.Any(f => f.Status == RefundFragmentStatus.Failed),
+          PriorCardLegFailed = failed,
         };
       })
       .ToArray();
@@ -185,6 +199,10 @@ public class WithdrawalPiecesService(
     var verifiedAll = inputs.All(i => i.Verified);
     return new Context(pieces, synced.SyncedAt, verifiedAll, specR.Get());
   }
+
+  // everything zinc knows about one intent: the smallest captured amount any of
+  // its payment rows states, and every refund fragment on any of them
+  private record IntentBook(decimal Captured, IReadOnlyList<WithdrawalRefundFragment> Fragments);
 
   // The refund room of ONE intent, whether it was read fresh, and whether the
   // gateway shows a FAILED refund that is one of ours (a card refund on this
@@ -195,28 +213,28 @@ public class WithdrawalPiecesService(
   //     amount is the SMALLER of the stored and the gateway's figure; when the
   //     gateway's figure is ambiguous (e.g. two attempts took money) the stored
   //     one is used and the piece is NOT verified
-  //   - no fact at all (never read): zinc's own books only, captured minus the
-  //     active fragments, flagged unverified. A refund an admin issued by hand
-  //     on the dashboard is invisible here, which is why Approve refuses an
-  //     unverified quote.
-  private static (decimal Room, bool Verified, bool GatewayFailed) Room(PiecePayment payment, PiecesSyncResult synced)
+  //   - no fact at all (never read, e.g. the very first sync failed): NO card
+  //     room. zinc's books cannot see a refund an admin issued by hand on the
+  //     dashboard, so offering the card here could overstate it; the money goes
+  //     to PayNow, unverified, and a later verified sync restores the card
+  private static (decimal Room, bool Verified, bool GatewayFailed) Room(string intentId, IntentBook book, PiecesSyncResult synced)
   {
-    if (!synced.Facts.TryGetValue(payment.IntentId, out var fact))
-      return (Math.Max(0m, RefundPool.Room(payment.CapturedAmount, payment.Fragments, [])), false, false);
+    if (!synced.Facts.TryGetValue(intentId, out var fact))
+      return (0m, false, false);
 
     if (!PaymentSync.GatewayShowsMoneyArrived(fact))
       return (0m, fact.Verified, false);
     var authoritative = PaymentSync.AuthoritativeCaptured(fact);
-    var captured = authoritative == null ? payment.CapturedAmount : Math.Min(payment.CapturedAmount, authoritative.Value);
+    var captured = authoritative == null ? book.Captured : Math.Min(book.Captured, authoritative.Value);
     var live = fact
       .Refunds.Where(r => !IsFailed(r))
       .Select(r => new LiveRefund(r.Id, r.RequestId, r.Amount))
       .ToArray();
-    var ours = payment.Fragments.Select(f => f.RequestId).ToHashSet(StringComparer.Ordinal);
-    var ourRefundIds = payment.Fragments.Where(f => f.AirwallexRefundId != null).Select(f => f.AirwallexRefundId!).ToHashSet(StringComparer.Ordinal);
+    var ours = book.Fragments.Select(f => f.RequestId).ToHashSet(StringComparer.Ordinal);
+    var ourRefundIds = book.Fragments.Where(f => f.AirwallexRefundId != null).Select(f => f.AirwallexRefundId!).ToHashSet(StringComparer.Ordinal);
     var gatewayFailed = fact.Refunds.Any(r =>
       IsFailed(r) && ((r.RequestId != null && ours.Contains(r.RequestId)) || (r.Id != null && ourRefundIds.Contains(r.Id))));
-    return (Math.Max(0m, RefundPool.Room(captured, payment.Fragments, live)), fact.Verified && authoritative != null, gatewayFailed);
+    return (Math.Max(0m, RefundPool.Room(captured, book.Fragments, live)), fact.Verified && authoritative != null, gatewayFailed);
   }
 
   private static bool IsFailed(GatewayRefundFact r) =>

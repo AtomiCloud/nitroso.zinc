@@ -91,12 +91,13 @@ public class WithdrawalPiecesServiceTests
   public async Task Unverified_or_unread_intents_make_the_view_and_quote_unverified()
   {
     var snap = Snapshot([CardLot(1, 20m, Now.AddDays(-3)), CardLot(2, 20m, Now.AddDays(-2))], Payment(1, 20m), Payment(2, 20m));
-    // int_1 last-known (unverified); int_2 never read: zinc's own books
+    // int_1 last-known (unverified); int_2 never read: no card room at all
     var sync = new FakePiecesSync(Synced(false, Fact("int_1", 20m, verified: false)));
     var svc = Service(snap, sync);
     var view = (await svc.Pieces("u")).Get();
     view.Verified.Should().BeFalse();
-    view.Pieces.Should().OnlyContain(p => !p.Verified && p.CardAmount == 20m);
+    view.Pieces.Should().OnlyContain(p => !p.Verified);
+    view.Pieces.Select(p => (p.CardAmount, p.PayNowAmount)).Should().Equal((20m, 0m), (0m, 20m));
 
     var q = (await svc.Quote("u", [new QuotePick(Id(1), 20m)])).Get();
     q.Verified.Should().BeFalse();
@@ -254,6 +255,39 @@ public class WithdrawalPiecesServiceTests
     var q = (await svc.Quote("u", [new QuotePick(Id(1), 100m)])).Get();
     q.FeeSpec.Should().Be(spec);
     q.TotalFee.Should().Be(spec.Fee(100m)).And.Be(1m);
+  }
+
+  [Fact]
+  public async Task Two_payment_rows_on_one_intent_share_one_room()
+  {
+    var snap = Snapshot([CardLot(1, 30m, Now.AddDays(-3)), CardLot(2, 30m, Now.AddDays(-2))],
+      Payment(1, 60m), Payment(2, 60m) with { IntentId = "int_1" });
+    var sync = new FakePiecesSync(Synced(true, Fact("int_1", 60m, true, new GatewayRefundFact { Amount = 30m, Status = "SETTLED" })));
+    var view = (await Service(snap, sync).Pieces("u")).Get();
+    view.Pieces.Sum(p => p.CardAmount).Should().Be(30m);
+    sync.Calls.Should().ContainSingle().Which.Should().Equal("int_1");
+  }
+
+  [Fact]
+  public async Task A_lot_that_cannot_use_the_card_does_not_eat_the_intents_room()
+  {
+    var old = CardLot(1, 30m, Now.AddDays(-200)); // too old: all PayNow
+    var young = CardLot(2, 30m, Now.AddDays(-2));
+    var snap = Snapshot([old, young], Payment(1, 60m), Payment(2, 60m) with { IntentId = "int_1" });
+    var sync = new FakePiecesSync(Synced(true, Fact("int_1", 60m, true, new GatewayRefundFact { Amount = 30m, Status = "SETTLED" })));
+    var view = (await Service(snap, sync, settings: new() { CardRefundEnabled = true, PayNowMode = PayNowMode.Disabled, SweepEnabled = false }).Pieces("u")).Get();
+    view.Pieces.Single(p => p.LotId == Id(2)).CardAmount.Should().Be(30m);
+    view.Pieces.Single(p => p.LotId == Id(1)).Should().Match<WithdrawablePiece>(p => p.CardAmount == 0m && p.BlockedAmount == 30m);
+  }
+
+  [Fact]
+  public async Task With_no_gateway_history_at_all_there_is_no_card_room()
+  {
+    var snap = Snapshot([CardLot(1, 30m)], Payment(1, 30m));
+    var view = (await Service(snap, new FakePiecesSync(Synced(false))).Pieces("u")).Get();
+    view.Verified.Should().BeFalse();
+    var p = view.Pieces.Single();
+    (p.CardAmount, p.PayNowAmount, p.PayNowReason, p.Verified).Should().Be((0m, 30m, "no_refund_room", false));
   }
 
   [Fact]

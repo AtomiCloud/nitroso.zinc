@@ -1,0 +1,252 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using CSharp_Result;
+using Domain.Exceptions;
+using Domain.Payment;
+
+namespace Domain.Withdrawal;
+
+// The cut-over tool is only meaningful once the pieces flow is on (legacy
+// create is refused then, so no new legacy Pending can appear and the cancel
+// returns the reserve to the same pieces). Apply is refused while it is off.
+public interface IUpgradeCancelGate
+{
+  bool Open { get; }
+}
+
+public enum UpgradeCancelOutcome
+{
+  // dry run only: this id would be cancelled on apply
+  WouldCancel,
+  Cancelled,
+  // cancelled earlier by this tool (the notice is retried idempotently)
+  AlreadyCancelled,
+  // not Pending, or not a legacy-flow withdrawal: left alone
+  NotEligible,
+  NotFound,
+  Failed,
+}
+
+public record UpgradeCancelEntry
+{
+  public required Guid WithdrawalId { get; init; }
+  public required UpgradeCancelOutcome Outcome { get; init; }
+  public WithdrawStatus? Status { get; init; }
+  public decimal? Amount { get; init; }
+  public bool UserEmailPresent { get; init; }
+  public bool Eligible { get; init; }
+  public string? Reason { get; init; }
+
+  // apply only: what the notice email did (null = no email attempted)
+  public EmailSendOutcome? Email { get; init; }
+  public string? EmailError { get; init; }
+}
+
+public record UpgradeCancelReport
+{
+  public required bool DryRun { get; init; }
+  public required string ConfirmToken { get; init; }
+  public required IReadOnlyList<UpgradeCancelEntry> Entries { get; init; }
+}
+
+public interface IWithdrawalUpgradeCancelService
+{
+  Task<Result<UpgradeCancelReport>> Run(
+    IReadOnlyCollection<Guid> withdrawalIds,
+    bool dryRun,
+    string? confirm,
+    CancellationToken ct = default
+  );
+}
+
+public class WithdrawalUpgradeCancelService(
+  IWithdrawalService withdrawals,
+  IWithdrawalEmailService email,
+  IUpgradeCancelGate gate,
+  IWithdrawalFlowProbe flow,
+  TimeProvider? clock = null
+) : IWithdrawalUpgradeCancelService
+{
+  public const string Note = "Cancelled for the withdrawal upgrade";
+  public const string Scope = "withdrawal-upgrade-cancel";
+  public const int MaxIds = 200;
+
+  private TimeProvider Clock => clock ?? TimeProvider.System;
+
+  private sealed record Plan(Guid Id, Withdrawal? Withdrawal, string? Error, bool Legacy = true)
+  {
+    public bool Eligible => this.Withdrawal is { } w
+      && w.Principal.Status.Status == WithdrawStatus.Pending
+      && this.Legacy;
+
+    public bool CancelledByTool => this.Withdrawal is { } w
+      && w.Principal.Status.Status == WithdrawStatus.Cancel
+      && w.Principal.Complete?.Note == Note;
+  }
+
+  public async Task<Result<UpgradeCancelReport>> Run(
+    IReadOnlyCollection<Guid> withdrawalIds,
+    bool dryRun,
+    string? confirm,
+    CancellationToken ct = default
+  )
+  {
+    var ids = withdrawalIds.Distinct().OrderBy(x => x).ToArray();
+    if (ids.Length == 0) return new InvalidResyncRequestException("withdrawalIds must not be empty");
+    if (ids.Length > MaxIds) return new InvalidResyncRequestException($"at most {MaxIds} withdrawalIds per request");
+    if (!dryRun && !gate.Open)
+      return new InvalidResyncRequestException(
+        "the upgrade cancel only applies once wallet pieces are enabled (App:WalletPiecesEnabled)");
+
+    var plans = new List<Plan>(ids.Length);
+    foreach (var id in ids)
+    {
+      ct.ThrowIfCancellationRequested();
+      plans.Add(await this.Load(id));
+    }
+    var hash = PlanHash(plans);
+    var now = this.Clock.GetUtcNow();
+
+    if (dryRun)
+    {
+      return new UpgradeCancelReport
+      {
+        DryRun = true,
+        ConfirmToken = ResyncToken.Issue(now, Scope, null, ids.Length, hash),
+        Entries = plans.Select(DryEntry).ToArray(),
+      };
+    }
+
+    var refused = CheckToken(confirm, now, ids.Length, hash);
+    if (refused != null) return refused;
+
+    var entries = new List<UpgradeCancelEntry>(plans.Count);
+    foreach (var p in plans)
+    {
+      ct.ThrowIfCancellationRequested();
+      entries.Add(await this.Apply(p));
+    }
+    return new UpgradeCancelReport
+    {
+      DryRun = false,
+      // a spent token is never valid again: a re-run needs a fresh dry run
+      ConfirmToken = string.Empty,
+      Entries = entries,
+    };
+  }
+
+  private async Task<Plan> Load(Guid id)
+  {
+    try
+    {
+      var got = await withdrawals.Get(id, null);
+      if (got.IsFailure()) return new Plan(id, null, got.FailureOrDefault()!.Message);
+      var w = got.SuccessOrDefault();
+      return new Plan(id, w, null, w == null || flow.IsLegacy(w));
+    }
+    catch (Exception ex) { return new Plan(id, null, ex.Message); }
+  }
+
+  private static UpgradeCancelEntry Describe(Plan p, UpgradeCancelOutcome outcome, string? reason = null)
+  {
+    var w = p.Withdrawal;
+    return new UpgradeCancelEntry
+    {
+      WithdrawalId = p.Id,
+      Outcome = outcome,
+      Status = w?.Principal.Status.Status,
+      Amount = w?.Principal.Record.Amount,
+      UserEmailPresent = w != null && !string.IsNullOrWhiteSpace(w.User.Record.Email),
+      Eligible = p.Eligible,
+      Reason = reason,
+    };
+  }
+
+  private static UpgradeCancelEntry DryEntry(Plan p)
+  {
+    if (p.Error != null) return Describe(p, UpgradeCancelOutcome.Failed, p.Error);
+    if (p.Withdrawal == null) return Describe(p, UpgradeCancelOutcome.NotFound, "withdrawal not found");
+    if (p.Eligible) return Describe(p, UpgradeCancelOutcome.WouldCancel);
+    if (p.CancelledByTool) return Describe(p, UpgradeCancelOutcome.AlreadyCancelled, "already cancelled by this tool");
+    return Describe(p, UpgradeCancelOutcome.NotEligible, NotEligibleReason(p));
+  }
+
+  private static string NotEligibleReason(Plan p) =>
+    !p.Legacy
+      ? "not a legacy-flow withdrawal"
+      : $"status is {p.Withdrawal.Principal.Status.Status}, only Pending is cancelled";
+
+  private async Task<UpgradeCancelEntry> Apply(Plan p)
+  {
+    if (p.Error != null) return Describe(p, UpgradeCancelOutcome.Failed, p.Error);
+    var w = p.Withdrawal;
+    if (w == null) return Describe(p, UpgradeCancelOutcome.NotFound, "withdrawal not found");
+    try
+    {
+      if (p.CancelledByTool)
+        return await this.Notify(Describe(p, UpgradeCancelOutcome.AlreadyCancelled, "already cancelled by this tool"), w);
+      if (!p.Eligible) return Describe(p, UpgradeCancelOutcome.NotEligible, NotEligibleReason(p));
+
+      // the NORMAL cancel path: the reserved money returns to the same pieces.
+      // It re-checks Pending under the transaction, so a concurrent approve or
+      // user cancel makes it fail here instead of double-moving money.
+      var cancelled = await withdrawals.Cancel(p.Id, w.User.Id, Note);
+      if (cancelled.IsFailure())
+        return Describe(p, UpgradeCancelOutcome.Failed, cancelled.FailureOrDefault()!.Message);
+      return await this.Notify(Describe(p, UpgradeCancelOutcome.Cancelled), w);
+    }
+    catch (Exception ex)
+    {
+      return Describe(p, UpgradeCancelOutcome.Failed, ex.Message);
+    }
+  }
+
+  // the money side is done and final; a notice failure is reported, not fatal
+  private async Task<UpgradeCancelEntry> Notify(UpgradeCancelEntry entry, Withdrawal w)
+  {
+    try
+    {
+      var sent = await email.SendCancelledUpgrade(w);
+      return sent.IsFailure()
+        ? entry with { EmailError = sent.FailureOrDefault()!.Message }
+        : entry with { Email = sent.SuccessOrDefault() };
+    }
+    catch (Exception ex)
+    {
+      return entry with { EmailError = ex.Message };
+    }
+  }
+
+  private static string PlanHash(IEnumerable<Plan> plans)
+  {
+    var sb = new StringBuilder();
+    foreach (var p in plans.OrderBy(x => x.Id))
+    {
+      var w = p.Withdrawal;
+      sb.Append(p.Id).Append('|')
+        .Append(w?.Principal.Status.Status.ToString() ?? "-").Append('|')
+        .Append(p.Legacy ? 'L' : 'P').Append('|')
+        .Append(w == null ? "-" : w.Principal.Record.Amount.ToString("0.########", CultureInfo.InvariantCulture)).Append('|')
+        .Append(p.Eligible ? '1' : '0').Append('|')
+        .Append(p.CancelledByTool ? '1' : '0').Append('\n');
+    }
+    return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())));
+  }
+
+  private static UpgradeCancelConfirmMismatchException? CheckToken(string? confirm, DateTimeOffset now, int count, string hash)
+  {
+    if (string.IsNullOrWhiteSpace(confirm))
+      return new UpgradeCancelConfirmMismatchException("a confirm token from a dry run of these withdrawal ids is required");
+    if (!ResyncToken.TryParse(confirm, out var t))
+      return new UpgradeCancelConfirmMismatchException("the confirm token is not valid");
+    if (!ResyncToken.IsFresh(t, now))
+      return new UpgradeCancelConfirmMismatchException("the confirm token expired; run the dry run again");
+    if (t.Scope != Scope || t.PageSize != count || t.Cursor.Length != 0)
+      return new UpgradeCancelConfirmMismatchException("the confirm token is for a different request");
+    if (!string.Equals(t.PlanHash, hash, StringComparison.Ordinal))
+      return new UpgradeCancelConfirmMismatchException(
+        "the withdrawals changed since the dry run; run the dry run again and review it");
+    return null;
+  }
+}

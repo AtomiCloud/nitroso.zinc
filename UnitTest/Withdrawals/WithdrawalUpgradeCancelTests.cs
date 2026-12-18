@@ -1,0 +1,342 @@
+using System.Diagnostics;
+using System.Reflection;
+using App.Modules.Withdrawals.API.V1;
+using App.Modules.Withdrawals.Data;
+using App.StartUp.Database;
+using App.StartUp.Options;
+using App.StartUp.Registry;
+using App.Modules.Users.Data;
+using App.Modules.Wallets.Data;
+using CSharp_Result;
+using Domain.Exceptions;
+using Domain.Withdrawal;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using UnitTest.Wallets;
+namespace UnitTest.Withdrawals;
+
+public class WithdrawalUpgradeCancelTests
+{
+  private static readonly Guid A = Guid.Parse("00000000-0000-0000-0000-00000000000a");
+  private static readonly Guid B = Guid.Parse("00000000-0000-0000-0000-00000000000b");
+  private static readonly Guid C = Guid.Parse("00000000-0000-0000-0000-00000000000c");
+  private static readonly Guid Missing = Guid.Parse("00000000-0000-0000-0000-0000000000ff");
+
+  private static Withdrawal W(Guid id, WithdrawStatus status = WithdrawStatus.Pending, decimal amount = 50,
+    string? email = "u@example.com", bool notifications = true, string? note = null) => new()
+  {
+    Principal = new()
+    {
+      Id = id, CreatedAt = DateTime.UtcNow, Status = new() { Status = status },
+      Record = new() { Amount = amount, Method = WithdrawalMethod.PayNow, PayNowNumber = "91234567", PayeeName = "Jane" },
+      Payout = null,
+      Complete = note == null ? null : new() { CompletedAt = DateTime.UtcNow, CompleterId = "u1", Note = note, Receipt = null },
+    },
+    User = new() { Id = "u1", Record = new() { Username = "u", Email = email, EmailNotifications = notifications } },
+    Wallet = new() { Id = Guid.NewGuid(), UserId = "u1", Record = new() { Usable = 0, BookingReserve = 0, WithdrawReserve = amount } },
+    Completer = null,
+  };
+
+  private sealed class Clock : TimeProvider
+  {
+    public DateTimeOffset Now = new(2026, 12, 18, 0, 0, 0, TimeSpan.Zero);
+    public override DateTimeOffset GetUtcNow() => Now;
+  }
+
+  private sealed class Harness
+  {
+    public Dictionary<Guid, Withdrawal> Store { get; } = [];
+    public List<Guid> Cancels { get; } = [];
+    public HashSet<Guid> FailCancel { get; } = [];
+    public List<Guid> Emails { get; } = [];
+    public HashSet<Guid> EmailClaimed { get; } = [];
+    public bool Gate = true;
+    public bool Pieces;
+    public Clock Time { get; } = new();
+    public IWithdrawalUpgradeCancelService Service = null!;
+  }
+
+  private class ServiceProxy : DispatchProxy
+  {
+    public Harness H { get; set; } = null!;
+    protected override object? Invoke(MethodInfo? m, object?[]? a)
+    {
+      switch (m!.Name)
+      {
+        case nameof(IWithdrawalService.Get):
+          return Task.FromResult<Result<Withdrawal?>>(H.Store.TryGetValue((Guid)a![0]!, out var w) ? w : null);
+        case nameof(IWithdrawalService.Cancel):
+          var id = (Guid)a![0]!;
+          H.Cancels.Add(id);
+          if (H.FailCancel.Contains(id)) return Task.FromResult<Result<WithdrawalPrincipal>>(new InvalidOperationException("boom " + id));
+          var cur = H.Store[id];
+          if (cur.Principal.Status.Status != WithdrawStatus.Pending)
+            return Task.FromResult<Result<WithdrawalPrincipal>>(new InvalidWithdrawalOperationException(cur.Principal.Status.Status, "Cancel"));
+          var done = cur with { Principal = cur.Principal with
+          {
+            Status = new() { Status = WithdrawStatus.Cancel },
+            Complete = new() { CompletedAt = DateTime.UtcNow, CompleterId = (string)a[1]!, Note = (string)a[2]!, Receipt = null },
+          } };
+          H.Store[id] = done;
+          return Task.FromResult<Result<WithdrawalPrincipal>>(done.Principal);
+        default: throw new InvalidOperationException("Unexpected service call " + m.Name);
+      }
+    }
+  }
+
+  private sealed class FakeEmail(Harness h) : IWithdrawalEmailService
+  {
+    public Task<Result<EmailSendOutcome>> SendWithdrawalCompleted(Withdrawal w, IReadOnlyList<WithdrawalEmailLeg> legs) => throw new NotSupportedException();
+    public Task<Result<EmailSendOutcome>> SendPayNowDetailsRequired(Withdrawal w) => throw new NotSupportedException();
+    public Task<Result<EmailSendOutcome>> SendCancelledUpgrade(Withdrawal w)
+    {
+      // same decisions as the real service: address + policy, then an at-most-once claim
+      if (!WithdrawalEmailPolicy.HasAddress(w.User.Record)) return Task.FromResult<Result<EmailSendOutcome>>(EmailSendOutcome.SkippedNoEmail);
+      if (!WithdrawalEmailPolicy.ShouldSend(w.User.Record, WithdrawalEmailKind.CancelledUpgrade)) return Task.FromResult<Result<EmailSendOutcome>>(EmailSendOutcome.SkippedOptOut);
+      if (!h.EmailClaimed.Add(w.Principal.Id)) return Task.FromResult<Result<EmailSendOutcome>>(EmailSendOutcome.SkippedAlreadySent);
+      h.Emails.Add(w.Principal.Id);
+      return Task.FromResult<Result<EmailSendOutcome>>(EmailSendOutcome.Sent);
+    }
+  }
+
+  private sealed class Gate(Harness h) : IUpgradeCancelGate { public bool Open => h.Gate; }
+  private sealed class Probe(Harness h) : IWithdrawalFlowProbe { public bool IsLegacy(Withdrawal w) => !h.Pieces; }
+
+  private static Harness Make(params Withdrawal[] ws)
+  {
+    var h = new Harness();
+    foreach (var w in ws) h.Store[w.Principal.Id] = w;
+    var proxy = DispatchProxy.Create<IWithdrawalService, ServiceProxy>();
+    ((ServiceProxy)(object)proxy).H = h;
+    h.Service = new WithdrawalUpgradeCancelService(proxy, new FakeEmail(h), new Gate(h), new Probe(h), h.Time);
+    return h;
+  }
+
+  private static async Task<UpgradeCancelReport> Dry(Harness h, params Guid[] ids) =>
+    (await h.Service.Run(ids, true, null)).SuccessOrDefault()!;
+
+  [Fact]
+  public async Task Dry_run_lists_every_id_and_writes_nothing()
+  {
+    var h = Make(W(A, amount: 12.5m), W(B, WithdrawStatus.Processing), W(C, email: null));
+    var r = await Dry(h, A, B, C, Missing);
+    r.DryRun.Should().BeTrue();
+    r.ConfirmToken.Should().NotBeEmpty();
+    var byId = r.Entries.ToDictionary(e => e.WithdrawalId);
+    byId[A].Should().BeEquivalentTo(new { Outcome = UpgradeCancelOutcome.WouldCancel, Eligible = true, Amount = (decimal?)12.5m, UserEmailPresent = true, Status = (WithdrawStatus?)WithdrawStatus.Pending });
+    byId[B].Outcome.Should().Be(UpgradeCancelOutcome.NotEligible);
+    byId[B].Eligible.Should().BeFalse();
+    byId[B].Reason.Should().Contain("Processing");
+    byId[C].UserEmailPresent.Should().BeFalse();
+    byId[Missing].Outcome.Should().Be(UpgradeCancelOutcome.NotFound);
+    h.Cancels.Should().BeEmpty();
+    h.Emails.Should().BeEmpty();
+    h.Store.Values.Select(x => x.Principal.Status.Status).Should().Equal(WithdrawStatus.Pending, WithdrawStatus.Processing, WithdrawStatus.Pending);
+  }
+
+  [Fact]
+  public async Task Pieces_flow_withdrawals_are_not_eligible()
+  {
+    var h = Make(W(A));
+    h.Pieces = true;
+    var r = await Dry(h, A);
+    r.Entries[0].Outcome.Should().Be(UpgradeCancelOutcome.NotEligible);
+    r.Entries[0].Reason.Should().Contain("legacy");
+  }
+
+  [Fact]
+  public async Task Apply_needs_a_token_and_refuses_mismatches()
+  {
+    var h = Make(W(A), W(B));
+    var token = (await Dry(h, A, B)).ConfirmToken;
+
+    (await h.Service.Run([A, B], false, null)).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
+    (await h.Service.Run([A, B], false, "garbage")).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
+    // a token for a different id set
+    (await h.Service.Run([A], false, token)).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
+    // a token for the same count of different ids
+    (await h.Service.Run([A, C], false, token)).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
+    // state changed after the dry run
+    h.Store[B] = W(B, WithdrawStatus.Processing);
+    (await h.Service.Run([A, B], false, token)).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
+    // expired
+    h.Store[B] = W(B);
+    h.Time.Now = h.Time.Now.AddMinutes(31);
+    (await h.Service.Run([A, B], false, token)).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
+    h.Cancels.Should().BeEmpty();
+    h.Emails.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task Apply_is_refused_while_pieces_are_off_but_dry_run_works()
+  {
+    var h = Make(W(A));
+    h.Gate = false;
+    var token = (await Dry(h, A)).ConfirmToken;
+    (await h.Service.Run([A], false, token)).FailureOrDefault().Should().BeOfType<InvalidResyncRequestException>();
+    h.Cancels.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task Apply_cancels_through_the_normal_path_with_the_note_and_emails_once()
+  {
+    var h = Make(W(A), W(B, notifications: false), W(C, email: null));
+    var token = (await Dry(h, A, B, C)).ConfirmToken;
+    var r = (await h.Service.Run([C, B, A], false, token)).SuccessOrDefault()!;
+    r.Entries.Should().OnlyContain(e => e.Outcome == UpgradeCancelOutcome.Cancelled);
+    h.Cancels.Should().BeEquivalentTo([A, B, C]);
+    h.Store.Values.Should().OnlyContain(w => w.Principal.Status.Status == WithdrawStatus.Cancel
+      && w.Principal.Complete!.Note == "Cancelled for the withdrawal upgrade");
+    var email = r.Entries.ToDictionary(e => e.WithdrawalId, e => e.Email);
+    email[A].Should().Be(EmailSendOutcome.Sent);
+    email[B].Should().Be(EmailSendOutcome.Sent, "the cut-over notice is transactional and ignores the opt-out");
+    email[C].Should().Be(EmailSendOutcome.SkippedNoEmail);
+    h.Emails.Should().BeEquivalentTo([A, B]);
+  }
+
+  [Fact]
+  public async Task One_failure_does_not_stop_the_others_and_a_rerun_neither_recancels_nor_reemails()
+  {
+    var h = Make(W(A), W(B), W(C));
+    h.FailCancel.Add(B);
+    var token = (await Dry(h, A, B, C)).ConfirmToken;
+    var r = (await h.Service.Run([A, B, C], false, token)).SuccessOrDefault()!;
+    var byId = r.Entries.ToDictionary(e => e.WithdrawalId);
+    byId[A].Outcome.Should().Be(UpgradeCancelOutcome.Cancelled);
+    byId[B].Outcome.Should().Be(UpgradeCancelOutcome.Failed);
+    byId[B].Reason.Should().Contain("boom");
+    byId[B].Email.Should().BeNull("no email for a withdrawal that was not cancelled");
+    byId[C].Outcome.Should().Be(UpgradeCancelOutcome.Cancelled);
+    h.Emails.Should().BeEquivalentTo([A, C]);
+
+    // re-run (fresh dry run + token): A and C are skipped, B is retried
+    h.FailCancel.Clear();
+    var cancelsBefore = h.Cancels.Count;
+    var token2 = (await Dry(h, A, B, C)).ConfirmToken;
+    var r2 = (await h.Service.Run([A, B, C], false, token2)).SuccessOrDefault()!;
+    var by2 = r2.Entries.ToDictionary(e => e.WithdrawalId);
+    by2[A].Outcome.Should().Be(UpgradeCancelOutcome.AlreadyCancelled);
+    by2[A].Email.Should().Be(EmailSendOutcome.SkippedAlreadySent);
+    by2[C].Email.Should().Be(EmailSendOutcome.SkippedAlreadySent);
+    by2[B].Outcome.Should().Be(UpgradeCancelOutcome.Cancelled);
+    h.Cancels.Skip(cancelsBefore).Should().Equal(B);
+    h.Emails.Should().BeEquivalentTo([A, C, B]);
+    h.Emails.Count(x => x == A).Should().Be(1);
+  }
+
+  [Fact]
+  public async Task A_withdrawal_cancelled_by_someone_else_is_not_touched_or_emailed()
+  {
+    var h = Make(W(A, WithdrawStatus.Cancel, note: "user cancelled"));
+    var token = (await Dry(h, A)).ConfirmToken;
+    var r = (await h.Service.Run([A], false, token)).SuccessOrDefault()!;
+    r.Entries[0].Outcome.Should().Be(UpgradeCancelOutcome.NotEligible);
+    h.Cancels.Should().BeEmpty();
+    h.Emails.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task Id_list_is_validated_and_deduplicated()
+  {
+    var h = Make(W(A));
+    (await h.Service.Run([], true, null)).FailureOrDefault().Should().BeOfType<InvalidResyncRequestException>();
+    (await h.Service.Run(Enumerable.Range(0, 201).Select(_ => Guid.NewGuid()).ToArray(), true, null))
+      .FailureOrDefault().Should().BeOfType<InvalidResyncRequestException>();
+    (await Dry(h, A, A, A)).Entries.Should().ContainSingle();
+  }
+
+  [Fact]
+  public void Endpoint_is_admin_only_and_defaults_to_dry_run()
+  {
+    new CancelForUpgradeReq().DryRun.Should().BeTrue();
+    var action = typeof(WithdrawalUpgradeController).GetMethod(nameof(WithdrawalUpgradeController.CancelForUpgrade))!;
+    action.GetCustomAttribute<AuthorizeAttribute>()!.Policy.Should().Be(AuthPolicies.OnlyAdmin);
+    action.GetCustomAttribute<Microsoft.AspNetCore.Mvc.HttpPostAttribute>()!.Template.Should().Be("cancel-for-upgrade");
+    typeof(WithdrawalUpgradeController).GetCustomAttribute<Microsoft.AspNetCore.Mvc.RouteAttribute>()!.Template
+      .Should().Be("api/v{version:apiVersion}/admin/withdrawals");
+  }
+
+  // ---------- real Postgres: migration + at-most-once claims ----------
+
+  [LocalPostgresFact]
+  public async Task Isolated_postgres_claims_are_at_most_once_and_status_guarded()
+  {
+    var bin = Environment.GetEnvironmentVariable("ZINC_TEST_POSTGRES_BIN")!;
+    var root = Path.Combine(Path.GetTempPath(), $"zinc-z7-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(root);
+    var data = Path.Combine(root, "data");
+    var started = false;
+    try
+    {
+      await Run(bin, "initdb", "-D", data, "-U", "z7_test", "-A", "trust", "--no-locale", "--encoding=UTF8");
+      // Unix socket only: this test cannot connect to a remote database.
+      await Run(bin, "pg_ctl", "-D", data, "-l", Path.Combine(root, "postgres.log"), "-o", $"-h '' -k {root}", "-w", "start");
+      started = true;
+      await using var db = new MainDbContext(new LocalOptions(root), NullLoggerFactory.Instance);
+      await db.Database.MigrateAsync();
+      db.Users.Add(new UserData { Id = "z7-user", Username = "z7" });
+      var wallet = Guid.NewGuid();
+      db.Wallets.Add(new WalletData { Id = wallet, UserId = "z7-user" });
+      var completed = Guid.NewGuid(); var manual = Guid.NewGuid(); var cancelled = Guid.NewGuid(); var pending = Guid.NewGuid();
+      foreach (var (id, status) in new[] { (completed, WithdrawStatus.Completed), (manual, WithdrawStatus.RequireManualIntervention),
+        (cancelled, WithdrawStatus.Cancel), (pending, WithdrawStatus.Pending) })
+        db.Withdrawals.Add(new WithdrawalData { Id = id, CreatedAt = DateTime.UtcNow, Status = (byte)status, Amount = 10, WalletId = wallet });
+      await db.SaveChangesAsync();
+
+      var claims = new WithdrawalEmailClaimRepository(db);
+      (await claims.Claim(completed, WithdrawalEmailKind.Completed)).Should().BeTrue();
+      (await claims.Claim(completed, WithdrawalEmailKind.Completed)).Should().BeFalse("replays never double-claim");
+      (await claims.Claim(manual, WithdrawalEmailKind.PayNowDetailsRequired)).Should().BeTrue();
+      (await claims.Claim(manual, WithdrawalEmailKind.PayNowDetailsRequired)).Should().BeFalse();
+      (await claims.Claim(cancelled, WithdrawalEmailKind.CancelledUpgrade)).Should().BeTrue();
+      (await claims.Claim(cancelled, WithdrawalEmailKind.CancelledUpgrade)).Should().BeFalse();
+      // wrong status: nothing is claimed
+      (await claims.Claim(pending, WithdrawalEmailKind.Completed)).Should().BeFalse();
+      (await claims.Claim(pending, WithdrawalEmailKind.CancelledUpgrade)).Should().BeFalse();
+      (await claims.Claim(pending, WithdrawalEmailKind.PayNowDetailsRequired)).Should().BeFalse();
+      // concurrent claimers: exactly one wins
+      var raced = Guid.NewGuid();
+      db.Withdrawals.Add(new WithdrawalData { Id = raced, CreatedAt = DateTime.UtcNow, Status = (byte)WithdrawStatus.Cancel, Amount = 1, WalletId = wallet });
+      await db.SaveChangesAsync();
+      var wins = await Task.WhenAll(Enumerable.Range(0, 8).Select(async _ =>
+      {
+        await using var other = new MainDbContext(new LocalOptions(root), NullLoggerFactory.Instance);
+        return await new WithdrawalEmailClaimRepository(other).Claim(raced, WithdrawalEmailKind.CancelledUpgrade);
+      }));
+      wins.Count(x => x).Should().Be(1);
+      // the claims are independent columns
+      var row = await db.Withdrawals.AsNoTracking().SingleAsync(x => x.Id == completed);
+      row.PayoutEmailClaimedAt.Should().NotBeNull();
+      row.PayNowDetailsEmailClaimedAt.Should().BeNull();
+      row.UpgradeCancelEmailClaimedAt.Should().BeNull();
+    }
+    finally
+    {
+      if (started) await Run(bin, "pg_ctl", "-D", data, "-m", "immediate", "stop");
+      Directory.Delete(root, true);
+    }
+  }
+
+  private static async Task Run(string bin, string command, params string[] args)
+  {
+    var start = new ProcessStartInfo(Path.Combine(bin, command)) { RedirectStandardOutput = true, RedirectStandardError = true };
+    foreach (var arg in args) start.ArgumentList.Add(arg);
+    using var process = Process.Start(start)!;
+    var output = process.StandardOutput.ReadToEndAsync();
+    var error = process.StandardError.ReadToEndAsync();
+    await process.WaitForExitAsync();
+    process.ExitCode.Should().Be(0, await output + await error);
+  }
+
+  private sealed class LocalOptions(string socket) : IOptionsMonitor<Dictionary<string, DatabaseOption>>
+  {
+    public Dictionary<string, DatabaseOption> CurrentValue { get; } = new()
+    {
+      [MainDbContext.Key] = new() { Host = socket, Port = 5432, Database = "postgres", User = "z7_test" },
+    };
+    public Dictionary<string, DatabaseOption> Get(string? name) => CurrentValue;
+    public IDisposable? OnChange(Action<Dictionary<string, DatabaseOption>, string?> listener) => null;
+  }
+}

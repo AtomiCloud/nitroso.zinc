@@ -1,6 +1,12 @@
 import { Heading, Text } from '@react-email/components';
 import { EmailLayout } from './lib/layout';
 
+// Two renderings in one template, switched by `hasLegs`:
+//  - leg-by-leg (pieces flow): one line per completed card leg + a PayNow line
+//  - legacy single-method (PayNow only): the original layout
+// Repeated rows use Handlebars {{#each}}; every {{ value }} is HTML-escaped by
+// the engine, so user-controlled text (payee name, card brand) cannot inject
+// markup. The sentences are composed in C# (WithdrawalCompletedEmailModel).
 export default function WithdrawalCompleted({
   baseUrl = '{{ baseUrl }}',
   userName = '{{ userName }}',
@@ -17,6 +23,8 @@ export default function WithdrawalCompleted({
   remarks = '{{ remarks }}',
   date = '{{ date }}',
   withdrawalId = '{{ withdrawalId }}',
+  total = '{{ total }}',
+  gross = '{{ gross }}',
 }) {
   return (
     <EmailLayout
@@ -26,8 +34,41 @@ export default function WithdrawalCompleted({
       whatsappUrl={whatsappUrl}
       telegramUrl={telegramUrl}
       subject="Withdrawal completed"
-      previewText="Your PayNow withdrawal has been paid. Your PDF receipt is attached."
+      previewText="Your withdrawal has been paid."
     >
+      {'{{#if hasLegs}}'}
+      <Heading>Your withdrawal is paid, {userName}</Heading>
+      {'{{#if hasCardLegs}}'}
+      <Text>Refunded to your card(s):</Text>
+      {'{{#each cardLegs}}'}
+      <Text style={{ margin: '0 0 12px 0' }}>
+        {'{{ label }}'} — SGD {'{{ amount }}'}
+        <br />
+        <span style={{ color: '#6b7280', fontSize: '14px' }}>{'{{ statementNote }}'}</span>
+      </Text>
+      {'{{/each}}'}
+      {'{{/if}}'}
+      {'{{#each payNowLegs}}'}
+      <Text style={{ margin: '0 0 12px 0' }}>
+        PayNow to {'{{ payee }}'}, {'{{ phone }}'} — SGD {'{{ amount }}'}
+      </Text>
+      {'{{/each}}'}
+      <Text>
+        Withdrawn: SGD {gross}
+        <br />
+        Fee: SGD {fee}
+        <br />
+        <strong>Total paid: SGD {total}</strong>
+      </Text>
+      <Text>
+        Paid at: {date}
+        <br />
+        Withdrawal ID: {withdrawalId}
+      </Text>
+      {'{{#if hasPayNow}}'}
+      <Text>Your PayNow payout receipt PDF(s) are attached. Keep it for your records.</Text>
+      {'{{/if}}'}
+      {'{{else}}'}
       <Heading>Your withdrawal is paid, {userName}</Heading>
       <Text>
         SGD {net} has been paid to {payeeName} via PayNow ({payNowNumber}).
@@ -49,6 +90,7 @@ export default function WithdrawalCompleted({
         Withdrawal ID: {withdrawalId}
       </Text>
       <Text>Your payout receipt PDF is attached. Keep it for your records.</Text>
+      {'{{/if}}'}
     </EmailLayout>
   );
 }

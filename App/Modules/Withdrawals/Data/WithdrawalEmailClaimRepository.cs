@@ -1,0 +1,39 @@
+using App.StartUp.Database;
+using Domain.Withdrawal;
+using Microsoft.EntityFrameworkCore;
+namespace App.Modules.Withdrawals.Data;
+
+public interface IWithdrawalEmailClaimRepository
+{
+  // Commit the at-most-once claim BEFORE sending (SMTP has no idempotency
+  // protocol: an uncertain delivery must never trigger an automatic
+  // duplicate). One conditional UPDATE: true only for the single caller that
+  // flipped the column from null while the withdrawal is in the right status.
+  Task<bool> Claim(Guid id, WithdrawalEmailKind kind);
+}
+
+public class WithdrawalEmailClaimRepository(MainDbContext db) : IWithdrawalEmailClaimRepository
+{
+  public async Task<bool> Claim(Guid id, WithdrawalEmailKind kind)
+  {
+    var now = DateTime.UtcNow;
+    var changed = kind switch
+    {
+      // reuses the #87 column: one completed email per withdrawal, ever
+      WithdrawalEmailKind.Completed => await db.Withdrawals
+        .Where(x => x.Id == id && x.PayoutEmailClaimedAt == null && x.Status == (byte)WithdrawStatus.Completed)
+        .ExecuteUpdateAsync(s => s.SetProperty(x => x.PayoutEmailClaimedAt, now)),
+      WithdrawalEmailKind.PayNowDetailsRequired => await db.Withdrawals
+        .Where(x => x.Id == id && x.PayNowDetailsEmailClaimedAt == null
+          && x.Status == (byte)WithdrawStatus.RequireManualIntervention)
+        .ExecuteUpdateAsync(s => s.SetProperty(x => x.PayNowDetailsEmailClaimedAt, now)),
+      WithdrawalEmailKind.CancelledUpgrade => await db.Withdrawals
+        .Where(x => x.Id == id && x.UpgradeCancelEmailClaimedAt == null && x.Status == (byte)WithdrawStatus.Cancel)
+        .ExecuteUpdateAsync(s => s.SetProperty(x => x.UpgradeCancelEmailClaimedAt, now)),
+      _ => 0,
+    };
+    var tracked = db.ChangeTracker.Entries<WithdrawalData>().FirstOrDefault(x => x.Entity.Id == id);
+    if (tracked != null) await tracked.ReloadAsync();
+    return changed == 1;
+  }
+}

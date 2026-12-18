@@ -1,0 +1,24 @@
+using Domain.User;
+
+namespace Domain.Withdrawal;
+
+public enum WithdrawalEmailKind
+{
+  Completed,
+  PayNowDetailsRequired,
+  CancelledUpgrade,
+}
+
+public static class WithdrawalEmailPolicy
+{
+  // The completed email follows the user's opt-out exactly like the existing
+  // PayNow payout email (#87). The one-off cut-over notice is transactional:
+  // it tells the user their money request was cancelled, so it is sent even
+  // when they opted out of notifications (like the booking Completed email).
+  public static bool AlwaysSent(WithdrawalEmailKind kind) => kind == WithdrawalEmailKind.CancelledUpgrade;
+
+  public static bool HasAddress(UserRecord user) => !string.IsNullOrWhiteSpace(user.Email);
+
+  public static bool ShouldSend(UserRecord user, WithdrawalEmailKind kind) =>
+    HasAddress(user) && (user.EmailNotifications || AlwaysSent(kind));
+}

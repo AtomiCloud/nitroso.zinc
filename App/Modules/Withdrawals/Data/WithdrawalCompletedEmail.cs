@@ -17,6 +17,7 @@ public class WithdrawalCompletedEmail(
     var o = options.CurrentValue;
     var html = await renderer.RenderEmail("withdrawal-completed", new
     {
+      hasLegs = false,
       baseUrl = o.BaseUrl,
       whatsappUrl = o.WhatsAppUrl,
       telegramUrl = o.TelegramUrl,

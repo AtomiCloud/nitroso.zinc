@@ -32,6 +32,9 @@ public class WithdrawalData
   [MaxLength(256)]
   public string? PayoutReceipt { get; set; }
   public DateTime? PayoutEmailClaimedAt { get; set; }
+  // at-most-once claims for the pieces-flow notices (see WithdrawalEmailClaimRepository)
+  public DateTime? PayNowDetailsEmailClaimedAt { get; set; }
+  public DateTime? UpgradeCancelEmailClaimedAt { get; set; }
   [MaxLength(64)]
   public string? GatewayStatus { get; set; }
   public DateTime? GatewayCheckedAt { get; set; }

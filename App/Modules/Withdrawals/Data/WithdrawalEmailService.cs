@@ -1,0 +1,141 @@
+using App.StartUp.Email;
+using App.StartUp.Options;
+using App.StartUp.Registry;
+using App.StartUp.Smtp;
+using CSharp_Result;
+using Domain.Withdrawal;
+using Microsoft.Extensions.Options;
+namespace App.Modules.Withdrawals.Data;
+
+// Leg-by-leg withdrawal emails (Z7). Order for every email: address/opt-out
+// check -> render (a render failure leaves the claim free for a retry) ->
+// claim (at-most-once) -> send.
+public class WithdrawalEmailService(
+  ISmtpClientFactory smtp,
+  IEmailRenderer renderer,
+  IOptionsMonitor<DomainOptions> options,
+  IWithdrawalEmailClaimRepository claims
+) : IWithdrawalEmailService
+{
+  public const string CompletedTemplate = "withdrawal-completed";
+  public const string DetailsRequiredTemplate = "withdrawal-paynow-details-required";
+  public const string CancelledUpgradeTemplate = "withdrawal-cancelled-upgrade";
+
+  private IReadOnlyDictionary<string, object?> Common(Withdrawal w)
+  {
+    var o = options.CurrentValue;
+    return new Dictionary<string, object?>
+    {
+      ["baseUrl"] = o.BaseUrl,
+      ["whatsappUrl"] = o.WhatsAppUrl,
+      ["telegramUrl"] = o.TelegramUrl,
+      ["supportEmail"] = o.SupportEmail,
+      ["userName"] = w.User.Record.Username,
+      ["userEmail"] = w.User.Record.Email,
+      ["withdrawalId"] = w.Principal.Id,
+      ["amount"] = WithdrawalCompletedEmailModel.Money(w.Principal.Record.Amount),
+    };
+  }
+
+  public async Task<Result<EmailSendOutcome>> SendWithdrawalCompleted(
+    Withdrawal withdrawal, IReadOnlyList<WithdrawalEmailLeg> legs)
+  {
+    try
+    {
+      var gate = Gate(withdrawal, WithdrawalEmailKind.Completed);
+      if (gate != null) return gate.Value;
+      var model = WithdrawalCompletedEmailModel.From(withdrawal, legs);
+      if (model == null) return EmailSendOutcome.SkippedNothingToSend;
+
+      var vars = new Dictionary<string, object?>(this.Common(withdrawal))
+      {
+        ["hasLegs"] = true,
+        ["hasCardLegs"] = model.CardLegs.Count > 0,
+        ["cardLegs"] = model.CardLegs.Select(c => new { label = c.Label, amount = c.Amount, statementNote = c.StatementNote }).ToArray(),
+        ["hasPayNow"] = model.PayNowLegs.Count > 0,
+        ["payNowLegs"] = model.PayNowLegs.Select(p => new { payee = p.PayeeName, phone = p.MaskedPhone, amount = p.Amount }).ToArray(),
+        ["fee"] = model.Fee,
+        ["gross"] = model.Gross,
+        ["total"] = model.Total,
+        ["date"] = PayNowPayoutReceipt.DateSgt(withdrawal.Principal.Complete?.CompletedAt ?? DateTime.UtcNow),
+      };
+      var html = await renderer.RenderEmail(CompletedTemplate, vars);
+      if (html.IsFailure()) return html.FailureOrDefault()!;
+
+      var receipts = legs
+        .Where(l => l.Rail == WithdrawalEmailLegRail.PayNow && l.Status == WithdrawalEmailLegStatus.Completed
+          && !l.AbsorbedByFee && l.ReceiptPdf is { Length: > 0 })
+        .Select((l, i) => new SmtpAttachment(
+          $"withdrawal-{withdrawal.Principal.Id}-paynow-{i + 1}.pdf", "application/pdf", l.ReceiptPdf!))
+        .ToArray();
+      var message = new SmtpEmailMessage
+      {
+        To = withdrawal.User.Record.Email!,
+        Subject = "BunnyBooker - Withdrawal completed",
+        Body = html.SuccessOrDefault(),
+        IsHtml = true,
+        MessageId = $"<withdrawal-{withdrawal.Principal.Id}@bunnybooker.com>",
+        Attachments = receipts,
+      };
+      return await this.ClaimAndSend(withdrawal, WithdrawalEmailKind.Completed, message);
+    }
+    catch (Exception ex) { return ex; }
+  }
+
+  public async Task<Result<EmailSendOutcome>> SendPayNowDetailsRequired(Withdrawal withdrawal)
+  {
+    try
+    {
+      var gate = Gate(withdrawal, WithdrawalEmailKind.PayNowDetailsRequired);
+      if (gate != null) return gate.Value;
+      var html = await renderer.RenderEmail(DetailsRequiredTemplate, this.Common(withdrawal));
+      if (html.IsFailure()) return html.FailureOrDefault()!;
+      var message = new SmtpEmailMessage
+      {
+        To = withdrawal.User.Record.Email!,
+        Subject = "BunnyBooker - Action needed: add your PayNow details",
+        Body = html.SuccessOrDefault(),
+        IsHtml = true,
+        MessageId = $"<withdrawal-details-{withdrawal.Principal.Id}@bunnybooker.com>",
+      };
+      return await this.ClaimAndSend(withdrawal, WithdrawalEmailKind.PayNowDetailsRequired, message);
+    }
+    catch (Exception ex) { return ex; }
+  }
+
+  public async Task<Result<EmailSendOutcome>> SendCancelledUpgrade(Withdrawal withdrawal)
+  {
+    try
+    {
+      var gate = Gate(withdrawal, WithdrawalEmailKind.CancelledUpgrade);
+      if (gate != null) return gate.Value;
+      var html = await renderer.RenderEmail(CancelledUpgradeTemplate, this.Common(withdrawal));
+      if (html.IsFailure()) return html.FailureOrDefault()!;
+      var message = new SmtpEmailMessage
+      {
+        To = withdrawal.User.Record.Email!,
+        Subject = "BunnyBooker - Your withdrawal request was cancelled",
+        Body = html.SuccessOrDefault(),
+        IsHtml = true,
+        MessageId = $"<withdrawal-upgrade-{withdrawal.Principal.Id}@bunnybooker.com>",
+      };
+      return await this.ClaimAndSend(withdrawal, WithdrawalEmailKind.CancelledUpgrade, message);
+    }
+    catch (Exception ex) { return ex; }
+  }
+
+  private static EmailSendOutcome? Gate(Withdrawal w, WithdrawalEmailKind kind)
+  {
+    if (!WithdrawalEmailPolicy.HasAddress(w.User.Record)) return EmailSendOutcome.SkippedNoEmail;
+    if (!WithdrawalEmailPolicy.ShouldSend(w.User.Record, kind)) return EmailSendOutcome.SkippedOptOut;
+    return null;
+  }
+
+  private async Task<Result<EmailSendOutcome>> ClaimAndSend(Withdrawal w, WithdrawalEmailKind kind, SmtpEmailMessage message)
+  {
+    if (!await claims.Claim(w.Principal.Id, kind)) return EmailSendOutcome.SkippedAlreadySent;
+    var sent = await smtp.Get(SmtpProviders.Transactional).SendAsync(message);
+    if (sent.IsFailure()) return sent.FailureOrDefault()!;
+    return EmailSendOutcome.Sent;
+  }
+}

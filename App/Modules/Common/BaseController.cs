@@ -96,6 +96,10 @@ public class AtomiControllerBase(IAuthHelper h) : ControllerBase
         HttpStatusCode.Conflict,
         new EntityConflict(rcme.Message, typeof(Domain.Payment.Payment))
       ),
+      UpgradeCancelConfirmMismatchException ucme => this.Error(
+        HttpStatusCode.Conflict,
+        new EntityConflict(ucme.Message, typeof(Domain.Withdrawal.Withdrawal))
+      ),
       NotFoundException nfe => this.Error(
         HttpStatusCode.NotFound,
         new EntityNotFound(nfe.Message, nfe.Type, nfe.RequestIdentifier)

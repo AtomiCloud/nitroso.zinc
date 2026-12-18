@@ -145,6 +145,9 @@ public class AirwallexPaymentSyncSource(
             Status = a.Status ?? string.Empty,
             PaymentMethodType = a.PaymentMethod?.Type,
             CapturedAmount = a.CapturedAmount,
+            CardBrand = a.PaymentMethod?.Card?.Brand,
+            CardLast4 = a.PaymentMethod?.Card?.Last4,
+            CardFingerprint = a.PaymentMethod?.Card?.Fingerprint,
           })
           .ToArray(),
         Refunds = refunds

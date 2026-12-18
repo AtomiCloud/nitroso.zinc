@@ -35,6 +35,13 @@ public record GatewayAttemptFact
 
   // the attempt's own captured_amount
   public decimal CapturedAmount { get; init; }
+
+  // payment_method.card details, when the attempt paid by card (null otherwise)
+  public string? CardBrand { get; init; }
+
+  public string? CardLast4 { get; init; }
+
+  public string? CardFingerprint { get; init; }
 }
 
 public record GatewayRefundFact

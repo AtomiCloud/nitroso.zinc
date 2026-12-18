@@ -111,4 +111,54 @@ public class AdminController(
     }
     return json;
   }
+
+  // Fill Payments.Method (and card brand / last4 / fingerprint) on credited
+  // payments that never had it captured (the wallet pieces need it for the
+  // Deposit lot source). Candidates: Method is null AND the payment has a
+  // Deposit ledger row. Run BEFORE the wallet-pieces backfill. GET-only on
+  // Airwallex; same contract as payments/resync: dryRun (default) returns the
+  // plan plus a confirmToken; applying needs dryRun=false AND that token for
+  // the same scope / cursor / pageSize, at most 30 minutes old, matching a
+  // FRESH plan of that page. The method comes from the payment's SINGLE
+  // money-taking attempt; zero or several such attempts, or an unreadable
+  // intent, are reported (ambiguous / unavailable) and never written. Apply
+  // only sets Method/Card* on rows that are STILL null (one atomic conditional
+  // UPDATE) and never touches status, amounts, wallets or the ledger. JSON by
+  // default, CSV with Accept: text/csv or ?format=csv (token in
+  // X-Confirm-Token, next page in X-Next-Cursor).
+  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("payments/methods/backfill")]
+  public async Task<ActionResult<BackfillPaymentMethodsRes>> BackfillPaymentMethods(
+    [FromBody] BackfillPaymentMethodsReq req,
+    [FromQuery] string? format,
+    [FromServices] BackfillPaymentMethodsReqValidator validator,
+    [FromServices] IPaymentMethodBackfillService backfillService
+  )
+  {
+    var x = await validator
+      .ValidateAsyncResult(req, "Invalid BackfillPaymentMethodsReq")
+      .ThenAwait(q => backfillService.Backfill(
+          q.Scope,
+          q.DryRun,
+          q.Confirm,
+          q.Cursor,
+          q.PageSize,
+          this.HttpContext.RequestAborted
+        ))
+      .Then(r => r.ToRes(), Errors.MapNone);
+
+    var wantsCsv =
+      string.Equals(format, "csv", StringComparison.OrdinalIgnoreCase)
+      || this.Request.Headers.Accept.Any(a =>
+        a?.Contains("text/csv", StringComparison.OrdinalIgnoreCase) == true
+      );
+    var json = this.ReturnResult(x);
+    if (wantsCsv && json.Result is OkObjectResult { Value: BackfillPaymentMethodsRes res })
+    {
+      this.Response.Headers["X-Confirm-Token"] = res.ConfirmToken;
+      if (res.NextCursor is not null)
+        this.Response.Headers["X-Next-Cursor"] = res.NextCursor;
+      return this.Content(res.ToCsv(), "text/csv");
+    }
+    return json;
+  }
 }

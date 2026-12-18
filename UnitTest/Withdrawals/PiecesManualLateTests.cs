@@ -266,6 +266,57 @@ public class PiecesManualLateTests
     w.Now_(p.Id).Status.Status.Should().Be(WithdrawStatus.Completed);
   }
 
+  [Theory]
+  [InlineData(false)]
+  [InlineData(true)]
+  public async Task A_claimed_failed_leg_whose_refund_settles_anyway_is_a_double_payment_incident_not_a_revival(bool viaReconcile)
+  {
+    var (w, p, leg) = await FailedUnproven(payNowFunds: true);
+    w.Gateway.ConfirmFailedRefund(RefundOf(leg));
+    await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by bank"));
+    // the admin pays by hand, then the refund settles after all
+    w.Gateway.RefundStatuses[RefundOf(leg)] = SettledAnswer(RefundOf(leg));
+
+    if (viaReconcile) await w.Ok(w.Svc.Reconcile(p.Id));
+    else await w.Ok(w.Svc.ObserveRefund(p.Id, 1, leg.Attempt, RefundOf(leg), PayoutOutcome.Settled, "SETTLED", "ARN-LATE"));
+
+    var read = w.Now_(p.Id);
+    (read.Status.Status, read.ManualReason, read.ReserveCollectedAt).Should().Be((WithdrawStatus.RequireManualIntervention, "late_settlement_after_return", (DateTime?)null));
+    var flagged = read.Legs.Single();
+    (flagged.Status, flagged.LateSettlementOpen, flagged.ManualClaimed).Should().Be((WithdrawalLegStatus.Failed, true, true));
+    w.Count(TransactionType.WithdrawComplete).Should().Be(0, "nothing is collected while the incident is open");
+    Code(await w.TryCreateSource("paynow", 10m)).Should().Be("withdrawals_frozen");
+    Code(await w.Svc.Reject(p.Id, "admin-2", "away")).Should().Be("withdrawals_frozen");
+
+    // finance resolves: the refund really paid the leg, so it ends Completed and the reserve is collected once
+    await w.Ok(w.Svc.ResolveLateSettlement(p.Id, leg.Id, "admin-1", "customer paid twice, recovering 30.00"));
+    var done = w.Now_(p.Id);
+    (done.Status.Status, done.Legs.Single().Status).Should().Be((WithdrawStatus.Completed, WithdrawalLegStatus.Completed));
+    w.State.Balance.WithdrawReserve.Should().Be(0m);
+    w.Count(TransactionType.WithdrawComplete).Should().Be(1);
+  }
+
+  [Fact]
+  public async Task Reject_is_refused_while_a_late_settlement_is_open()
+  {
+    var w = new LegWorld(x => x.Card(1, 20m, ageDays: 3, fingerprint: "fp_A").Card(2, 30m, ageDays: 2, fingerprint: "fp_A"));
+    var p = await w.CreateSource(Fp, 50m);
+    await w.Ok(w.Approve(p.Id));
+    var legs = w.Now_(p.Id).Legs;
+    var (one, two) = (legs.Single(l => l.LegNo == 1), legs.Single(l => l.LegNo == 2));
+    w.Gateway.ConfirmFailedRefund(RefundOf(two));
+    await w.Ok(w.Svc.ObserveRefund(p.Id, 2, two.Attempt, RefundOf(two), PayoutOutcome.Failed, "FAILED"));
+    w.Gateway.RefundStatuses[RefundOf(two)] = SettledAnswer(RefundOf(two));
+    await w.Ok(w.Svc.ObserveRefund(p.Id, 2, two.Attempt, RefundOf(two), PayoutOutcome.Settled, "SETTLED", "ARN-LATE"));
+    // leg 1 also fails and is provable: without the guard a reject would release more reserve and hide the incident
+    w.Gateway.ConfirmFailedRefund(RefundOf(one));
+    await w.Ok(w.Svc.ObserveRefund(p.Id, 1, one.Attempt, RefundOf(one), PayoutOutcome.Failed, "FAILED"));
+
+    var rejected = await w.Svc.Reject(p.Id, "admin-1", "no");
+    rejected.IsFailure().Should().BeTrue();
+    w.Now_(p.Id).ManualReason.Should().Be("late_settlement_after_return");
+  }
+
   [Fact]
   public async Task Reject_is_refused_while_a_leg_is_claimed_and_only_the_claimer_can_release_it()
   {

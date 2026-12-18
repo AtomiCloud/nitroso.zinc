@@ -647,6 +647,7 @@ public partial class WithdrawalLegService
     // freeze a wallet). The read happens outside every lock; a gateway that cannot answer makes the event retry.
     if (outcome == PayoutOutcome.Settled && !verified)
     {
+      verified = true; // the body below must see that this event went through the check
       var peek = await withdrawals.Get(id, null);
       if (peek.IsFailure()) return peek.FailureOrDefault()!;
       if (peek.Get()?.Principal.Legs.SingleOrDefault(l => l.LegNo == legNo) is { } candidate
@@ -659,7 +660,7 @@ public partial class WithdrawalLegService
       }
     }
     await using var held = payoutLock != null ? await payoutLock.Lock(id) : null;
-    return await ObserveRefundPlain(id, legNo, attempt, refundId, outcome, status, arn);
+    return await ObserveRefundPlain(id, legNo, attempt, refundId, outcome, status, arn, verified);
   }
 
   private async Task<Result<WithdrawalPrincipal>> ObservePayoutGuarded(Guid id, int legNo, int attempt, string transferId,
@@ -813,6 +814,9 @@ public partial class WithdrawalLegService
     var seen = refundId;
     switch (status.Outcome)
     {
+      case PayoutOutcome.Settled when failed && leg.ManualClaimed:
+        // an admin took this failed leg over to pay it by hand and the refund settled anyway: park it, never revive it
+        return await ObserveRefundGuarded(id, leg.LegNo, leg.Attempt, seen, PayoutOutcome.Settled, status.GatewayStatus, status.AcquirerReferenceNumber, verified: true);
       case PayoutOutcome.Settled when failed:
       case PayoutOutcome.InFlight when failed:
         // A live gateway refund voids a recorded failure: money may still move, so manual payment must stay blocked.
@@ -924,19 +928,19 @@ public partial class WithdrawalLegService
   // ---------------------------------------------------------------- observations
 
   private async Task<Result<WithdrawalPrincipal>> ObserveRefundPlain(Guid id, int legNo, int attempt, string refundId,
-    PayoutOutcome outcome, string? status, string? arn = null)
+    PayoutOutcome outcome, string? status, string? arn = null, bool verified = false)
   {
     var peek = await PeekPieces(id);
     if (peek.IsFailure()) return peek.FailureOrDefault();
     var observed = await Locked<(WithdrawalPrincipal Principal, Exception? Late)>(id, peek.Get().Wallet.UserId,
-      w => ObserveRefundBody(w, legNo, attempt, refundId, outcome, status, arn));
+      w => ObserveRefundBody(w, legNo, attempt, refundId, outcome, status, arn, verified));
     if (observed.IsFailure()) return observed.FailureOrDefault();
     return observed.Get().Late != null ? observed.Get().Late! : observed.Get().Principal;
   }
 
   // Late is raised only AFTER the evidence committed, so a fenced event never erases what really happened.
   private async Task<Result<(WithdrawalPrincipal Principal, Exception? Late)>> ObserveRefundBody(Withdrawal w, int legNo, int attempt,
-    string refundId, PayoutOutcome outcome, string? status, string? arn)
+    string refundId, PayoutOutcome outcome, string? status, string? arn, bool verified = true)
   {
     var p = w.Principal;
     var leg = p.Legs.SingleOrDefault(l => l.LegNo == legNo);
@@ -982,7 +986,14 @@ public partial class WithdrawalLegService
       {
         // #14: this exact refund really settled although its leg already went back to the wallet (or was
         // cancelled with its withdrawal): never acknowledge it as stale, park it for finance (LegLate.cs).
-        if (LateTarget(leg)) return await RecordLateSettlement(w, leg, fragment, refundId, arn, now);
+        if (LateTarget(leg))
+        {
+          // the leg became a late target after the unlocked pre-check (a return or a hand payment committed in
+          // between): never record an unverified event, let it retry through the check
+          if (!verified && leg.LateSettledAt == null)
+            return Problem("late_unverified", 409, "The settled event must be verified against the gateway first. Retry.");
+          return await RecordLateSettlement(w, leg, fragment, refundId, arn, now);
+        }
         // A terminal failure dominates an older settlement event.
         if (fragment.Status == RefundFragmentStatus.Failed || leg.PostSettlementFailure || leg.Status == WithdrawalLegStatus.Failed)
           return StaleEvent<(WithdrawalPrincipal, Exception?)>($"settled event for refund '{refundId}' but leg {legNo} already failed");

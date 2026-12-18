@@ -22,6 +22,8 @@ public partial class WithdrawalLegService
     if (peek.IsFailure()) return peek.FailureOrDefault();
     if (peek.Get().Principal.Complete != null)
       return Problem("withdrawal_in_flight", 409, "This withdrawal already ended; its reserve was settled or released.");
+    if (peek.Get().Principal.Legs.Any(l => l.LateSettlementOpen))
+      return WithdrawalsFrozen();
     if (peek.Get().Principal.Legs.Any(l => l.ManualClaimed && l.Status == WithdrawalLegStatus.Failed))
       return Problem("withdrawal_in_flight", 409, "A leg is held for manual resolution (an admin may be paying it by hand): release the claim first.");
     if (peek.Get().Principal.Legs.Any(l => l.PostSettlementFailure || l.Status is WithdrawalLegStatus.Processing or WithdrawalLegStatus.Completed
@@ -40,7 +42,7 @@ public partial class WithdrawalLegService
       var w = read.Get();
       var p = w.Principal;
       if (p.Flow != WithdrawalFlow.Pieces || p.ReserveCollectedAt != null || p.Complete != null
-        || p.Legs.Any(l => l.ManualClaimed && l.Status == WithdrawalLegStatus.Failed)
+        || p.Legs.Any(l => l.ManualClaimed && l.Status == WithdrawalLegStatus.Failed || l.LateSettlementOpen)
         || proven.Any(old => !SameFailedAttempt(old, p.Legs.SingleOrDefault(l => l.Id == old.Id)))
         || p.Legs.Where(l => l.DefinitivelyFailed).Any(current => !proven.Any(old => old.Id == current.Id && SameFailedAttempt(old, current)))
         || (reject ? !(p.Status.Status is WithdrawStatus.Pending or WithdrawStatus.RequireManualIntervention
@@ -273,7 +275,10 @@ public partial class WithdrawalLegService
       var leg = p.Legs.SingleOrDefault(l => l.Id == legId);
       if (leg is not { LateSettlementOpen: true })
         return Problem("late_settlement_not_open", 409, "This leg has no open late-settlement incident.");
-      var legs = Replace(p.Legs, leg with { LateResolvedAt = Now, LateResolvedBy = resolvedBy, LateResolutionNote = reason });
+      // a claimed failed leg whose refund settled anyway really was paid by that refund: it ends Completed
+      var legs = Replace(p.Legs, leg with { LateResolvedAt = Now, LateResolvedBy = resolvedBy, LateResolutionNote = reason,
+        Status = leg.Status == WithdrawalLegStatus.Failed ? WithdrawalLegStatus.Completed : leg.Status,
+        CompletedAt = leg.Status == WithdrawalLegStatus.Failed ? leg.LateSettledAt : leg.CompletedAt });
       if (p.Complete == null) return await SaveAndRollup(w, legs);
       // the withdrawal had already ended (collected, rejected or cancelled): back to its terminal state, unless
       // another incident is still open. It is never re-rolled: its reserve was settled or released already.

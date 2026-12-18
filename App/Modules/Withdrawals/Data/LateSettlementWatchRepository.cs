@@ -14,11 +14,12 @@ public class LateSettlementWatchRepository(MainDbContext db, ILogger<LateSettlem
       && l.Refund != null && l.Refund.Status == (byte)Domain.Withdrawal.RefundFragmentStatus.Failed
       && (l.Status == (byte)WithdrawalLegStatus.ReturnedToWallet && l.ReturnedAt >= since
         || l.Status == (byte)WithdrawalLegStatus.Cancelled && l.Withdrawal.CompletedAt >= since
-        || l.Status == (byte)WithdrawalLegStatus.Completed && l.Receipt != null && l.CompletedAt >= since));
+        || l.Status == (byte)WithdrawalLegStatus.Completed && l.Receipt != null && l.CompletedAt >= since
+        || l.Status == (byte)WithdrawalLegStatus.Failed && l.ManualClaimedAt >= since));
 
   private static IQueryable<Guid> Newest(IQueryable<WithdrawalLegData> legs, int limit) => legs
     .GroupBy(l => l.WithdrawalId)
-    .Select(g => new { Id = g.Key, At = g.Max(x => x.ReturnedAt ?? x.CompletedAt ?? x.Withdrawal.CompletedAt) })
+    .Select(g => new { Id = g.Key, At = g.Max(x => x.ReturnedAt ?? x.CompletedAt ?? x.ManualClaimedAt ?? x.Withdrawal.CompletedAt) })
     .OrderByDescending(x => x.At).Take(Math.Max(1, limit)).Select(x => x.Id);
 
   public async Task<Result<IReadOnlyList<Guid>>> RecentlyReturnedWithdrawalIds(DateTime since, int limit)
@@ -32,7 +33,10 @@ public class LateSettlementWatchRepository(MainDbContext db, ILogger<LateSettlem
         .Where(l => l.Rail == 0 && (l.Status == (byte)WithdrawalLegStatus.Processing || l.Status == (byte)WithdrawalLegStatus.Failed)
           && l.Withdrawal.Legs.Any(o => o.LateSettledAt != null && o.LateResolvedAt == null))
         .Select(l => l.WithdrawalId).Distinct().Take(Math.Max(1, limit)).ToListAsync();
-      return recent.Concat(parked).Distinct().Take(Math.Max(1, limit)).ToList();
+      // keep a quarter of every run for the parked ones so a long recent list cannot starve them
+      var quarter = Math.Max(1, limit / 4);
+      var picked = recent.Take(Math.Max(1, limit - quarter)).Concat(parked.Take(quarter)).Distinct().ToList();
+      return picked.Concat(recent.Where(r => !picked.Contains(r))).Take(Math.Max(1, limit)).ToList();
     }
     catch (Exception e)
     {

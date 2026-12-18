@@ -310,6 +310,32 @@ public class PiecesManualLateLiveTests(WalletPiecesLivePostgres postgres)
   }
 
   [LocalPostgresFact]
+  public async Task A_claimed_failed_leg_whose_refund_settles_anyway_parks_in_postgres_and_resolves_to_Completed()
+  {
+    var rig = await NewRig();
+    await rig.PayNow(20);
+    var (p, leg) = await FailedUnproven(rig);
+    await rig.Do(s => s.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by bank"));
+    Settled(rig, leg);
+
+    await rig.Do(s => s.Reconcile(p.Id)); // the revive path would have completed + collected it silently
+
+    var read = await rig.Read(p.Id);
+    (read.Status.Status, read.ManualReason, read.ReserveCollectedAt).Should().Be((WithdrawStatus.RequireManualIntervention, "late_settlement_after_return", (DateTime?)null));
+    (read.Legs.Single().Status, read.Legs.Single().LateSettlementOpen).Should().Be((WithdrawalLegStatus.Failed, true));
+    (await Wallet(rig.Wallet)).Should().Be((20m, 30m));
+    Code(await rig.TryCreateSource("paynow", 10m)).Should().Be("withdrawals_frozen");
+    Code(await rig.Run(s => s.Reject(p.Id, rig.User, "away"))).Should().Be("withdrawals_frozen");
+
+    await rig.Do(s => s.ResolveLateSettlement(p.Id, leg.Id, "admin-1", "recovering 30.00 from the customer"));
+    var done = await rig.Read(p.Id);
+    (done.Status.Status, done.Legs.Single().Status, done.ReserveCollectedAt != null).Should().Be((WithdrawStatus.Completed, WithdrawalLegStatus.Completed, true));
+    (await Count(rig.Wallet, TransactionType.WithdrawComplete)).Should().Be(1);
+    (await Wallet(rig.Wallet)).Should().Be((20m, 0m));
+    await kit.AssertInvariant(rig.Wallet);
+  }
+
+  [LocalPostgresFact]
   public async Task Reject_is_refused_while_a_leg_is_claimed_in_postgres_and_the_reserve_stays_put()
   {
     var rig = await NewRig();

@@ -1,6 +1,6 @@
 # Withdrawal by pieces — API contract (Z5 / Z6 / Z7 / A1)
 
-Status: **contract v1.15** — the source of truth for the zinc implementation
+Status: **contract v1.16** — the source of truth for the zinc implementation
 (Z5 quote, Z6 mixed-leg withdrawals, Z7 emails) and the argon screens (A1).
 Change it only by PR, and bump the version line.
 
@@ -206,6 +206,12 @@ slices return to the **same pieces**.
 ## Admin endpoints
 
 ### `POST /api/v1/Withdrawal/{id}/approve`
+
+Admin only for `flow: Pieces` (the tin machine token is refused, 403); legacy
+keeps admin-or-tin. Sync for approve covers only the intents behind executable
+card legs, 4 at a time, each with its own timeout; a per-intent fact fetched
+within the last 60 s counts as verified, and refreshing one intent never
+invalidates another. `sync_unverified` lists the legs still unverified.
 
 Body `{ "payeeName": null }` (optional override of `payNowFullName`, as today).
 Executes legs that are still `Pending` (new attempt), and re-drives legs that

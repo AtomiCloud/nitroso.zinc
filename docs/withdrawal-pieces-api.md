@@ -1,6 +1,6 @@
 # Withdrawal by pieces — API contract (Z5 / Z6 / Z7 / A1)
 
-Status: **contract v1.16** — the source of truth for the zinc implementation
+Status: **contract v1.17** — the source of truth for the zinc implementation
 (Z5 quote, Z6 mixed-leg withdrawals, Z7 emails) and the argon screens (A1).
 Change it only by PR, and bump the version line.
 
@@ -198,7 +198,7 @@ Returns `WithdrawalRes`.
 
 ### Cancel
 
-Unchanged (`POST /api/v1/Withdrawal/{id}/cancel`, Pending only). The reserved
+Unchanged (`POST /api/v1/Withdrawal/{id}/cancel`, Pending only); returns `WithdrawalRes`. The reserved
 slices return to the **same pieces**.
 
 ---
@@ -341,7 +341,7 @@ special cases.
 | `amount_exceeds_available` | 400    | pick > piece available (detail names the lotId)                                                                               |
 | `amount_below_fee`         | 400    | quote/create where the fee would consume everything (totalNet ≤ 0); such a withdrawal is never created                        |
 | `legs_changed`             | 409    | approve with `expectedLegs` that no longer match                                                                              |
-| `beneficiary_changed`      | 409    | approve with `expectedPayNow` that no longer matches stored PayNow details                                                    |
+| `beneficiary_changed`      | 409    | approve where a PayNow entry of `expectedLegs` (`payNow`) no longer matches that leg's beneficiary                            |
 | `idempotency_conflict`     | 409    | create with a reused `clientRequestId` and a different body                                                                   |
 | `wallet_busy`              | 409    | the wallet kept changing through 3 rolled-back serialization retries; nothing changed, reload and retry (not a pieces fault)  |
 | `quote_changed`            | 409    | create: hash mismatch or expired; body has `quote`                                                                            |

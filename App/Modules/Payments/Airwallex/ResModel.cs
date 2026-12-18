@@ -103,13 +103,22 @@ public static class AirwallexTransferStatuses
 // attempt just means "nothing to query yet".
 public record AirwallexCardRes
 {
-  [JsonPropertyName("brand")]
+  // only string values of an object are read; anything else is ignored
+  public static AirwallexCardRes? Parse(global::System.Text.Json.JsonElement? raw)
+  {
+    if (raw is not { ValueKind: global::System.Text.Json.JsonValueKind.Object } card)
+      return null;
+    string? S(string name) =>
+      card.TryGetProperty(name, out var p) && p.ValueKind == global::System.Text.Json.JsonValueKind.String
+        ? p.GetString()
+        : null;
+    return new AirwallexCardRes { Brand = S("brand"), Last4 = S("last4"), Fingerprint = S("fingerprint") };
+  }
+
   public string? Brand { get; set; }
 
-  [JsonPropertyName("last4")]
   public string? Last4 { get; set; }
 
-  [JsonPropertyName("fingerprint")]
   public string? Fingerprint { get; set; }
 }
 
@@ -118,9 +127,15 @@ public record AirwallexPaymentMethodRes
   [JsonPropertyName("type")]
   public string? Type { get; set; }
 
-  // present when the attempt paid by card (card / googlepay / applepay)
+  // Present when the attempt paid by card (card / googlepay / applepay). Kept
+  // raw and parsed tolerantly (see Card): this record is shared by the payment
+  // sync and fee reads, which must never fail because card metadata has an
+  // unexpected shape.
   [JsonPropertyName("card")]
-  public AirwallexCardRes? Card { get; set; }
+  public global::System.Text.Json.JsonElement? RawCard { get; set; }
+
+  [JsonIgnore]
+  public AirwallexCardRes? Card => AirwallexCardRes.Parse(this.RawCard);
 }
 
 public record AirwallexPaymentAttemptRes

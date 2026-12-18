@@ -369,6 +369,7 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
   // touched.
   public async Task<Result<MethodBackfillWriteResult>> WriteMethodIfNull(
     Guid paymentId,
+    string intentId,
     CapturedMethod method,
     CancellationToken ct = default
   )
@@ -383,6 +384,7 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
              ""CardLast4"" = COALESCE(p.""CardLast4"", {method.CardLast4}),
              ""CardFingerprint"" = COALESCE(p.""CardFingerprint"", {method.CardFingerprint})
            WHERE p.""Id"" = {paymentId}
+             AND p.""ExternalReference"" = {intentId}
              AND p.""Method"" IS NULL
              AND EXISTS (SELECT 1 FROM ""Transactions"" t WHERE t.""PaymentId"" = p.""Id"" AND t.""TransactionType"" = {deposit})",
         ct

@@ -42,6 +42,7 @@ public interface IPaymentMethodBackfillRepository
   // skipped ("changed since plan").
   Task<Result<MethodBackfillWriteResult>> WriteMethodIfNull(
     Guid paymentId,
+    string intentId,
     CapturedMethod method,
     CancellationToken ct = default
   );
@@ -288,6 +289,7 @@ public class PaymentMethodBackfillService(
       ct.ThrowIfCancellationRequested();
       var r = await repo.WriteMethodIfNull(
         item.PaymentId,
+        item.IntentId,
         new CapturedMethod(item.Method!, item.CardBrand, item.CardLast4, item.CardFingerprint),
         ct
       );

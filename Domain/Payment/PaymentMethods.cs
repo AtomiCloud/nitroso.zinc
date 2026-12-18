@@ -34,7 +34,10 @@ public static class PaymentMethods
   public static string? Normalise(string? gatewayType)
   {
     var t = gatewayType?.Trim().ToLowerInvariant();
-    if (string.IsNullOrEmpty(t))
+    // gateway text is untrusted: anything outside [a-z0-9_.-] (control or NUL
+    // characters, which Postgres rejects, spaces, separators) is "no method",
+    // never a failed write
+    if (string.IsNullOrEmpty(t) || !t.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.'))
       return null;
     return t switch
     {
@@ -60,16 +63,18 @@ public static class PaymentMethods
       return null;
     return new CapturedMethod(
       method,
-      Clean(brand, BrandMax),
+      Clean(brand, BrandMax, extra: " _-."),
       Digits4(last4),
-      Clean(fingerprint, FingerprintMax)
+      Clean(fingerprint, FingerprintMax, extra: "_-.=+/")
     );
   }
 
-  private static string? Clean(string? v, int max)
+  // printable ASCII from a small allow-list, cut to the column size; anything
+  // else (NUL / control characters, '|' used by the plan hash, ...) is dropped
+  private static string? Clean(string? v, int max, string extra)
   {
     var t = v?.Trim();
-    if (string.IsNullOrEmpty(t))
+    if (string.IsNullOrEmpty(t) || !t.All(c => char.IsAsciiLetterOrDigit(c) || extra.Contains(c)))
       return null;
     return t.Length > max ? t[..max] : t;
   }

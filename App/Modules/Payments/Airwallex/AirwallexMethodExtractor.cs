@@ -38,25 +38,34 @@ public static class AirwallexMethodExtractor
   }
 }
 
-// IPaymentMethodLookup over the Airwallex API, GET only: the intent's
-// latest_payment_attempt, else the single money-taking attempt of the intent.
-// Runs under a short timeout and never throws (cancellation aside): the caller
-// credits the money whatever this returns.
+// IPaymentMethodLookup over the Airwallex API: exactly ONE GET of the intent
+// (/api/v1/pa/payment_intents/{id}), using its latest_payment_attempt when that
+// attempt is the paying one. Anything else (no such attempt, a non-paying
+// latest attempt, an error) is "unknown" and left to the payment-method
+// backfill, so the webhook is never delayed by more than one bounded call.
+//
+// The whole call (the authenticator's token fetch included, which is not
+// cancellable) runs on the pool and is awaited with a hard timeout, so a
+// stalled gateway can never hold the webhook past it. Never throws
+// (cancellation aside): the caller credits the money whatever this returns.
 public class AirwallexPaymentMethodLookup(
   AirWallexClient client,
   ILogger<AirwallexPaymentMethodLookup> logger,
   TimeSpan? timeout = null
 ) : IPaymentMethodLookup
 {
-  public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(5);
+  public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(4);
 
   public async Task<CapturedMethod?> ForIntent(string intentId, CancellationToken ct = default)
   {
+    var limit = timeout ?? DefaultTimeout;
     using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-    cts.CancelAfter(timeout ?? DefaultTimeout);
+    cts.CancelAfter(limit);
+    Task<Result<AirwallexPaymentIntentRes?>>? work = null;
     try
     {
-      var intent = await client.GetPaymentIntent(intentId, cts.Token);
+      work = Task.Run(() => client.GetPaymentIntent(intentId, cts.Token), cts.Token);
+      var intent = await work.WaitAsync(limit, ct);
       if (!intent.IsSuccess())
       {
         logger.LogWarning(
@@ -66,28 +75,12 @@ public class AirwallexPaymentMethodLookup(
         );
         return null;
       }
-
-      var fromIntent = AirwallexMethodExtractor.FromAttempt(intent.Get()?.LatestPaymentAttempt);
-      if (fromIntent is not null)
-        return fromIntent;
-
-      // the intent's latest attempt is not (or not known to be) the paying
-      // one: use the intent's only money-taking attempt
-      var attempts = await client.ListPaymentAttemptsByPaymentIntent(intentId, cts.Token);
-      if (!attempts.IsSuccess())
-      {
-        logger.LogWarning(
-          "Payment method lookup for intent '{IntentId}': attempts could not be read: {ErrorType}",
-          intentId,
-          attempts.FailureOrDefault()?.GetType().Name
-        );
-        return null;
-      }
-      var paid = attempts.Get().Where(a => PaymentSync.AttemptTookMoney(a.Status ?? "")).ToArray();
-      return paid.Length == 1 ? AirwallexMethodExtractor.FromAttempt(paid[0]) : null;
+      return AirwallexMethodExtractor.FromAttempt(intent.Get()?.LatestPaymentAttempt);
     }
     catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
     {
+      // a call abandoned by the timeout may still fault later: observe it
+      _ = work?.ContinueWith(t => _ = t.Exception, TaskScheduler.Default);
       // type only: an exception message may quote provider text
       logger.LogWarning(
         "Payment method lookup for intent '{IntentId}' failed: {ErrorType}",

@@ -54,6 +54,8 @@ public class PaymentMethodBackfillRepositoryTests
     await c.SaveChangesAsync();
   }
 
+  private static string IntentOf(Guid id) => $"int_{id:N}";
+
   private static readonly CapturedMethod Visa = new("card", "visa", "4242", "fp_1");
 
   [PaymentRacePostgresFact]
@@ -67,7 +69,7 @@ public class PaymentMethodBackfillRepositoryTests
 
       await using (var c = PaymentRepositoryRaceTests.Ctx(o))
       {
-        var first = await Repo(c).WriteMethodIfNull(id, Visa);
+        var first = await Repo(c).WriteMethodIfNull(id, IntentOf(id), Visa);
         first.Get().Written.Should().BeTrue();
       }
 
@@ -84,7 +86,7 @@ public class PaymentMethodBackfillRepositoryTests
       // a second run, even with different values, changes nothing
       await using (var c = PaymentRepositoryRaceTests.Ctx(o))
       {
-        var second = await Repo(c).WriteMethodIfNull(id, new CapturedMethod("pay_now"));
+        var second = await Repo(c).WriteMethodIfNull(id, IntentOf(id), new CapturedMethod("pay_now"));
         second.Get().Written.Should().BeFalse();
         second.Get().Reason.Should().Be("changed since plan");
       }
@@ -106,11 +108,25 @@ public class PaymentMethodBackfillRepositoryTests
 
       await using var c = PaymentRepositoryRaceTests.Ctx(o);
       foreach (var id in new[] { noDeposit, otherLedger, hasMethod })
-        (await Repo(c).WriteMethodIfNull(id, Visa)).Get().Written.Should().BeFalse();
+        (await Repo(c).WriteMethodIfNull(id, IntentOf(id), Visa)).Get().Written.Should().BeFalse();
 
       (await Read(o, noDeposit)).Method.Should().BeNull();
       (await Read(o, otherLedger)).Method.Should().BeNull();
       (await Read(o, hasMethod)).Method.Should().Be("pay_now");
+    });
+  }
+
+  [PaymentRacePostgresFact]
+  public async Task A_write_planned_for_another_intent_is_refused()
+  {
+    await PaymentRepositoryRaceTests.WithDatabase(async o =>
+    {
+      var id = await PaymentRepositoryRaceTests.SeedPending(o);
+      await Credit(o, id);
+
+      await using var c = PaymentRepositoryRaceTests.Ctx(o);
+      (await Repo(c).WriteMethodIfNull(id, "int_other", Visa)).Get().Written.Should().BeFalse();
+      (await Read(o, id)).Method.Should().BeNull();
     });
   }
 
@@ -129,7 +145,7 @@ public class PaymentMethodBackfillRepositoryTests
       }
 
       await using (var c = PaymentRepositoryRaceTests.Ctx(o))
-        (await Repo(c).WriteMethodIfNull(id, new CapturedMethod("card", "visa", null, null))).Get().Written
+        (await Repo(c).WriteMethodIfNull(id, IntentOf(id), new CapturedMethod("card", "visa", null, null))).Get().Written
           .Should().BeTrue();
 
       var row2 = await Read(o, id);

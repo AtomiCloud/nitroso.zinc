@@ -67,6 +67,7 @@ public class PaymentMethodCaptureTests
   [InlineData("applepay", "card")]
   [InlineData("grabpay", "grabpay")]
   [InlineData("  AliPayHK ", "alipayhk")]
+  [InlineData("bank_transfer", "bank_transfer")]
   public void Gateway_types_are_normalised_to_the_stored_value(string type, string stored) =>
     PaymentMethods.Normalise(type).Should().Be(stored);
 
@@ -372,38 +373,93 @@ public class PaymentMethodCaptureTests
   }
 
   [Fact]
-  public async Task The_lookup_falls_back_to_the_single_paid_attempt_when_the_latest_is_not_the_paying_one()
+  public async Task The_lookup_is_unknown_when_the_latest_attempt_is_not_the_paying_one_and_never_lists_attempts()
   {
     var stub = new Stub
     {
-      Reply = path =>
-        path.Contains("payment_attempts")
-          ? (HttpStatusCode.OK, "{ \"has_more\": false, \"items\": [ " + FailedAttempt + ", " + PayNowAttempt + " ] }")
-          : (HttpStatusCode.OK, "{ \"id\":\"int_abc\",\"status\":\"SUCCEEDED\",\"latest_payment_attempt\": " + FailedAttempt + " }"),
+      Reply = _ => (HttpStatusCode.OK, "{ \"id\":\"int_abc\",\"status\":\"SUCCEEDED\",\"latest_payment_attempt\": " + FailedAttempt + " }"),
     };
 
-    var m = await Lookup(stub).ForIntent("int_abc");
-
-    m!.Method.Should().Be("pay_now");
-    stub.Requests.Should().OnlyContain(x => x.Method == HttpMethod.Get);
+    (await Lookup(stub).ForIntent("int_abc")).Should().BeNull("the backfill decides these");
+    stub.Requests.Should().ContainSingle("only ever ONE GET");
   }
 
   [Fact]
-  public async Task The_lookup_is_null_for_two_paid_attempts_a_gateway_error_or_an_unknown_intent()
+  public async Task The_lookup_is_null_for_a_gateway_error_or_an_unknown_intent()
   {
-    var twoPaid = new Stub
-    {
-      Reply = path =>
-        path.Contains("payment_attempts")
-          ? (HttpStatusCode.OK, "{ \"has_more\": false, \"items\": [ " + CardAttempt + ", " + PayNowAttempt + " ] }")
-          : (HttpStatusCode.OK, """{ "id":"int_abc","status":"SUCCEEDED" }"""),
-    };
-    (await Lookup(twoPaid).ForIntent("int_abc")).Should().BeNull();
+    var err = new Stub { Reply = _ => (HttpStatusCode.InternalServerError, "boom") };
+    (await Lookup(err).ForIntent("int_abc")).Should().BeNull();
+    err.Requests.Should().ContainSingle();
+    (await Lookup(new Stub { Reply = _ => (HttpStatusCode.NotFound, "{}") }).ForIntent("int_abc")).Should().BeNull();
+    (await Lookup(new Stub { Reply = _ => (HttpStatusCode.OK, "not json") }).ForIntent("int_abc")).Should().BeNull();
+  }
 
-    (await Lookup(new Stub { Reply = _ => (HttpStatusCode.InternalServerError, "boom") }).ForIntent("int_abc"))
-      .Should().BeNull();
-    (await Lookup(new Stub { Reply = _ => (HttpStatusCode.NotFound, "{}") }).ForIntent("int_abc"))
-      .Should().BeNull();
+  private sealed class SlowToken : IGatewayAuthenticator
+  {
+    // a token fetch that blocks the calling thread and cannot be cancelled
+    public Task<Result<string>> GetToken()
+    {
+      Thread.Sleep(1500);
+      return Task.FromResult("token".ToResult());
+    }
+  }
+
+  [Fact]
+  public async Task A_stalled_token_fetch_cannot_hold_the_lookup_past_its_timeout()
+  {
+    var stub = new Stub { Reply = _ => (HttpStatusCode.OK, "{}") };
+    var lookup = new AirwallexPaymentMethodLookup(
+      new AirWallexClient(new Factory(stub), new SlowToken(), NullLogger<AirWallexClient>.Instance),
+      NullLogger<AirwallexPaymentMethodLookup>.Instance,
+      TimeSpan.FromMilliseconds(150)
+    );
+    var clock = System.Diagnostics.Stopwatch.StartNew();
+
+    (await lookup.ForIntent("int_abc")).Should().BeNull();
+
+    clock.Elapsed.Should().BeLessThan(TimeSpan.FromMilliseconds(1000));
+  }
+
+  [Fact]
+  public async Task Malformed_card_metadata_never_breaks_the_shared_attempt_reads()
+  {
+    var stub = new Stub
+    {
+      Reply = _ => (HttpStatusCode.OK, "{ \"has_more\": false, \"items\": [ "
+        + "{\"id\":\"a1\",\"status\":\"PAID\",\"captured_amount\":30,\"payment_method\":{\"type\":\"card\",\"card\":\"oops\"}}, "
+        + "{\"id\":\"a2\",\"status\":\"PAID\",\"payment_method\":{\"type\":\"card\",\"card\":{\"brand\":5,\"last4\":[1],\"fingerprint\":null}}} ] }"),
+    };
+    var client = new AirWallexClient(new Factory(stub), new Token(), NullLogger<AirWallexClient>.Instance);
+
+    var attempts = (await client.ListPaymentAttemptsByPaymentIntent("int_abc")).Get();
+
+    attempts.Should().HaveCount(2);
+    attempts.Select(a => a.PaymentMethod!.Type).Should().AllBe("card");
+    attempts.Select(a => AirwallexMethodExtractor.FromAttempt(a)).Should().AllSatisfy(m =>
+    {
+      m!.Method.Should().Be("card");
+      m.CardBrand.Should().BeNull();
+      m.CardLast4.Should().BeNull();
+    });
+  }
+
+  [Theory]
+  [InlineData("car\u0000d")]
+  [InlineData("pay now")]
+  [InlineData("a|b")]
+  [InlineData("caf\u00e9")]
+  [InlineData("card\n")]
+  public void A_type_Postgres_or_the_plan_hash_cannot_hold_is_no_method(string type) =>
+    PaymentMethods.Normalise(type is "card\n" ? "ca\trd" : type).Should().BeNull();
+
+  [Fact]
+  public void Card_details_with_unsafe_characters_are_dropped_not_stored()
+  {
+    var m = PaymentMethods.From("card", "vi\u0000sa", "4242", "fp|x")!;
+    m.Method.Should().Be("card");
+    m.CardBrand.Should().BeNull();
+    m.CardFingerprint.Should().BeNull();
+    m.CardLast4.Should().Be("4242");
   }
 
   // ---- no-overwrite rule ----

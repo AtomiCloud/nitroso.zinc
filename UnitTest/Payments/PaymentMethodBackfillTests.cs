@@ -93,13 +93,14 @@ public class PaymentMethodBackfillTests
 
     public Task<Result<MethodBackfillWriteResult>> WriteMethodIfNull(
       Guid paymentId,
+      string intentId,
       CapturedMethod method,
       CancellationToken ct = default
     )
     {
       this.BeforeWrite?.Invoke(paymentId);
       var r = this.Rows[paymentId];
-      if (r.Method is not null || !r.Deposit)
+      if (r.Method is not null || !r.Deposit || r.Intent != intentId)
         return Task.FromResult(MethodBackfillWriteResult.Skip().ToResult());
       this.Writes.Add(paymentId);
       r.Method = method.Method;
@@ -555,13 +556,13 @@ public class PaymentMethodBackfillTests
   public async Task The_csv_quotes_every_cell_and_guards_formulas()
   {
     var (service, store, source, _) = Make();
-    store.Add(WalletA, "int_1");
-    source.Facts["int_1"] = Fact("int_1", true, Attempt("PAID", "card", "=cmd", "4242", "fp"));
+    store.Add(WalletA, "=int_1");
+    source.Facts["=int_1"] = Fact("=int_1", true, Attempt("PAID", "card", "visa", "4242", "fp"));
 
     var res = (await service.Backfill("all", true, null)).Get().ToRes();
     var csv = res.ToCsv();
 
     csv.Split("\r\n")[0].Should().Be(string.Join(",", BackfillMethodMapper.CsvColumns.Select(c => $"\"{c}\"")));
-    csv.Should().Contain("\"'=cmd\"").And.Contain("\"will-write\"").And.Contain("\"planned\"");
+    csv.Should().Contain("\"'=int_1\"").And.Contain("\"will-write\"").And.Contain("\"planned\"");
   }
 }

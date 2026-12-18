@@ -26,6 +26,7 @@ public class WithdrawalLegRepository(MainDbContext db, ILogger<WithdrawalLegRepo
       var row = await db.Wallets.FromSqlInterpolated(
         $"SELECT * FROM \"Wallets\" WHERE \"UserId\" = {userId} FOR UPDATE")
         .AsNoTracking().SingleOrDefaultAsync();
+      if (row != null) await TouchWallet(row.Id);
       return row?.ToPrincipal();
     }
     catch (Exception e)
@@ -50,6 +51,7 @@ public class WithdrawalLegRepository(MainDbContext db, ILogger<WithdrawalLegRepo
         $"SELECT * FROM \"Wallets\" WHERE \"Id\" = {walletId.Value} FOR UPDATE")
         .AsNoTracking().SingleOrDefaultAsync();
       if (wallet == null || (userId != null && wallet.UserId != userId)) return (Withdrawal?)null;
+      await TouchWallet(wallet.Id);
       var row = await db.Withdrawals.FromSqlInterpolated(
         $"SELECT * FROM \"Withdrawals\" WHERE \"Id\" = {id} AND \"WalletId\" = {walletId.Value} FOR UPDATE")
         .AsNoTracking().SingleOrDefaultAsync();
@@ -62,6 +64,12 @@ public class WithdrawalLegRepository(MainDbContext db, ILogger<WithdrawalLegRepo
       return e;
     }
   }
+
+  // A lock alone does not refresh a RepeatableRead snapshot. Touching the
+  // shared row makes a waiting older snapshot fail40001, so its retry sees
+  // claims committed by other withdrawals on this wallet before planning.
+  private Task<int> TouchWallet(Guid id) => db.Database.ExecuteSqlInterpolatedAsync(
+    $"UPDATE \"Wallets\" SET \"Usable\" = \"Usable\" WHERE \"Id\" = {id}");
 
   private IQueryable<WithdrawalData> Aggregate() => db.Withdrawals.AsNoTracking()
     .Include(x => x.Wallet).ThenInclude(x => x.User)

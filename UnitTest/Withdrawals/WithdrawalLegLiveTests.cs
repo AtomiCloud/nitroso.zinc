@@ -233,6 +233,38 @@ internal sealed class LegLiveKit(WalletPiecesLivePostgres pg)
 
 public class WithdrawalLegLiveTests(WalletPiecesLivePostgres postgres) : IClassFixture<WalletPiecesLivePostgres>
 {
+  [LocalPostgresFact]
+  public async Task Wallet_mutex_invalidates_an_older_snapshot_even_when_a_claim_moves_no_wallet_money()
+  {
+    var (wallet, user) = await kit.NewWallet(); var card = await kit.Deposit(wallet, 20, LotSource.Card);
+    var p = await kit.Principal(wallet, null, Card(card, 10));
+    await using (var seed = postgres.Context()) p = (await kit.Reserve(seed, user, p)).Get();
+    await using var first = postgres.Context();
+    await using var firstTx = await first.Database.BeginTransactionAsync(global::System.Data.IsolationLevel.RepeatableRead);
+    (await kit.Legs(first).LockWallet(user)).IsSuccess().Should().BeTrue();
+    var fragment = new WithdrawalRefundFragment { Id = Guid.NewGuid(), WithdrawalId = p.Id, PaymentId = card.Payment!.Value,
+      PaymentIntentId = card.Intent!, Amount = p.Legs.Single().Net, RequestId = $"{p.Id}-L1-1", AirwallexRefundId = null,
+      Status = RefundFragmentStatus.Created, CreatedAt = DateTime.UtcNow, SettledAt = null };
+    (await new WithdrawalRefundRepository(first, NullLogger<WithdrawalRefundRepository>.Instance).CreateMany([fragment])).IsSuccess().Should().BeTrue();
+    var snapshotTaken = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var second = Task.Run(async () => {
+      await using var db = postgres.Context();
+      await using var tx = await db.Database.BeginTransactionAsync(global::System.Data.IsolationLevel.RepeatableRead);
+      (await db.WithdrawalRefunds.CountAsync(f => f.WithdrawalId == p.Id)).Should().Be(0);
+      snapshotTaken.SetResult();
+      return await kit.Legs(db).LockWallet(user);
+    });
+    await snapshotTaken.Task.WaitAsync(TimeSpan.FromSeconds(20));
+    await firstTx.CommitAsync();
+    var stale = await second.WaitAsync(TimeSpan.FromSeconds(20));
+    stale.IsFailure().Should().BeTrue();
+    LegLiveKit.Is(stale.FailureOrDefault(), PostgresErrorCodes.SerializationFailure).Should().BeTrue();
+    await using var retry = postgres.Context();
+    await using var retryTx = await retry.Database.BeginTransactionAsync(global::System.Data.IsolationLevel.RepeatableRead);
+    (await kit.Legs(retry).LockWallet(user)).IsSuccess().Should().BeTrue();
+    (await retry.WithdrawalRefunds.CountAsync(f => f.WithdrawalId == p.Id)).Should().Be(1);
+    await retryTx.CommitAsync(); await kit.AssertInvariant(wallet);
+  }
   private readonly LegLiveKit kit = new(postgres);
   private static LegLiveKit.Line Card(LegLiveKit.Fund piece, decimal amount, decimal fee = 0) => new(piece, amount, fee, WithdrawalLegRail.Card);
   private static LegLiveKit.Line PayNow(LegLiveKit.Fund piece, decimal amount, decimal fee = 0) => new(piece, amount, fee, WithdrawalLegRail.PayNow);

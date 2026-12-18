@@ -297,22 +297,41 @@ public class UserRepository(MainDbContext db, ILogger<UserRepository> logger) : 
     }
   }
 
+  // A user whose wallet holds ANY money evidence (ledger transactions, payments,
+  // lots or withdrawals) cannot be deleted: those rows cascade from the wallet
+  // and would vanish with the user. One atomic DELETE ... WHERE carries the
+  // guard; the PDPA wipe (Wipe) is the supported way to retire such a user.
   public async Task<Result<Unit?>> Delete(string id)
   {
     try
     {
       logger.LogInformation("Deleting User '{Id}'", id);
-      var a = await db.Users.Where(x => x.Id == id).FirstOrDefaultAsync();
-      if (a == null)
+      var deleted = await db
+        .Users.Where(x => x.Id == id)
+        .Where(u =>
+          !db.Wallets.Any(w =>
+            w.UserId == u.Id
+            && (
+              db.Transactions.Any(t => t.WalletId == w.Id)
+              || db.Payments.Any(p => p.WalletId == w.Id)
+              || db.WalletLots.Any(l => l.WalletId == w.Id)
+              || db.Withdrawals.Any(x => x.WalletId == w.Id)
+            )
+          )
+        )
+        .ExecuteDeleteAsync();
+      if (deleted > 0)
+        return new Unit();
+      if (!await db.Users.AnyAsync(x => x.Id == id))
         return (Unit?)null;
-
-      db.Users.Remove(a);
-      await db.SaveChangesAsync();
-      return new Unit();
+      return new Domain.Exceptions.FinancialEvidenceProtectedException(
+        "User",
+        "This user's wallet holds financial evidence (ledger, payments, lots or withdrawals) that would be deleted with the user. Use the account wipe instead."
+      );
     }
     catch (Exception e)
     {
-      logger.LogError(e, "Failed to delete User record with ID '{Id}", id);
+      logger.LogError(e, "Failed to delete User record with ID '{Id}'", id);
       throw;
     }
   }

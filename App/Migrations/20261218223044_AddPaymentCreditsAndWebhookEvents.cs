@@ -53,6 +53,15 @@ namespace App.Migrations
                 "INSERT INTO \"PaymentCredits\" (\"PaymentId\", \"WalletId\", \"Amount\", \"CreatedAt\") " +
                 "SELECT \"PaymentId\", \"WalletId\", \"Amount\", \"CreatedAt\" FROM \"Transactions\" " +
                 "WHERE \"PaymentId\" IS NOT NULL ON CONFLICT (\"PaymentId\") DO NOTHING;");
+
+            // A payment whose Deposit ledger row was already deleted still has its
+            // wallet lot (WalletLots.PaymentId survives the deletion): that proves
+            // it was credited, so it must carry a marker too. Where several lots
+            // point at one payment the earliest wins.
+            migrationBuilder.Sql(
+                "INSERT INTO \"PaymentCredits\" (\"PaymentId\", \"WalletId\", \"Amount\", \"CreatedAt\") " +
+                "SELECT DISTINCT ON (\"PaymentId\") \"PaymentId\", \"WalletId\", \"Original\", \"CreatedAt\" FROM \"WalletLots\" " +
+                "WHERE \"PaymentId\" IS NOT NULL ORDER BY \"PaymentId\", \"CreatedAt\" ON CONFLICT (\"PaymentId\") DO NOTHING;");
         }
 
         /// <inheritdoc />

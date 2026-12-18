@@ -120,7 +120,8 @@ public class AirwallexRefundGateway(AirWallexClient client) : IRefundGateway
               : refund.AcquirerReferenceNumber,
             RequestId = string.IsNullOrWhiteSpace(refund.RequestId) ? null : refund.RequestId,
             PaymentIntentId = string.IsNullOrWhiteSpace(refund.PaymentIntentId) ? null : refund.PaymentIntentId,
-            Amount = refund.Amount,
+            // a missing amount deserializes to 0: that is "the lookup did not say", never a value
+            Amount = refund.Amount > 0 ? refund.Amount : null,
             Currency = string.IsNullOrWhiteSpace(refund.Currency) ? null : refund.Currency,
           };
         },

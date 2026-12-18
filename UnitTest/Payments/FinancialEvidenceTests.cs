@@ -141,6 +141,72 @@ public class FinancialEvidenceTests
     });
   }
 
+  [PaymentRacePostgresFact]
+  public async Task A_user_whose_wallet_holds_money_evidence_cannot_be_deleted_but_an_empty_one_can()
+  {
+    await PaymentRepositoryRaceTests.WithDatabase(async o =>
+    {
+      var id = await PaymentRepositoryRaceTests.SeedPending(o);
+      await WebhookRig.Deliver(o, id, "evt_1");
+      string userId;
+      await using (var c = PaymentRepositoryRaceTests.Ctx(o))
+        userId = await c.Payments.Where(x => x.Id == id).Select(x => x.Wallet.UserId).SingleAsync();
+
+      await using var db = PaymentRepositoryRaceTests.Ctx(o);
+      var repo = new App.Modules.Users.Data.UserRepository(db, NullLogger<App.Modules.Users.Data.UserRepository>.Instance);
+      var refused = await repo.Delete(userId);
+      refused.FailureOrDefault().Should().BeOfType<FinancialEvidenceProtectedException>();
+      await using (var c = PaymentRepositoryRaceTests.Ctx(o))
+      {
+        (await c.Transactions.CountAsync(t => t.PaymentId == id)).Should().Be(1, "the ledger survives the refused delete");
+        (await c.Payments.AnyAsync(x => x.Id == id)).Should().BeTrue();
+      }
+
+      // a user with no money evidence at all is still deletable
+      var emptyId = $"empty-{Guid.NewGuid():N}";
+      await using (var c = PaymentRepositoryRaceTests.Ctx(o))
+      {
+        c.Users.Add(new App.Modules.Users.Data.UserData { Id = emptyId, Username = emptyId });
+        await c.SaveChangesAsync();
+      }
+      (await repo.Delete(emptyId)).IsSuccess().Should().BeTrue();
+      (await repo.Delete(emptyId)).Get().Should().BeNull();
+    });
+  }
+
+  [PaymentRacePostgresFact]
+  public async Task The_migration_backfills_markers_from_ledger_rows_and_from_lots_whose_ledger_row_was_already_deleted()
+  {
+    await PaymentRepositoryRaceTests.WithDatabase(async o =>
+    {
+      // roll back to just before the marker table, seed history, migrate forward
+      await using (var c = PaymentRepositoryRaceTests.Ctx(o))
+        await Microsoft.EntityFrameworkCore.Infrastructure.AccessorExtensions
+          .GetService<Microsoft.EntityFrameworkCore.Migrations.IMigrator>(c.Database)
+          .MigrateAsync("20261218212317_AddWithdrawalFairShareFee");
+
+      var withLedger = await PaymentRepositoryRaceTests.SeedPending(o);
+      var lotOnly = await PaymentRepositoryRaceTests.SeedPending(o);
+      var neverCredited = await PaymentRepositoryRaceTests.SeedPending(o);
+      await using (var c = PaymentRepositoryRaceTests.Ctx(o))
+      {
+        var w1 = await c.Payments.Where(x => x.Id == withLedger).Select(x => x.WalletId).SingleAsync();
+        var w2 = await c.Payments.Where(x => x.Id == lotOnly).Select(x => x.WalletId).SingleAsync();
+        c.Transactions.Add(new TransactionData { Id = Guid.NewGuid(), CreatedAt = DateTime.UtcNow, Name = "t", Description = "t", TransactionType = 0, Amount = 40m, From = "g", To = "w", WalletId = w1, PaymentId = withLedger });
+        c.WalletLots.Add(new App.Modules.Wallets.Data.Lots.WalletLotData { Id = Guid.NewGuid(), WalletId = w2, PaymentId = lotOnly, Source = 1, CreatedAt = DateTime.UtcNow, Original = 40m, Usable = 40m });
+        await c.SaveChangesAsync();
+      }
+
+      await using (var c = PaymentRepositoryRaceTests.Ctx(o))
+        await c.Database.MigrateAsync();
+
+      await using var check = PaymentRepositoryRaceTests.Ctx(o);
+      var marked = await check.PaymentCredits.Select(x => x.PaymentId).ToListAsync();
+      marked.Should().BeEquivalentTo(new[] { withLedger, lotOnly });
+      marked.Should().NotContain(neverCredited);
+    });
+  }
+
   private static async Task<(decimal Usable, int Lots, int Deposits)> Snapshot(PaymentRepositoryRaceTests.LocalOptions o, Guid id)
   {
     await using var c = PaymentRepositoryRaceTests.Ctx(o);

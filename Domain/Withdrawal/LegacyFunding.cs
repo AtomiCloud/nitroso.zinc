@@ -2,14 +2,15 @@ namespace Domain.Withdrawal;
 
 // What backs a legacy (whole-withdrawal) reserve, read inside the money
 // transaction. Promotional is the promotional credit still counted against
-// withdrawals: from its pieces (recorded lots, else a clean replay of its
-// ledger with the same pure LedgerReplay the pieces cutover uses) it is every
-// promo piece still in the wallet plus promo the pieces show paid out through
-// a withdrawal — only promo a booking, fee or outflow consumed stops counting;
-// when neither can be trusted, EVERY promotional credit the ledger ever
-// received (promo is never reversed). FromPieces says which.
-// ReservedFromPromo is the exact promotional part of one withdrawal's reserve
-// when pieces RECORDED its lots (null otherwise).
+// withdrawals: from a clean replay of the wallet's ledger (the same pure
+// LedgerReplay the pieces cutover uses; persisted lots are never trusted for
+// this) it is every promo piece still in the wallet plus promo the replay
+// shows paid out through a withdrawal — only promo a booking, fee or outflow
+// consumed stops counting; when the replay cannot be trusted, EVERY
+// promotional credit the ledger ever received (promo is never reversed).
+// FromPieces says which. ReservedFromPromo is the exact promotional part of
+// one withdrawal's reserve when pieces RECORDED its lots (null otherwise): a
+// veto only.
 public record LegacyFunding(decimal Promotional, decimal Usable, decimal WithdrawReserve, decimal? ReservedFromPromo,
   bool FromPieces = false);
 

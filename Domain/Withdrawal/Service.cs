@@ -1996,7 +1996,7 @@ public class WithdrawalService(
     if (LegacyPromoRule.CanApprove(funding))
       return 0;
     return new InvalidWithdrawalOperationException(
-      funding.ReservedFromPromo is { } promo
+      funding.ReservedFromPromo is { } promo && promo > 0m
         ? $"SGD {promo:0.00} of this withdrawal's reserve is promotional credit, which is never paid out — reject it (the reserve returns to the wallet) or resolve it by hand"
         : $"This wallet holds promotional credit (SGD {funding.Promotional:0.00}) that may fund this withdrawal's reserve; promotional credit is never paid out — reject it (the reserve returns to the wallet) or resolve it by hand",
       w.Principal.Status.Status,

@@ -10,19 +10,26 @@ public class AirwallexEnvironmentGuardTests
   private const string Demo = "https://api-demo.airwallex.com";
 
   [Theory]
-  [InlineData("raichu", Live, Live, true)]
-  [InlineData("RAICHU", Live, Live, true)]
-  [InlineData("raichu", Demo, Demo, true)]
-  [InlineData("pikachu", Live, Live, false)]
-  [InlineData("pikachu", Demo, Live, false)]
-  [InlineData("pikachu", Live, Demo, false)]
-  [InlineData("pikachu", Demo, Demo, true)]
-  [InlineData("pichu", "https://API.AIRWALLEX.COM/", Demo, false)]
-  [InlineData("lapras", Demo, null, true)]
-  [InlineData("", Live, Demo, false)]
-  [InlineData(null, Live, Demo, false)]
-  public void Live_airwallex_is_only_allowed_in_production(string? landscape, string? payment, string? http, bool allowed) =>
-    AirwallexEnvironmentGuard.IsAllowed(landscape, payment, http).Should().Be(allowed);
+  [InlineData("raichu", "raichu", Live, Live, true)]
+  [InlineData("RAICHU", "raichu", Live, Live, true)]
+  [InlineData("raichu", "raichu", Demo, Demo, true)]
+  [InlineData("raichu", "pikachu", Live, Demo, false)]
+  [InlineData("raichu", null, Live, Demo, false)]
+  [InlineData("pikachu", "raichu", Live, Demo, false)]
+  [InlineData("pikachu", "pikachu", Live, Live, false)]
+  [InlineData("pikachu", "pikachu", Demo, Live, false)]
+  [InlineData("pikachu", "pikachu", Live, Demo, false)]
+  [InlineData("pikachu", "pikachu", Demo, Demo, true)]
+  [InlineData("pichu", "pichu", "https://API.AIRWALLEX.COM/", Demo, false)]
+  [InlineData("pichu", "pichu", "https://api.airwallex.com./", Demo, false)]
+  [InlineData("pichu", "pichu", "https://files.airwallex.com", Demo, false)]
+  [InlineData("pichu", "pichu", "https://API-DEMO.airwallex.com.", Demo, true)]
+  [InlineData("lapras", "lapras", Demo, null, true)]
+  [InlineData("lapras", "lapras", "http://localhost:8080", null, true)]
+  [InlineData("", "", Live, Demo, false)]
+  [InlineData(null, null, Live, Demo, false)]
+  public void Live_airwallex_is_only_allowed_in_production(string? config, string? env, string? payment, string? http, bool allowed) =>
+    AirwallexEnvironmentGuard.IsAllowed(config, env, payment, http).Should().Be(allowed);
 
   [Theory]
   [InlineData("lapras")]

@@ -1,11 +1,14 @@
 # Withdrawal by pieces — API contract (Z5 / Z6 / Z7 / A1)
 
-Status: **contract v1.8** — the source of truth for the zinc implementation
+Status: **contract v1.9** — the source of truth for the zinc implementation
 (Z5 quote, Z6 mixed-leg withdrawals, Z7 emails) and the argon screens (A1).
 Change it only by PR, and bump the version line.
 
-All money is SGD, decimals with at most 2 places in requests and responses
-(pieces keep up to 8 places internally; responses round half-even to 2).
+All money is SGD, decimals with at most 2 places in requests and responses.
+Pieces keep up to 8 places internally; every PIECE amount in a response
+(`available`, `cardAmount`, `payNowAmount`, `blockedAmount`, totals) is FLOORED
+to cents, so any displayed amount is always pickable. Sub-cent dust stays in
+the piece. Quote/leg amounts are computed from the 2dp picks.
 All timestamps are UTC ISO-8601. JSON is camelCase, as elsewhere in zinc.
 
 ## Concepts
@@ -218,6 +221,10 @@ automatically). Runs a fresh sync, then:
 
 Idempotent: a re-click while anything is in flight changes nothing.
 
+Body may include `expectedLegs: [{ legId, status, gross, net }]` (argon always
+sends the executable legs it displayed). If they differ from the server's
+current executable legs → `409 legs_changed`, nothing executed.
+
 ### `POST /api/v1/Withdrawal/{id}/sync`
 
 Re-syncs now (bypasses the 60 s cache). Returns `WithdrawalRes`.
@@ -272,10 +279,10 @@ the admin paid by hand.
       "verified": true,
       "card": { "brand": "visa", "last4": "4242" },   // card legs only
       "slices": [ { "lotId": "…", "amount": 20.00, "source": "Card", "pieceCreatedAt": "…" } ],
-      "refund": { …WithdrawalRefundRes… },             // card legs once created, else null
-      "payout": { …WithdrawalPayoutRes… },             // PayNow leg once created, else null (lastError admin-only)
+      "refund": { …WithdrawalRefundRes… },             // CARD legs only, once created, else null
+      "payout": { …WithdrawalPayoutRes… },             // PAYNOW legs only, once created, else null (lastError admin-only)
       "receipt": null,                  // PayNow legs: {key, url} once PAID; principal.payoutReceipt is null for Pieces
-      "definitivelyFailed": false,
+      "definitivelyFailed": false,     // THE failure signal for both rails (server-computed); false once the leg is Completed (incl. mark-paid)
       "railChanged": false, "railChangedReason": null,   // too_old | no_refund_room | card_refund_disabled
       "completedAt": null
     }
@@ -304,6 +311,8 @@ special cases.
 | `piece_not_withdrawable`   | 400    | the pick hits a blocked part (promo, paynow_disabled)                                                                         |
 | `amount_invalid`           | 400    | ≤ 0, more than 2 dp, or duplicate lotId in picks                                                                              |
 | `amount_exceeds_available` | 400    | pick > piece available (detail names the lotId)                                                                               |
+| `amount_below_fee`         | 400    | quote/create where the fee would consume everything (totalNet ≤ 0); such a withdrawal is never created                        |
+| `legs_changed`             | 409    | approve with `expectedLegs` that no longer match                                                                              |
 | `quote_changed`            | 409    | create: hash mismatch or expired; body has `quote`                                                                            |
 | `paynow_details_required`  | 400    | PayNow part present but name/phone missing                                                                                    |
 | `paynow_phone_invalid`     | 400    | phone not an SG mobile                                                                                                        |

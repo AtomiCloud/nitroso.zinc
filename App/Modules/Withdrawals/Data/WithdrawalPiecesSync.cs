@@ -62,6 +62,8 @@ public class WithdrawalPiecesSync(
 
   private static string KnownKey(Guid walletId, string intentId) => $"pieces-sync:known:{walletId}:{intentId}";
 
+  private static string AttemptKey(Guid walletId, string intentId) => $"pieces-sync:attempt:{walletId}:{intentId}";
+
   private static string FailedKey(Guid walletId, string intentId) => $"pieces-sync:failed:{walletId}:{intentId}";
 
   private TimeSpan? Age(long from, long to) => this.Clock.GetElapsedTime(from, to);
@@ -174,13 +176,17 @@ public class WithdrawalPiecesSync(
       var stillFresh = fresh
         ? new HashSet<string>()
         : intentIds.Where(id => before.TryGetValue(id, out var k) && k.Vouched && this.Age(k.Stamp, stamp) is { } age && age >= TimeSpan.Zero && age < FreshFor).ToHashSet();
+      // least recently ATTEMPTED first (a failed attempt counts): an intent that
+      // keeps timing out cannot starve the ones behind it
       var order = intentIds
         .Where(id => !stillFresh.Contains(id))
-        .OrderBy(id => before.TryGetValue(id, out var k) ? k.Stamp : long.MinValue)
+        .OrderBy(id => cache.TryGetValue(AttemptKey(walletId, id), out long at) ? at : 0L)
+        .ThenBy(id => before.TryGetValue(id, out var k) ? k.Stamp : long.MinValue)
         .ToArray();
       var facts = new Dictionary<string, GatewayIntentFact>(StringComparer.Ordinal);
       foreach (var id in order)
       {
+        cache.Set(AttemptKey(walletId, id), Interlocked.Increment(ref sequence), LastKnownFor);
         try
         {
           var one = await source.Fetch(walletId, [id], true, budget.Token);
@@ -208,7 +214,10 @@ public class WithdrawalPiecesSync(
         this.Snapshot(walletId, intentIds),
         intentIds,
         now,
-        id => stillFresh.Contains(id) || (facts.TryGetValue(id, out var f) && f.Verified)
+        id =>
+          (facts.TryGetValue(id, out var f) && f.Verified)
+          // a fact skipped as fresh must STILL be fresh now: a slow batch can age it out
+          || (stillFresh.Contains(id) && before.TryGetValue(id, out var kept) && this.Age(kept.Stamp, this.Clock.GetTimestamp()) is { } age && age >= TimeSpan.Zero && age < FreshFor)
       );
     }
     catch (Exception e) when (e is OperationCanceledException && ct.IsCancellationRequested)

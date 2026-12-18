@@ -240,6 +240,43 @@ public class WithdrawalPiecesSyncTests
   }
 
   [Fact]
+  public async Task A_fact_skipped_as_fresh_that_ages_out_during_a_slow_batch_is_not_reported_verified()
+  {
+    var (sync, source, clock) = Make();
+    await sync.Sync(WalletId0, "u", ["int_A"], false); // A read at Now
+    clock[0] = Now.AddSeconds(59);
+    source.Behave = (ids, _) =>
+    {
+      clock[0] = Now.AddSeconds(62); // B takes 3 s: A is now 62 s old
+      return Task.FromResult<IReadOnlyDictionary<string, GatewayIntentFact>>(ids.ToDictionary(i => i, i => Fact(i, 5m)));
+    };
+    var r = await sync.Sync(WalletId0, "u", ["int_A", "int_B"], false);
+    r.Facts["int_B"].Verified.Should().BeTrue();
+    r.Facts["int_A"].Verified.Should().BeFalse();
+    r.Verified.Should().BeFalse();
+  }
+
+  [Fact]
+  public async Task An_intent_that_keeps_timing_out_does_not_starve_the_ones_behind_it()
+  {
+    var (sync, source, clock) = Make(TimeSpan.FromMilliseconds(120));
+    var read = new List<string>();
+    source.Behave = async (ids, ct) =>
+    {
+      read.Add(ids.Single());
+      if (ids.Single() == "int_A")
+        await Task.Delay(TimeSpan.FromSeconds(30), ct); // A never answers
+      return ids.ToDictionary(i => i, i => Fact(i, 5m));
+    };
+    string[] all = ["int_A", "int_B"];
+    await sync.Sync(WalletId0, "u", all, false); // A first (never attempted), eats the budget; B not reached
+    clock[0] = Now.AddSeconds(1);
+    var second = await sync.Sync(WalletId0, "u", all, false); // B goes first now: A was attempted more recently
+    second.Facts["int_B"].Verified.Should().BeTrue();
+    read.Should().Equal("int_A", "int_B", "int_A");
+  }
+
+  [Fact]
   public async Task A_caller_cancelling_mid_refresh_still_stops_the_old_fact_being_served_as_fresh()
   {
     var (sync, source, clock) = Make();

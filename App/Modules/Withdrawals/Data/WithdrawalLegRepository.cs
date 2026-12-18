@@ -69,6 +69,25 @@ public class WithdrawalLegRepository(MainDbContext db, ILogger<WithdrawalLegRepo
     .Include(x => x.Legs).ThenInclude(x => x.Slices)
     .Include(x => x.Legs).ThenInclude(x => x.Refund);
 
+  public async Task<Result<Withdrawal?>> FindByClientRequestId(Guid walletId, Guid key)
+  {
+    try
+    {
+      RequireTransaction();
+      if (walletId == Guid.Empty || key == Guid.Empty)
+        throw new ArgumentException("A wallet and client request identity are required.");
+      // The caller holds this wallet's lock before checking for a replay and
+      // reserving any money. Never consult the identity map for this lookup.
+      var row = await Aggregate().SingleOrDefaultAsync(x => x.WalletId == walletId && x.ClientRequestId == key);
+      return row?.ToDomain();
+    }
+    catch (Exception e)
+    {
+      logger.LogError(e, "Failed finding withdrawal by client request for wallet {WalletId}", walletId);
+      return e;
+    }
+  }
+
   public async Task<Result<WithdrawalPrincipal>> Create(Guid walletId, WithdrawalPrincipal principal)
   {
     try
@@ -118,6 +137,8 @@ public class WithdrawalLegRepository(MainDbContext db, ILogger<WithdrawalLegRepo
         ?? throw new InvalidOperationException("Withdrawal does not exist.");
       if (fresh.Flow != (byte)WithdrawalFlow.Pieces || fresh.CreatedAt != principal.CreatedAt)
         throw new InvalidOperationException("Cannot replace legacy withdrawal or change withdrawal identity.");
+      if (fresh.ClientRequestId != principal.ClientRequestId || fresh.ClientRequestHash != principal.ClientRequestHash)
+        throw new InvalidOperationException("A withdrawal must preserve its original client request identity and hash.");
       if (principal.Record.Amount != fresh.Amount
         || !SameLots(SliceTotals(fresh.Legs.Select(l => l.ToDomain())), SliceTotals(principal.Legs)))
         throw new InvalidOperationException("A withdrawal must preserve its original gross and funding lots.");
@@ -184,6 +205,10 @@ public class WithdrawalLegRepository(MainDbContext db, ILogger<WithdrawalLegRepo
 
   private static void Validate(WithdrawalPrincipal principal)
   {
+    if ((principal.ClientRequestId != null || principal.ClientRequestHash != null)
+      && (principal.ClientRequestId == null || principal.ClientRequestId == Guid.Empty
+        || string.IsNullOrWhiteSpace(principal.ClientRequestHash) || principal.ClientRequestHash.Length > 256))
+      throw new InvalidOperationException("The client request identity and hash must both be absent or contain a nonempty UUID and nonblank hash of at most 256 characters.");
     if (principal.Id == Guid.Empty || principal.Flow != WithdrawalFlow.Pieces
       || principal.Record.Method != WithdrawalMethod.Pieces || !Money(principal.Record.Amount)
       || principal.Record.Amount == 0 || principal.Legs.Count == 0)
@@ -193,6 +218,8 @@ public class WithdrawalLegRepository(MainDbContext db, ILogger<WithdrawalLegRepo
       throw new InvalidOperationException("Duplicate withdrawal leg identity or number.");
     if (principal.Legs.SelectMany(l => l.Slices).Sum(s => s.Amount) != principal.Record.Amount)
       throw new InvalidOperationException("Withdrawal slices must preserve the entire reserved gross amount.");
+    if (principal.Legs.Sum(l => l.Status == WithdrawalLegStatus.SwitchedToPayNow ? l.Fee : l.Gross) != principal.Record.Amount)
+      throw new InvalidOperationException("Active leg gross plus switched leg fees must preserve the original withdrawal amount.");
     var refundIds = principal.Legs.Where(x => x.RefundFragmentId != null).Select(x => x.RefundFragmentId).ToArray();
     if (refundIds.Distinct().Count() != refundIds.Length)
       throw new InvalidOperationException("A refund fragment may belong to only one leg.");

@@ -8,6 +8,8 @@ namespace App.Modules.Withdrawals.Data;
 public class WithdrawalData
 {
   public byte Flow { get; set; }
+  public Guid? ClientRequestId { get; set; }
+  [MaxLength(256)] public string? ClientRequestHash { get; set; }
   [MaxLength(256)] public string? QuoteHash { get; set; }
   public DateTime? SyncedAt { get; set; }
   public bool Verified { get; set; }

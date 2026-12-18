@@ -76,6 +76,9 @@ public interface IWithdrawalLegRepository
   // wallet, then withdrawal; gateway calls must happen outside these locks.
   Task<Result<WalletPrincipal?>> LockWallet(string userId);
   Task<Result<Withdrawal?>> Lock(Guid id, string? userId = null);
+  // Requires the caller's money transaction and an already-held wallet lock.
+  // Returns the original stored aggregate, including all leg/refund evidence.
+  Task<Result<Withdrawal?>> FindByClientRequestId(Guid walletId, Guid key);
   Task<Result<WithdrawalPrincipal>> Create(Guid walletId, WithdrawalPrincipal principal);
   Task<Result<WithdrawalPrincipal>> Save(WithdrawalPrincipal principal);
 }

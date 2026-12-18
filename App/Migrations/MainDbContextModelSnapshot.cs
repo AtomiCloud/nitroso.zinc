@@ -1172,6 +1172,13 @@ namespace App.Migrations
                         .HasPrecision(16, 8)
                         .HasColumnType("numeric(16,8)");
 
+                    b.Property<string>("ClientRequestHash")
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<Guid?>("ClientRequestId")
+                        .HasColumnType("uuid");
+
                     b.Property<DateTime?>("CompletedAt")
                         .HasColumnType("timestamp with time zone");
 
@@ -1291,6 +1298,10 @@ namespace App.Migrations
                     b.HasIndex("WalletId");
 
                     b.HasIndex("CreatedAt", "Id");
+
+                    b.HasIndex("WalletId", "ClientRequestId")
+                        .IsUnique()
+                        .HasFilter("\"ClientRequestId\" IS NOT NULL");
 
                     b.ToTable("Withdrawals");
                 });

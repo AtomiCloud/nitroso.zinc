@@ -72,6 +72,8 @@ public class WithdrawalLegSchemaTests
     p.SyncDiff.Should().BeEmpty();
     p.PayoutReceipt.Should().Be("legacy-pdf");
     p.Record.PayNowNumber.Should().BeNull();
+    p.ClientRequestId.Should().BeNull();
+    p.ClientRequestHash.Should().BeNull();
   }
 
   [Fact]
@@ -82,6 +84,7 @@ public class WithdrawalLegSchemaTests
     var p = Example();
     (await repo.LockWallet("offline-user")).FailureOrDefault().Should().BeOfType<InvalidOperationException>();
     (await repo.Lock(p.Id)).FailureOrDefault().Should().BeOfType<InvalidOperationException>();
+    (await repo.FindByClientRequestId(Guid.NewGuid(), Guid.NewGuid())).FailureOrDefault().Should().BeOfType<InvalidOperationException>();
     (await repo.Create(Guid.NewGuid(), p)).FailureOrDefault().Should().BeOfType<InvalidOperationException>();
     (await repo.Save(p)).FailureOrDefault().Should().BeOfType<InvalidOperationException>();
     db.Database.GetDbConnection().State.Should().Be(global::System.Data.ConnectionState.Closed);
@@ -102,6 +105,20 @@ public class WithdrawalLegSchemaTests
     wallet.Usable.Should().Be(10); wallet.WithdrawReserve.Should().Be(0); wallet.PiecesBroken.Should().BeFalse();
     db.ChangeTracker.Entries().Should().ContainSingle().Which.State.Should().Be(EntityState.Unchanged);
     db.Database.GetDbConnection().State.Should().Be(global::System.Data.ConnectionState.Closed);
+  }
+
+  [Fact]
+  public void Client_request_identity_and_hash_are_an_optional_valid_pair()
+  {
+    var p = Example();
+    Valid(p).Should().BeTrue();
+    Valid(p with { ClientRequestId = null, ClientRequestHash = null }).Should().BeTrue();
+    Valid(p with { ClientRequestId = null }).Should().BeFalse();
+    Valid(p with { ClientRequestHash = null }).Should().BeFalse();
+    Valid(p with { ClientRequestId = Guid.Empty }).Should().BeFalse();
+    Valid(p with { ClientRequestHash = "  " }).Should().BeFalse();
+    Valid(p with { ClientRequestHash = new string('a', 257) }).Should().BeFalse();
+    Valid(p with { ClientRequestHash = new string('a', 256) }).Should().BeTrue();
   }
 
   [Fact]
@@ -180,6 +197,14 @@ public class WithdrawalLegSchemaTests
     withdrawals.FindProperty("Flow")!.GetDefaultValue().Should().Be((byte)WithdrawalFlow.Legacy);
     withdrawals.FindProperty("SyncDiff")!.GetColumnType().Should().Be("jsonb");
     withdrawals.FindProperty("SyncDiff")!.GetDefaultValueSql().Should().Be("'[]'::jsonb");
+    withdrawals.FindProperty("ClientRequestId")!.IsNullable.Should().BeTrue();
+    withdrawals.FindProperty("ClientRequestHash")!.IsNullable.Should().BeTrue();
+    withdrawals.FindProperty("ClientRequestHash")!.GetMaxLength().Should().Be(256);
+    withdrawals.GetIndexes().Should().ContainSingle(x => x.IsUnique
+      && x.Properties.Select(p => p.Name).SequenceEqual(new[] { "WalletId", "ClientRequestId" })
+      && x.GetFilter() == "\"ClientRequestId\" IS NOT NULL");
+    withdrawals.GetIndexes().Should().ContainSingle(x => x.Properties.Count == 1
+      && x.Properties[0].Name == "WalletId" && x.GetFilter() == null);
     var sql = db.Withdrawals.AsNoTracking().Include(x => x.Legs).ThenInclude(x => x.Slices)
       .Include(x => x.Legs).ThenInclude(x => x.Refund).ToQueryString();
     sql.Should().Contain("WithdrawalLegSlices").And.Contain("WithdrawalRefunds");
@@ -249,6 +274,7 @@ public class WithdrawalLegSchemaTests
       Status = WithdrawalLegStatus.Failed, PayNowFullName = "Name Snapshot", PayNowPhone = "+65-81234567",
       Receipt = "manual", PayoutReceipt = "pdf", CompletedAt = now, PostSettlementFailure = true, Verified = true, Attempt = 2 };
     return new() { Id = id, CreatedAt = now, Flow = WithdrawalFlow.Pieces,
+      ClientRequestId = Guid.NewGuid(), ClientRequestHash = "original-create-request-hash",
       Record = new() { Amount = 10, Method = WithdrawalMethod.Pieces, PayeeName = "Name", PayNowNumber = null },
       Status = new() { Status = WithdrawStatus.Pending }, Complete = null, Payout = payout, Legs = [leg],
       QuoteHash = "hash", SyncedAt = now, SyncDiff = [new(lot, "Usable", 10, 9)], ManualReason = "check",

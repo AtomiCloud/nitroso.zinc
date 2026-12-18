@@ -238,6 +238,153 @@ public class WithdrawalLegLiveTests(WalletPiecesLivePostgres postgres) : IClassF
   private static LegLiveKit.Line PayNow(LegLiveKit.Fund piece, decimal amount, decimal fee = 0) => new(piece, amount, fee, WithdrawalLegRail.PayNow);
 
   [LocalPostgresFact]
+  public async Task Client_request_lookup_returns_original_fresh_full_graph_only_within_its_wallet()
+  {
+    var (wallet, user) = await kit.NewWallet();
+    var (other, otherUser) = await kit.NewWallet();
+    var card = await kit.Deposit(wallet, 10, LotSource.Card);
+    var key = Guid.NewGuid();
+    var p = await kit.Principal(wallet, null, Card(card, 6)) with {
+      ClientRequestId = key, ClientRequestHash = "original-request-hash", QuoteHash = "original-quote",
+    };
+    await using (var db = postgres.Context())
+    {
+      var created = await kit.Reserve(db, user, p);
+      created.IsSuccess().Should().BeTrue(created.FailureOrDefault()?.ToString());
+      p = created.Get();
+    }
+    var fragment = new WithdrawalRefundData {
+      Id = Guid.NewGuid(), WithdrawalId = p.Id, PaymentId = card.Payment!.Value, PaymentIntentId = card.Intent!,
+      Amount = 6, CreatedAt = p.CreatedAt, RequestId = WithdrawalLegRequestId.Format(p.Id, 1, 1),
+      Status = (byte)RefundFragmentStatus.Created, AirwallexRefundId = "synthetic-refund", GatewayStatus = "RECEIVED",
+    };
+    await using (var seed = postgres.Context())
+    {
+      seed.WithdrawalRefunds.Add(fragment);
+      await seed.SaveChangesAsync();
+      await seed.WithdrawalLegs.Where(l => l.WithdrawalId == p.Id)
+        .ExecuteUpdateAsync(s => s.SetProperty(l => l.RefundFragmentId, fragment.Id));
+    }
+    await using (var read = postgres.Context())
+    {
+      var stale = await read.Withdrawals.Include(w => w.Legs).SingleAsync(w => w.Id == p.Id);
+      stale.ClientRequestHash = "stale-hash"; stale.QuoteHash = "stale-quote";
+      stale.Legs.Single().Status = (byte)WithdrawalLegStatus.Failed;
+      var result = await kit.Manager.Start<Withdrawal?>(async () => {
+        var locked = await kit.Legs(read).LockWallet(user);
+        if (locked.IsFailure()) return locked.FailureOrDefault()!;
+        return await kit.Legs(read).FindByClientRequestId(wallet, key);
+      });
+      result.IsSuccess().Should().BeTrue(result.FailureOrDefault()?.ToString());
+      var original = result.Get()!;
+      original.Principal.Id.Should().Be(p.Id);
+      original.Principal.ClientRequestId.Should().Be(key);
+      original.Principal.ClientRequestHash.Should().Be("original-request-hash");
+      original.Principal.QuoteHash.Should().Be("original-quote");
+      original.Principal.Legs.Single().Status.Should().Be(WithdrawalLegStatus.Pending);
+      original.Principal.Legs.Single().Slices.Single().LotId.Should().Be(card.Lot);
+      original.Principal.Legs.Single().Refund!.Id.Should().Be(fragment.Id);
+      original.Refunds.Should().ContainSingle().Which.AirwallexRefundId.Should().Be("synthetic-refund");
+      original.Wallet.Id.Should().Be(wallet); original.User.Id.Should().Be(user);
+      stale.ClientRequestHash.Should().Be("stale-hash", "lookup must not reuse or mutate tracked entities");
+    }
+    await using (var read = postgres.Context())
+    {
+      var result = await kit.Manager.Start<Withdrawal?>(async () => {
+        await kit.Legs(read).LockWallet(otherUser);
+        return await kit.Legs(read).FindByClientRequestId(other, key);
+      });
+      result.IsSuccess().Should().BeTrue(); result.Get().Should().BeNull();
+    }
+    (await kit.Books(wallet)).Rows.Count(t => t.TransactionType == (short)TransactionType.WithdrawRequest).Should().Be(1);
+    await kit.AssertInvariant(wallet);
+  }
+
+  [LocalPostgresFact]
+  public async Task Client_request_key_is_unique_per_wallet_and_duplicate_rolls_back_all_money()
+  {
+    var (wallet, user) = await kit.NewWallet();
+    var card = await kit.Deposit(wallet, 20, LotSource.Card);
+    var key = Guid.NewGuid();
+    var first = await kit.Principal(wallet, null, Card(card, 6)) with { ClientRequestId = key, ClientRequestHash = "first" };
+    await using (var db = postgres.Context()) (await kit.Reserve(db, user, first)).IsSuccess().Should().BeTrue();
+    var duplicate = await kit.Principal(wallet, null, Card(card, 4)) with { ClientRequestId = key, ClientRequestHash = "different" };
+    await using (var db = postgres.Context())
+    {
+      var refused = await kit.Reserve(db, user, duplicate);
+      refused.IsFailure().Should().BeTrue();
+      LegLiveKit.Is(refused.FailureOrDefault(), PostgresErrorCodes.UniqueViolation).Should().BeTrue();
+    }
+    var books = await kit.Books(wallet);
+    (books.Wallet.Usable, books.Wallet.WithdrawReserve).Should().Be((14m, 6m));
+    books.Rows.Count(t => t.TransactionType == (short)TransactionType.WithdrawRequest).Should().Be(1);
+    await using (var verify = postgres.Context())
+      (await verify.Withdrawals.CountAsync(w => w.WalletId == wallet)).Should().Be(1);
+
+    // The same opaque key belongs to a different namespace on another wallet.
+    var (other, otherUser) = await kit.NewWallet();
+    var otherCard = await kit.Deposit(other, 5, LotSource.Card);
+    var permitted = await kit.Principal(other, null, Card(otherCard, 5)) with { ClientRequestId = key, ClientRequestHash = "other" };
+    await using (var db = postgres.Context()) (await kit.Reserve(db, otherUser, permitted)).IsSuccess().Should().BeTrue();
+    // Historic requests have no key and may coexist on the same wallet.
+    for (var i = 0; i < 2; i++)
+    {
+      var unkeyed = await kit.Principal(wallet, null, Card(card, 1));
+      await using var db = postgres.Context();
+      (await kit.Reserve(db, user, unkeyed)).IsSuccess().Should().BeTrue();
+    }
+    await kit.AssertInvariant(wallet); await kit.AssertInvariant(other);
+  }
+
+  [LocalPostgresFact]
+  public async Task Save_preserves_client_identity_and_hash_including_absent_historic_keys()
+  {
+    var (wallet, user) = await kit.NewWallet();
+    var card = await kit.Deposit(wallet, 10, LotSource.Card);
+    var p = await kit.Principal(wallet, null, Card(card, 4)) with {
+      ClientRequestId = Guid.NewGuid(), ClientRequestHash = "immutable-original",
+    };
+    await using (var db = postgres.Context()) p = (await kit.Reserve(db, user, p)).Get();
+    foreach (var changed in new[] {
+      p with { ClientRequestId = Guid.NewGuid() }, p with { ClientRequestId = null },
+      p with { ClientRequestHash = "replacement" }, p with { ClientRequestHash = null },
+    })
+    {
+      await using var db = postgres.Context();
+      var refused = await kit.Manager.Start<WithdrawalPrincipal>(async () => {
+        var locked = await kit.Legs(db).Lock(p.Id, user);
+        if (locked.IsFailure()) return locked.FailureOrDefault()!;
+        return await kit.Legs(db).Save(changed);
+      });
+      refused.FailureOrDefault().Should().BeOfType<InvalidOperationException>()
+        .Which.Message.Should().Contain("client request identity and hash");
+    }
+    await using (var db = postgres.Context())
+    {
+      var saved = await kit.Manager.Start<WithdrawalPrincipal>(async () => {
+        var locked = await kit.Legs(db).Lock(p.Id, user);
+        if (locked.IsFailure()) return locked.FailureOrDefault()!;
+        return await kit.Legs(db).Save(locked.Get()!.Principal with { ManualReason = "unrelated state update" });
+      });
+      saved.IsSuccess().Should().BeTrue(saved.FailureOrDefault()?.ToString());
+      saved.Get().ClientRequestId.Should().Be(p.ClientRequestId);
+      saved.Get().ClientRequestHash.Should().Be(p.ClientRequestHash);
+    }
+    var unkeyed = await kit.Principal(wallet, null, Card(card, 2));
+    await using (var db = postgres.Context()) unkeyed = (await kit.Reserve(db, user, unkeyed)).Get();
+    await using (var db = postgres.Context())
+    {
+      var refused = await kit.Manager.Start<WithdrawalPrincipal>(async () => {
+        var locked = await kit.Legs(db).Lock(unkeyed.Id, user);
+        if (locked.IsFailure()) return locked.FailureOrDefault()!;
+        return await kit.Legs(db).Save(locked.Get()!.Principal with { ClientRequestId = Guid.NewGuid(), ClientRequestHash = "late" });
+      });
+      refused.FailureOrDefault().Should().BeOfType<InvalidOperationException>();
+    }
+    await kit.AssertInvariant(wallet);
+  }
+
+  [LocalPostgresFact]
   public async Task Slice_provenance_and_existing_per_lot_ownership_cannot_be_substituted_with_another_card()
   {
     var (wallet, user) = await kit.NewWallet();

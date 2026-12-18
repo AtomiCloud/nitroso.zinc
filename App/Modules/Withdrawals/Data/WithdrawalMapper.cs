@@ -61,6 +61,8 @@ public static class WithdrawalMapper
     {
       Id = data.Id,
       Flow = (WithdrawalFlow)data.Flow,
+      ClientRequestId = data.ClientRequestId,
+      ClientRequestHash = data.ClientRequestHash,
       QuoteHash = data.QuoteHash,
       SyncedAt = data.SyncedAt,
       Verified = data.Verified,
@@ -96,6 +98,8 @@ public static class WithdrawalMapper
     data.Update(principal.Record).Update(principal.Status);
     data.CreatedAt = principal.CreatedAt;
     data.Flow = (byte)principal.Flow;
+    data.ClientRequestId = principal.ClientRequestId;
+    data.ClientRequestHash = principal.ClientRequestHash;
     data.QuoteHash = principal.QuoteHash;
     data.SyncedAt = principal.SyncedAt;
     data.Verified = principal.Verified;

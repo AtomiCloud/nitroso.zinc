@@ -279,6 +279,11 @@ public class MainDbContext(
     var withdrawal = modelBuilder.Entity<WithdrawalData>();
     // Existing withdrawals always retain the legacy lifecycle and have no legs.
     withdrawal.Property(x => x.Flow).HasDefaultValue((byte)0);
+    // Keep the legacy wallet lookup index: the partial replay index does not
+    // include historic withdrawals whose client request key is NULL.
+    withdrawal.HasIndex(x => x.WalletId);
+    withdrawal.HasIndex(x => new { x.WalletId, x.ClientRequestId }).IsUnique()
+      .HasFilter("\"ClientRequestId\" IS NOT NULL");
     withdrawal.Property(x => x.SyncDiff).HasColumnType("jsonb").HasDefaultValueSql("'[]'::jsonb");
     var leg = modelBuilder.Entity<WithdrawalLegData>();
     leg.HasOne(x => x.Withdrawal).WithMany(x => x.Legs).HasForeignKey(x => x.WithdrawalId).OnDelete(DeleteBehavior.Cascade);

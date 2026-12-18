@@ -68,6 +68,9 @@ public record Withdrawal
 public record WithdrawalPrincipal
 {
   public WithdrawalFlow Flow { get; init; } = WithdrawalFlow.Legacy;
+  // Immutable create-request identity, scoped to the owning wallet.
+  public Guid? ClientRequestId { get; init; }
+  public string? ClientRequestHash { get; init; }
   public string? QuoteHash { get; init; }
   public DateTime? SyncedAt { get; init; }
   public bool Verified { get; init; }

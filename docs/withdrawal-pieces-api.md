@@ -1,6 +1,6 @@
 # Withdrawal by pieces — API contract (Z5 / Z6 / Z7 / A1)
 
-Status: **contract v1.17** — the source of truth for the zinc implementation
+Status: **contract v2.0** — the source of truth for the zinc implementation
 (Z5 quote, Z6 mixed-leg withdrawals, Z7 emails) and the argon screens (A1).
 Change it only by PR, and bump the version line.
 
@@ -10,6 +10,109 @@ Pieces keep up to 8 places internally; every PIECE amount in a response
 to cents, so any displayed amount is always pickable. Sub-cent dust stays in
 the piece. Quote/leg amounts are computed from the 2dp picks.
 All timestamps are UTC ISO-8601. JSON is camelCase, as elsewhere in zinc.
+
+## v2.0: single-source withdrawals (owner decision, 2026-12-18): READ THIS FIRST
+
+The customer no longer picks pieces and a withdrawal never mixes destinations.
+The withdraw screen lists **sources**; the user withdraws from **one source per
+withdrawal**. Everything below this section still describes the engine (pieces,
+rails, sync, legs, approve, receipts, emails), with these overrides:
+
+- **Source** = where the money goes back to:
+  - one **card source** per card: key `card:<fingerprint>`; if the payment has
+    no fingerprint, `card:<brand>-<last4>`; if no card details at all,
+    `intent:<payment intent id>` (one row per payment). Contains the card-rail
+    part of every Card piece paid with that card.
+  - one **PayNow source** (`paynow`): every PayNow-rail part (PayNow deposits,
+    admin credit, unknown source, card money `too_old` / `no_refund_room` /
+    `card_refund_failed` / `card_refund_disabled`).
+  - Promo stays not withdrawable and is not listed.
+- **Allocation is server-side**: inside the chosen source, pieces are taken
+  **oldest first** (piece `createdAt`, then `lotId`); for a card source that can
+  produce several card legs (one per payment intent of that card), all card.
+  A PayNow withdrawal has exactly one PayNow leg.
+- **Fee**: per withdrawal, `FeeCalculator.Compute(FeeType.Withdrawal, amount)`.
+  Card source: fee comes off the card legs, newest leg first (a leg whose net
+  is 0 is `absorbedByFee`). PayNow: off its one leg.
+- **No cross-rail failover.** When a card leg definitively fails (refund
+  rejected / failed), that leg's gross goes **back to the wallet** on the same
+  pieces (Usable), the pieces are marked `card_refund_failed` (so they now show
+  under the PayNow source), the leg ends `ReturnedToWallet`, and the user gets
+  the "card refund failed, withdraw by PayNow" email (Z7 template variant).
+  The automatic "new PayNow leg" failover and the admin `switch-to-paynow`
+  action are **removed** for new withdrawals (admin `mark-paid` stays).
+- PayNow details (full legal name + PayNow mobile) are collected on the
+  customer form for every PayNow withdrawal and shown prefilled (read-only
+  except via the existing details edit while Pending) in admin Approve.
+
+### `GET /api/v1/Withdrawal/sources?userId=`
+
+```jsonc
+{
+  "syncedAt": "…",
+  "verified": true,
+  "feeSpec": { "percentage": 2.5, "flatAmount": 0, "cap": null },
+  "sources": [
+    {
+      "key": "card:fp_9a…",
+      "kind": "card",
+      "card": { "brand": "visa", "last4": "4242" },
+      "available": 30.0,
+      "verified": true,
+      "availableUntil": "2027-03-27T09:30:00Z",
+    }, // earliest date part of it turns PayNow (too_old); null if n/a
+    {
+      "key": "paynow",
+      "kind": "paynow",
+      "available": 26.0,
+      "verified": true,
+      "reasons": ["paynow_deposit", "too_old"],
+    }, // which kinds of money are in it
+  ],
+}
+```
+
+Card sources ordered by their oldest piece; the PayNow row is always present
+(`available` may be 0). Sources with `available = 0` other than PayNow are
+omitted.
+
+### `POST /api/v1/Withdrawal/quote` (v2 body)
+
+`{ "userId": null, "source": "card:fp_9a…", "amount": 20.0 }` →
+the same quote response as before (`cardLegs` all from that card, or
+`payNowLeg` only), plus `"source"` echoed. Errors: `400 source_not_found`,
+`400 amount_exceeds_available` (`data.available`), `400 amount_below_fee`.
+
+### `POST /api/v1/Withdrawal` (v2 body)
+
+```jsonc
+{
+  "source": "paynow",
+  "amount": 26.0,
+  "quoteHash": "…",
+  "clientRequestId": "uuid",
+  "payNowFullName": "TAN AH KOW",
+  "payNowPhone": "+65 9123 4567",
+}
+
+
+// name+phone required iff source = paynow
+```
+
+Same rules as before (re-sync, re-quote, `409 quote_changed` with the fresh
+quote, idempotency by `clientRequestId` with fingerprint = source + amount +
+normalised name/phone, `wallet_busy`, flag check first). A body with `picks`
+is no longer accepted for new withdrawals (`400 use_sources`).
+`WithdrawalRes.principal` gains `source` (`key`, `kind`, `card?`).
+
+### Unchanged
+
+Pieces endpoint (kept for admin/debug), sync + `verified`, the 60 s cache,
+quote hash, approve (`expectedLegs`, per-leg beneficiary, executable-only
+verification, admin only), webhooks-as-poke, per-leg receipts, cancel, details
+freeze rule, problem JSON, all invariants.
+
+---
 
 ## Concepts
 

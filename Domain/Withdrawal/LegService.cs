@@ -2,6 +2,7 @@ using System.Text.RegularExpressions;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Extensions.Logging;
 using CSharp_Result;
 using Domain.Exceptions;
 using Domain.Transaction;
@@ -53,7 +54,8 @@ public partial class WithdrawalLegService(
   IWithdrawalRepository withdrawals,
   TimeProvider? clock = null,
   IWithdrawalLegEffects? effects = null,
-  IWithdrawalPayoutLock? payoutLock = null
+  IWithdrawalPayoutLock? payoutLock = null,
+  ILogger<WithdrawalLegService>? logger = null
 ) : IWithdrawalLegService
 {
   private DateTime Now => (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime;
@@ -78,13 +80,22 @@ public partial class WithdrawalLegService(
     (e is System.Data.Common.DbException { SqlState: "40001" or "40P01" }
       || RetryableMoney(e.InnerException));
 
-  private async Task<Result<WithdrawalPrincipal>> AfterCommit(Result<WithdrawalPrincipal> result)
+  private async Task<Result<WithdrawalPrincipal>> AfterCommit(Result<WithdrawalPrincipal> result, Guid? withdrawalId = null)
   {
-    if (result.IsSuccess() && effects != null)
+    var id = result.IsSuccess() ? result.Get().Id : withdrawalId;
+    if (id != null && effects != null)
     {
-      await effects.TryDeliver(result.Get().Id);
-      var fresh = await withdrawals.Get(result.Get().Id, null);
-      if (fresh.IsSuccess() && fresh.Get() is { } w) return w.Principal;
+      try
+      {
+        await effects.TryDeliver(id.Value);
+        if (result.IsSuccess())
+        {
+          var fresh = await withdrawals.Get(id.Value, null);
+          if (fresh.IsSuccess() && fresh.Get() is { } w) return w.Principal;
+          if (fresh.IsFailure()) logger?.LogError(fresh.FailureOrDefault(), "Post-commit withdrawal refresh failed for {WithdrawalId}", id);
+        }
+      }
+      catch (Exception error) { logger?.LogError(error, "Post-commit withdrawal effects or refresh failed for {WithdrawalId}; committed result retained", id); }
     }
     return result;
   }

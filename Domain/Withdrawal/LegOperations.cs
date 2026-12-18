@@ -40,8 +40,12 @@ public partial class WithdrawalLegService
       });
     });
 
-  public async Task<Result<WithdrawalPrincipal>> SetPayNowDetails(Guid id, string userId, string? name, string? phone) =>
-    await AfterCommit(await Money<WithdrawalPrincipal>(async () =>
+  public async Task<Result<WithdrawalPrincipal>> SetPayNowDetails(Guid id, string userId, string? name, string? phone)
+  {
+    Result<WithdrawalPrincipal> result;
+    await using (var held = payoutLock != null ? await payoutLock.Lock(id) : null)
+    {
+      result = await Money<WithdrawalPrincipal>(async () =>
     {
       var details = Details(name, phone, true);
       if (details.IsFailure()) return details.FailureOrDefault();
@@ -57,6 +61,9 @@ public partial class WithdrawalLegService
       p = p with { Record = p.Record with { PayeeName = legalName, PayNowNumber = mobile }, ManualReason = null };
       // Submitted beneficiaries live on their own legs and remain immutable.
       return await legsRepo.Save(p with { Status = new WithdrawalStatus { Status = WithdrawStatus.Pending } });
-    }));
+      });
+    }
+    return await AfterCommit(result);
+  }
 
 }

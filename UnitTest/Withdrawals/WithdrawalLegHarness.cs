@@ -115,6 +115,8 @@ internal sealed class LegWorld
   public string? ExternalRefundIntent { get; set; }
   public WithdrawalSettingsRecord? Settings { get; set; }
   public FeeSpec Fees { get; set; } = TwoAndHalf;
+  public IWithdrawalLegEffects? Effects { get; set; }
+  public bool ThrowReads { get; set; }
   public IWithdrawalLegService Svc { get; }
   public IWithdrawalPiecesService Pieces { get; }
   private readonly SemaphoreSlim gate = new(1, 1);
@@ -144,7 +146,7 @@ internal sealed class LegWorld
     var repo = new WorldLegRepo(this);
     return new WithdrawalLegService(repo, Pieces, piecesRepo, Sync, Config, new WorldWallet(this),
       new WorldTransactions(this), new TransactionGenerator(), new WorldManager(this), new WorldRefunds(this),
-      Gateway, Gateway, Gateway, new LegSettings(Settings), new WorldWithdrawals(this), new FixedClock(Now));
+      Gateway, Gateway, Gateway, new LegSettings(Settings), new WorldWithdrawals(this), new FixedClock(Now), Effects);
   }
 
   // ----- funding
@@ -329,8 +331,15 @@ internal sealed class LegWorld
 
   private sealed class WorldWithdrawals(LegWorld w) : IWithdrawalRepository
   {
+    public Task<Result<Guid?>> FindIdByTransferId(string transferId) => Task.FromResult<Result<Guid?>>(
+      w.Store.Values.FirstOrDefault(p => p.Payout?.ConfirmationNumber == transferId
+        || p.Legs.Any(l => l.Rail == WithdrawalLegRail.PayNow && l.Payout?.ConfirmationNumber == transferId))?.Id);
+    public Task<Result<IReadOnlyList<Guid>>> OpenPayNowPayoutIds(int limit) => Task.FromResult<Result<IReadOnlyList<Guid>>>(
+      w.Store.Values.Where(p => p.Status.Status == WithdrawStatus.Processing || p.Legs.Any(l => l.Rail == WithdrawalLegRail.PayNow && l.Status == WithdrawalLegStatus.Processing))
+        .OrderBy(p => p.CreatedAt).Take(limit).Select(p => p.Id).ToArray());
     public Task<Result<DomainWithdrawal?>> Get(Guid id, string? userId) =>
-      Task.FromResult<Result<DomainWithdrawal?>>(w.Store.TryGetValue(id, out var p) ? w.Read(p) : null);
+      w.ThrowReads ? throw new InvalidOperationException("synthetic refresh failure")
+        : Task.FromResult<Result<DomainWithdrawal?>>(w.Store.TryGetValue(id, out var p) ? w.Read(p) : null);
     public Task<Result<IEnumerable<WithdrawalPrincipal>>> Search(WithdrawalSearch search) => throw new NotSupportedException();
     public Task<Result<WithdrawalPrincipal>> Create(Guid walletId, WithdrawalRecord record, Guid? id = null) => throw new NotSupportedException();
     public Task<Result<WithdrawalPrincipal?>> Update(string? userId, Guid id, WithdrawalRecord? record, WithdrawalStatus? status,

@@ -154,7 +154,7 @@ public static class DomainServices
     s.AddScoped<IWithdrawalEmailClaimRepository, WithdrawalEmailClaimRepository>();
     s.AddScoped<IWithdrawalEmailService, WithdrawalEmailService>();
     s.AddSingleton<IUpgradeCancelGate, UpgradeCancelGate>();
-    s.AddSingleton<IWithdrawalFlowProbe, AlwaysLegacyFlowProbe>();
+    s.AddSingleton<IWithdrawalFlowProbe, WithdrawalPiecesFlowProbe>();
     s.AddSingleton<IUpgradeCancelScope, ServiceScopeUpgradeCancelScope>();
     s.AddScoped<IWithdrawalUpgradeCancelService, WithdrawalUpgradeCancelService>();
     s.AddScoped<WithdrawalSettlementEffects>();
@@ -203,6 +203,9 @@ public static class DomainServices
     s.AddScoped<IWithdrawalPiecesService, WithdrawalPiecesService>().AutoTrace<IWithdrawalPiecesService>();
     s.AddScoped<IWithdrawalLegRepository, WithdrawalLegRepository>();
     s.AddScoped<IWithdrawalLegService, WithdrawalLegService>().AutoTrace<IWithdrawalLegService>();
+    s.AddScoped<WithdrawalLegEffects>();
+    s.AddScoped<IWithdrawalLegEffects>(sp => sp.GetRequiredService<WithdrawalLegEffects>());
+    s.AddScoped<IWithdrawalLegNotifications, WithdrawalLegNotifications>();
 
     s.AddScoped<IWithdrawalSettingsRepository, WithdrawalSettingsRepository>()
       .AutoTrace<IWithdrawalSettingsRepository>();

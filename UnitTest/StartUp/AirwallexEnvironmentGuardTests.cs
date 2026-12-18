@@ -32,12 +32,15 @@ public class AirwallexEnvironmentGuardTests
     AirwallexEnvironmentGuard.IsAllowed(config, env, false, payment, http).Should().Be(allowed);
 
   [Theory]
-  [InlineData("pikachu", true)]
-  [InlineData("lapras", false)]
-  [InlineData("raichu", false)]
-  public void AllowLive_opts_a_landscape_into_live(string landscape, bool allowLive) =>
-    AirwallexEnvironmentGuard.IsAllowed(landscape, landscape, allowLive, "https://api.airwallex.com", null)
-      .Should().Be(allowLive || landscape == "raichu");
+  [InlineData("pikachu", "pikachu", true, true)]
+  [InlineData("pikachu", "pikachu", false, false)]
+  [InlineData("pikachu", "pichu", true, false)]
+  [InlineData("pichu", "pikachu", true, false)]
+  [InlineData("pichu", "pichu", true, false)]
+  [InlineData("tauros", "tauros", true, false)]
+  [InlineData("raichu", "raichu", false, true)]
+  public void AllowLive_only_unlocks_pikachu(string config, string env, bool allowLive, bool allowed) =>
+    AirwallexEnvironmentGuard.IsAllowed(config, env, allowLive, "https://api.airwallex.com", null).Should().Be(allowed);
 
   [Fact]
   public void Only_pikachu_opts_into_live()

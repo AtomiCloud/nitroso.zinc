@@ -31,6 +31,16 @@ public static class AirwallexEnvironmentGuard
     string.Equals(configLandscape, ProductionLandscape, StringComparison.OrdinalIgnoreCase)
     && string.Equals(envLandscape, ProductionLandscape, StringComparison.OrdinalIgnoreCase);
 
+  // The only non-production landscape the owner allowed onto live (BB
+  // staging); AllowLive is ignored anywhere else, so a stray config/secret
+  // override cannot unlock live on another landscape.
+  public const string LiveOptInLandscape = "pikachu";
+
+  public static bool OptedIn(string? configLandscape, string? envLandscape, bool allowLive) =>
+    allowLive
+    && string.Equals(configLandscape, LiveOptInLandscape, StringComparison.OrdinalIgnoreCase)
+    && string.Equals(envLandscape, LiveOptInLandscape, StringComparison.OrdinalIgnoreCase);
+
   public static bool IsAllowed(string? configLandscape, string? envLandscape, bool allowLive, params string?[] baseAddresses) =>
-    IsProduction(configLandscape, envLandscape) || allowLive || !baseAddresses.Any(IsLive);
+    IsProduction(configLandscape, envLandscape) || OptedIn(configLandscape, envLandscape, allowLive) || !baseAddresses.Any(IsLive);
 }

@@ -56,6 +56,9 @@ public class WithdrawalUpgradeCancelTests
     public bool Pieces;
     public Clock Time { get; } = new();
     public IWithdrawalUpgradeCancelService Service = null!;
+    public int Scopes;
+    public int OpenScopes;
+    public int MaxOpenScopes;
   }
 
   private class ServiceProxy : DispatchProxy
@@ -101,6 +104,16 @@ public class WithdrawalUpgradeCancelTests
     }
   }
 
+  // one unit of work per call, like a fresh DI scope / DbContext
+  private sealed class Scope(Harness h, IWithdrawalService svc, IWithdrawalEmailService mail) : IUpgradeCancelScope
+  {
+    public async Task<T> Run<T>(Func<IWithdrawalService, IWithdrawalEmailService, Task<T>> work)
+    {
+      h.Scopes++; h.OpenScopes++; h.MaxOpenScopes = Math.Max(h.MaxOpenScopes, h.OpenScopes);
+      try { return await work(svc, mail); } finally { h.OpenScopes--; }
+    }
+  }
+
   private sealed class Gate(Harness h) : IUpgradeCancelGate { public bool Open => h.Gate; }
   private sealed class Probe(Harness h) : IWithdrawalFlowProbe { public bool IsLegacy(Withdrawal w) => !h.Pieces; }
 
@@ -110,7 +123,7 @@ public class WithdrawalUpgradeCancelTests
     foreach (var w in ws) h.Store[w.Principal.Id] = w;
     var proxy = DispatchProxy.Create<IWithdrawalService, ServiceProxy>();
     ((ServiceProxy)(object)proxy).H = h;
-    h.Service = new WithdrawalUpgradeCancelService(proxy, new FakeEmail(h), new Gate(h), new Probe(h), h.Time);
+    h.Service = new WithdrawalUpgradeCancelService(new Scope(h, proxy, new FakeEmail(h)), new Gate(h), new Probe(h), h.Time);
     return h;
   }
 
@@ -235,6 +248,39 @@ public class WithdrawalUpgradeCancelTests
     r.Entries[0].Outcome.Should().Be(UpgradeCancelOutcome.NotEligible);
     h.Cancels.Should().BeEmpty();
     h.Emails.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task Every_id_is_read_and_cancelled_in_its_own_scope_so_a_failed_cancel_cannot_leak_into_the_next()
+  {
+    var h = Make(W(A), W(B), W(C));
+    h.FailCancel.Add(A);
+    var token = (await Dry(h, A, B, C)).ConfirmToken;
+    var scopesAfterDry = h.Scopes;
+    scopesAfterDry.Should().Be(3, "one read per id");
+    h.Scopes = 0;
+    await h.Service.Run([A, B, C], false, token);
+    // 3 reads (plan) + 3 apply units of work, never nested or shared
+    h.Scopes.Should().Be(6);
+    h.MaxOpenScopes.Should().Be(1);
+  }
+
+  [Fact]
+  public async Task The_token_is_bound_to_the_email_presence_the_reviewer_saw()
+  {
+    var h = Make(W(A));
+    var token = (await Dry(h, A)).ConfirmToken;
+    h.Store[A] = W(A, email: null);
+    (await h.Service.Run([A], false, token)).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
+  }
+
+  [Theory]
+  [InlineData("Cancelled for the withdrawal upgrade")]
+  [InlineData("  cancelled FOR the withdrawal upgrade - sneaky")]
+  public void Customers_cannot_forge_the_system_cancellation_note(string note)
+  {
+    new CancelWithdrawalReqValidator().Validate(new CancelWithdrawalReq(note)).IsValid.Should().BeFalse();
+    new CancelWithdrawalReqValidator().Validate(new CancelWithdrawalReq("changed my mind")).IsValid.Should().BeTrue();
   }
 
   [Fact]

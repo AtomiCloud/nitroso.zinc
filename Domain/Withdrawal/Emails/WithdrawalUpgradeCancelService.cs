@@ -60,9 +60,18 @@ public interface IWithdrawalUpgradeCancelService
   );
 }
 
+// Every withdrawal is read and cancelled in its OWN unit of work (in production
+// a fresh DI scope, so a fresh DbContext). A failed Cancel rolls its database
+// transaction back, but the tracked entities of a shared context would keep the
+// rolled-back wallet/piece changes and a later Cancel in the same context could
+// write them: money state must never leak from one id to the next.
+public interface IUpgradeCancelScope
+{
+  Task<T> Run<T>(Func<IWithdrawalService, IWithdrawalEmailService, Task<T>> work);
+}
+
 public class WithdrawalUpgradeCancelService(
-  IWithdrawalService withdrawals,
-  IWithdrawalEmailService email,
+  IUpgradeCancelScope scope,
   IUpgradeCancelGate gate,
   IWithdrawalFlowProbe flow,
   TimeProvider? clock = null
@@ -140,7 +149,7 @@ public class WithdrawalUpgradeCancelService(
   {
     try
     {
-      var got = await withdrawals.Get(id, null);
+      var got = await scope.Run((withdrawals, _) => withdrawals.Get(id, null));
       if (got.IsFailure()) return new Plan(id, null, got.FailureOrDefault()!.Message);
       var w = got.SuccessOrDefault();
       return new Plan(id, w, null, w == null || flow.IsLegacy(w));
@@ -185,16 +194,19 @@ public class WithdrawalUpgradeCancelService(
     try
     {
       if (p.CancelledByTool)
-        return await this.Notify(Describe(p, UpgradeCancelOutcome.AlreadyCancelled, "already cancelled by this tool"), w);
+        return await scope.Run((_, mail) => Notify(mail, Describe(p, UpgradeCancelOutcome.AlreadyCancelled, "already cancelled by this tool"), w));
       if (!p.Eligible) return Describe(p, UpgradeCancelOutcome.NotEligible, NotEligibleReason(p));
 
       // the NORMAL cancel path: the reserved money returns to the same pieces.
       // It re-checks Pending under the transaction, so a concurrent approve or
       // user cancel makes it fail here instead of double-moving money.
-      var cancelled = await withdrawals.Cancel(p.Id, w.User.Id, Note);
-      if (cancelled.IsFailure())
-        return Describe(p, UpgradeCancelOutcome.Failed, cancelled.FailureOrDefault()!.Message);
-      return await this.Notify(Describe(p, UpgradeCancelOutcome.Cancelled), w);
+      return await scope.Run(async (withdrawals, mail) =>
+      {
+        var cancelled = await withdrawals.Cancel(p.Id, w.User.Id, Note);
+        if (cancelled.IsFailure())
+          return Describe(p, UpgradeCancelOutcome.Failed, cancelled.FailureOrDefault()!.Message);
+        return await Notify(mail, Describe(p, UpgradeCancelOutcome.Cancelled), w);
+      });
     }
     catch (Exception ex)
     {
@@ -203,7 +215,7 @@ public class WithdrawalUpgradeCancelService(
   }
 
   // the money side is done and final; a notice failure is reported, not fatal
-  private async Task<UpgradeCancelEntry> Notify(UpgradeCancelEntry entry, Withdrawal w)
+  private static async Task<UpgradeCancelEntry> Notify(IWithdrawalEmailService email, UpgradeCancelEntry entry, Withdrawal w)
   {
     try
     {
@@ -229,6 +241,7 @@ public class WithdrawalUpgradeCancelService(
         .Append(p.Legacy ? 'L' : 'P').Append('|')
         .Append(w == null ? "-" : w.Principal.Record.Amount.ToString("0.########", CultureInfo.InvariantCulture)).Append('|')
         .Append(p.Eligible ? '1' : '0').Append('|')
+        .Append(w != null && !string.IsNullOrWhiteSpace(w.User.Record.Email) ? '1' : '0').Append('|')
         .Append(p.CancelledByTool ? '1' : '0').Append('\n');
     }
     return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())));

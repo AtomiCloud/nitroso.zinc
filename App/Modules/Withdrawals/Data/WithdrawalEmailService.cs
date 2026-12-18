@@ -46,6 +46,9 @@ public class WithdrawalEmailService(
       if (gate != null) return gate.Value;
       var model = WithdrawalCompletedEmailModel.From(withdrawal, legs);
       if (model == null) return EmailSendOutcome.SkippedNothingToSend;
+      if (legs.Any(l => l.Rail == WithdrawalEmailLegRail.PayNow && l.Status == WithdrawalEmailLegStatus.Completed
+            && !l.AbsorbedByFee && !l.PaidByHand && l.ReceiptPdf is not { Length: > 0 }))
+        return EmailSendOutcome.SkippedReceiptPending;
 
       var vars = new Dictionary<string, object?>(this.Common(withdrawal))
       {

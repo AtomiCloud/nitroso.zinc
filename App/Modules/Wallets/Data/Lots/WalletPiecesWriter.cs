@@ -15,6 +15,9 @@ internal sealed class WalletPiecesWriter(MainDbContext db, ILogger logger)
 {
   public void Broken(WalletData wallet, string reason)
   {
+    // strict mode (upgrade cancel): refuse instead of degrading, so the caller's transaction rolls back
+    if (PiecesStrictMode.Active)
+      throw new PiecesStrictViolationException($"Wallet {wallet.Id} pieces cannot be updated exactly: {reason}");
     wallet.PiecesBroken = true;
     logger.LogError("Wallet pieces disabled for wallet {WalletId}: {Reason}", wallet.Id, reason);
   }

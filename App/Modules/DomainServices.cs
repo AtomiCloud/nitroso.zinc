@@ -154,6 +154,7 @@ public static class DomainServices
     s.AddScoped<IWithdrawalEmailService, WithdrawalEmailService>();
     s.AddSingleton<IUpgradeCancelGate, UpgradeCancelGate>();
     s.AddSingleton<IWithdrawalFlowProbe, AlwaysLegacyFlowProbe>();
+    s.AddSingleton<IUpgradeCancelScope, ServiceScopeUpgradeCancelScope>();
     s.AddScoped<IWithdrawalUpgradeCancelService, WithdrawalUpgradeCancelService>();
     s.AddScoped<WithdrawalSettlementEffects>();
     s.AddScoped<IWithdrawalSettlementEffects>(sp => sp.GetRequiredService<WithdrawalSettlementEffects>());

@@ -39,6 +39,13 @@ public record WithdrawalEmailLeg
   // PayNow legs only: this leg's own PayNow payout receipt, attached to the email
   public byte[]? ReceiptPdf { get; init; }
 
+  // PayNow legs only: true for a leg an admin paid by hand (mark-paid), which has
+  // no generated receipt. Every other completed PayNow leg MUST carry its
+  // ReceiptPdf: if one is missing the completed email is neither sent nor
+  // claimed (SkippedReceiptPending), so the caller retries once the PDF exists
+  // instead of burning the once-only claim on an email that misses its receipt.
+  public bool PaidByHand { get; init; }
+
   public decimal Gross { get; init; }
   public required decimal Fee { get; init; }
   public required decimal Net { get; init; }
@@ -55,6 +62,7 @@ public enum EmailSendOutcome
   SkippedNoEmail,
   SkippedAlreadySent,
   SkippedNothingToSend,
+  SkippedReceiptPending,
 }
 
 // Called by the pieces flow (Z6) after the money has committed. Failures are
@@ -79,6 +87,9 @@ public interface IWithdrawalEmailService
 
 // Is this withdrawal a legacy-flow (single-method) one? The pieces flow (Z6)
 // owns the flow flag; until it lands every withdrawal is legacy.
+// !! Z6 MUST replace AlwaysLegacyFlowProbe in DI with Flow == Legacy before the
+// pieces flow can create withdrawals: otherwise the cut-over tool would treat a
+// pieces-flow withdrawal as legacy and send it the "upgrade" notice.
 public interface IWithdrawalFlowProbe
 {
   bool IsLegacy(Withdrawal withdrawal);

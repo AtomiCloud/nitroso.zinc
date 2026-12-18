@@ -35,10 +35,10 @@ public class WithdrawalLegEmailTests
   };
 
   private static WithdrawalEmailLeg PayNow(decimal net, decimal fee = 0, string? name = "TAN AH KOW",
-    string? phone = "+65-91234567", byte[]? receipt = null) => new()
+    string? phone = "+65-91234567", byte[]? receipt = null, bool paidByHand = false) => new()
   {
     Rail = WithdrawalEmailLegRail.PayNow, PayNowFullName = name, PayNowPhone = phone, Gross = net + fee, Fee = fee,
-    Net = net, Status = WithdrawalEmailLegStatus.Completed, ReceiptPdf = receipt,
+    Net = net, Status = WithdrawalEmailLegStatus.Completed, ReceiptPdf = receipt ?? (paidByHand ? null : [7]), PaidByHand = paidByHand,
   };
 
   private static Withdrawal W(bool notifications = true, string? email = "jane@example.com", string userName = "Jane",
@@ -105,6 +105,18 @@ public class WithdrawalLegEmailTests
       Card(5, status: WithdrawalEmailLegStatus.Failed),
       Card(5, status: WithdrawalEmailLegStatus.Cancelled),
     ]).Should().BeNull();
+  }
+
+  [Fact]
+  public void Switched_card_leg_only_contributes_its_fee()
+  {
+    // contract v1.3: original card leg gross 20 / fee 1 / net 19 is kept for audit but
+    // SwitchedToPayNow; the money is the new PayNow leg gross 19 / fee 0 / net 19
+    var switched = Card(19, fee: 1, status: WithdrawalEmailLegStatus.SwitchedToPayNow);
+    var m = WithdrawalCompletedEmailModel.From(W(), [switched, PayNow(19m)])!;
+    m.CardLegs.Should().BeEmpty();
+    m.PayNowLegs.Should().ContainSingle().Which.Amount.Should().Be("19.00");
+    (m.Fee, m.Total, m.Gross).Should().Be(("1.00", "19.00", "20.00"));
   }
 
   [Fact]
@@ -206,6 +218,32 @@ public class WithdrawalLegEmailTests
     h.Smtp.Fail = false;
     (await h.Service.SendWithdrawalCompleted(W(), [Card(20)])).SuccessOrDefault().Should().Be(EmailSendOutcome.SkippedAlreadySent);
     h.Smtp.Messages.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task A_missing_receipt_neither_sends_nor_burns_the_claim_and_a_retry_with_it_sends()
+  {
+    var h = Harness();
+    var noReceipt = PayNow(10) with { ReceiptPdf = null };
+    (await h.Service.SendWithdrawalCompleted(W(), [Card(5), noReceipt])).SuccessOrDefault()
+      .Should().Be(EmailSendOutcome.SkippedReceiptPending);
+    (await h.Service.SendWithdrawalCompleted(W(), [noReceipt with { ReceiptPdf = [] }])).SuccessOrDefault()
+      .Should().Be(EmailSendOutcome.SkippedReceiptPending);
+    h.Smtp.Messages.Should().BeEmpty();
+    h.Claims.Claimed.Should().BeEmpty();
+    // once the PDF exists the email goes out, with the receipt
+    (await h.Service.SendWithdrawalCompleted(W(), [Card(5), noReceipt with { ReceiptPdf = [9] }]))
+      .SuccessOrDefault().Should().Be(EmailSendOutcome.Sent);
+    h.Smtp.Messages[0].Attachments.Should().ContainSingle();
+  }
+
+  [Fact]
+  public async Task A_PayNow_leg_paid_by_hand_needs_no_generated_receipt()
+  {
+    var h = Harness();
+    (await h.Service.SendWithdrawalCompleted(W(), [PayNow(10, paidByHand: true)])).SuccessOrDefault()
+      .Should().Be(EmailSendOutcome.Sent);
+    h.Smtp.Messages[0].Attachments.Should().BeEmpty();
   }
 
   [Fact]

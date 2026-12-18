@@ -1,3 +1,10 @@
+## [1.87.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.87.0...v1.87.1) (2026-12-18)
+
+
+### 🐛 Bug Fixes 🐛
+
+* protect financial evidence from deletes; harden Airwallex webhook replay and refund binding ([#9](https://github.com/AtomiCloud/nitroso.zinc/issues/9), [#11](https://github.com/AtomiCloud/nitroso.zinc/issues/11)) ([#108](https://github.com/AtomiCloud/nitroso.zinc/issues/108)) ([75eb5f1](https://github.com/AtomiCloud/nitroso.zinc/commit/75eb5f11f8b2900c239a5c352035f80ad71d462b))
+
 ## [1.87.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.86.0...v1.87.0) (2026-12-18)
 
 

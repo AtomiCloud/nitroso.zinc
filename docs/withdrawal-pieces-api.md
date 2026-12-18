@@ -1,6 +1,6 @@
 # Withdrawal by pieces — API contract (Z5 / Z6 / Z7 / A1)
 
-Status: **contract v1.14** — the source of truth for the zinc implementation
+Status: **contract v1.15** — the source of truth for the zinc implementation
 (Z5 quote, Z6 mixed-leg withdrawals, Z7 emails) and the argon screens (A1).
 Change it only by PR, and bump the version line.
 
@@ -236,7 +236,8 @@ Body: `{ expectedLegs: [{ legId, status, gross, net, payNow?: { fullName, phone 
 = exactly the legs with `executable: true` that argon displayed, each PayNow
 leg with the beneficiary argon showed for THAT leg (`leg.payNow`, phone
 `+65-XXXXXXXX`). Absorbed/Completed/Switched siblings are not sent and not
-compared. Any mismatch with the server's executable set → `409 legs_changed`;
+compared. `expectedLegs` is REQUIRED for `flow: Pieces` (missing or
+null → `409 legs_changed`); legacy approve is unchanged. Any mismatch with the server's executable set → `409 legs_changed`;
 a PayNow beneficiary mismatch → `409 beneficiary_changed`. Checked atomically
 with the claim; nothing executes on mismatch. For `flow: Pieces` there is NO
 `payeeName` override on approve (400 if sent): the admin corrects names via

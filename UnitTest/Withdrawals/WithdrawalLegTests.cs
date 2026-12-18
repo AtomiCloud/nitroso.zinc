@@ -20,6 +20,17 @@ namespace UnitTest.Withdrawals;
 // Execution (approve, settlement, switch, mark-paid) lives in WithdrawalLegExecutionTests.
 public class WithdrawalLegTests
 {
+  [Fact]
+  public async Task A_fee_that_consumes_the_whole_withdrawal_is_rejected_without_reserving_money()
+  {
+    var w = new LegWorld(x => { x.PayNow(1, 1); x.Fees = new FeeSpec { Percentage = 0, FlatAmount = 1 }; });
+    var result = await w.Svc.Create(LegWorld.UserId,
+      new CreatePiecesWithdrawal(LegWorld.Picks((1, 1)), "no-payable-quote", null, null));
+    result.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Which.Code.Should().Be("amount_below_fee");
+    w.State.Balance.Usable.Should().Be(1); w.State.Balance.WithdrawReserve.Should().Be(0);
+    w.Store.Should().BeEmpty(); w.Gateway.RefundCalls.Should().BeEmpty(); w.Gateway.PayoutCalls.Should().BeEmpty();
+    w.AssertPieces();
+  }
   private static LegWorld Owner() => new LegWorld().Card(1, 30).PayNow(2, 26);
   private static readonly IReadOnlyList<QuotePick> OwnerPicks = LegWorld.Picks((1, 30), (2, 26));
 

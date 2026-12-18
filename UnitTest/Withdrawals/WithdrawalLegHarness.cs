@@ -111,6 +111,7 @@ internal sealed class LegWorld
   public decimal ExternalRefunded { get; set; }
   public string? ExternalRefundIntent { get; set; }
   public WithdrawalSettingsRecord? Settings { get; set; }
+  public FeeSpec Fees { get; set; } = TwoAndHalf;
   public IWithdrawalLegService Svc { get; }
   public IWithdrawalPiecesService Pieces { get; }
   private readonly SemaphoreSlim gate = new(1, 1);
@@ -118,7 +119,7 @@ internal sealed class LegWorld
   public LegWorld(Action<LegWorld>? seed = null)
   {
     seed?.Invoke(this);
-    var fees = new App.Modules.Withdrawals.FeeCalculator(new FakeFees(TwoAndHalf));
+    var fees = new App.Modules.Withdrawals.FeeCalculator(new FakeFees(Fees));
     var piecesRepo = new WorldPiecesRepo(this);
     Sync.Answer = intents => new PiecesSyncResult {
       SyncedAt = Now.AddSeconds(-20), Verified = SyncVerified,

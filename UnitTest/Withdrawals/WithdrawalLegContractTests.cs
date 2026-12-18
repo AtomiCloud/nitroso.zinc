@@ -96,8 +96,13 @@ public class WithdrawalLegContractTests
       Payout = new WithdrawalPayout { ConfirmationNumber = "rfd_test", Fee = 1, Attempt = 1, LastError = "private payout diagnostics" },
     };
     leg.ToRes().Refund!.LastError.Should().BeNull();
-    leg.ToRes().Payout!.LastError.Should().BeNull();
+    leg.ToRes().Payout.Should().BeNull("card payout bookkeeping is internal; card legs expose refunds");
     leg.ToRes(true).Refund!.LastError.Should().Be("private refund diagnostics");
-    leg.ToRes(true).Payout!.LastError.Should().Be("private payout diagnostics");
+    var paynow = leg with { Rail = WithdrawalLegRail.PayNow, Refund = null };
+    paynow.ToRes().Payout!.LastError.Should().BeNull();
+    paynow.ToRes(true).Payout!.LastError.Should().Be("private payout diagnostics");
+    var lateFailure = paynow with { PayoutReceipt = "old.pdf", Payout = paynow.Payout! with { GatewayStatus = "RETURNED" } };
+    lateFailure.ToRes().Receipt.Should().BeNull();
+    (lateFailure with { Receipt = "manual-proof.png" }).ToRes().Receipt!.Key.Should().Be("manual-proof.png");
   }
 }

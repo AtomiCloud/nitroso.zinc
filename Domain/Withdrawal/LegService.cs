@@ -82,6 +82,8 @@ public partial class WithdrawalLegService(
       var inputR = await piecesService.BuildQuoteInput(userId, request.Picks, true, ct);
       if (inputR.IsFailure()) return inputR.FailureOrDefault();
       var input = inputR.Get();
+      if (input.Fee >= WithdrawalQuoter.TotalGross(input.Picks))
+        return Problem("amount_below_fee", 400, "The withdrawal fee leaves no money to pay out. Choose a larger amount.");
       var check = WithdrawalQuoter.Check(request.QuoteHash, input, Now, out var quote);
       if (check != QuoteTokenCheck.Valid)
       {

@@ -44,7 +44,10 @@ public class WithdrawalPiecesSync(
   // before the fact is published (a slower earlier read finishing afterwards).
   // Order is decided by a process-wide sequence taken when a read STARTS, never
   // by the wall clock (which may step backwards); the wall clock only ages a fact.
-  private record Known(GatewayIntentFact Fact, DateTime ReadAt, long Seq, long? FailedSeq = null)
+  // Age is measured on the monotonic clock (TimeProvider.GetTimestamp), so a wall
+  // clock correction can neither extend nor shorten a fact's 60 s; ReadAt (wall
+  // time) is only what the answer reports as syncedAt.
+  private record Known(GatewayIntentFact Fact, DateTime ReadAt, long Stamp, long Seq, long? FailedSeq = null)
   {
     public bool Vouched => this.FailedSeq is not { } f || f <= this.Seq;
   }
@@ -60,6 +63,8 @@ public class WithdrawalPiecesSync(
 
   private static string FailedKey(Guid walletId, string intentId) => $"pieces-sync:failed:{walletId}:{intentId}";
 
+  private TimeSpan? Age(long from, long to) => this.Clock.GetElapsedTime(from, to);
+
   // ONE consistent look at what is known: decisions and the answer are made
   // from this snapshot, never from separate re-reads of the cache
   private Dictionary<string, Known> Snapshot(Guid walletId, IReadOnlyCollection<string> intentIds)
@@ -73,13 +78,13 @@ public class WithdrawalPiecesSync(
   }
 
   // keeps the newest read: an older batch finishing late cannot overwrite it
-  private void Remember(Guid walletId, string intentId, GatewayIntentFact fact, DateTime readAt, long seq)
+  private void Remember(Guid walletId, string intentId, GatewayIntentFact fact, DateTime readAt, long stamp, long seq)
   {
     lock (Gate)
     {
       cache.TryGetValue(KnownKey(walletId, intentId), out Known? existing);
       if (existing == null || existing.Seq <= seq)
-        cache.Set(KnownKey(walletId, intentId), new Known(fact, readAt, seq), LastKnownFor);
+        cache.Set(KnownKey(walletId, intentId), new Known(fact, readAt, stamp, seq), LastKnownFor);
     }
   }
 
@@ -135,11 +140,12 @@ public class WithdrawalPiecesSync(
   )
   {
     var start = this.Clock.GetUtcNow().UtcDateTime;
+    var stamp = this.Clock.GetTimestamp();
     var seq = Interlocked.Increment(ref sequence);
     if (!fresh)
     {
       var snap = this.Snapshot(walletId, intentIds);
-      if (intentIds.All(id => snap.TryGetValue(id, out var k) && k.Vouched && start >= k.ReadAt && start - k.ReadAt < FreshFor))
+      if (intentIds.All(id => snap.TryGetValue(id, out var k) && k.Vouched && this.Age(k.Stamp, stamp) is { } age && age >= TimeSpan.Zero && age < FreshFor))
         return Assemble(snap, intentIds, start, _ => true);
     }
 
@@ -151,7 +157,7 @@ public class WithdrawalPiecesSync(
       var now = this.Clock.GetUtcNow().UtcDateTime;
       foreach (var id in intentIds)
         if (facts.TryGetValue(id, out var fact) && fact.Verified)
-          this.Remember(walletId, id, fact, start, seq); // when the read began, not when it ended
+          this.Remember(walletId, id, fact, start, stamp, seq); // when the read began, not when it ended
         else
           this.Fail(walletId, id, seq);
       // every intent we hold a fact for: just read (verified) or last-known (flagged)

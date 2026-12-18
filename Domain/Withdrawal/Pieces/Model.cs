@@ -13,6 +13,9 @@ public static class PiecesProblem
   public const string AmountInvalid = "amount_invalid"; // 400
   public const string AmountExceedsAvailable = "amount_exceeds_available"; // 400
 
+  // 400: the fee eats the whole withdrawal (totalNet <= 0): such a withdrawal is never created
+  public const string AmountBelowFee = "amount_below_fee";
+
   // 409: the wallet's pieces are broken or missing (not backfilled): nothing
   // can be offered safely until an admin repairs them
   public const string PiecesUnavailable = "pieces_unavailable";

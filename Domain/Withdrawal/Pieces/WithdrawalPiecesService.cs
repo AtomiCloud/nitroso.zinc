@@ -108,8 +108,6 @@ public class WithdrawalPiecesService(
   {
     if (!config.Enabled)
       return NotEnabled<Context>();
-    var now = this.Clock.GetUtcNow().UtcDateTime;
-
     var snapshotR = await piecesRepo.Load(userId, ct);
     if (snapshotR.IsFailure())
       return snapshotR.FailureOrDefault()!;
@@ -132,7 +130,7 @@ public class WithdrawalPiecesService(
       return specR.FailureOrDefault()!;
 
     if (snapshot == null)
-      return new Context([], now, true, specR.Get());
+      return new Context([], this.Clock.GetUtcNow().UtcDateTime, true, specR.Get());
 
     // Only the payments behind Card pieces that still hold usable money are
     // synced and given a refund room
@@ -148,8 +146,11 @@ public class WithdrawalPiecesService(
     var intentIds = payments.Select(p => p.IntentId).Distinct(StringComparer.Ordinal).ToArray();
 
     var synced = intentIds.Length == 0
-      ? new PiecesSyncResult { SyncedAt = now, Verified = true, Facts = new Dictionary<string, GatewayIntentFact>() }
+      ? new PiecesSyncResult { SyncedAt = this.Clock.GetUtcNow().UtcDateTime, Verified = true, Facts = new Dictionary<string, GatewayIntentFact>() }
       : await sync.Sync(snapshot.WalletId, userId, intentIds, fresh, ct);
+
+    // AFTER the reads: the age rule is judged at the moment the answer is built
+    var now = this.Clock.GetUtcNow().UtcDateTime;
 
     // The refund room belongs to the gateway INTENT, not to a payment row nor a
     // lot: several lots (or, in bad data, several payment rows) on one intent
@@ -236,7 +237,20 @@ public class WithdrawalPiecesService(
     if (!PaymentSync.GatewayShowsMoneyArrived(fact))
       return (0m, fact.Verified, false);
     var authoritative = PaymentSync.AuthoritativeCaptured(fact);
-    var captured = authoritative == null ? book.Captured : Math.Min(book.Captured, authoritative.Value);
+    // an ambiguous gateway figure still BOUNDS the capture: never more than any
+    // figure the gateway states (the intent's, or what its paid attempts sum to)
+    var bounds = new List<decimal> { book.Captured };
+    if (authoritative != null)
+      bounds.Add(authoritative.Value);
+    else
+    {
+      if (fact.CapturedAmount > 0m)
+        bounds.Add(fact.CapturedAmount);
+      var paid = fact.Attempts.Where(a => PaymentSync.AttemptTookMoney(a.Status) && a.CapturedAmount > 0m).Sum(a => a.CapturedAmount);
+      if (paid > 0m)
+        bounds.Add(paid);
+    }
+    var captured = bounds.Min();
     var live = fact
       .Refunds.Where(r => !IsFailed(r))
       .Select(r => new LiveRefund(r.Id, r.RequestId, r.Amount))

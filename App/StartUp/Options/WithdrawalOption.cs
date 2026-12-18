@@ -19,7 +19,9 @@ public class WithdrawalOption
   // Withdrawal by pieces (needs App:WalletPiecesEnabled): a Card piece is on the
   // card rail only while it is younger than MaxAge - Safety days; after that
   // its money goes by PayNow. MaxAge mirrors the card networks' refund window.
-  [Range(1, 3650)]
+  // at most 700: Airwallex lists refunds for two years only, past that a refund
+  // already made would be invisible and the room overstated
+  [Range(1, 700)]
   public int CardRefundMaxAgeDays { get; set; } = 180;
 
   [Range(0, 3650)]

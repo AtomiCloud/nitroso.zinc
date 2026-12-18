@@ -226,12 +226,24 @@ public class WithdrawalQuoterTests
   }
 
   [Fact]
-  public void A_leg_reduced_to_zero_is_absorbed_by_the_fee()
+  public void A_leg_reduced_to_zero_is_absorbed_by_the_fee_while_the_whole_still_nets_something()
+  {
+    var pieces = Build(null, Card(1, 1m, 1m), Plain(2, LotSource.PayNow, 5m));
+    var q = WithdrawalQuoter.Quote(Input(pieces, 1m, new QuotePick(Id(1), 1m), new QuotePick(Id(2), 5m))).Get();
+    q.PayNowLeg!.Fee.Should().Be(1m);
+    var cardPieces = Build(null, Card(1, 1m, 1m), Plain(2, LotSource.PayNow, 1m, Now.AddDays(-9)));
+    var spill = WithdrawalQuoter.Quote(Input(cardPieces, 1.5m, new QuotePick(Id(1), 1m), new QuotePick(Id(2), 1m))).Get();
+    spill.PayNowLeg.Should().Match<QuotePayNowLeg>(l => l.Net == 0m && l.AbsorbedByFee);
+    spill.CardLegs.Single().Net.Should().Be(0.5m);
+    spill.NeedsPayNowDetails.Should().BeFalse();
+  }
+
+  [Fact]
+  public void A_fee_that_eats_the_whole_withdrawal_is_amount_below_fee()
   {
     var pieces = Build(null, Card(1, 1m, 1m));
-    var q = WithdrawalQuoter.Quote(Input(pieces, 1m, new QuotePick(Id(1), 1m))).Get();
-    q.CardLegs.Single().Should().Match<QuoteCardLeg>(l => l.Net == 0m && l.AbsorbedByFee);
-    q.TotalNet.Should().Be(0m);
+    var e = Problem(WithdrawalQuoter.Quote(Input(pieces, 1m, new QuotePick(Id(1), 1m))));
+    (e.Code, e.Status).Should().Be(("amount_below_fee", 400));
   }
 
   [Fact]

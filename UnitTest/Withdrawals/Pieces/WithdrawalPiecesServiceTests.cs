@@ -300,6 +300,28 @@ public class WithdrawalPiecesServiceTests
   }
 
   [Fact]
+  public async Task An_ambiguous_gateway_capture_is_still_bounded_by_what_the_gateway_states()
+  {
+    var snap = Snapshot([CardLot(1, 50m)], Payment(1, 50m));
+    var doubled = new GatewayIntentFact
+    {
+      IntentId = "int_1", Status = "SUCCEEDED", CapturedAmount = 0m, Verified = true,
+      Attempts = [new() { Status = "PAID", CapturedAmount = 10m }, new() { Status = "PAID", CapturedAmount = 10m }],
+    };
+    var p = (await Service(snap, new FakePiecesSync(Synced(true, doubled))).Pieces("u")).Get().Pieces.Single();
+    (p.CardAmount, p.Verified).Should().Be((20m, false)); // 50 stored, but the paid attempts sum to 20
+  }
+
+  [Fact]
+  public async Task Quote_below_the_fee_is_amount_below_fee()
+  {
+    var svc = Service(Snapshot([Lot(1, LotSource.PayNow, 1m)]), new FakePiecesSync(Synced(true)),
+      fee: new Domain.FeeSpec { Percentage = 0m, FlatAmount = 5m });
+    var e = Problem(await svc.Quote("u", [new QuotePick(Id(1), 1m)]));
+    (e.Code, e.Status).Should().Be(("amount_below_fee", 400));
+  }
+
+  [Fact]
   public async Task A_card_lot_without_an_airwallex_payment_is_plain_paynow_with_nothing_to_verify()
   {
     var snap = Snapshot([new WalletLot(Id(1), WalletId0, LotSource.Card, null, Now.AddDays(-2), 10m, 10m, 0, 0)]);

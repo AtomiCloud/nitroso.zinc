@@ -277,6 +277,13 @@ public static class WithdrawalQuoter
         Verified = payNowParts.All(x => x.Piece.Verified),
       };
 
+    if (totalGross - legs.Sum(l => l.Fee) - (payNowLeg?.Fee ?? 0m) <= 0m)
+      return Problem<WithdrawalQuote>(
+        PiecesProblem.AmountBelowFee,
+        400,
+        $"The fee of {input.Fee} leaves nothing of {totalGross}."
+      );
+
     var issuedAt = Truncate(input.IssuedAt);
     var verified = legs.All(l => l.Verified) && (payNowLeg?.Verified ?? true);
     var totalFee = legs.Sum(l => l.Fee) + (payNowLeg?.Fee ?? 0m);

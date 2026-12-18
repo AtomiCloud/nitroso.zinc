@@ -36,9 +36,14 @@ public class WithdrawalPiecesSyncTests
     return (sync, source, now);
   }
 
+  // wall time can be moved anywhere (even backwards); the monotonic timestamp
+  // only ever moves forward, like Stopwatch
   private sealed class MovableClock(DateTime[] now) : TimeProvider
   {
+    private long mono;
     public override DateTimeOffset GetUtcNow() => new(now[0], TimeSpan.Zero);
+    public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+    public override long GetTimestamp() => mono = Math.Max(mono, now[0].Ticks);
   }
 
   private static readonly string[] One = ["int_1"];
@@ -165,10 +170,17 @@ public class WithdrawalPiecesSyncTests
   {
     var (sync, source, clock) = Make();
     await sync.Sync(WalletId0, "u", One, false); // captured 10 at Now
-    clock[0] = Now.AddMinutes(-30); // the wall clock steps back
+    clock[0] = Now.AddSeconds(50); // 50 s later (monotonic and wall agree)
+    await sync.Sync(WalletId0, "u", One, false);
+    source.Calls.Should().Be(1); // still fresh
+
+    clock[0] = Now.AddSeconds(-40); // the WALL clock is corrected backwards; the monotonic one never is
     source.Behave = (ids, _) => Task.FromResult<IReadOnlyDictionary<string, GatewayIntentFact>>(ids.ToDictionary(i => i, i => Fact(i, 2m)));
-    var r = await sync.Sync(WalletId0, "u", One, false);
-    r.Facts["int_1"].CapturedAmount.Should().Be(2m); // the NEW read, not the cached 10
+    (await sync.Sync(WalletId0, "u", One, false)).Facts["int_1"].CapturedAmount.Should().Be(10m); // 50 s old: still fresh
+    source.Calls.Should().Be(1);
+
+    clock[0] = Now.AddSeconds(75); // 75 s of real time: expired, whatever the wall clock did meanwhile
+    (await sync.Sync(WalletId0, "u", One, false)).Facts["int_1"].CapturedAmount.Should().Be(2m);
     source.Calls.Should().Be(2);
   }
 

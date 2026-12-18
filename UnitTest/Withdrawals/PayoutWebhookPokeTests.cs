@@ -249,6 +249,53 @@ public class PayoutWebhookPokeTests
     repo.StatusWrites.Should().ContainSingle(s => s.Status == WithdrawStatus.Completed);
   }
 
+  // Legacy card refunds in flight were never swept (the list was PayNow-only),
+  // so one whose create response was lost sat in Processing. The open-payout
+  // sweep now lists them and re-checks each with openPayoutSweep, never counting.
+  public class SweepRecorder : System.Reflection.DispatchProxy
+  {
+    public IReadOnlyList<Guid> Open { get; set; } = [];
+    public List<(Guid Id, bool Count, bool Sweep)> Rechecks { get; } = [];
+    protected override object? Invoke(System.Reflection.MethodInfo? m, object?[]? a)
+    {
+      switch (m!.Name)
+      {
+        case nameof(IWithdrawalService.OpenPayoutIds):
+          return Task.FromResult<CSharp_Result.Result<IReadOnlyList<Guid>>>(new CSharp_Result.Result<IReadOnlyList<Guid>>(Open.Take((int)a![0]!).ToList()));
+        case nameof(IWithdrawalService.FindIdByTransferId):
+          return Task.FromResult<CSharp_Result.Result<Guid?>>((Guid?)null);
+        case nameof(IWithdrawalService.Reconcile):
+          var id = (Guid)a![0]!;
+          Rechecks.Add((id, (bool)a[1]!, (bool)a[2]!));
+          return Task.FromResult<CSharp_Result.Result<WithdrawalPrincipal>>(WithdrawalWith(WithdrawStatus.Processing,
+            new WithdrawalPayout { ConfirmationNumber = null, Fee = 4m, Attempt = 1 }).Principal with { Id = id });
+        default:
+          throw new InvalidOperationException("Unexpected service call: " + m.Name);
+      }
+    }
+  }
+
+  [Fact]
+  public async Task Open_payout_sweep_rechecks_legacy_card_refunds_without_counting()
+  {
+    var service = System.Reflection.DispatchProxy.Create<IWithdrawalService, SweepRecorder>();
+    var recorder = (SweepRecorder)(object)service;
+    var card = Guid.NewGuid();
+    var payNow = Guid.NewGuid();
+    recorder.Open = [payNow, card];
+    var web = new AirwallexWebhookService(null!, service, new AirwallexEventAdapter(), Calc, new CapturingLogger())
+    {
+      SweepBudget = TimeSpan.FromSeconds(8),
+    };
+    var body = JsonSerializer.Serialize(new { id = "evt-9", name = "payout.transfer.paid", payload = new { transfer = new { state = "PAID" } } });
+    var evt = AirwallexEventAdapter.ParseWebhookEvent(body)!;
+
+    var result = await web.ProcessEvent(evt, Ts, body, Calc.Compute(Ts, body).SuccessOrDefault()!);
+
+    result.IsSuccess().Should().BeTrue();
+    recorder.Rechecks.Should().Equal((payNow, false, true), (card, false, true));
+  }
+
   [Fact]
   public async Task Event_id_is_never_mistaken_for_the_transfer_id()
   {

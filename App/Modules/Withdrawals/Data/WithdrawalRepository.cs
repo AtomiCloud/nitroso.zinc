@@ -318,42 +318,75 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
     }
   }
 
-  // Open automated PayNow payouts (Processing with payout bookkeeping),
-  // least-recently-checked first (oldest first within ties), capped.
+  // Open automated payouts, capped at `limit`: PayNow payouts (Processing with
+  // payout bookkeeping) least-recently-checked first (oldest first within
+  // ties), then legacy card-refund withdrawals still Processing with payout
+  // bookkeeping — their refunds were never swept, so ones whose create
+  // response was lost sat unresolved. Card refunds take at most half of the
+  // cap (never-checked fragments first, then oldest), so they can never starve
+  // the PayNow payouts, nor the other way round.
   public async Task<Result<IReadOnlyList<Guid>>> OpenPayoutIds(int limit)
   {
     try
     {
-      var processing = (byte)WithdrawStatus.Processing;
-      var payNow = (byte)WithdrawalMethod.PayNow;
-      var pieces = (byte)WithdrawalFlow.Pieces;
-      var legProcessing = (byte)WithdrawalLegStatus.Processing;
-      var payNowRail = (byte)WithdrawalLegRail.PayNow;
-      var ids = await db
-        .Withdrawals.AsNoTracking()
-        .Where(x => x.Status == processing && x.Method == payNow && x.Fee != null
-          || x.Flow == pieces && (x.Status == processing || x.Status == (byte)WithdrawStatus.RequireManualIntervention)
-            && x.Legs.Any(l => l.Rail == payNowRail && l.Status == legProcessing && l.Attempt > 0))
-        .Select(x => new { x.Id, x.CreatedAt, Checked = x.Flow == pieces
-          ? x.Legs.Where(l => l.Rail == payNowRail && l.Status == legProcessing).Min(l => l.GatewayCheckedAt)
-          : x.GatewayCheckedAt })
-        // never-checked first, then least recently checked (each re-check
-        // stamps GatewayCheckedAt), oldest first within ties: a few stuck
-        // old payouts can never starve the rest of a capped, time-boxed sweep
-        .OrderBy(x => x.Checked != null)
-        .ThenBy(x => x.Checked)
-        .ThenBy(x => x.CreatedAt)
-        .ThenBy(x => x.Id)
-        .Take(limit)
-        .Select(x => x.Id)
-        .ToListAsync();
-      return ids;
+      var cards = await this.OpenLegacyCardRefundIds(limit / 2);
+      var payNow = await this.OpenPayNowIds(limit - cards.Count);
+      return payNow.Concat(cards).ToList();
     }
     catch (Exception e)
     {
-      logger.LogError(e, "Failed listing open PayNow payouts");
+      logger.LogError(e, "Failed listing open payouts");
       return e;
     }
+  }
+
+  private async Task<List<Guid>> OpenLegacyCardRefundIds(int limit)
+  {
+    if (limit <= 0) return [];
+    var processing = (byte)WithdrawStatus.Processing;
+    var card = (byte)WithdrawalMethod.CardRefund;
+    var legacy = (byte)WithdrawalFlow.Legacy;
+    var created = (byte)RefundFragmentStatus.Created;
+    return await db
+      .Withdrawals.AsNoTracking()
+      .Where(x => x.Flow == legacy && x.Status == processing && x.Method == card && x.Fee != null)
+      .Select(x => new { x.Id, x.CreatedAt, Checked = x.Refunds.Where(f => f.Status == created).Min(f => f.GatewayCheckedAt) })
+      .OrderBy(x => x.Checked != null)
+      .ThenBy(x => x.Checked)
+      .ThenBy(x => x.CreatedAt)
+      .ThenBy(x => x.Id)
+      .Take(limit)
+      .Select(x => x.Id)
+      .ToListAsync();
+  }
+
+  private async Task<List<Guid>> OpenPayNowIds(int limit)
+  {
+    if (limit <= 0) return [];
+    var processing = (byte)WithdrawStatus.Processing;
+    var payNow = (byte)WithdrawalMethod.PayNow;
+    var pieces = (byte)WithdrawalFlow.Pieces;
+    var legProcessing = (byte)WithdrawalLegStatus.Processing;
+    var payNowRail = (byte)WithdrawalLegRail.PayNow;
+    var ids = await db
+      .Withdrawals.AsNoTracking()
+      .Where(x => x.Status == processing && x.Method == payNow && x.Fee != null
+        || x.Flow == pieces && (x.Status == processing || x.Status == (byte)WithdrawStatus.RequireManualIntervention)
+          && x.Legs.Any(l => l.Rail == payNowRail && l.Status == legProcessing && l.Attempt > 0))
+      .Select(x => new { x.Id, x.CreatedAt, Checked = x.Flow == pieces
+        ? x.Legs.Where(l => l.Rail == payNowRail && l.Status == legProcessing).Min(l => l.GatewayCheckedAt)
+        : x.GatewayCheckedAt })
+      // never-checked first, then least recently checked (each re-check
+      // stamps GatewayCheckedAt), oldest first within ties: a few stuck
+      // old payouts can never starve the rest of a capped, time-boxed sweep
+      .OrderBy(x => x.Checked != null)
+      .ThenBy(x => x.Checked)
+      .ThenBy(x => x.CreatedAt)
+      .ThenBy(x => x.Id)
+      .Take(limit)
+      .Select(x => x.Id)
+      .ToListAsync();
+    return ids;
   }
 
   public async Task<Result<LegacyFunding>> LegacyFunding(Guid walletId, Guid? withdrawalId)

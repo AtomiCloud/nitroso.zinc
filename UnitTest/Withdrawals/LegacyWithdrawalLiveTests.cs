@@ -508,7 +508,9 @@ public class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres) : ICla
     await rig.Execute($"UPDATE \"Withdrawals\" SET \"PayoutRequestedAt\" = {old} WHERE \"Id\" = {w.Id}");
 
     // in flight: the webhook poke binds the id without counting a strike
-    Rig.Ok(await rig.Run(s => s.Reconcile(w.Id, countInconclusive: false)));
+    // a single payout event naming a card withdrawal is still ignored
+    (await rig.Run(s => s.Reconcile(w.Id, countInconclusive: false))).IsFailure().Should().BeTrue();
+    Rig.Ok(await rig.Run(s => s.Reconcile(w.Id, countInconclusive: false, openPayoutSweep: true)));
     (await rig.Fragments(w.Id)).Single().AirwallexRefundId.Should().Be(RefundId(w.Id, 1, 0));
     (await rig.Read(w.Id)).Payout!.ReconcileAttempts.Should().Be(0);
 

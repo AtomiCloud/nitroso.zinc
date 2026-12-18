@@ -34,7 +34,7 @@ export default function WithdrawalCompleted({
       whatsappUrl={whatsappUrl}
       telegramUrl={telegramUrl}
       subject="Withdrawal completed"
-      previewText="Your withdrawal has been paid."
+      previewText="Your withdrawal is complete."
     >
       {'{{#if hasLegs}}'}
       {'{{#if feeOnly}}'}
@@ -66,7 +66,7 @@ export default function WithdrawalCompleted({
         <strong>Total paid: SGD {total}</strong>
       </Text>
       <Text>
-        Paid at: {date}
+        Completed at: {date}
         <br />
         Withdrawal ID: {withdrawalId}
       </Text>

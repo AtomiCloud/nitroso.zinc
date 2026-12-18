@@ -44,6 +44,10 @@ public class WithdrawalEmailService(
     {
       var gate = Gate(withdrawal, WithdrawalEmailKind.Completed);
       if (gate != null) return gate.Value;
+      // only a final snapshot: completed withdrawal, no active non-absorbed leg
+      if (withdrawal.Principal.Status.Status != WithdrawStatus.Completed
+          || legs.Any(l => !l.AbsorbedByFee && l.Status is WithdrawalEmailLegStatus.Pending or WithdrawalEmailLegStatus.Processing))
+        return EmailSendOutcome.SkippedNotFinal;
       var model = WithdrawalCompletedEmailModel.From(withdrawal, legs);
       if (model == null) return EmailSendOutcome.SkippedNothingToSend;
       if (legs.Any(l => l.Rail == WithdrawalEmailLegRail.PayNow && l.Status == WithdrawalEmailLegStatus.Completed
@@ -139,8 +143,10 @@ public class WithdrawalEmailService(
 
   private async Task<Result<EmailSendOutcome>> ClaimAndSend(Withdrawal w, WithdrawalEmailKind kind, SmtpEmailMessage message)
   {
+    // resolve the client first: a missing mailbox must not burn the once-only claim
+    var client = smtp.Get(SmtpProviders.Transactional);
     if (!await claims.Claim(w.Principal.Id, kind)) return EmailSendOutcome.SkippedAlreadySent;
-    var sent = await smtp.Get(SmtpProviders.Transactional).SendAsync(message);
+    var sent = await client.SendAsync(message);
     if (sent.IsFailure()) return sent.FailureOrDefault()!;
     return EmailSendOutcome.Sent;
   }

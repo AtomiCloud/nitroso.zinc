@@ -63,6 +63,8 @@ public enum EmailSendOutcome
   SkippedAlreadySent,
   SkippedNothingToSend,
   SkippedReceiptPending,
+  // the withdrawal is not Completed yet, or a non-absorbed leg is still Pending/Processing
+  SkippedNotFinal,
 }
 
 // Called by the pieces flow (Z6) after the money has committed. Failures are

@@ -24,6 +24,9 @@ public enum UpgradeCancelOutcome
   AlreadyCancelled,
   // not Pending, or not a legacy-flow withdrawal: left alone
   NotEligible,
+  // the wallet has more than one Pending withdrawal of the same amount: their equal-value
+  // reserved slices could be swapped on cancel, so they are reported and never cancelled
+  AmbiguousLineage,
   NotFound,
   Failed,
 }
@@ -83,11 +86,14 @@ public class WithdrawalUpgradeCancelService(
 
   private TimeProvider Clock => clock ?? TimeProvider.System;
 
-  private sealed record Plan(Guid Id, Withdrawal? Withdrawal, string? Error, bool Legacy = true)
+  public const string DeliveryFailed = "the notice email could not be delivered";
+  public const string AmbiguousReason = "ambiguous_lineage: the wallet has more than one Pending withdrawal of this amount";
+
+  private sealed record Plan(Guid Id, Withdrawal? Withdrawal, string? Error, bool Legacy = true, bool Ambiguous = false)
   {
     public bool Eligible => this.Withdrawal is { } w
       && w.Principal.Status.Status == WithdrawStatus.Pending
-      && this.Legacy;
+      && this.Legacy && !this.Ambiguous;
 
     public bool CancelledByTool => this.Withdrawal is { } w
       && w.Principal.Status.Status == WithdrawStatus.Cancel
@@ -152,9 +158,25 @@ public class WithdrawalUpgradeCancelService(
       var got = await scope.Run((withdrawals, _) => withdrawals.Get(id, null));
       if (got.IsFailure()) return new Plan(id, null, got.FailureOrDefault()!.Message);
       var w = got.SuccessOrDefault();
-      return new Plan(id, w, null, w == null || flow.IsLegacy(w));
+      var legacy = w == null || flow.IsLegacy(w);
+      return new Plan(id, w, null, legacy, legacy && w != null && await this.IsAmbiguous(w));
     }
     catch (Exception ex) { return new Plan(id, null, ex.Message); }
+  }
+
+  // More than one Pending withdrawal of the same amount in one wallet (counting ones outside this
+  // request): fail closed, also when the wallet's pending list cannot be read.
+  private async Task<bool> IsAmbiguous(Withdrawal w)
+  {
+    if (w.Principal.Status.Status != WithdrawStatus.Pending) return false;
+    try
+    {
+      var pending = await scope.Run((withdrawals, _) => withdrawals.Search(
+        new WithdrawalSearch { UserId = w.User.Id, Status = WithdrawStatus.Pending, Limit = 500 }));
+      if (pending.IsFailure()) return true;
+      return pending.SuccessOrDefault()!.Count(x => x.Record.Amount == w.Principal.Record.Amount) > 1;
+    }
+    catch (Exception) { return true; }
   }
 
   private static UpgradeCancelEntry Describe(Plan p, UpgradeCancelOutcome outcome, string? reason = null)
@@ -176,6 +198,7 @@ public class WithdrawalUpgradeCancelService(
   {
     if (p.Error != null) return Describe(p, UpgradeCancelOutcome.Failed, p.Error);
     if (p.Withdrawal == null) return Describe(p, UpgradeCancelOutcome.NotFound, "withdrawal not found");
+    if (p.Ambiguous) return Describe(p, UpgradeCancelOutcome.AmbiguousLineage, AmbiguousReason);
     if (p.Eligible) return Describe(p, UpgradeCancelOutcome.WouldCancel);
     if (p.CancelledByTool) return Describe(p, UpgradeCancelOutcome.AlreadyCancelled, "already cancelled by this tool");
     return Describe(p, UpgradeCancelOutcome.NotEligible, NotEligibleReason(p));
@@ -195,6 +218,7 @@ public class WithdrawalUpgradeCancelService(
     {
       if (p.CancelledByTool)
         return await scope.Run((withdrawals, mail) => Notify(withdrawals, mail, Describe(p, UpgradeCancelOutcome.AlreadyCancelled, "already cancelled by this tool"), p.Id));
+      if (p.Ambiguous) return Describe(p, UpgradeCancelOutcome.AmbiguousLineage, AmbiguousReason);
       if (!p.Eligible) return Describe(p, UpgradeCancelOutcome.NotEligible, NotEligibleReason(p));
 
       // the NORMAL cancel path: the reserved money returns to the same pieces.
@@ -229,13 +253,14 @@ public class WithdrawalUpgradeCancelService(
       if (w.Principal.Status.Status != WithdrawStatus.Cancel || w.Principal.Complete?.Note != Note)
         return entry with { EmailError = "the withdrawal is no longer cancelled by this tool; no notice sent" };
       var sent = await email.SendCancelledUpgrade(w);
+      // delivery diagnostics can echo the recipient address: the report only says it failed
       return sent.IsFailure()
-        ? entry with { EmailError = sent.FailureOrDefault()!.Message }
+        ? entry with { EmailError = DeliveryFailed }
         : entry with { Email = sent.SuccessOrDefault() };
     }
     catch (Exception ex)
     {
-      return entry with { EmailError = ex.Message };
+      return entry with { EmailError = DeliveryFailed };
     }
   }
 
@@ -247,7 +272,7 @@ public class WithdrawalUpgradeCancelService(
       var w = p.Withdrawal;
       sb.Append(p.Id).Append('|')
         .Append(w?.Principal.Status.Status.ToString() ?? "-").Append('|')
-        .Append(p.Legacy ? 'L' : 'P').Append('|')
+        .Append(p.Legacy ? 'L' : 'P').Append(p.Ambiguous ? 'A' : 'U').Append('|')
         .Append(w == null ? "-" : w.Principal.Record.Amount.ToString("0.########", CultureInfo.InvariantCulture)).Append('|')
         .Append(p.Eligible ? '1' : '0').Append('|')
         .Append(w != null && !string.IsNullOrWhiteSpace(w.User.Record.Email) ? '1' : '0').Append('|')

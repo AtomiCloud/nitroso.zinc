@@ -24,8 +24,11 @@ public class WithdrawalUpgradeCancelTests
   private static readonly Guid C = Guid.Parse("00000000-0000-0000-0000-00000000000c");
   private static readonly Guid Missing = Guid.Parse("00000000-0000-0000-0000-0000000000ff");
 
-  private static Withdrawal W(Guid id, WithdrawStatus status = WithdrawStatus.Pending, decimal amount = 50,
-    string? email = "u@example.com", bool notifications = true, string? note = null) => new()
+  private static Withdrawal W(Guid id, WithdrawStatus status = WithdrawStatus.Pending, decimal? amountOrNull = null,
+    string? email = "u@example.com", bool notifications = true, string? note = null) => WithAmount(id, status, amountOrNull ?? 100 + id.ToByteArray()[15], email, notifications, note);
+
+  // distinct default amounts per id: equal amounts in one wallet are (rightly) ambiguous
+  private static Withdrawal WithAmount(Guid id, WithdrawStatus status, decimal amount, string? email, bool notifications, string? note) => new()
   {
     Principal = new()
     {
@@ -58,6 +61,8 @@ public class WithdrawalUpgradeCancelTests
     public bool Pieces;
     public Clock Time { get; } = new();
     public IWithdrawalUpgradeCancelService Service = null!;
+    public bool SearchFails;
+    public string? EmailThrows;
     public int Scopes;
     public int OpenScopes;
     public int MaxOpenScopes;
@@ -88,6 +93,12 @@ public class WithdrawalUpgradeCancelTests
             done = done with { User = done.User with { Record = done.User.Record with { Email = H.EmailAfterCancel } } };
           H.Store[id] = done;
           return Task.FromResult<Result<WithdrawalPrincipal>>(done.Principal);
+        case nameof(IWithdrawalService.Search):
+          var search = (WithdrawalSearch)a![0]!;
+          if (H.SearchFails) return Task.FromResult<Result<IEnumerable<WithdrawalPrincipal>>>(new InvalidOperationException("search down"));
+          return Task.FromResult<Result<IEnumerable<WithdrawalPrincipal>>>(
+            H.Store.Values.Where(x => x.User.Id == search.UserId && x.Principal.Status.Status == search.Status)
+              .Select(x => x.Principal).ToArray());
         default: throw new InvalidOperationException("Unexpected service call " + m.Name);
       }
     }
@@ -99,6 +110,7 @@ public class WithdrawalUpgradeCancelTests
     public Task<Result<EmailSendOutcome>> SendPayNowDetailsRequired(Withdrawal w) => throw new NotSupportedException();
     public Task<Result<EmailSendOutcome>> SendCancelledUpgrade(Withdrawal w)
     {
+      if (h.EmailThrows != null) throw new IOException(h.EmailThrows);
       // same decisions as the real service: address + policy, then an at-most-once claim
       if (!WithdrawalEmailPolicy.HasAddress(w.User.Record)) return Task.FromResult<Result<EmailSendOutcome>>(EmailSendOutcome.SkippedNoEmail);
       if (!WithdrawalEmailPolicy.ShouldSend(w.User.Record, WithdrawalEmailKind.CancelledUpgrade)) return Task.FromResult<Result<EmailSendOutcome>>(EmailSendOutcome.SkippedOptOut);
@@ -138,7 +150,7 @@ public class WithdrawalUpgradeCancelTests
   [Fact]
   public async Task Dry_run_lists_every_id_and_writes_nothing()
   {
-    var h = Make(W(A, amount: 12.5m), W(B, WithdrawStatus.Processing), W(C, email: null));
+    var h = Make(W(A, amountOrNull: 12.5m), W(B, WithdrawStatus.Processing), W(C, email: null));
     var r = await Dry(h, A, B, C, Missing);
     r.DryRun.Should().BeTrue();
     r.ConfirmToken.Should().NotBeEmpty();
@@ -152,6 +164,52 @@ public class WithdrawalUpgradeCancelTests
     h.Cancels.Should().BeEmpty();
     h.Emails.Should().BeEmpty();
     h.Store.Values.Select(x => x.Principal.Status.Status).Should().Equal(WithdrawStatus.Pending, WithdrawStatus.Processing, WithdrawStatus.Pending);
+  }
+
+  [Fact]
+  public async Task Equal_amount_pending_withdrawals_in_one_wallet_are_ambiguous_and_never_cancelled()
+  {
+    // A and B have the same amount; the third equal-amount one is NOT in the request but still counts
+    var h = Make(W(A, amountOrNull: 40), W(B, amountOrNull: 40), W(C, amountOrNull: 41), W(Missing, amountOrNull: 41));
+    var r = await Dry(h, A, B, C);
+    r.Entries.Should().OnlyContain(e => e.Outcome == UpgradeCancelOutcome.AmbiguousLineage && !e.Eligible);
+    r.Entries.Should().OnlyContain(e => e.Reason!.StartsWith("ambiguous_lineage"));
+    var applied = (await h.Service.Run([A, B, C], false, r.ConfirmToken)).SuccessOrDefault()!;
+    applied.Entries.Should().OnlyContain(e => e.Outcome == UpgradeCancelOutcome.AmbiguousLineage);
+    h.Cancels.Should().BeEmpty();
+    h.Emails.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task A_unique_amount_is_cancelled_while_its_ambiguous_siblings_are_left_alone()
+  {
+    var h = Make(W(A, amountOrNull: 40), W(B, amountOrNull: 40), W(C, amountOrNull: 99));
+    var token = (await Dry(h, A, B, C)).ConfirmToken;
+    var r = (await h.Service.Run([A, B, C], false, token)).SuccessOrDefault()!;
+    r.Entries.ToDictionary(e => e.WithdrawalId, e => e.Outcome).Should().BeEquivalentTo(new Dictionary<Guid, UpgradeCancelOutcome>
+    {
+      [A] = UpgradeCancelOutcome.AmbiguousLineage, [B] = UpgradeCancelOutcome.AmbiguousLineage, [C] = UpgradeCancelOutcome.Cancelled,
+    });
+    h.Cancels.Should().Equal(C);
+  }
+
+  [Fact]
+  public async Task When_the_pending_list_cannot_be_read_everything_fails_closed()
+  {
+    var h = Make(W(A));
+    h.SearchFails = true;
+    (await Dry(h, A)).Entries[0].Outcome.Should().Be(UpgradeCancelOutcome.AmbiguousLineage);
+  }
+
+  [Fact]
+  public async Task Email_delivery_errors_are_reported_without_leaking_the_exception_text()
+  {
+    var h = Make(W(A));
+    h.EmailThrows = "550 rejected <someone@example.com>";
+    var token = (await Dry(h, A)).ConfirmToken;
+    var e = (await h.Service.Run([A], false, token)).SuccessOrDefault()!.Entries[0];
+    e.Outcome.Should().Be(UpgradeCancelOutcome.Cancelled);
+    e.EmailError.Should().Be(WithdrawalUpgradeCancelService.DeliveryFailed).And.NotContain("example.com");
   }
 
   [Fact]
@@ -262,11 +320,11 @@ public class WithdrawalUpgradeCancelTests
     h.FailCancel.Add(A);
     var token = (await Dry(h, A, B, C)).ConfirmToken;
     var scopesAfterDry = h.Scopes;
-    scopesAfterDry.Should().Be(3, "one read per id");
+    scopesAfterDry.Should().Be(6, "a read and a pending-list check per id");
     h.Scopes = 0;
     await h.Service.Run([A, B, C], false, token);
-    // 3 reads (plan) + 3 apply units of work, never nested or shared
-    h.Scopes.Should().Be(6);
+    // 3 reads + 3 pending-list checks (plan) + 3 apply units of work, never nested or shared
+    h.Scopes.Should().Be(9);
     h.MaxOpenScopes.Should().Be(1);
   }
 

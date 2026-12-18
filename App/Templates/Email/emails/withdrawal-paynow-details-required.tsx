@@ -31,7 +31,7 @@ export default function WithdrawalPayNowDetailsRequired({
         To pay that part by PayNow instead, please add your PayNow full name (as registered) and mobile number in the
         app.
       </Text>
-      <CallToAction href={`${baseUrl}/wallet`} text="Add PayNow details" />
+      <CallToAction href={`${baseUrl}/withdrawals/${withdrawalId}`} text="Add PayNow details" />
       <Text>Withdrawal ID: {withdrawalId}</Text>
     </EmailLayout>
   );

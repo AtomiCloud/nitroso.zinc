@@ -259,6 +259,18 @@ public class WithdrawalLegEmailTests
   }
 
   [Fact]
+  public async Task A_non_final_snapshot_is_never_sent_or_claimed()
+  {
+    var h = Harness();
+    (await h.Service.SendWithdrawalCompleted(W(), [Card(5), PayNow(5) with { Status = WithdrawalEmailLegStatus.Processing }]))
+      .SuccessOrDefault().Should().Be(EmailSendOutcome.SkippedNotFinal);
+    (await h.Service.SendWithdrawalCompleted(W(status: WithdrawStatus.Processing), [Card(5)]))
+      .SuccessOrDefault().Should().Be(EmailSendOutcome.SkippedNotFinal);
+    h.Smtp.Messages.Should().BeEmpty();
+    h.Claims.Claimed.Should().BeEmpty();
+  }
+
+  [Fact]
   public async Task Nothing_paid_sends_nothing()
   {
     var h = Harness();
@@ -393,7 +405,11 @@ public class WithdrawalLegEmailTests
     d.Should().NotContain("<b>x</b>");
     var h2 = Harness();
     await h2.Service.SendCancelledUpgrade(W(status: WithdrawStatus.Cancel));
-    var c = Text(await Render("withdrawal-cancelled-upgrade", h2.Renderer.LastVariables!));
+    var cancelledHtml = await Render("withdrawal-cancelled-upgrade", h2.Renderer.LastVariables!);
+    var c = Text(cancelledHtml);
+    // the buttons land on screens that exist in argon: /withdrawals/{id} and /withdrawals
+    d.Should().Contain("/withdrawals/22a4d164-ce43-47de-b54d-d64d4c648c8c\"").And.NotContain("/wallet\"");
+    cancelledHtml.Should().Contain("/withdrawals\"").And.NotContain("/wallet\"");
     c.Should().Contain("upgraded withdrawals").And.Contain("the money is back in your wallet")
       .And.Contain("Please request your withdrawal again").And.Contain("choose where each part of your money goes");
   }

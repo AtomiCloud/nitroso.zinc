@@ -29,7 +29,7 @@ export default function WithdrawalCancelledUpgrade({
         wallet.
       </Text>
       <Text>Please request your withdrawal again. You can now choose where each part of your money goes.</Text>
-      <CallToAction href={`${baseUrl}/wallet`} text="Request a withdrawal" />
+      <CallToAction href={`${baseUrl}/withdrawals`} text="Request a withdrawal" />
       <Text>Cancelled withdrawal ID: {withdrawalId}</Text>
     </EmailLayout>
   );

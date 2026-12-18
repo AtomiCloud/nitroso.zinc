@@ -1,6 +1,6 @@
 # Withdrawal by pieces — API contract (Z5 / Z6 / Z7 / A1)
 
-Status: **contract v1.4** — the source of truth for the zinc implementation
+Status: **contract v1.5** — the source of truth for the zinc implementation
 (Z5 quote, Z6 mixed-leg withdrawals, Z7 emails) and the argon screens (A1).
 Change it only by PR, and bump the version line.
 
@@ -190,7 +190,10 @@ slices return to the **same pieces**.
 ### `POST /api/v1/Withdrawal/{id}/approve`
 
 Body `{ "payeeName": null }` (optional override of `payNowFullName`, as today).
-Runs a fresh sync, then:
+Executes only the legs that are still `Pending`. Allowed when the withdrawal is
+`Pending`, or `Processing`/`RequireManualIntervention` with at least one
+Pending non-absorbed leg (e.g. the new PayNow leg after failover; nothing pays
+automatically). Runs a fresh sync, then:
 
 - refuses `409 sync_unverified` if any non-absorbed leg is unverified;
 - refuses `409 leg_rail_changed` if a Pending card leg no longer qualifies for

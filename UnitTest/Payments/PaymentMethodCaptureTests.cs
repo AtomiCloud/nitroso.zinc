@@ -225,7 +225,7 @@ public class PaymentMethodCaptureTests
         new AirwallexEventAdapter(),
         Calc(),
         logger ?? NullLogger<AirwallexWebhookService>.Instance,
-        lookup
+        methodLookup: lookup
       );
     }
 

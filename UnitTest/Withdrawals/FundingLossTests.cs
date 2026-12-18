@@ -145,6 +145,11 @@ public class FundingLossTests
     var w = new LegWorld(x => x.Card(1, 10m));
     (await Deliver(Handler(w, new RefundLookup(null)), Event("refund.received", "rfd_x", "", "dashboard-9", "RECEIVED"))).IsFailure().Should().BeTrue("lookup failed");
     (await Deliver(Handler(w), Event("refund.received", "rfd_x", "int_1", "dashboard-9", "RECEIVED", amount: 0m))).IsFailure().Should().BeTrue("no lookup wired");
+    // the gateway knows the refund but its answer is partial: still retried, never recorded blind or at zero
+    (await Deliver(Handler(w, new RefundLookup(Known("rfd_x", "int_1", null))), Event("refund.received", "rfd_x", "", "dashboard-9", "RECEIVED", amount: 0m)))
+      .IsFailure().Should().BeTrue("the gateway answer has no amount");
+    (await Deliver(Handler(w, new RefundLookup(Known("rfd_x", null, 7m))), Event("refund.received", "rfd_x", "", "dashboard-9", "RECEIVED", amount: 0m)))
+      .IsFailure().Should().BeTrue("the gateway answer has no intent");
     w.Losses.Recorded.Should().BeEmpty();
   }
 

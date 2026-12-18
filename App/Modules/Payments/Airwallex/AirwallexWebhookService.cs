@@ -492,6 +492,10 @@ public partial class AirwallexWebhookService(
       intent = string.IsNullOrWhiteSpace(got.PaymentIntentId) ? intent : got.PaymentIntentId;
       amount = got.Amount ?? amount;
       currency = NullIfBlank(got.Currency) ?? currency;
+      // the canonical record must name the intent and the amount: a partial answer is retried, never
+      // recorded blind (no owner) or at zero (the reconciled-fragment exemption could not match it)
+      if (string.IsNullOrWhiteSpace(intent) || amount == null)
+        return new PayoutPokeInfraException("refund evidence is incomplete on the gateway (intent or amount missing)");
     }
     if (string.IsNullOrWhiteSpace(objectId) || string.IsNullOrWhiteSpace(intent))
     {

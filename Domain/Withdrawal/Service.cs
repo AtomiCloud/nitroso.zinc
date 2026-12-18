@@ -52,6 +52,22 @@ public class WithdrawalService(
     int refundWindowDays = DefaultRefundWindowDays
   )
   {
+    // PayNow pays a named account holder: the customer must give the payee's
+    // full legal name up front (stored, then used at approval unless an admin
+    // overrides it). Card refunds return to the funding cards, so any name is
+    // ignored there.
+    if (record.Method == WithdrawalMethod.PayNow)
+    {
+      var name = PayNowTransferFields.NormalizePayeeName(record.PayeeName);
+      if (name is null)
+        return Task.FromResult((Result<WithdrawalPrincipal>)PayeeNameException.RequiredOnRequest());
+      if (!PayNowTransferFields.ValidCustomerPayeeName(name))
+        return Task.FromResult((Result<WithdrawalPrincipal>)PayeeNameException.InvalidOnRequest());
+      record = record with { PayeeName = name };
+    }
+    else
+      record = record with { PayeeName = null };
+
     var withdrawalId = Guid.NewGuid();
     return transactionManager.Start(
       () =>

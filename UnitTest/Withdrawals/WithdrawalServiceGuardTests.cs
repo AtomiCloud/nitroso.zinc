@@ -150,6 +150,27 @@ public class WithdrawalServiceGuardTests
   }
 
   [Fact]
+  public async Task Approve_without_override_pays_the_name_the_customer_stored()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    w = w with { Principal = w.Principal with { Record = w.Principal.Record with { PayeeName = "Nguyễn Văn An" } } };
+    var (service, repo, _, _, gateway) = Make(w);
+    (await service.Approve(w.Principal.Id)).IsSuccess().Should().BeTrue();
+    gateway.Requests.Single().PayeeName.Should().Be("Nguyễn Văn An");
+    (await repo.Get(w.Principal.Id, null)).SuccessOrDefault()!.Principal.Record.PayeeName.Should().Be("Nguyễn Văn An");
+  }
+
+  [Fact]
+  public async Task Approve_override_replaces_the_stored_name()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    var (service, repo, _, _, gateway) = Make(w);
+    (await service.Approve(w.Principal.Id, payeeName: "Tan Jane Ann (Mrs)")).IsSuccess().Should().BeTrue();
+    gateway.Requests.Single().PayeeName.Should().Be("Tan Jane Ann (Mrs)");
+    (await repo.Get(w.Principal.Id, null)).SuccessOrDefault()!.Principal.Record.PayeeName.Should().Be("Tan Jane Ann (Mrs)");
+  }
+
+  [Fact]
   public async Task FallbackOnly_still_allows_approval_of_existing_paynow_withdrawals()
   {
     var w = WithdrawalWith(WithdrawStatus.Pending);

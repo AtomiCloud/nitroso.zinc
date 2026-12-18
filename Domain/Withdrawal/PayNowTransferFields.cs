@@ -18,8 +18,24 @@ public static class PayNowTransferFields
       : FormattableString.Invariant($"BB WITHDRAWAL ${gross - fee:0.00} {id.ToString()[..8]}");
     return (reference, remarks);
   }
-  public static bool ValidPayeeName(string name) => name.Length is >= 2 and <= 140
-    && Regex.IsMatch(name, @"\A[\p{L}\p{M} .,'/@&()\-]+\z")
+  public static bool ValidPayeeName(string name) => ValidPayeeName(name, AdminPayeeName);
+  // Customer-entered names (withdrawal request) use the owner's narrower
+  // set: letters in any script (with combining marks), spaces and . , ' -
+  public static bool ValidCustomerPayeeName(string name) => ValidPayeeName(name, CustomerPayeeName);
+  // Trim, collapse internal whitespace runs to one space and NFC-normalize.
+  // Null when nothing is left.
+  public static string? NormalizePayeeName(string? name)
+  {
+    if (name is null)
+      return null;
+    var collapsed = Whitespace.Replace(name.Trim(), " ").Normalize();
+    return collapsed.Length == 0 ? null : collapsed;
+  }
+  private static readonly Regex AdminPayeeName = new(@"\A[\p{L}\p{M} .,'/@&()\-]+\z", RegexOptions.Compiled);
+  private static readonly Regex CustomerPayeeName = new(@"\A[\p{L}\p{M} .,'\-]+\z", RegexOptions.Compiled);
+  private static readonly Regex Whitespace = new(@"\s+", RegexOptions.Compiled);
+  private static bool ValidPayeeName(string name, Regex allowed) => name.Length is >= 2 and <= 140
+    && allowed.IsMatch(name)
     && name.Any(char.IsLetter);
   public static string Mask(string? number) => number is { Length: >= 4 } ? "****" + number[^4..] : "****";
 }

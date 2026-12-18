@@ -1,10 +1,12 @@
 using System.Reflection;
 using System.Security.Claims;
 using System.Text.Json;
+using App.Error.V1;
 using App.Modules.Withdrawals.API.V1;
 using App.StartUp.Options;
 using App.StartUp.Services.Auth;
 using CSharp_Result;
+using Domain.Exceptions;
 using Domain.Withdrawal;
 using FluentAssertions;
 using Microsoft.AspNetCore.Http;
@@ -106,6 +108,33 @@ public class WithdrawalResponsePrivacyTests
     payout.ToRes().LastError.Should().BeNull();
   }
 
+  [Theory]
+  [InlineData(true, "payee_name_required")]
+  [InlineData(false, "payee_name_invalid")]
+  public async Task Create_payee_name_failures_are_a_400_payee_name_problem(bool required, string code)
+  {
+    var service = DispatchProxy.Create<IWithdrawalService, ServiceProxy>();
+    var proxy = (ServiceProxy)(object)service;
+    proxy.Withdrawal = Example();
+    proxy.CreateFailure = required ? PayeeNameException.RequiredOnRequest() : PayeeNameException.InvalidOnRequest();
+    var controller = new WithdrawalController(
+      service, new(), new(), new(), new(), new(), new(),
+      new WithdrawalImageEnricher(new NoFilesStorage()), null!, null!,
+      new Snapshot<WithdrawalOption>(new()), new Auth("customer"));
+    controller.ControllerContext = new ControllerContext {
+      HttpContext = new DefaultHttpContext {
+        User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, UserId)], "test")),
+      },
+    };
+
+    var response = await controller.Create(UserId, new(100, "91234567", "PayNow"));
+
+    response.Result.Should().BeOfType<StatusCodeResult>().Which.StatusCode.Should().Be(400);
+    var problem = controller.HttpContext.Items["DomainProblemContext"].Should().BeOfType<PayeeNameProblem>().Which;
+    problem.Code.Should().Be(code);
+    problem.Id.Should().Be(code);
+  }
+
   private static object Body<T>(ActionResult<T> response) =>
     response.Result.Should().BeOfType<OkObjectResult>().Subject.Value!;
 
@@ -125,12 +154,15 @@ public class WithdrawalResponsePrivacyTests
   public class ServiceProxy : DispatchProxy
   {
     public Withdrawal Withdrawal { get; set; } = null!;
+    public Exception? CreateFailure { get; set; }
     public List<string> Calls { get; } = [];
     protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
     {
       var method = targetMethod!.Name;
       Calls.Add(method);
       return method switch {
+        nameof(IWithdrawalService.Create) when CreateFailure != null =>
+          Task.FromResult<Result<WithdrawalPrincipal>>(CreateFailure),
         nameof(IWithdrawalService.Cancel) or nameof(IWithdrawalService.Create) =>
           Task.FromResult<Result<WithdrawalPrincipal>>(Withdrawal.Principal),
         nameof(IWithdrawalService.Get) => Task.FromResult<Result<Withdrawal?>>(Withdrawal),

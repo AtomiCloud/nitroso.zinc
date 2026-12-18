@@ -135,6 +135,43 @@ public class WithdrawalResponsePrivacyTests
     problem.Id.Should().Be(code);
   }
 
+  [Theory]
+  [InlineData("tin", WithdrawalMethod.PayNow, true, 403)]
+  [InlineData("admin", WithdrawalMethod.PayNow, false, 200)]
+  // fails closed: a caller that is not plainly an admin counts as a machine
+  [InlineData("owner", WithdrawalMethod.PayNow, true, 403)]
+  [InlineData("tin", WithdrawalMethod.CardRefund, true, 200)]
+  [InlineData("admin", WithdrawalMethod.CardRefund, false, 200)]
+  public async Task Approve_marks_tin_as_a_machine_caller_and_paynow_refusal_is_403(
+    string role, WithdrawalMethod method, bool byMachine, int status)
+  {
+    var service = DispatchProxy.Create<IWithdrawalService, ServiceProxy>();
+    var proxy = (ServiceProxy)(object)service;
+    var w = Example();
+    proxy.Withdrawal = w with { Principal = w.Principal with { Record = w.Principal.Record with { Method = method } } };
+    var controller = new WithdrawalController(
+      service, new(), new(), new(), new(), new(), new(),
+      new WithdrawalImageEnricher(new NoFilesStorage()), null!, null!,
+      new Snapshot<WithdrawalOption>(new()), new Auth(role));
+    controller.ControllerContext = new ControllerContext {
+      HttpContext = new DefaultHttpContext {
+        User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, UserId)], "test")),
+      },
+    };
+
+    var response = await controller.Approve(proxy.Withdrawal.Principal.Id);
+
+    proxy.ApproveByMachine.Should().Be(byMachine);
+    if (status == 200)
+    {
+      response.Result.Should().BeOfType<OkObjectResult>();
+      return;
+    }
+    response.Result.Should().BeOfType<StatusCodeResult>().Which.StatusCode.Should().Be(403);
+    controller.HttpContext.Items["DomainProblemContext"].Should().BeOfType<PayNowRequiresAdmin>()
+      .Which.Code.Should().Be("paynow_requires_admin");
+  }
+
   private static object Body<T>(ActionResult<T> response) =>
     response.Result.Should().BeOfType<OkObjectResult>().Subject.Value!;
 
@@ -155,12 +192,14 @@ public class WithdrawalResponsePrivacyTests
   {
     public Withdrawal Withdrawal { get; set; } = null!;
     public Exception? CreateFailure { get; set; }
+    public bool? ApproveByMachine { get; private set; }
     public List<string> Calls { get; } = [];
     protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
     {
       var method = targetMethod!.Name;
       Calls.Add(method);
       return method switch {
+        nameof(IWithdrawalService.Approve) => Approve((bool)args![3]!),
         nameof(IWithdrawalService.Create) when CreateFailure != null =>
           Task.FromResult<Result<WithdrawalPrincipal>>(CreateFailure),
         nameof(IWithdrawalService.Cancel) or nameof(IWithdrawalService.Create) =>
@@ -169,6 +208,15 @@ public class WithdrawalResponsePrivacyTests
         nameof(IWithdrawalService.Search) => Task.FromResult<Result<IEnumerable<WithdrawalPrincipal>>>(new[] { Withdrawal.Principal }),
         _ => throw new InvalidOperationException("Unexpected service call: " + method),
       };
+    }
+    private Task<Result<WithdrawalPrincipal>> Approve(bool byMachine)
+    {
+      ApproveByMachine = byMachine;
+      // mirrors WithdrawalService.Approve's machine-caller guard
+      return Task.FromResult<Result<WithdrawalPrincipal>>(
+        byMachine && Withdrawal.Principal.Record.Method == WithdrawalMethod.PayNow
+          ? (Result<WithdrawalPrincipal>)new PayNowApprovalRequiresAdminException()
+          : Withdrawal.Principal);
     }
   }
 

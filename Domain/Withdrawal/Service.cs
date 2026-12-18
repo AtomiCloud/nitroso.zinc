@@ -424,7 +424,8 @@ public class WithdrawalService(
   public async Task<Result<WithdrawalPrincipal>> Approve(
     Guid id,
     int refundWindowDays = DefaultRefundWindowDays,
-    string? payeeName = null
+    string? payeeName = null,
+    bool byMachine = false
   )
   {
     // Phase 1 (claim): Pending -> Processing with a fresh attempt number, in
@@ -442,6 +443,11 @@ public class WithdrawalService(
           .ThenAwait(w =>
           {
             var status = w.Principal.Status.Status;
+            // Owner rule: a human admin approves every PayNow payout (first
+            // send and re-drive). The machine identity (tin's sweep) may only
+            // approve card refunds.
+            if (byMachine && w.Principal.Record.Method == WithdrawalMethod.PayNow)
+              return Task.FromResult((Result<(Withdrawal, WithdrawalPayout, bool)>)new PayNowApprovalRequiresAdminException());
             var redrive =
               (status == WithdrawStatus.Processing
                 || (status == WithdrawStatus.RequireManualIntervention && w.Principal.Record.Method == WithdrawalMethod.PayNow))
@@ -461,7 +467,9 @@ public class WithdrawalService(
                 "This payout failed after settlement and requires manual finance reconciliation.", status, WithdrawalOperations.Approve));
             if (w.Principal.Record.Method == WithdrawalMethod.PayNow)
             {
-              var name = payeeName?.Trim().Normalize() ?? w.Principal.Record.PayeeName;
+              // A blank override falls back to the stored (customer) name; a
+              // given one is cleaned up exactly like the customer's.
+              var name = PayNowTransferFields.NormalizePayeeName(payeeName) ?? w.Principal.Record.PayeeName;
               if (string.IsNullOrWhiteSpace(name))
                 return Task.FromResult((Result<(Withdrawal, WithdrawalPayout, bool)>)new PayeeNameException(true));
               if (!PayNowTransferFields.ValidPayeeName(name))

@@ -34,8 +34,38 @@ public static class PayNowTransferFields
   private static readonly Regex AdminPayeeName = new(@"\A[\p{L}\p{M} .,'/@&()\-]+\z", RegexOptions.Compiled);
   private static readonly Regex CustomerPayeeName = new(@"\A[\p{L}\p{M} .,'\-]+\z", RegexOptions.Compiled);
   private static readonly Regex Whitespace = new(@"\s+", RegexOptions.Compiled);
+  // Letters that render as nothing: Hangul fillers (category Lo, so \p{L}
+  // would admit them) and default-ignorable marks (CGJ, variation selectors,
+  // Mongolian FVS, Khmer inherent vowels). A name made of these looks blank.
+  private static readonly Regex Invisible = new(@"[\u115F\u1160\u3164\uFFA0\u034F\u17B4\u17B5\u180B-\u180F\uFE00-\uFE0F]", RegexOptions.Compiled);
+  public const int MaxMarksPerLetter = 3;
+  // Shared by the customer and admin rules; only the punctuation set differs.
   private static bool ValidPayeeName(string name, Regex allowed) => name.Length is >= 2 and <= 140
     && allowed.IsMatch(name)
-    && name.Any(char.IsLetter);
+    && !Invisible.IsMatch(name)
+    && char.IsLetter(name[0])
+    && MarksStayOnLetters(name);
+  // Every combining mark must sit on a letter (not a space or punctuation),
+  // at most MaxMarksPerLetter stacked on any one letter.
+  private static bool MarksStayOnLetters(string name)
+  {
+    var onLetter = false;
+    var marks = 0;
+    foreach (var c in name)
+    {
+      var category = char.GetUnicodeCategory(c);
+      if (category is UnicodeCategory.NonSpacingMark or UnicodeCategory.SpacingCombiningMark or UnicodeCategory.EnclosingMark)
+      {
+        if (!onLetter || ++marks > MaxMarksPerLetter)
+          return false;
+      }
+      else
+      {
+        onLetter = char.IsLetter(c);
+        marks = 0;
+      }
+    }
+    return true;
+  }
   public static string Mask(string? number) => number is { Length: >= 4 } ? "****" + number[^4..] : "****";
 }

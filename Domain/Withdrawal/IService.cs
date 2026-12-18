@@ -55,7 +55,10 @@ public interface IWithdrawalService
   Task<Result<WithdrawalPrincipal>> Approve(
     Guid id,
     int refundWindowDays = DefaultRefundWindowDays,
-    string? payeeName = null
+    string? payeeName = null,
+    // true when the caller is the machine identity (tin), not a human admin:
+    // PayNow approval is then refused with PayNowApprovalRequiresAdminException
+    bool byMachine = false
   );
 
   Task<Result<WithdrawalPrincipal>> RecordPayoutProgress(Guid id, int? attempt, string? transferId,

@@ -154,6 +154,54 @@ public class PayNowTransferTests
   public void Customer_names_reject_digits_emoji_symbols_and_letterless_input(string name) =>
     PayNowTransferFields.ValidCustomerPayeeName(name).Should().BeFalse();
 
+  // Names that render blank or garble: Hangul fillers, default-ignorables,
+  // a leading non-letter, marks off a letter. Both rules refuse them.
+  [Theory]
+  [InlineData("\u3164\u3164")]
+  [InlineData("\u115F\u1160")]
+  [InlineData("Jane\u3164Tan")]
+  [InlineData("\uFFA0Jane")]
+  [InlineData("Jane\uFE0FTan")]
+  [InlineData("Jane\uFE00Tan")]
+  [InlineData("Jane\u034FTan")]
+  [InlineData("Jane\u180BTan")]
+  [InlineData("Jane\u180FTan")]
+  [InlineData("Jane\u17B4Tan")]
+  [InlineData("Jane\u17B5Tan")]
+  [InlineData("Jane\u200BTan")]
+  [InlineData("Jane\u200DTan")]
+  [InlineData("Jane\u202ETan")]
+  [InlineData("Jane\u0000Tan")]
+  [InlineData("\u0301Jane")]
+  [InlineData(" Jane")]
+  [InlineData(".Jane")]
+  [InlineData("'Jane")]
+  [InlineData("-Jane")]
+  [InlineData("Jane \u0301Tan")]
+  [InlineData("Jane.\u0301Tan")]
+  [InlineData("Ja\u0301\u0302\u0303\u0304ne")]
+  public void Both_rules_reject_invisible_and_mark_abuse(string name)
+  {
+    PayNowTransferFields.ValidCustomerPayeeName(name).Should().BeFalse();
+    PayNowTransferFields.ValidPayeeName(name).Should().BeFalse();
+  }
+
+  [Fact]
+  public void Both_rules_reject_a_letter_buried_under_100_accents()
+  {
+    var name = "J" + new string('\u0301', 100);
+    PayNowTransferFields.ValidCustomerPayeeName(name).Should().BeFalse();
+    PayNowTransferFields.ValidPayeeName(name).Should().BeFalse();
+  }
+
+  [Fact]
+  public void Up_to_three_marks_on_one_letter_are_fine()
+  {
+    var name = "Ja\u0301\u0302\u0303ne";
+    PayNowTransferFields.ValidCustomerPayeeName(name).Should().BeTrue();
+    PayNowTransferFields.ValidPayeeName(name).Should().BeTrue();
+  }
+
   [Fact]
   public void Customer_name_length_is_2_to_140()
   {
@@ -162,7 +210,7 @@ public class PayNowTransferTests
   }
 
   [Theory]
-  [InlineData("(Jane) Tan")]
+  [InlineData("Tan (Jane)")]
   [InlineData("A@B & C/D")]
   public void Admin_rule_still_allows_its_wider_set(string name) =>
     PayNowTransferFields.ValidPayeeName(name).Should().BeTrue();

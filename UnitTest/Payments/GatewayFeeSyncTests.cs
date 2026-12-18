@@ -248,4 +248,104 @@ public class GatewayFeeSyncTests
     r.SuccessOrDefault().Synced.Should().Be(GatewayFeeSyncService.MaxSourcesPerSync);
     r.SuccessOrDefault().HasMore.Should().BeTrue();
   }
+
+  // ---- 429: back off, then stop the batch early ----
+
+  private sealed class CountingGateway(Func<string, int, Result<IEnumerable<GatewayFeeLine>>> answer)
+    : IGatewayFeeSource
+  {
+    public List<string> Calls { get; } = [];
+
+    public Task<Result<IEnumerable<GatewayFeeLine>>> BySource(PendingFeeSource source)
+    {
+      this.Calls.Add(source.SourceId);
+      return Task.FromResult(answer(source.SourceId, this.Calls.Count(c => c == source.SourceId)));
+    }
+  }
+
+  private static GatewayCallPacer Pacer(List<TimeSpan> waits) =>
+    new(
+      new GatewayPacing { Spacing = TimeSpan.FromMilliseconds(100), MaxRetries = 3, BaseBackoff = TimeSpan.FromSeconds(1) },
+      (t, _) =>
+      {
+        waits.Add(t);
+        return Task.CompletedTask;
+      }
+    );
+
+  [Fact]
+  public async Task A_persistent_429_stops_the_batch_and_leaves_the_rest_pending()
+  {
+    var repo = new FakeRepo
+    {
+      Pending =
+      [
+        Source("ok_1", GatewayFeeSourceType.Payment),
+        Source("throttled", GatewayFeeSourceType.Refund),
+        Source("later_1", GatewayFeeSourceType.Transfer),
+        Source("later_2", GatewayFeeSourceType.Payment),
+      ],
+    };
+    var gateway = new CountingGateway((id, _) =>
+      id == "throttled"
+        ? new GatewayRateLimitedException("Airwallex financial transaction listing failed (429)")
+        : new[] { Line($"ft_{id}") }.AsEnumerable().ToResult()
+    );
+    var waits = new List<TimeSpan>();
+
+    var r = await new GatewayFeeSyncService(repo, gateway, NullLogger<GatewayFeeSyncService>.Instance, Pacer(waits))
+      .Sync(new GatewayFeeSyncQuery());
+
+    var result = r.SuccessOrDefault();
+    result.RateLimited.Should().BeTrue();
+    result.HasMore.Should().BeTrue("the unreached sources are still pending");
+    result.Synced.Should().Be(1);
+    result.Missing.Should().Equal("throttled");
+    gateway.Calls.Should().Equal("ok_1", "throttled", "throttled", "throttled", "throttled");
+    waits.Should().Equal(
+      TimeSpan.FromMilliseconds(100),
+      TimeSpan.FromSeconds(1),
+      TimeSpan.FromSeconds(2),
+      TimeSpan.FromSeconds(4)
+    );
+    repo.Upserted.Select(x => x.SourceId).Should().Equal("ok_1");
+  }
+
+  [Fact]
+  public async Task A_429_that_clears_on_retry_is_synced_normally()
+  {
+    var repo = new FakeRepo { Pending = [Source("int_1", GatewayFeeSourceType.Payment)] };
+    var gateway = new CountingGateway((id, n) =>
+      n == 1 ? new GatewayRateLimitedException("429", TimeSpan.FromSeconds(3)) : new[] { Line("ft_1") }.AsEnumerable().ToResult()
+    );
+    var waits = new List<TimeSpan>();
+
+    var r = await new GatewayFeeSyncService(repo, gateway, NullLogger<GatewayFeeSyncService>.Instance, Pacer(waits))
+      .Sync(new GatewayFeeSyncQuery());
+
+    r.SuccessOrDefault().Synced.Should().Be(1);
+    r.SuccessOrDefault().RateLimited.Should().BeFalse();
+    waits.Should().Equal(new[] { TimeSpan.FromSeconds(3) }, "the gateway's Retry-After wins over the backoff");
+  }
+
+  [Fact]
+  public async Task A_non_429_failure_keeps_going_with_the_batch()
+  {
+    var repo = new FakeRepo
+    {
+      Pending = [Source("bad", GatewayFeeSourceType.Transfer), Source("good", GatewayFeeSourceType.Payment)],
+    };
+    var gateway = new CountingGateway((id, _) =>
+      id == "bad" ? new HttpRequestException("boom") : new[] { Line("ft_ok") }.AsEnumerable().ToResult()
+    );
+    var waits = new List<TimeSpan>();
+
+    var r = await new GatewayFeeSyncService(repo, gateway, NullLogger<GatewayFeeSyncService>.Instance, Pacer(waits))
+      .Sync(new GatewayFeeSyncQuery());
+
+    r.SuccessOrDefault().RateLimited.Should().BeFalse();
+    r.SuccessOrDefault().Synced.Should().Be(1);
+    r.SuccessOrDefault().Missing.Should().Equal("bad");
+    gateway.Calls.Should().Equal("bad", "good");
+  }
 }

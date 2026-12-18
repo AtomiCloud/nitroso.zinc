@@ -1,4 +1,5 @@
 using CSharp_Result;
+using Domain.Payment;
 using Domain.Withdrawal;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -118,12 +119,95 @@ public class RefundArnBackfillTests
     repo.Get(fragment.Id).AcquirerReferenceNumber.Should().BeNull();
   }
 
-  private static async Task<RefundArnBackfillReport> Drain(FakeRepo repo, FakeGateway gateway)
+  // ---- 429: back off, then stop the drain early ----
+
+  private static GatewayCallPacer Pacer(List<TimeSpan> waits) =>
+    new(
+      new GatewayPacing
+      {
+        Spacing = TimeSpan.FromMilliseconds(100),
+        MaxRetries = 3,
+        BaseBackoff = TimeSpan.FromSeconds(1),
+      },
+      (t, _) =>
+      {
+        waits.Add(t);
+        return Task.CompletedTask;
+      }
+    );
+
+  [Fact]
+  public async Task A_persistent_429_backs_off_then_stops_the_drain_leaving_the_rest_pending()
+  {
+    var repo = new FakeRepo();
+    var first = repo.AddSettled("rf_1", Now.AddDays(-30));
+    var throttled = repo.AddSettled("rf_2", Now.AddDays(-29));
+    var untouched = repo.AddSettled("rf_3", Now.AddDays(-28));
+    var gateway = new FakeGateway { Arns = { ["rf_1"] = "arn-1", ["rf_3"] = "arn-3" }, RateLimited = { "rf_2" } };
+    var waits = new List<TimeSpan>();
+
+    var report = await Drain(repo, gateway, Pacer(waits));
+
+    report.RateLimited.Should().BeTrue();
+    report.Captured.Should().Be(1);
+    gateway.Looked.Should().Equal(["rf_1", "rf_2", "rf_2", "rf_2", "rf_2"], "1 call + 3 retries, then stop");
+    waits.Should().Equal(
+      TimeSpan.FromMilliseconds(100),
+      TimeSpan.FromSeconds(1),
+      TimeSpan.FromSeconds(2),
+      TimeSpan.FromSeconds(4)
+    );
+    repo.Get(first.Id).AcquirerReferenceNumber.Should().Be("arn-1");
+    repo.Get(throttled.Id).AcquirerReferenceNumber.Should().BeNull();
+    repo.Get(untouched.Id).AcquirerReferenceNumber.Should().BeNull("left for the next run");
+  }
+
+  [Fact]
+  public async Task A_429_that_clears_lets_the_drain_continue()
+  {
+    var repo = new FakeRepo();
+    var a = repo.AddSettled("rf_1", Now.AddDays(-30));
+    var b = repo.AddSettled("rf_2", Now.AddDays(-29));
+    var gateway = new FakeGateway { Arns = { ["rf_1"] = "arn-1", ["rf_2"] = "arn-2" }, RateLimitedOnce = { "rf_1" } };
+    var waits = new List<TimeSpan>();
+
+    var report = await Drain(repo, gateway, Pacer(waits));
+
+    report.RateLimited.Should().BeFalse();
+    report.Captured.Should().Be(2);
+    repo.Get(a.Id).AcquirerReferenceNumber.Should().Be("arn-1");
+    repo.Get(b.Id).AcquirerReferenceNumber.Should().Be("arn-2");
+  }
+
+  [Fact]
+  public async Task A_non_429_failure_is_still_skipped_without_retry_or_stop()
+  {
+    var repo = new FakeRepo();
+    repo.AddSettled("rf_1", Now.AddDays(-30));
+    var ok = repo.AddSettled("rf_2", Now.AddDays(-29));
+    var gateway = new FakeGateway { Failing = { "rf_1" }, Arns = { ["rf_2"] = "arn-2" } };
+    var waits = new List<TimeSpan>();
+
+    var report = await Drain(repo, gateway, Pacer(waits));
+
+    report.RateLimited.Should().BeFalse();
+    report.Pending.Should().Be(1);
+    gateway.Looked.Should().Equal(["rf_1", "rf_2"]);
+    waits.Should().Equal(TimeSpan.FromMilliseconds(100));
+    repo.Get(ok.Id).AcquirerReferenceNumber.Should().Be("arn-2");
+  }
+
+  private static async Task<RefundArnBackfillReport> Drain(
+    FakeRepo repo,
+    FakeGateway gateway,
+    GatewayCallPacer? pacer = null
+  )
   {
     var runner = new RefundArnBackfillRunner(
       repo,
       gateway,
-      NullLogger<RefundArnBackfillRunner>.Instance
+      NullLogger<RefundArnBackfillRunner>.Instance,
+      pacer
     );
     var result = await runner.Drain(Now, RefundArnBackfillRunner.MaxBatchesPerRun);
     result.IsSuccess().Should().BeTrue();
@@ -137,6 +221,12 @@ public class RefundArnBackfillTests
     public Dictionary<string, string> Arns { get; } = [];
 
     public HashSet<string> Failing { get; } = [];
+
+    // always HTTP 429
+    public HashSet<string> RateLimited { get; } = [];
+
+    // HTTP 429 on the first lookup only
+    public HashSet<string> RateLimitedOnce { get; } = [];
 
     public List<string> Looked { get; } = [];
 
@@ -152,6 +242,8 @@ public class RefundArnBackfillTests
     public Task<Result<RefundStatus>> GetRefundStatus(string refundId)
     {
       Looked.Add(refundId);
+      if (RateLimited.Contains(refundId) || RateLimitedOnce.Remove(refundId))
+        return Task.FromResult<Result<RefundStatus>>(new GatewayRateLimitedException("429"));
       if (Failing.Contains(refundId))
         return Task.FromResult<Result<RefundStatus>>(new HttpRequestException("gateway timeout"));
       return Task.FromResult<Result<RefundStatus>>(

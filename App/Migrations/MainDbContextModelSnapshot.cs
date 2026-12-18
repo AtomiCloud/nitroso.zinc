@@ -334,6 +334,20 @@ namespace App.Migrations
                     b.ToTable("PrioritySettings");
                 });
 
+            modelBuilder.Entity("App.Modules.Common.BackgroundJobRunData", b =>
+                {
+                    b.Property<string>("JobKey")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<DateTime>("LastStartedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("JobKey");
+
+                    b.ToTable("BackgroundJobRuns");
+                });
+
             modelBuilder.Entity("App.Modules.Costs.Data.CostData", b =>
                 {
                     b.Property<Guid>("Id")

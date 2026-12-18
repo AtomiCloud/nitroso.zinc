@@ -16,6 +16,10 @@ public record WithdrawalSearch
 
   public WithdrawStatus? Status { get; init; }
 
+  // any of these statuses, matched in the SAME query (one statement reads one
+  // database snapshot); combined with Status when both are set
+  public IReadOnlyCollection<WithdrawStatus>? Statuses { get; init; }
+
   public DateOnly? Before { get; init; }
 
   public DateOnly? After { get; init; }

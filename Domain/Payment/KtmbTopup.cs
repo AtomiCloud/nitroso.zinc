@@ -199,10 +199,13 @@ public record KtmbTopupSweepReport
 public class KtmbTopupSweep(
   IKtmbTopupRepository repo,
   IKtmbTopupSource gateway,
-  ILogger<KtmbTopupSweep> logger
+  ILogger<KtmbTopupSweep> logger,
+  GatewayCallPacer? pacer = null
 )
 {
-  public async Task<Result<KtmbTopupSweepReport>> Sweep(DateTime nowUtc)
+  private readonly GatewayCallPacer pacer = pacer ?? new GatewayCallPacer(GatewayPacing.None);
+
+  public async Task<Result<KtmbTopupSweepReport>> Sweep(DateTime nowUtc, CancellationToken ct = default)
   {
     return await repo
       .LatestGatewayPostedAt()
@@ -215,8 +218,8 @@ public class KtmbTopupSweep(
           nowUtc,
           watermark
         );
-        return gateway
-          .InRange(from, nowUtc)
+        return this
+          .pacer.Call(() => gateway.InRange(from, nowUtc), ct)
           .ThenAwait(lines => repo.Upsert(lines.Select(KtmbTopupSweepPlanner.ToRecord)))
           .Then(
             wrote => new KtmbTopupSweepReport

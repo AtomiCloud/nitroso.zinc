@@ -330,6 +330,20 @@ public class WithdrawalCardRefundTests
   }
 
   [Fact]
+  public async Task Machine_caller_may_still_approve_a_card_refund()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    var h = Make(w);
+    h.Refunds.FundingPayments = [Payment(200m, 10, "int_A")];
+
+    var result = await h.Service.Approve(w.Principal.Id, byMachine: true);
+
+    result.IsSuccess().Should().BeTrue();
+    h.Gateway.Requests.Should().ContainSingle();
+    h.PayNowGateway.Requests.Should().BeEmpty();
+  }
+
+  [Fact]
   public async Task Approve_card_refund_with_shrunken_pool_reverts_to_pending()
   {
     // the pool covered the amount at creation but shrank before approval

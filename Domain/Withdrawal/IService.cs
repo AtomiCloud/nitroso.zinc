@@ -55,11 +55,14 @@ public interface IWithdrawalService
   Task<Result<WithdrawalPrincipal>> Approve(
     Guid id,
     int refundWindowDays = DefaultRefundWindowDays,
-    string? payeeName = null
+    string? payeeName = null,
+    // true when the caller is the machine identity (tin), not a human admin:
+    // PayNow approval is then refused with PayNowApprovalRequiresAdminException
+    bool byMachine = false
   );
 
   Task<Result<WithdrawalPrincipal>> Approve(Guid id, int refundWindowDays, string? payeeName,
-    IReadOnlyList<ExpectedWithdrawalLeg>? expectedLegs) => Approve(id, refundWindowDays, payeeName);
+    IReadOnlyList<ExpectedWithdrawalLeg>? expectedLegs, bool byMachine = false) => Approve(id, refundWindowDays, payeeName, byMachine);
 
   Task<Result<WithdrawalPrincipal>> RecordPayoutProgress(Guid id, int? attempt, string? transferId,
     string? gatewayStatus, string? lastError = null) => throw new NotImplementedException();

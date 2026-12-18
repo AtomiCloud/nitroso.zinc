@@ -4,8 +4,9 @@ namespace Domain.Exceptions;
 // stable problem code of docs/withdrawal-pieces-api.md (e.g. piece_not_found);
 // Status is the HTTP status the API layer answers with.
 public class WithdrawalPiecesException(string code, int status, string message,
-  Domain.Withdrawal.Pieces.WithdrawalQuote? quote = null) : Exception(message)
+  Domain.Withdrawal.Pieces.WithdrawalQuote? quote = null, Guid? withdrawalId = null) : Exception(message)
 {
+  public Guid? WithdrawalId => withdrawalId;
   public Domain.Withdrawal.Pieces.WithdrawalQuote? Quote => quote;
   public string Code => code;
   public int Status => status;

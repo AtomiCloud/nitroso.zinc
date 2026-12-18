@@ -74,7 +74,7 @@ public class AtomiControllerBase(IAuthHelper h) : ControllerBase
       WithdrawalPiecesException wpe => this.Error(
         (HttpStatusCode)wpe.Status,
         new WithdrawalPiecesProblem(wpe.Code, wpe.Message,
-          wpe.Quote == null ? null : App.Modules.Withdrawals.API.V1.WithdrawalPiecesMapper.ToRes(wpe.Quote))
+          wpe.Quote == null ? null : App.Modules.Withdrawals.API.V1.WithdrawalPiecesMapper.ToRes(wpe.Quote), wpe.WithdrawalId)
       ),
       PayeeNameException pne => this.Error(HttpStatusCode.BadRequest, new PayeeNameProblem(pne.Code, pne.Message)),
       InvalidWithdrawalOperationException iwoe => this.Error(

@@ -48,7 +48,8 @@ public partial class WithdrawalLegService
       var read = await legsRepo.Lock(id, userId).NullToError(id.ToString());
       if (read.IsFailure()) return read.FailureOrDefault();
       var w = read.Get(); var p = w.Principal;
-      if (p.Flow != WithdrawalFlow.Pieces || !(p.Status.Status == WithdrawStatus.Pending
+      if (p.Flow != WithdrawalFlow.Pieces || p.Legs.Any(l => l.Rail == WithdrawalLegRail.PayNow && l.Payout?.ConfirmationNumber != null)
+        || !(p.Status.Status == WithdrawStatus.Pending
           || p.Status.Status == WithdrawStatus.RequireManualIntervention && p.ManualReason == "paynow_details_required"))
         return Problem("paynow_details_locked", 409, "PayNow details can only change before submission or while waiting for details.");
       var (legalName, mobile) = details.Get();

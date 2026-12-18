@@ -103,7 +103,8 @@ public static class WithdrawalMapper
       leg.Rail == WithdrawalLegRail.Card ? leg.Refund?.ToRes(includePayoutDiagnostics) : null,
       leg.Rail == WithdrawalLegRail.PayNow ? leg.Payout?.ToRes(includePayoutDiagnostics) : null,
       leg.DefinitivelyFailed, leg.CompletedAt, LegReceipt(leg),
-      leg.RailChanged, leg.RailChangedReason);
+      leg.RailChanged, leg.RailChangedReason, leg.IsExecutable(DateTime.UtcNow), leg.RedrivableUntil(),
+      leg.PostSettlementFailure || leg.Payout?.PostSettlementFailure == true);
 
   private static PayoutReceiptRes? LegReceipt(WithdrawalLeg leg)
   {

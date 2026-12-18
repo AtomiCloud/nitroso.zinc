@@ -33,7 +33,7 @@ public record ExportWithdrawalQuery(
 // PayNowNumber is required for PayNow and must be null/absent for CardRefund.
 public record CreateWithdrawalReq(decimal Amount = 0, string? PayNowNumber = null, string? Method = null,
   IReadOnlyList<QuotePickReq>? Picks = null, string? QuoteHash = null,
-  string? PayNowFullName = null, string? PayNowPhone = null);
+  string? PayNowFullName = null, string? PayNowPhone = null, Guid? ClientRequestId = null);
 
 public record ApproveWithdrawalReq(string? PayeeName);
 
@@ -112,7 +112,8 @@ public record WithdrawalLegRes(Guid Id, string Rail, string Status, bool Absorbe
   decimal Gross, decimal Fee, decimal Net, bool Verified, PieceCardRes? Card,
   IReadOnlyList<WithdrawalLegSliceRes> Slices, WithdrawalRefundRes? Refund,
   WithdrawalPayoutRes? Payout, bool DefinitivelyFailed, DateTime? CompletedAt,
-  PayoutReceiptRes? Receipt = null, bool RailChanged = false, string? RailChangedReason = null);
+  PayoutReceiptRes? Receipt = null, bool RailChanged = false, string? RailChangedReason = null,
+  bool Executable = false, DateTime? RedrivableUntil = null, bool PostSettlementFailure = false);
 
 public record PayNowDetailsReq(string? PayNowFullName, string? PayNowPhone);
 

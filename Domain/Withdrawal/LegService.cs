@@ -1,4 +1,7 @@
 using System.Text.RegularExpressions;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using CSharp_Result;
 using Domain.Exceptions;
 using Domain.Transaction;
@@ -9,11 +12,15 @@ using Domain.Withdrawal.Pieces;
 namespace Domain.Withdrawal;
 
 public record CreatePiecesWithdrawal(IReadOnlyList<QuotePick> Picks, string? QuoteHash,
-  string? PayNowFullName, string? PayNowPhone);
+  string? PayNowFullName, string? PayNowPhone, Guid? ClientRequestId = null);
+
+public record CreatedPiecesWithdrawal(WithdrawalPrincipal Principal, bool Replayed);
 
 public interface IWithdrawalLegService
 {
   Task<Result<WithdrawalPrincipal>> Create(string userId, CreatePiecesWithdrawal request, CancellationToken ct = default);
+  async Task<Result<CreatedPiecesWithdrawal>> CreateWithOutcome(string userId, CreatePiecesWithdrawal request, CancellationToken ct = default) =>
+    (await Create(userId, request, ct)).Then(p => new CreatedPiecesWithdrawal(p, false), Errors.MapNone);
   Task<Result<WithdrawalPrincipal>> Approve(Guid id, string? payeeName = null);
   Task<Result<WithdrawalPrincipal>> Cancel(Guid id, string userId, string note);
   Task<Result<WithdrawalPrincipal>> Reject(Guid id, string completerId, string note);
@@ -69,14 +76,52 @@ public partial class WithdrawalLegService(
     return result;
   }
 
-  public Task<Result<WithdrawalPrincipal>> Create(string userId, CreatePiecesWithdrawal request, CancellationToken ct = default)
+  public async Task<Result<WithdrawalPrincipal>> Create(string userId, CreatePiecesWithdrawal request, CancellationToken ct = default) =>
+    (await CreateWithOutcome(userId, request, ct)).Then(p => p.Principal, Errors.MapNone);
+
+  public async Task<Result<CreatedPiecesWithdrawal>> CreateWithOutcome(string userId, CreatePiecesWithdrawal request, CancellationToken ct = default)
+  {
+    // Waiting on the wallet row can invalidate a repeatable-read snapshot.
+    // A fresh transaction then sees the winner's idempotency key. This path
+    // makes no gateway writes and transaction rollback discards every reserve.
+    for (var attempt = 0; ; attempt++)
+    {
+      try
+      {
+        var result = await CreateAttempt(userId, request, ct);
+        if (attempt < 2 && RetryableCreate(result.FailureOrDefault())) continue;
+        return result;
+      }
+      catch (Exception e) when (attempt < 2 && RetryableCreate(e)) { }
+    }
+  }
+
+  private static bool RetryableCreate(Exception? e) => e != null &&
+    (e is System.Data.Common.DbException { SqlState: "40001" or "40P01" }
+      || RetryableCreate(e.InnerException));
+
+  private Task<Result<CreatedPiecesWithdrawal>> CreateAttempt(string userId, CreatePiecesWithdrawal request, CancellationToken ct)
   {
     if (!config.Enabled)
-      return Task.FromResult<Result<WithdrawalPrincipal>>(Problem(PiecesProblem.NotEnabled, 400, "Withdrawal by pieces is not enabled."));
-    return Money<WithdrawalPrincipal>(async () =>
+      return Task.FromResult<Result<CreatedPiecesWithdrawal>>(Problem(PiecesProblem.NotEnabled, 400, "Withdrawal by pieces is not enabled."));
+    if (request.ClientRequestId is null || request.ClientRequestId == Guid.Empty)
+      return Task.FromResult<Result<CreatedPiecesWithdrawal>>(Problem(PiecesProblem.AmountInvalid, 400, "A nonempty clientRequestId UUID is required."));
+    return Money<CreatedPiecesWithdrawal>(async () =>
     {
       var locked = await legsRepo.LockWallet(userId).NullToError(userId);
       if (locked.IsFailure()) return locked.FailureOrDefault();
+      var detailsR = Details(request.PayNowFullName, request.PayNowPhone, false);
+      if (detailsR.IsFailure()) return detailsR.FailureOrDefault();
+      var bodyHash = CreateBodyHash(request.Picks, detailsR.Get().Name, detailsR.Get().Phone);
+      var existing = await legsRepo.FindByClientRequestId(locked.Get().Id, request.ClientRequestId.Value);
+      if (existing.IsFailure()) return existing.FailureOrDefault();
+      if (existing.Get() is { Principal: var original })
+      {
+        if (original.ClientRequestHash != bodyHash)
+          return new WithdrawalPiecesException("idempotency_conflict", 409,
+            "This clientRequestId was already used with a different withdrawal request.", withdrawalId: original.Id);
+        return new CreatedPiecesWithdrawal(original, true);
+      }
       // Read the quote AFTER taking the wallet row lock, so racing creates
       // cannot both quote and reserve the same usable piece.
       var inputR = await piecesService.BuildQuoteInput(userId, request.Picks, true, ct);
@@ -131,6 +176,7 @@ public partial class WithdrawalLegService(
       legs = legs.Select((leg, index) => leg with { LegNo = index + 1 }).ToList();
       var principal = new WithdrawalPrincipal {
         Id = id, CreatedAt = Now, Flow = WithdrawalFlow.Pieces, QuoteHash = q.QuoteHash,
+        ClientRequestId = request.ClientRequestId, ClientRequestHash = bodyHash,
         SyncedAt = q.SyncedAt, Verified = q.Verified, Legs = legs,
         Record = new WithdrawalRecord { Amount = q.TotalGross, Method = WithdrawalMethod.Pieces,
           PayeeName = name, PayNowNumber = phone },
@@ -143,9 +189,15 @@ public partial class WithdrawalLegService(
       if (reserved.IsFailure()) return reserved.FailureOrDefault();
       var recorded = await transactions.Create(wallet.Id, ledger);
       if (recorded.IsFailure()) return recorded.FailureOrDefault();
-      return await legsRepo.Create(wallet.Id, principal);
+      return (await legsRepo.Create(wallet.Id, principal)).Then(p => new CreatedPiecesWithdrawal(p, false), Errors.MapNone);
     });
   }
+
+  private static string CreateBodyHash(IReadOnlyList<QuotePick> picks, string? name, string? phone) =>
+    Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new {
+      Picks = picks.OrderBy(p => p.LotId).Select(p => new { p.LotId, Amount = p.Amount.ToString("G29", System.Globalization.CultureInfo.InvariantCulture) }),
+      Name = name, Phone = phone,
+    }))));
 
   public static Result<(string? Name, string? Phone)> Details(string? name, string? phone, bool required)
   {

@@ -94,7 +94,7 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
       var quote = (await pieces.Quote(User, asked, true)).Get();
       var withPayNow = quote.NeedsPayNowDetails;
       return await svc.Create(User, new CreatePiecesWithdrawal(asked, quote.QuoteHash,
-        withPayNow ? "  TAN AH KOW " : null, withPayNow ? "+65 9123 4567" : null));
+        withPayNow ? "  TAN AH KOW " : null, withPayNow ? "+65 9123 4567" : null, Guid.NewGuid()));
     }
 
     public async Task<Result<WithdrawalPrincipal>> Run(Func<IWithdrawalLegService, Task<Result<WithdrawalPrincipal>>> call)
@@ -123,9 +123,9 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
     {
       var leg = (await Read(id)).Legs.Single(l => l.LegNo == legNo);
       if (leg.Rail == WithdrawalLegRail.Card)
-        await Do(s => s.ObserveRefund(id, legNo, leg.Attempt, LegGateway.RefundId(leg.RequestId), PayoutOutcome.Settled, "SETTLED", "ARN-1"));
+        await Do(s => s.ObserveRefund(id, legNo, leg.Attempt, LegGateway.RefundId(leg.GetRequestId()), PayoutOutcome.Settled, "SETTLED", "ARN-1"));
       else
-        await Do(s => s.ObservePayout(id, legNo, leg.Attempt, LegGateway.TransferId(leg.RequestId), PayoutOutcome.Settled, "PAID"));
+        await Do(s => s.ObservePayout(id, legNo, leg.Attempt, LegGateway.TransferId(leg.GetRequestId()), PayoutOutcome.Settled, "PAID"));
     }
 
   }

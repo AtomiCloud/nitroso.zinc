@@ -84,7 +84,7 @@ public class WithdrawalLegLiveServiceTests(WalletPiecesLivePostgres postgres)
     await using (db)
     {
       var quote = (await pieces.Quote(rig.User, [new QuotePick(card.Lot, 10)], true)).Get();
-      var r = await svc.Create(rig.User, new CreatePiecesWithdrawal([new QuotePick(card.Lot, 11)], quote.QuoteHash, null, null));
+      var r = await svc.Create(rig.User, new CreatePiecesWithdrawal([new QuotePick(card.Lot, 11)], quote.QuoteHash, null, null, Guid.NewGuid()));
       var problem = r.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Subject;
       (problem.Code, problem.Status).Should().Be(("quote_changed", 409));
       problem.Quote.Should().NotBeNull();
@@ -127,7 +127,7 @@ public class WithdrawalLegLiveServiceTests(WalletPiecesLivePostgres postgres)
         await firstHolds.Task.WaitAsync(TimeSpan.FromSeconds(30));
         secondStarted.TrySetResult();
       }
-      var r = await rig.Run(s => s.Create(rig.User, new CreatePiecesWithdrawal(asked, hash, null, null)));
+      var r = await rig.Run(s => s.Create(rig.User, new CreatePiecesWithdrawal(asked, hash, null, null, Guid.NewGuid())));
       lock (order) order.Add(tag);
       return r;
     }
@@ -156,7 +156,7 @@ public class WithdrawalLegLiveServiceTests(WalletPiecesLivePostgres postgres)
       await using (db) hash = (await pieces.Quote(rig.User, asked, true)).Get().QuoteHash;
     }
     rig.Config.Enabled = false;
-    Code(await rig.Run(s => s.Create(rig.User, new CreatePiecesWithdrawal(asked, hash, null, null)))).Should().Be("pieces_not_enabled");
+    Code(await rig.Run(s => s.Create(rig.User, new CreatePiecesWithdrawal(asked, hash, null, null, Guid.NewGuid())))).Should().Be("pieces_not_enabled");
     var books = await kit.Books(rig.Wallet);
     (books.Wallet.Usable, books.Wallet.WithdrawReserve).Should().Be((30m, 0m));
     books.Rows.Should().NotContain(t => t.TransactionType == (short)TransactionType.WithdrawRequest);

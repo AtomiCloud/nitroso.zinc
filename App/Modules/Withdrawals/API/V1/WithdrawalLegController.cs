@@ -19,6 +19,7 @@ public partial class WithdrawalController
     [FromServices] IWithdrawalPiecesConfig config)
   {
     var user = this.Sub() ?? string.Empty;
+    var replayed = false;
     Result<WithdrawalPrincipal> created;
     if (req.Picks == null)
     {
@@ -29,11 +30,16 @@ public partial class WithdrawalController
           .ThenAwait(r => service.Create(user, r.ToDomain(), this.RefundWindowDays));
     }
     else
-      created = await legs.Create(user, new CreatePiecesWithdrawal(
+    {
+      var outcome = await legs.CreateWithOutcome(user, new CreatePiecesWithdrawal(
         req.Picks.Select(p => new QuotePick(p.LotId, p.Amount)).ToArray(), req.QuoteHash,
-        req.PayNowFullName, req.PayNowPhone), this.HttpContext.RequestAborted);
+        req.PayNowFullName, req.PayNowPhone, req.ClientRequestId), this.HttpContext.RequestAborted);
+      replayed = outcome.IsSuccess() && outcome.Get().Replayed;
+      created = outcome.Then(x => x.Principal, Errors.MapNone);
+    }
     var response = await FullLegResponse(created);
     if (response.IsFailure()) return this.ReturnResult(response);
+    if (replayed) return this.Ok(response.Get());
     return this.CreatedAtAction(nameof(Get), new { id = response.Get().Principal.Id }, response.Get());
   }
 

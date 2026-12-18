@@ -39,6 +39,9 @@ internal sealed class LegGateway : IRefundGateway, IPayoutGateway, IWithdrawalSt
 
   public static string RefundId(string requestId) => $"rfd_{requestId}";
   public static string TransferId(string requestId) => $"trf_{requestId}";
+  public void ConfirmFailedRefund(string refundId) => RefundStatuses[refundId] = new RefundStatus {
+    Outcome = PayoutOutcome.Failed, ConfirmationNumber = refundId, AcquirerReferenceNumber = null, GatewayStatus = "FAILED",
+  };
 
   public Task<Result<RefundConfirmation>> CreateRefund(RefundRequest request)
   {
@@ -176,7 +179,7 @@ internal sealed class LegWorld
   public async Task<Result<WithdrawalPrincipal>> TryCreate(IReadOnlyList<QuotePick> picks, string? name = Name, string? phone = Phone)
   {
     var quote = await Quote(picks);
-    return await Svc.Create(UserId, new CreatePiecesWithdrawal(picks, quote.QuoteHash, name, phone));
+    return await Svc.Create(UserId, new CreatePiecesWithdrawal(picks, quote.QuoteHash, name, phone, Guid.NewGuid()));
   }
 
   public async Task<WithdrawalPrincipal> Create(IReadOnlyList<QuotePick> picks, string? name = Name, string? phone = Phone)
@@ -200,7 +203,7 @@ internal sealed class LegWorld
   public async Task Settle(WithdrawalPrincipal p, int legNo)
   {
     var leg = Now_(p.Id).Legs.Single(l => l.LegNo == legNo);
-    var request = leg.RequestId;
+    var request = leg.GetRequestId();
     if (leg.Rail == WithdrawalLegRail.Card)
       await Ok(Svc.ObserveRefund(p.Id, legNo, leg.Attempt, LegGateway.RefundId(request), PayoutOutcome.Settled, "SETTLED", "ARN-1"));
     else
@@ -293,6 +296,8 @@ internal sealed class LegWorld
 
   private sealed class WorldLegRepo(LegWorld w) : IWithdrawalLegRepository
   {
+    public Task<Result<DomainWithdrawal?>> FindByClientRequestId(Guid walletId, Guid key) =>
+      Task.FromResult<Result<DomainWithdrawal?>>(walletId == WalletId0 && w.Store.Values.FirstOrDefault(p => p.ClientRequestId == key) is { } p ? w.Read(p) : null);
     public Task<Result<WalletPrincipal?>> LockWallet(string userId) =>
       Task.FromResult<Result<WalletPrincipal?>>(userId == UserId ? new WalletPrincipal { Id = WalletId0, UserId = UserId, Record = w.State.Balance } : null);
 

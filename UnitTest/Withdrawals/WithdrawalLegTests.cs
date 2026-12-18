@@ -25,7 +25,7 @@ public class WithdrawalLegTests
   {
     var w = new LegWorld(x => { x.PayNow(1, 1); x.Fees = new FeeSpec { Percentage = 0, FlatAmount = 1 }; });
     var result = await w.Svc.Create(LegWorld.UserId,
-      new CreatePiecesWithdrawal(LegWorld.Picks((1, 1)), "no-payable-quote", null, null));
+      new CreatePiecesWithdrawal(LegWorld.Picks((1, 1)), "no-payable-quote", null, null, Guid.NewGuid()));
     result.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Which.Code.Should().Be("amount_below_fee");
     w.State.Balance.Usable.Should().Be(1); w.State.Balance.WithdrawReserve.Should().Be(0);
     w.Store.Should().BeEmpty(); w.Gateway.RefundCalls.Should().BeEmpty(); w.Gateway.PayoutCalls.Should().BeEmpty();
@@ -103,7 +103,7 @@ public class WithdrawalLegTests
     // someone refunded 10 on the card intent at Airwallex: the card room shrinks
     w.ExternalRefundIntent = "int_1";
     w.ExternalRefunded = 10;
-    var changed = await w.Svc.Create(LegWorld.UserId, new CreatePiecesWithdrawal(OwnerPicks, stale.QuoteHash, LegWorld.Name, LegWorld.Phone));
+    var changed = await w.Svc.Create(LegWorld.UserId, new CreatePiecesWithdrawal(OwnerPicks, stale.QuoteHash, LegWorld.Name, LegWorld.Phone, Guid.NewGuid()));
     var problem = changed.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Subject;
     (problem.Code, problem.Status).Should().Be(("quote_changed", 409));
     problem.Quote.Should().NotBeNull();
@@ -113,9 +113,9 @@ public class WithdrawalLegTests
     // a hash bound to different picks, or none at all, is equally refused
     w.ExternalRefunded = 0;
     var other = await w.Quote(LegWorld.Picks((1, 10)));
-    Code(await w.Svc.Create(LegWorld.UserId, new CreatePiecesWithdrawal(OwnerPicks, other.QuoteHash, LegWorld.Name, LegWorld.Phone)))
+    Code(await w.Svc.Create(LegWorld.UserId, new CreatePiecesWithdrawal(OwnerPicks, other.QuoteHash, LegWorld.Name, LegWorld.Phone, Guid.NewGuid())))
       .Should().Be("quote_changed");
-    Code(await w.Svc.Create(LegWorld.UserId, new CreatePiecesWithdrawal(OwnerPicks, null, LegWorld.Name, LegWorld.Phone)))
+    Code(await w.Svc.Create(LegWorld.UserId, new CreatePiecesWithdrawal(OwnerPicks, null, LegWorld.Name, LegWorld.Phone, Guid.NewGuid())))
       .Should().Be("quote_changed");
     NoMoneyMoved(w);
     w.Store.Should().BeEmpty();
@@ -132,7 +132,7 @@ public class WithdrawalLegTests
       (LegWorld.Picks((1, 0)), "amount_invalid"),
     })
     {
-      var r = await w.Svc.Create(LegWorld.UserId, new CreatePiecesWithdrawal(picks, "any", LegWorld.Name, LegWorld.Phone));
+      var r = await w.Svc.Create(LegWorld.UserId, new CreatePiecesWithdrawal(picks, "any", LegWorld.Name, LegWorld.Phone, Guid.NewGuid()));
       Code(r).Should().Be(code);
     }
     NoMoneyMoved(w);
@@ -236,7 +236,7 @@ public class WithdrawalLegTests
     var w = Owner();
     var quote = await w.Quote(OwnerPicks);
     w.Config.Enabled = false;
-    var r = await w.Svc.Create(LegWorld.UserId, new CreatePiecesWithdrawal(OwnerPicks, quote.QuoteHash, LegWorld.Name, LegWorld.Phone));
+    var r = await w.Svc.Create(LegWorld.UserId, new CreatePiecesWithdrawal(OwnerPicks, quote.QuoteHash, LegWorld.Name, LegWorld.Phone, Guid.NewGuid()));
     r.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Which.Code.Should().Be("pieces_not_enabled");
     NoMoneyMoved(w);
     w.State.Balance.WithdrawReserve.Should().Be(0);

@@ -37,7 +37,8 @@ public partial class WithdrawalLegService
       if (p.Flow != WithdrawalFlow.Pieces || p.ReserveCollectedAt != null
         || proven.Any(old => !SameFailedAttempt(old, p.Legs.SingleOrDefault(l => l.Id == old.Id)))
         || p.Legs.Where(l => l.DefinitivelyFailed).Any(current => !proven.Any(old => old.Id == current.Id && SameFailedAttempt(old, current)))
-        || (reject ? p.Status.Status is not (WithdrawStatus.Pending or WithdrawStatus.RequireManualIntervention) : p.Status.Status != WithdrawStatus.Pending)
+        || (reject ? !(p.Status.Status is WithdrawStatus.Pending or WithdrawStatus.RequireManualIntervention
+            || p.Status.Status == WithdrawStatus.Processing && ReturnPending(p, p.Legs)) : p.Status.Status != WithdrawStatus.Pending)
         || p.Legs.Any(l => l.PostSettlementFailure || l.Status is WithdrawalLegStatus.Processing or WithdrawalLegStatus.Completed
           || (l.Attempt > 0 && !l.DefinitivelyFailed && l.Status is not (WithdrawalLegStatus.SwitchedToPayNow or WithdrawalLegStatus.ReturnedToWallet))))
         return Problem("withdrawal_in_flight", 409, "The reserve cannot be released while any leg has settled or may still move money.");
@@ -220,13 +221,22 @@ public partial class WithdrawalLegService
     var allFinal = !allReturned && legs.Any(l => !l.AbsorbedByFee && !Returned(l)) && legs.All(l => l.AbsorbedByFee || Returned(l)
       || l.Status is WithdrawalLegStatus.Completed or WithdrawalLegStatus.SwitchedToPayNow);
     var unknown = p.ManualReason == "payout_unknown" && legs.Any(l => l.Status == WithdrawalLegStatus.Processing && l.Payout?.ReconcileAttempts >= 8);
+    // Single-source: a failed card leg is waiting to go back to the wallet (gateway proof
+    // pending). The withdrawal stays Processing so the periodic reconcile sweep (tin lists
+    // Processing withdrawals and POSTs .../reconcile) retries the return; only when that
+    // has not succeeded for ReturnStuckAfter is it parked for a human.
+    var returning = ReturnPending(p, legs);
+    var returnStuck = returning && ReturnStuck(p, legs);
+    var otherFailed = legs.Any(l => l.Status == WithdrawalLegStatus.Failed && !(p.Source is { Kind: WithdrawalSourceKind.Card } && ReturnableLeg(l)));
     var status = allReturned ? WithdrawStatus.Rejected
-      : postFailure || needsDetails || unknown || legs.Any(l => l.Status == WithdrawalLegStatus.Failed)
+      : postFailure || needsDetails || unknown || otherFailed || returnStuck
       ? WithdrawStatus.RequireManualIntervention
+      : returning ? WithdrawStatus.Processing
       : allFinal ? WithdrawStatus.Completed
       : legs.Any(l => l.Status == WithdrawalLegStatus.Processing) ? WithdrawStatus.Processing : WithdrawStatus.Pending;
     var reason = allReturned ? null : postFailure ? "post_settlement_failure" : needsDetails ? "paynow_details_required"
-      : unknown ? "payout_unknown" : legs.Any(l => l.Status == WithdrawalLegStatus.Failed) ? "leg_failed" : null;
+      : unknown ? "payout_unknown" : otherFailed ? "leg_failed"
+      : returnStuck ? "card_refund_return_stuck" : returning ? "card_refund_returning" : null;
     if (p.ReserveCollectedAt == null && allReturned)
     {
       if (legs.Sum(l => l.Gross) != p.Record.Amount)

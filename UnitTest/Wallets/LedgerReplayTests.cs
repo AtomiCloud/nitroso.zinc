@@ -25,7 +25,7 @@ public class LedgerReplayTests
         TransactionType.BookingTerminated => (Accounts.BunnyBooker.DisplayName, Accounts.Usable.DisplayName),
         TransactionType.WithdrawRequest => (Accounts.Usable.DisplayName, Accounts.WithdrawReserve.DisplayName),
         TransactionType.WithdrawComplete or TransactionType.WithdrawFee => (Accounts.WithdrawReserve.DisplayName, Accounts.BunnyBooker.DisplayName),
-        TransactionType.WithdrawRejected or TransactionType.WithdrawCancelled => (Accounts.WithdrawReserve.DisplayName, Accounts.Usable.DisplayName),
+        TransactionType.WithdrawRejected or TransactionType.WithdrawCancelled or TransactionType.WithdrawReturned => (Accounts.WithdrawReserve.DisplayName, Accounts.Usable.DisplayName),
         _ => inflow ? (Accounts.BunnyBooker.DisplayName, Accounts.Usable.DisplayName) : (Accounts.Usable.DisplayName, Accounts.BunnyBooker.DisplayName),
       };
       var id = new Guid(seed, 1, 0, BitConverter.GetBytes((long)++sequence));
@@ -44,6 +44,44 @@ public class LedgerReplayTests
       return row.Id;
     }
     public ReplayReport Replay() => LedgerReplay.Replay(WalletId, Rows, Payments);
+  }
+
+  // Contract v2.0: a single-source card leg whose refund failed went back to Usable
+  // (WithdrawReturned). A re-backfill of the ledger must replay it, not break the wallet.
+  [Fact]
+  public void A_withdrawal_return_replays_as_a_partial_release_and_the_rest_completes_or_rejects()
+  {
+    var f = new Ledger(); f.Deposit(20, "card"); f.Deposit(30, "card");
+    var paid = Guid.NewGuid(); var rejected = Guid.NewGuid();
+    f.Add(TransactionType.WithdrawRequest, 40, withdrawalId: paid, withdrawalStatus: 1);
+    f.Add(TransactionType.WithdrawReturned, 15, withdrawalId: paid);
+    f.Add(TransactionType.WithdrawComplete, 24, withdrawalId: paid, withdrawalStatus: 1);
+    f.Add(TransactionType.WithdrawFee, 1, withdrawalId: paid, withdrawalStatus: 1);
+    f.Add(TransactionType.WithdrawRequest, 10, withdrawalId: rejected, withdrawalStatus: 2);
+    f.Add(TransactionType.WithdrawReturned, 4, withdrawalId: rejected);
+    f.Add(TransactionType.WithdrawRejected, 6, withdrawalId: rejected, withdrawalStatus: 2);
+    var replay = f.Replay();
+    replay.Succeeded.Should().BeTrue(string.Join("; ", replay.Issues.Select(i => i.Reason)));
+    replay.Issues.Should().BeEmpty();
+    LotEngine.Matches(replay.State, f.Balance).Should().BeTrue();
+    (f.Balance.Usable, f.Balance.WithdrawReserve).Should().Be((25m, 0m));
+    replay.State.Withdrawals.Should().BeEmpty();
+  }
+
+  [Fact]
+  public void A_withdrawal_return_never_releases_more_than_is_reserved_or_without_its_withdrawal()
+  {
+    var over = new Ledger(); over.Deposit(20, "card"); var w = Guid.NewGuid();
+    over.Add(TransactionType.WithdrawRequest, 10, withdrawalId: w);
+    over.Add(TransactionType.WithdrawReturned, 11, withdrawalId: w);
+    var r = over.Replay();
+    r.Issues.Should().Contain(i => i.Reason.Contains("Unmatched withdrawal return"));
+    r.State.Withdrawals[w].Sum(s => s.Amount).Should().Be(10m, "an unmatched return never touches the reservation");
+
+    var unlinked = new Ledger(); unlinked.Deposit(20, "card");
+    unlinked.Add(TransactionType.WithdrawRequest, 10, withdrawalId: Guid.NewGuid());
+    unlinked.Add(TransactionType.WithdrawReturned, 5);
+    unlinked.Replay().Issues.Should().Contain(i => i.Reason.Contains("Unmatched withdrawal return"));
   }
 
   [Theory]

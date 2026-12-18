@@ -26,8 +26,18 @@ public partial class WithdrawalController
       // contract v2.0: the flag first, then a picks body is refused, then { source, amount }
       if (!config.Enabled)
         created = new WithdrawalPiecesException(PiecesProblem.NotEnabled, 400, "Withdrawal by pieces is not enabled.");
-      else if (req.Picks != null)
+      else if (req.Picks != null && (req.Source != null || req.Picks.Any(p => p == null) || req.ClientRequestId is null || req.ClientRequestId == Guid.Empty))
         created = new WithdrawalPiecesException(PiecesProblem.UseSources, 400, "Withdraw from one source: send source and amount, not picks.");
+      else if (req.Picks != null)
+      {
+        // A v1 create whose answer was lost just before the upgrade must still replay on
+        // retry (same clientRequestId + same body); a new picks withdrawal is refused.
+        var outcome = await legs.CreateWithOutcome(user, new CreatePiecesWithdrawal(
+          req.Picks.Select(p => new QuotePick(p.LotId, p.Amount)).ToArray(), req.QuoteHash,
+          req.PayNowFullName, req.PayNowPhone, req.ClientRequestId) { ReplayOnly = true }, this.HttpContext.RequestAborted);
+        replayed = outcome.IsSuccess() && outcome.Get().Replayed;
+        created = outcome.Then(x => x.Principal, Errors.MapNone);
+      }
       else
       {
         var outcome = await legs.CreateWithOutcome(user, CreatePiecesWithdrawal.FromSource(req.Source, req.Amount,

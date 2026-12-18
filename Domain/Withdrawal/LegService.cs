@@ -20,6 +20,10 @@ public record CreatePiecesWithdrawal(IReadOnlyList<QuotePick> Picks, string? Quo
 {
   public bool SingleSource => Source != null || Amount != null;
 
+  // A v1 picks body (contract v2.0): it may only REPLAY a withdrawal created before the
+  // upgrade under the same clientRequestId; anything else is refused with use_sources.
+  public bool ReplayOnly { get; init; }
+
   public static CreatePiecesWithdrawal FromSource(string? source, decimal amount, string? quoteHash,
     string? payNowFullName, string? payNowPhone, Guid? clientRequestId) =>
     new([], quoteHash, payNowFullName, payNowPhone, clientRequestId, source ?? string.Empty, amount);
@@ -134,6 +138,8 @@ public partial class WithdrawalLegService(
       if (locked.IsFailure()) return locked.FailureOrDefault();
       var existing = await legsRepo.FindByClientRequestId(locked.Get().Id, request.ClientRequestId.Value);
       if (existing.IsFailure()) return existing.FailureOrDefault();
+      if (request.ReplayOnly && existing.Get() == null)
+        return Problem(PiecesProblem.UseSources, 400, "Withdraw from one source: send source and amount, not picks.");
       var detailsR = Details(request.PayNowFullName, request.PayNowPhone, false);
       if (detailsR.IsFailure())
         return existing.Get() is { Principal: var saved }

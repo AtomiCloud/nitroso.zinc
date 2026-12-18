@@ -30,6 +30,17 @@ public partial class WithdrawalLegService
     l.Rail == WithdrawalLegRail.Card && l.Status == WithdrawalLegStatus.Failed && l.DefinitivelyFailed
     && !l.PostSettlementFailure && l.Payout?.PostSettlementFailure != true && l.Receipt == null;
 
+  // A returnable failed card leg that has not gone back yet: proof outstanding.
+  private static bool ReturnPending(WithdrawalPrincipal p, IEnumerable<WithdrawalLeg> legs) =>
+    p.Flow == WithdrawalFlow.Pieces && p.Source is { Kind: WithdrawalSourceKind.Card } && p.ReserveCollectedAt == null
+    && legs.Any(ReturnableLeg);
+
+  // How long the periodic sweep keeps retrying a return before a human is asked.
+  public static readonly TimeSpan ReturnStuckAfter = TimeSpan.FromDays(3);
+
+  private bool ReturnStuck(WithdrawalPrincipal p, IEnumerable<WithdrawalLeg> legs) =>
+    legs.Where(ReturnableLeg).Any(l => Now - (l.Payout?.GatewayCheckedAt ?? p.CreatedAt) >= ReturnStuckAfter);
+
   // null = nothing to return. A failed gateway proof leaves the leg Failed; the next
   // sync / reconcile retries.
   private async Task<Result<WithdrawalPrincipal?>> ReturnFailedCardLegs(Guid id)
@@ -48,7 +59,19 @@ public partial class WithdrawalLegService
       if (proof.IsSuccess()) proven.Add(leg);
       else unproven ??= proof.FailureOrDefault();
     }
-    if (proven.Count == 0) return unproven!;
+    if (proven.Count == 0)
+    {
+      // Past the retry window: re-roll the status so the withdrawal leaves the sweep for a human.
+      if (w0.Principal.Status.Status == WithdrawStatus.Processing && ReturnStuck(w0.Principal, w0.Principal.Legs))
+      {
+        Result<WithdrawalPrincipal> parked;
+        await using (var held = payoutLock != null ? await payoutLock.Lock(id) : null)
+          parked = await Locked<WithdrawalPrincipal>(id, w0.Wallet.UserId, w => ReturnableWithdrawal(w.Principal)
+            ? SaveAndRollup(w, w.Principal.Legs) : Task.FromResult<Result<WithdrawalPrincipal>>(w.Principal));
+        if (parked.IsFailure()) return parked.FailureOrDefault()!;
+      }
+      return unproven!;
+    }
 
     Result<WithdrawalPrincipal> done;
     await using (var held = payoutLock != null ? await payoutLock.Lock(id) : null)

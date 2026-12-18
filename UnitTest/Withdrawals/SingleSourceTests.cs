@@ -275,7 +275,8 @@ public class SingleSourceTests
 
     var failed = w.Now_(p.Id);
     failed.Legs.Single().Status.Should().Be(WithdrawalLegStatus.Failed);
-    failed.Status.Status.Should().Be(WithdrawStatus.RequireManualIntervention);
+    failed.Status.Status.Should().Be(WithdrawStatus.Processing, "the periodic reconcile sweep (Processing) retries the return");
+    failed.ManualReason.Should().Be("card_refund_returning");
     Wallet(w).Should().Be((0m, 30m), "money never returns without gateway proof");
 
     w.Gateway.ConfirmFailedRefund(LegGateway.RefundId(failed.Legs.Single().GetRequestId()));
@@ -302,7 +303,7 @@ public class SingleSourceTests
     await FailCard(w, p, 1);              // proven: returned
     await FailCard(w, p, 2, proven: false); // unproven: stays Failed
     Wallet(w).Should().Be((20m, 30m));
-    w.Now_(p.Id).Status.Status.Should().Be(WithdrawStatus.RequireManualIntervention);
+    w.Now_(p.Id).Status.Status.Should().Be(WithdrawStatus.Processing);
 
     w.Gateway.RefundStatusAnswer = id => id.Contains("-L2-")
       ? Task.FromResult<Result<RefundStatus>>(new RefundStatus { Outcome = PayoutOutcome.Failed, ConfirmationNumber = id, AcquirerReferenceNumber = null })
@@ -386,6 +387,58 @@ public class SingleSourceTests
     fresh.Source!.Key.Should().Be("paynow");
     w.Store.Should().BeEmpty();
     Wallet(w).Should().Be((20m, 0m));
+  }
+
+  [Fact]
+  public async Task A_v1_picks_create_whose_answer_was_lost_replays_on_retry_but_never_creates()
+  {
+    var w = new LegWorld(x => x.PayNow(1, 26m));
+    var picks = LegWorld.Picks((1, 10m));
+    var original = await w.Create(picks); // created before the upgrade (v1 picks)
+    var key = original.ClientRequestId!.Value;
+    CreatePiecesWithdrawal Retry(Guid k, IReadOnlyList<QuotePick> p) =>
+      new(p, "any-hash", LegWorld.Name, LegWorld.Phone, k) { ReplayOnly = true };
+
+    var replay = await w.Svc.CreateWithOutcome(LegWorld.UserId, Retry(key, picks));
+    replay.Get().Replayed.Should().BeTrue();
+    replay.Get().Principal.Id.Should().Be(original.Id);
+    Code(await w.Svc.Create(LegWorld.UserId, Retry(key, LegWorld.Picks((1, 11m))))).Should().Be("idempotency_conflict");
+    Code(await w.Svc.Create(LegWorld.UserId, Retry(Guid.NewGuid(), picks))).Should().Be("use_sources");
+    w.Store.Should().ContainSingle();
+    Wallet(w).Should().Be((16m, 10m));
+  }
+
+  [Fact]
+  public async Task A_return_whose_proof_keeps_failing_is_parked_for_a_human_after_the_retry_window()
+  {
+    var w = new LegWorld(x => x.Card(1, 30m, ageDays: 4, fingerprint: "fp_A"));
+    var p = await w.CreateSource(Fp, 30m);
+    await w.Ok(w.Approve(p.Id));
+    await FailCard(w, p, 1, proven: false);
+    w.Now_(p.Id).Status.Status.Should().Be(WithdrawStatus.Processing);
+    // the gateway cannot be read (timeouts): no proof, and no revive either
+    w.Gateway.RefundStatusAnswer = _ => Task.FromResult<Result<RefundStatus>>(new TimeoutException("synthetic gateway timeout"));
+    await w.Ok(w.Svc.Reconcile(p.Id)); // the sweep retries; still no proof, still inside the window
+    w.Now_(p.Id).Legs.Single().Status.Should().Be(WithdrawalLegStatus.Failed);
+    w.Now_(p.Id).Status.Status.Should().Be(WithdrawStatus.Processing);
+
+    // the failure was recorded more than ReturnStuckAfter ago
+    var stored = w.Store[p.Id];
+    w.Store[p.Id] = stored with { Legs = stored.Legs.Select(l => l with {
+      Payout = l.Payout! with { GatewayCheckedAt = Now - WithdrawalLegService.ReturnStuckAfter } }).ToArray() };
+    await w.Svc.Reconcile(p.Id);
+    var parked = w.Now_(p.Id);
+    parked.Status.Status.Should().Be(WithdrawStatus.RequireManualIntervention);
+    parked.ManualReason.Should().Be("card_refund_return_stuck");
+    Wallet(w).Should().Be((0m, 30m), "still reserved: nothing moves without proof");
+
+    // a human-triggered sync with proof still returns it
+    w.Gateway.RefundStatusAnswer = null;
+    w.Gateway.ConfirmFailedRefund(LegGateway.RefundId(parked.Legs.Single().GetRequestId()));
+    await w.Ok(w.Svc.Sync(p.Id));
+    w.Now_(p.Id).Status.Status.Should().Be(WithdrawStatus.Rejected);
+    Wallet(w).Should().Be((30m, 0m));
+    Exact(w);
   }
 
   [Fact]

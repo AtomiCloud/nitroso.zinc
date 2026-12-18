@@ -147,7 +147,7 @@ public class SingleSourceLiveTests(WalletPiecesLivePostgres postgres)
     await rig.FailCard(p.Id, 1);               // proven: back to the wallet
     await rig.FailCard(p.Id, 2, proven: false); // not proven yet: stays reserved
     (await Wallet(rig.Wallet)).Should().Be((20m, 30m));
-    (await rig.Read(p.Id)).Status.Status.Should().Be(WithdrawStatus.RequireManualIntervention);
+    (await rig.Read(p.Id)).Status.Status.Should().Be(WithdrawStatus.Processing);
     await kit.AssertInvariant(rig.Wallet);
 
     // the gateway can now prove leg 2 failed too: the admin rejects (the reject's own proof)
@@ -164,6 +164,40 @@ public class SingleSourceLiveTests(WalletPiecesLivePostgres postgres)
     // a later money operation hydrates the pieces from every movement without breaking them
     var again = await rig.CreateSource("paynow", 50m);
     again.Legs.Single().Gross.Should().Be(50m);
+    await kit.AssertInvariant(rig.Wallet);
+  }
+
+  // The periodic sweep path: tin lists Status=Processing withdrawals (GET /withdrawals?Status=Processing,
+  // i.e. WithdrawalRepository.Search) every 6 hours and POSTs /withdrawals/{id}/reconcile, which routes
+  // pieces withdrawals to WithdrawalLegService.Reconcile -> ReturnFailedCardLegs.
+  [LocalPostgresFact]
+  public async Task A_return_waiting_for_gateway_proof_stays_in_the_Processing_sweep_and_the_sweep_returns_it()
+  {
+    var rig = await NewRig();
+    await rig.Card(30);
+    var p = await rig.CreateSource(Visa, 30m);
+    await rig.ApproveOk(p.Id);
+    await rig.FailCard(p.Id, 1, proven: false);
+    var waiting = await rig.Read(p.Id);
+    (waiting.Status.Status, waiting.ManualReason).Should().Be((WithdrawStatus.Processing, "card_refund_returning"));
+
+    await using (var db = pg.Context())
+    {
+      var listed = await new WithdrawalRepository(db, NullLogger<WithdrawalRepository>.Instance)
+        .Search(new WithdrawalSearch { Status = WithdrawStatus.Processing, UserId = rig.User, Limit = 100 });
+      listed.Get().Select(x => x.Id).Should().Contain(p.Id, "tin's reconcile sweep lists exactly these");
+    }
+
+    // the gateway cannot be read yet: no proof, nothing moves, still in the sweep
+    rig.Gateway.RefundStatusAnswer = _ => Task.FromResult<Result<Domain.Withdrawal.RefundStatus>>(new TimeoutException("synthetic gateway timeout"));
+    await rig.Do(s => s.Reconcile(p.Id));
+    (await Wallet(rig.Wallet)).Should().Be((0m, 30m));
+    (await rig.Read(p.Id)).Status.Status.Should().Be(WithdrawStatus.Processing);
+    rig.Gateway.RefundStatusAnswer = null;
+    rig.Gateway.ConfirmFailedRefund(LegGateway.RefundId(waiting.Legs.Single().GetRequestId()));
+    await rig.Do(s => s.Reconcile(p.Id)); // the next sweep tick
+    (await rig.Read(p.Id)).Status.Status.Should().Be(WithdrawStatus.Rejected);
+    (await Wallet(rig.Wallet)).Should().Be((30m, 0m));
     await kit.AssertInvariant(rig.Wallet);
   }
 

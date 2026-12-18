@@ -345,11 +345,20 @@ public class WithdrawalLegEmailTests
   }
 
   [Fact]
-  public async Task Card_refund_returned_respects_opt_out_and_only_describes_a_returned_card_leg()
+  public async Task Card_refund_returned_ignores_the_opt_out_and_only_describes_a_returned_card_leg()
   {
+    // a money notice, like the upgrade-cancel one: sent even when the user opted out
+    WithdrawalEmailPolicy.ShouldSend(W(notifications: false).User.Record, WithdrawalEmailKind.CardRefundReturned).Should().BeTrue();
+    var optOut = Harness();
+    var (optedOut, optedOutLeg) = Returned(notifications: false);
+    (await optOut.Service.SendCardRefundReturned(optedOut, optedOutLeg)).SuccessOrDefault().Should().Be(EmailSendOutcome.Sent);
+    optOut.Smtp.Messages.Should().ContainSingle();
+    var noAddress = Harness();
+    var (addressless, addresslessLeg) = Returned();
+    addressless = addressless with { User = addressless.User with { Record = addressless.User.Record with { Email = "  " } } };
+    (await noAddress.Service.SendCardRefundReturned(addressless, addresslessLeg)).SuccessOrDefault().Should().Be(EmailSendOutcome.SkippedNoEmail);
+
     var h = Harness();
-    var (optedOut, leg) = Returned(notifications: false);
-    (await h.Service.SendCardRefundReturned(optedOut, leg)).SuccessOrDefault().Should().Be(EmailSendOutcome.SkippedOptOut);
     var (failed, failedLeg) = Returned(status: WithdrawalLegStatus.Failed);
     (await h.Service.SendCardRefundReturned(failed, failedLeg)).SuccessOrDefault().Should().Be(EmailSendOutcome.SkippedNothingToSend);
     var (absorbed, absorbedLeg) = Returned(absorbed: true);

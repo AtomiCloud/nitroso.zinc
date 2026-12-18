@@ -169,6 +169,15 @@ public static class LotEngine
     var remaining = Remaining(owned, returned);
     return Move(state, tx, returned, LotContainer.WithdrawReserve, LotContainer.Usable).Then(c => c with { State = c.State with { Withdrawals = remaining.IsEmpty ? state.Withdrawals.Remove(withdrawalId) : state.Withdrawals.SetItem(withdrawalId, remaining) } }, Errors.MapAll);
   }
+  // Ledger replay of a return whose exact slices are not in the ledger: `amount` of the
+  // withdrawal's reservation (oldest slices first, as Withdraw) goes back to Usable.
+  public static Result<LotChange> ReturnWithdraw(LotState state, Guid tx, Guid id, decimal amount)
+  {
+    if (!state.Withdrawals.TryGetValue(id, out var slices)) return Fail("Withdrawal reserve not found");
+    var taken = Take(slices, amount);
+    if (amount <= 0 || !Covers(taken, amount)) return Fail("Insufficient withdrawal reserve");
+    return ReturnWithdrawSlices(state, tx, id, taken);
+  }
   public static Result<LotChange> CancelWithdraw(LotState state, Guid tx, Guid id)
   {
     if (!state.Withdrawals.TryGetValue(id, out var slices)) return Fail("Withdrawal reserve not found");

@@ -88,9 +88,46 @@ public class WithdrawalResponsePrivacyTests
   public class CreateProxy : DispatchProxy
   {
     public CreatedPiecesWithdrawal Created { get; set; } = null!;
-    protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) =>
-      targetMethod!.Name == nameof(IWithdrawalLegService.CreateWithOutcome)
-        ? Task.FromResult<Result<CreatedPiecesWithdrawal>>(Created) : throw new InvalidOperationException("Unexpected call");
+    public List<CreatePiecesWithdrawal> Requests { get; } = [];
+    protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+    {
+      if (targetMethod!.Name != nameof(IWithdrawalLegService.CreateWithOutcome)) throw new InvalidOperationException("Unexpected call");
+      Requests.Add((CreatePiecesWithdrawal)args![1]!);
+      return Task.FromResult<Result<CreatedPiecesWithdrawal>>(Created);
+    }
+  }
+
+  // Contract v2.0 follow-up: a v1 picks create whose answer was lost just before the upgrade
+  // must replay on retry (200 with the original), never answer use_sources for it.
+  [Fact]
+  public async Task A_retried_v1_picks_create_reaches_the_service_as_replay_only_and_returns_the_original()
+  {
+    var withdrawal = Example();
+    var service = DispatchProxy.Create<IWithdrawalService, ServiceProxy>();
+    ((ServiceProxy)(object)service).Withdrawal = withdrawal;
+    var legs = DispatchProxy.Create<IWithdrawalLegService, CreateProxy>();
+    var proxy = (CreateProxy)(object)legs;
+    proxy.Created = new(withdrawal.Principal, true);
+    var controller = new WithdrawalController(service, new(), new(), new(), new(), new(), new(),
+      new WithdrawalImageEnricher(new NoFilesStorage()), null!, null!, new Snapshot<WithdrawalOption>(new()), new Auth("customer")) {
+      ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext {
+        User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, UserId)], "test")),
+      } },
+    };
+    var key = Guid.NewGuid();
+    var lot = Guid.NewGuid();
+    var result = await controller.CreatePieces(new(Picks: [new QuotePickReq(lot, 10m)], QuoteHash: "old", ClientRequestId: key), legs,
+      new Pieces.FakePiecesConfig { Enabled = true });
+    result.Result.Should().BeOfType<OkObjectResult>();
+    var sent = proxy.Requests.Should().ContainSingle().Subject;
+    sent.ReplayOnly.Should().BeTrue();
+    sent.SingleSource.Should().BeFalse();
+    (sent.ClientRequestId, sent.Picks.Single().LotId, sent.Picks.Single().Amount).Should().Be((key, lot, 10m));
+
+    // without a client request id there is nothing to replay: use_sources, the service is never called
+    var refused = await controller.CreatePieces(new(Picks: [new QuotePickReq(lot, 10m)]), legs, new Pieces.FakePiecesConfig { Enabled = true });
+    (refused.Result as StatusCodeResult)!.StatusCode.Should().Be(400);
+    proxy.Requests.Should().ContainSingle();
   }
 
   [Theory]

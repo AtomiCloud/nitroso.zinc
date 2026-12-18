@@ -1,3 +1,18 @@
+## [1.85.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.84.0...v1.85.0) (2026-12-18)
+
+
+### ✨ Features ✨
+
+* **withdrawals:** deliver per-leg receipts and connect pieces emails ([39bfa77](https://github.com/AtomiCloud/nitroso.zinc/commit/39bfa772d402b39f5faa65fc5da0298f78d219ea))
+* **withdrawals:** single-source withdrawals (one card or PayNow per withdrawal) ([963fd63](https://github.com/AtomiCloud/nitroso.zinc/commit/963fd63902eebdbe24a17e68931f3f27a173cb56))
+
+
+### 🐛 Bug Fixes 🐛
+
+* **withdrawals:** deliver sibling receipts independently and fence stale notices ([b9740cd](https://github.com/AtomiCloud/nitroso.zinc/commit/b9740cd8af5fc8bca6f02794868e65fb50b5f930))
+* **withdrawals:** park a stuck card-leg return whatever stopped it ([5644f76](https://github.com/AtomiCloud/nitroso.zinc/commit/5644f763d0e0fbd6c61f237ef4256c8fa9917a5e))
+* **withdrawals:** replay v1 creates, always send the returned-money notice, sweep pending returns ([9e17a74](https://github.com/AtomiCloud/nitroso.zinc/commit/9e17a7455b83b4ee7d31e58f995f5dd481e9c4b7))
+
 ## [1.84.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.83.0...v1.84.0) (2026-12-18)
 
 

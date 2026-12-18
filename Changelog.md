@@ -1,3 +1,10 @@
+## [1.79.2](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.79.1...v1.79.2) (2026-12-18)
+
+
+### 🐛 Bug Fixes 🐛
+
+* **withdrawals:** pin the Airwallex API version on PayNow transfer calls ([#101](https://github.com/AtomiCloud/nitroso.zinc/issues/101)) ([e69ae08](https://github.com/AtomiCloud/nitroso.zinc/commit/e69ae08a87f69e91ec0dfda2dce8b70bd54982b2))
+
 ## [1.79.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.79.0...v1.79.1) (2026-12-18)
 
 

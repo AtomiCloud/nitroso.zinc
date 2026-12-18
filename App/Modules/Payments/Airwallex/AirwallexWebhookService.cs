@@ -449,8 +449,10 @@ public partial class AirwallexWebhookService(
   // Airwallex dispute / chargeback lifecycle events (payment_dispute.requires_response, .accepted,
   // .challenged, .won, .lost, .reversed, .expired, .pending_closure, ...). Before review #3 they fell
   // through to the deposit handler; now every one is recorded against the deposit's intent.
+  // (older accounts may be subscribed to the legacy "dispute.*" names: both are routed here)
   private static bool IsDisputeEvent(AirwallexEvent evt) =>
-    evt.Name.StartsWith("payment_dispute.", StringComparison.OrdinalIgnoreCase);
+    evt.Name.StartsWith("payment_dispute.", StringComparison.OrdinalIgnoreCase)
+    || evt.Name.StartsWith("dispute.", StringComparison.OrdinalIgnoreCase);
 
   private Task<Result<Unit>> ProcessDispute(AirwallexEvent evt) =>
     this.RecordFundingLoss(evt, FundingLossKind.Dispute, evt.Data.Payload.Id);

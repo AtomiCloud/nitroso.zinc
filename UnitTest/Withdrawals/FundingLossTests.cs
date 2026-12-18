@@ -64,6 +64,7 @@ public class FundingLossTests
   [InlineData("payment_dispute.requires_response", "REQUIRES_RESPONSE")]
   [InlineData("payment_dispute.lost", "LOST")]
   [InlineData("payment_dispute.accepted", "")]
+  [InlineData("dispute.lost", "LOST")] // the legacy dispute event names
   public async Task F3_a_dispute_event_is_recorded_and_freezes_the_wallet(string name, string status)
   {
     var w = new LegWorld(x => x.PayNow(2, 50m).Card(1, 100m));

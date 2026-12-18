@@ -488,6 +488,9 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
       // its own transaction, locking in the SAME order as RestoreSucceeded and
       // the webhook (payment row, then its ledger row) so overlapping writers
       // queue instead of deadlocking
+      // (NO KEY UPDATE: still exclusive against the credit's FOR UPDATE, but it does not block the
+      // FOR KEY SHARE a withdrawal claim takes on this payment while it holds the wallet lock, so the
+      // wallet lock taken below cannot close a deadlock cycle with it)
       using var scope = new global::System.Transactions.TransactionScope(
         global::System.Transactions.TransactionScopeOption.RequiresNew,
         new global::System.Transactions.TransactionOptions
@@ -497,7 +500,7 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
         global::System.Transactions.TransactionScopeAsyncFlowOption.Enabled
       );
       await db.Database.ExecuteSqlInterpolatedAsync(
-        $"SELECT 1 FROM \"Payments\" WHERE \"Id\" = {paymentId} FOR UPDATE",
+        $"SELECT 1 FROM \"Payments\" WHERE \"Id\" = {paymentId} FOR NO KEY UPDATE",
         ct
       );
       await db.Database.ExecuteSqlInterpolatedAsync(

@@ -154,15 +154,12 @@ public class SingleSourceTests
   [Fact]
   public async Task Card_money_refunded_by_hand_is_neither_a_PayNow_source_nor_a_card_source()
   {
-    // 50 paid by card, 20 of it already refunded by hand on the dashboard: 30 card, the 20 is quarantined
+    // 50 paid by card, 20 of it already refunded by hand on the dashboard: the whole piece is quarantined
     // (review #3: it was once offered as PayNow cash, which paid the customer twice)
     var w = new LegWorld(x => { x.Card(1, 50m, ageDays: 3, fingerprint: "fp_A"); x.ExternalRefunded = 20m; x.ExternalRefundIntent = "int_1"; });
-    (await w.Sources()).Sources.Select(s => (s.Key, s.Available)).Should().Equal((Fp, 30m), ("paynow", 0m));
-    (await w.TryQuoteSource("paynow", 20m)).FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>()
-      .Which.Code.Should().Be("amount_exceeds_available");
-    var card = (await w.TryQuoteSource(Fp, 30m)).Get();
-    card.CardLegs.Should().ContainSingle().Which.Gross.Should().Be(30m);
-    card.PayNowLeg.Should().BeNull();
+    (await w.Sources()).Sources.Should().OnlyContain(s => s.Available == 0m);
+    (await w.TryQuoteSource("paynow", 20m)).IsFailure().Should().BeTrue();
+    (await w.TryQuoteSource(Fp, 30m)).IsFailure().Should().BeTrue("the card would pay the 20 back a second time");
   }
 
   // ------------------------------------------------------- card refund failed

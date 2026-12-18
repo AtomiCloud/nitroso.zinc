@@ -309,6 +309,8 @@ public class WithdrawalPiecesService(
           Verified = eval.Verified,
           PriorCardLegFailed = eval.CardRefundFailed,
           CardSourceKey = sourceKey,
+          // money left this intent outside zinc (refund / short capture): its pieces are quarantined
+          Block = eval.ForeignLoss > 0m ? PieceReason.FundingReversed : null,
         };
       })
       .ToArray();

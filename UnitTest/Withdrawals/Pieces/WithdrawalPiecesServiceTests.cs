@@ -11,6 +11,9 @@ namespace UnitTest.Withdrawals.Pieces;
 
 public class WithdrawalPiecesServiceTests
 {
+  // a refund zinc itself made (a fragment the gateway lists by id): it shrinks the room, it is no loss
+  private static readonly WithdrawalRefundFragment Ours30 = Fragment(1, 30m, "wd-old-0", RefundFragmentStatus.Settled, "rf_ours");
+
   private static WalletLot CardLot(int n, decimal usable, DateTime? at = null) =>
     new(Id(n), WalletId0, LotSource.Card, Id(1000 + n), at ?? Now.AddDays(-2), usable, usable, 0, 0);
 
@@ -49,10 +52,10 @@ public class WithdrawalPiecesServiceTests
     var view = (await Service(snap, sync).Pieces("u")).Get();
 
     view.Pieces.Select(p => (p.CardAmount, p.PayNowAmount, p.PayNowReason)).Should().Equal(
-      (20m, 0m, null), // intent 1 is 30 refunded: only 20 left on ITS card; the 30 is quarantined (review #3)
-      (50m, 0m, null));
-    view.Pieces[0].Should().Match<WithdrawablePiece>(p => p.BlockedAmount == 30m && p.BlockedReason == "funding_reversed");
-    view.Totals.Should().Be(new PieceTotals(100m, 70m, 0m, 30m));
+      (0m, 0m, null), // intent 1 lost 30 outside zinc: its whole piece is quarantined (review #3)
+      (50m, 0m, null)); // intent 2 is untouched: rooms are never pooled
+    view.Pieces[0].Should().Match<WithdrawablePiece>(p => p.BlockedAmount == 50m && p.BlockedReason == "funding_reversed");
+    view.Totals.Should().Be(new PieceTotals(100m, 50m, 0m, 50m));
     view.Verified.Should().BeTrue();
     view.SyncedAt.Should().Be(Now.AddSeconds(-20));
     sync.Calls.Should().ContainSingle().Which.Should().BeEquivalentTo("int_1", "int_2");
@@ -209,8 +212,8 @@ public class WithdrawalPiecesServiceTests
     var snap = Snapshot([
       new WalletLot(Id(1), WalletId0, LotSource.Card, Id(1001), Now.AddDays(-3), 30m, 30m, 0, 0),
       new WalletLot(Id(2), WalletId0, LotSource.Card, Id(1001), Now.AddDays(-2), 30m, 30m, 0, 0),
-    ], Payment(1, 60m));
-    var sync = new FakePiecesSync(Synced(true, Fact("int_1", 60m, true, new GatewayRefundFact { Amount = 30m, Status = "SETTLED" })));
+    ], Payment(1, 60m, Ours30));
+    var sync = new FakePiecesSync(Synced(true, Fact("int_1", 60m, true, new GatewayRefundFact { Amount = 30m, Status = "SETTLED", Id = "rf_ours", RequestId = "wd-old-0" })));
     var view = (await Service(snap, sync).Pieces("u")).Get();
     view.Pieces.Sum(p => p.CardAmount).Should().Be(30m); // the intent has 30 left, in total
     view.Pieces.Select(p => p.CardAmount).Should().Equal(30m, 0m);
@@ -287,8 +290,8 @@ public class WithdrawalPiecesServiceTests
   public async Task Two_payment_rows_on_one_intent_share_one_room()
   {
     var snap = Snapshot([CardLot(1, 30m, Now.AddDays(-3)), CardLot(2, 30m, Now.AddDays(-2))],
-      Payment(1, 60m), Payment(2, 60m) with { IntentId = "int_1" });
-    var sync = new FakePiecesSync(Synced(true, Fact("int_1", 60m, true, new GatewayRefundFact { Amount = 30m, Status = "SETTLED" })));
+      Payment(1, 60m, Ours30), Payment(2, 60m) with { IntentId = "int_1" });
+    var sync = new FakePiecesSync(Synced(true, Fact("int_1", 60m, true, new GatewayRefundFact { Amount = 30m, Status = "SETTLED", Id = "rf_ours", RequestId = "wd-old-0" })));
     var view = (await Service(snap, sync).Pieces("u")).Get();
     view.Pieces.Sum(p => p.CardAmount).Should().Be(30m);
     sync.Calls.Should().ContainSingle().Which.Should().Equal("int_1");
@@ -299,8 +302,8 @@ public class WithdrawalPiecesServiceTests
   {
     var old = CardLot(1, 30m, Now.AddDays(-200)); // too old: all PayNow
     var young = CardLot(2, 30m, Now.AddDays(-2));
-    var snap = Snapshot([old, young], Payment(1, 60m), Payment(2, 60m) with { IntentId = "int_1" });
-    var sync = new FakePiecesSync(Synced(true, Fact("int_1", 60m, true, new GatewayRefundFact { Amount = 30m, Status = "SETTLED" })));
+    var snap = Snapshot([old, young], Payment(1, 60m, Ours30), Payment(2, 60m) with { IntentId = "int_1" });
+    var sync = new FakePiecesSync(Synced(true, Fact("int_1", 60m, true, new GatewayRefundFact { Amount = 30m, Status = "SETTLED", Id = "rf_ours", RequestId = "wd-old-0" })));
     var view = (await Service(snap, sync, settings: new() { CardRefundEnabled = true, PayNowMode = PayNowMode.Disabled, SweepEnabled = false }).Pieces("u")).Get();
     view.Pieces.Single(p => p.LotId == Id(2)).CardAmount.Should().Be(30m);
     view.Pieces.Single(p => p.LotId == Id(1)).Should().Match<WithdrawablePiece>(p => p.CardAmount == 0m && p.BlockedAmount == 30m);
@@ -335,7 +338,8 @@ public class WithdrawalPiecesServiceTests
       Attempts = [new() { Status = "PAID", CapturedAmount = 10m }, new() { Status = "PAID", CapturedAmount = 10m }],
     };
     var p = (await Service(snap, new FakePiecesSync(Synced(true, doubled))).Pieces("u")).Get().Pieces.Single();
-    (p.CardAmount, p.Verified).Should().Be((20m, false)); // 50 stored, but the paid attempts sum to 20
+    (p.CardAmount, p.Verified).Should().Be((0m, false)); // 50 stored, but the paid attempts sum to 20: the 30 gap is quarantined (review #3)
+    (p.BlockedAmount, p.BlockedReason).Should().Be((50m, "funding_reversed"));
   }
 
   [Fact]
@@ -350,8 +354,9 @@ public class WithdrawalPiecesServiceTests
     async Task<decimal> Card(GatewayIntentFact f) =>
       (await Service(snap, new FakePiecesSync(Synced(true, f))).Pieces("u")).Get().Pieces.Single().CardAmount;
 
-    (await Card(F(20m, 50m))).Should().Be(20m); // one attempt says 50, the intent says 20
-    (await Card(F(50m, 20m))).Should().Be(20m); // the attempt says 20, the intent 50
+    // review #3: a gateway figure below the 50 zinc credited means money left outside zinc: quarantined
+    (await Card(F(20m, 50m))).Should().Be(0m); // one attempt says 50, the intent says 20
+    (await Card(F(50m, 20m))).Should().Be(0m); // the attempt says 20, the intent 50
     (await Card(F(0m, 0m, 0m))).Should().Be(0m); // nothing positive stated: nothing to vouch for
     (await Card(F(50m, 50m))).Should().Be(50m);
   }

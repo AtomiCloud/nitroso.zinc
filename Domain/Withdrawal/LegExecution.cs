@@ -163,7 +163,8 @@ public partial class WithdrawalLegService
           verified = eval.Verified && IntentVerified(facts, slice.PaymentIntentId); // re-age after the wallet lock
           if (!roomLeft.TryGetValue(slice.PaymentIntentId, out var left)) left = eval.Room;
           // the same whole-piece rules as the quote: policy, age, then a failed card refund on the intent
-          reason = !settings.CardRefundEnabled ? PieceReason.CardRefundDisabled
+          reason = verified && eval.ForeignLoss > 0m ? PieceReason.FundingReversed
+            : !settings.CardRefundEnabled ? PieceReason.CardRefundDisabled
             : slice.PieceCreatedAt + window <= now ? PieceReason.TooOld
             : eval.CardRefundFailed ? PieceReason.CardRefundFailed
             : verified && WithdrawalQuoter.Cents(left) < leg.Net ? PieceReason.NoRefundRoom : null;
@@ -233,6 +234,7 @@ public partial class WithdrawalLegService
         verified = false; // never vouched for without a fresh read of THIS card intent
         continue;
       }
+      if (eval.ForeignLoss > 0m) return (true, PieceReason.FundingReversed);
       var createdAt = lot?.CreatedAt ?? slice.PieceCreatedAt;
       var closed = !settings.CardRefundEnabled ? PieceReason.CardRefundDisabled
         : createdAt + window <= now ? PieceReason.TooOld

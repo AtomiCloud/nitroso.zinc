@@ -53,11 +53,11 @@ public class FundingEligibilityTests
   [Fact]
   public async Task F2_unverified_last_known_fact_never_turns_card_shortfall_into_paynow()
   {
-    var w = new LegWorld(x => { x.Card(1, 50m); x.ExternalRefundIntent = "int_1"; x.ExternalRefunded = 20m; });
+    // card refunds are off, so the card piece would go PayNow, but its fact is only last-known
+    var w = new LegWorld(x => { x.Card(1, 50m); x.Settings = CardRefundsOff; });
     w.SyncVerified = false; // last-known, not vouched for
     var piece = await Piece(w, 1);
-    piece.PayNowAmount.Should().Be(0m);
-    (piece.CardAmount, piece.BlockedAmount, piece.BlockedReason).Should().Be((30m, 20m, PieceReason.FundingUnverified));
+    (piece.CardAmount, piece.PayNowAmount, piece.BlockedAmount, piece.BlockedReason).Should().Be((0m, 0m, 50m, PieceReason.FundingUnverified));
   }
 
   [Fact]
@@ -109,22 +109,25 @@ public class FundingEligibilityTests
   }
 
   [Fact]
-  public async Task F3_partly_refunded_card_money_keeps_its_card_room_and_quarantines_the_rest()
+  public async Task F3_partly_refunded_card_money_quarantines_everything_left_on_that_intent()
   {
-    var w = new LegWorld(x => { x.Card(1, 50m); x.ExternalRefundIntent = "int_1"; x.ExternalRefunded = 20m; });
+    // the 20 left outside zinc, so the balance overstates what this card funded: nothing of it may leave,
+    // not even by card (the customer would get the 20 twice)
+    var w = new LegWorld(x => { x.Card(1, 50m).PayNow(2, 10m); x.ExternalRefundIntent = "int_1"; x.ExternalRefunded = 20m; });
     var piece = await Piece(w, 1);
     (piece.CardAmount, piece.PayNowAmount, piece.BlockedAmount, piece.BlockedReason)
-      .Should().Be((30m, 0m, 20m, PieceReason.FundingReversed));
+      .Should().Be((0m, 0m, 50m, PieceReason.FundingReversed));
+    (await Piece(w, 2)).PayNowAmount.Should().Be(10m, "other funding is untouched");
   }
 
   [Fact]
   public async Task F3_old_card_money_refunded_outside_zinc_is_quarantined_too()
   {
-    // past the card window the rest legitimately goes PayNow, but only what the card intent still backs
+    // past the card window card money legitimately goes PayNow, but not once money left the intent outside zinc
     var w = new LegWorld(x => { x.Card(1, 100m, ageDays: 200); x.ExternalRefundIntent = "int_1"; x.ExternalRefunded = 40m; });
     var piece = await Piece(w, 1);
     (piece.CardAmount, piece.PayNowAmount, piece.PayNowReason, piece.BlockedAmount, piece.BlockedReason)
-      .Should().Be((0m, 60m, PieceReason.TooOld, 40m, PieceReason.FundingReversed));
+      .Should().Be((0m, 0m, (string?)null, 100m, PieceReason.FundingReversed));
   }
 
   [Fact]
@@ -148,11 +151,36 @@ public class FundingEligibilityTests
     w.ExternalRefundIntent = "int_1"; w.ExternalRefunded = 50m;
     Code(await w.Approve(p.Id)).Should().Be("leg_rail_changed");
     var leg = w.Now_(p.Id).Legs.Single();
-    leg.RailChangedReason.Should().Be(PieceReason.NoRefundRoom);
+    leg.RailChangedReason.Should().Be(PieceReason.FundingReversed);
 
     Code(await w.Svc.SwitchToPayNow(p.Id, leg.Id)).Should().Be("leg_not_failed");
     w.Gateway.PayoutCalls.Should().BeEmpty();
     w.Now_(p.Id).Legs.Should().OnlyContain(l => l.Rail == WithdrawalLegRail.Card);
+  }
+
+  [Fact]
+  public async Task F3_money_refunded_outside_zinc_after_it_was_partly_spent_is_still_quarantined()
+  {
+    // review of the fix: 100 by card (old: PayNow rail), 50 spent on tickets, support refunds 50 by hand.
+    // Room 50 == the 50 left, so comparing room to the money left hides the loss; the foreign refund is
+    // measured directly instead.
+    var w = new LegWorld(x => x.Card(1, 100m, ageDays: 200));
+    w.State = LotEngine.Collect(w.State, Guid.NewGuid(), 50m).Get().State;
+    w.ExternalRefundIntent = "int_1"; w.ExternalRefunded = 50m;
+    var piece = await Piece(w, 1);
+    (piece.PayNowAmount, piece.BlockedAmount, piece.BlockedReason).Should().Be((0m, 50m, PieceReason.FundingReversed));
+  }
+
+  [Fact]
+  public async Task F3_a_paynow_leg_is_refused_when_its_intent_lost_money_outside_zinc_even_if_the_room_still_covers_it()
+  {
+    var w = new LegWorld(x => x.Card(1, 100m, ageDays: 200));
+    var p = await w.Create(LegWorld.Picks((1, 50m))); // PayNow (too old); 50 stays usable
+    w.State = LotEngine.Collect(w.State, Guid.NewGuid(), 50m).Get().State; // the other 50 is spent
+    w.ExternalRefundIntent = "int_1"; w.ExternalRefunded = 50m; // room 50 still "covers" the 50 slice
+    Code(await w.Approve(p.Id)).Should().Be("leg_rail_changed");
+    w.Now_(p.Id).Legs.Single().RailChangedReason.Should().Be(PieceReason.FundingReversed);
+    w.Gateway.PayoutCalls.Should().BeEmpty();
   }
 
   // ------------------------------------------------------------------ #6 unclassified money is not cash

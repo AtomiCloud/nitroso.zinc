@@ -190,6 +190,55 @@ public class FundingEligibilityLiveTests(WalletPiecesLivePostgres postgres)
     await kit.AssertInvariant(rig.Wallet);
   }
 
+  [LocalPostgresFact]
+  public async Task F3_live_unbound_losses_freeze_by_intent_reconciled_refunds_do_not_and_resolve_waits_for_the_row_lock()
+  {
+    var rig = await NewRig();
+    var card = await rig.Card(40m);
+    var payNow = await rig.PayNow(10m);
+    var withdrawal = await rig.Create((payNow, 10m));
+
+    // a dispute recorded before its deposit row was found: bound to no wallet, still freezes it by intent
+    var unbound = Guid.NewGuid();
+    await using (var c = await Open())
+      await Exec(c, @"INSERT INTO ""FundingLosses"" (""Id"",""Kind"",""GatewayObjectId"",""PaymentIntentId"",""Amount"",""Currency"",""Status"",""LastEventName"",""FirstSeenAt"",""LastSeenAt"",""Freezes"")
+        VALUES (@id, 1, @obj, @intent, 40, 'SGD', 'REQUIRES_RESPONSE', 'payment_dispute.requires_response', now(), now(), true)", null,
+        ("id", unbound), ("obj", $"dsp_{Guid.NewGuid():N}"), ("intent", card.Intent!));
+    await using (var db = pg.Context())
+      (await Losses(db).IsWalletFrozen(rig.Wallet)).Get().Should().BeTrue();
+
+    // resolving takes the row lock: it waits for a concurrent redelivery holding the row, never overwrites it
+    await using (var holder = await Open())
+    await using (var tx = await holder.BeginTransactionAsync())
+    {
+      await Exec(holder, @"SELECT 1 FROM ""FundingLosses"" WHERE ""Id"" = @id FOR UPDATE", tx, ("id", unbound));
+      var resolve = Task.Run(async () => { await using var db = pg.Context(); return await Losses(db).Resolve(unbound, "admin-1", "won, closed"); });
+      await WaitForLockWaiters(1, "%FundingLosses%");
+      resolve.IsCompleted.Should().BeFalse();
+      await tx.CommitAsync();
+      (await resolve.WaitAsync(TimeSpan.FromSeconds(30))).Get()!.Active.Should().BeFalse();
+    }
+    await using (var db = pg.Context())
+      (await Losses(db).IsWalletFrozen(rig.Wallet)).Get().Should().BeFalse();
+
+    // a refund made by hand that ops later reconciled to a withdrawal (a zinc fragment carries its id) is no loss
+    var refundId = $"rfd_{Guid.NewGuid():N}"[..30];
+    await using (var db = pg.Context())
+      (await Losses(db).Record(Refund(refundId, card.Intent!, "SETTLED"))).Get().Active.Should().BeTrue();
+    await using (var db = pg.Context())
+      (await Losses(db).IsWalletFrozen(rig.Wallet)).Get().Should().BeTrue();
+    await using (var db = pg.Context())
+    {
+      db.WithdrawalRefunds.Add(new WithdrawalRefundData {
+        Id = Guid.NewGuid(), CreatedAt = DateTime.UtcNow, Status = (byte)RefundFragmentStatus.Settled, Amount = 10m,
+        PaymentIntentId = card.Intent!, AirwallexRefundId = refundId, RequestId = $"{withdrawal.Id}-recon-{refundId}",
+        WithdrawalId = withdrawal.Id, PaymentId = card.Payment!.Value, SettledAt = DateTime.UtcNow,
+      });
+      await db.SaveChangesAsync();
+      (await Losses(db).IsWalletFrozen(rig.Wallet)).Get().Should().BeFalse();
+    }
+  }
+
   // ------------------------------------------------------------------ #6
 
   // a card deposit credited while its method was unknown: method null, lot Unknown, pieces active (v1)

@@ -544,8 +544,10 @@ public class WithdrawalService(
   {
     var routed = await RouteLegs(id, s => s.Approve(id, payeeName));
     if (routed != null) return routed.Value;
+    // fails closed: a read error here is returned, never skipped
     var owner = await repo.Get(id, null);
-    if (owner.IsSuccess() && owner.Get() is { } existing && await this.Frozen(existing.Wallet.Id) is { } frozenWallet)
+    if (owner.IsFailure()) return owner.FailureOrDefault();
+    if (owner.Get() is { } existing && await this.Frozen(existing.Wallet.Id) is { } frozenWallet)
       return frozenWallet;
     // Phase 1 (claim): Pending -> Processing with a fresh attempt number, in
     // ONE transaction so two concurrent approves can never both claim the

@@ -252,9 +252,11 @@ public class WithdrawalLegExecutableTests
     var cards = p.Legs.Where(l => l.Rail == WithdrawalLegRail.Card).OrderBy(l => l.LegNo).ToArray();
     cards.Should().HaveCount(2);
     var total = cards.Sum(l => l.Net);
-    // each leg alone fits the remaining room; both together are one cent short
-    w.ExternalRefundIntent = "int_1"; w.ExternalRefunded = 25 - total + 0.01m;
-    GatewayFacts(w, 25, new GatewayRefundFact { Amount = w.ExternalRefunded, Status = "SUCCEEDED", Id = "rfd_manual", RequestId = null });
+    // each leg alone fits the remaining room; both together are one cent short. The room is taken by
+    // another zinc refund on the intent (a refund made OUTSIDE zinc would quarantine it all: review #3)
+    var other = UnitTest.Withdrawals.Pieces.PieceWorld.Fragment(1, 25 - total + 0.01m, "wd-other-L1-1");
+    w.Fragments[other.Id] = other;
+    GatewayFacts(w, 25);
     cards.Should().OnlyContain(l => l.Net <= total - 0.01m);
 
     Code(await w.Approve(p.Id)).Should().Be("leg_rail_changed");
@@ -262,7 +264,8 @@ public class WithdrawalLegExecutableTests
     after[0].RailChanged.Should().BeFalse();
     after[1].RailChanged.Should().BeTrue();
     after[1].RailChangedReason.Should().Be(PieceReason.NoRefundRoom);
-    NothingSent(w, p);
+    w.Gateway.RefundCalls.Should().BeEmpty(); w.Gateway.PayoutCalls.Should().BeEmpty();
+    w.Fragments.Keys.Should().Equal(other.Id);
   }
 
   [Fact]

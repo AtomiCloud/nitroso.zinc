@@ -60,7 +60,13 @@ public class FundingLossRepository(MainDbContext db, ILogger<FundingLossReposito
   {
     try
     {
-      return await db.FundingLosses.AsNoTracking().AnyAsync(x => x.WalletId == walletId && x.Freezes && x.ResolvedAt == null, ct);
+      var refund = (short)FundingLossKind.Refund;
+      return await db.FundingLosses.AsNoTracking().AnyAsync(x => x.Freezes && x.ResolvedAt == null
+        // bound to this wallet, or not bound yet (the payment row appeared after the event) but on one of its intents
+        && (x.WalletId == walletId
+          || (x.WalletId == null && db.Payments.Any(p => p.WalletId == walletId && p.Gateway == Gateway && p.ExternalReference == x.PaymentIntentId)))
+        // a hand-made refund that was reconciled to a withdrawal (a zinc fragment carries its id) is not a loss
+        && !(x.Kind == refund && db.WithdrawalRefunds.Any(r => r.AirwallexRefundId == x.GatewayObjectId)), ct);
     }
     catch (Exception e) when (e is not OperationCanceledException)
     {
@@ -90,13 +96,20 @@ public class FundingLossRepository(MainDbContext db, ILogger<FundingLossReposito
   {
     try
     {
-      var row = await db.FundingLosses.SingleOrDefaultAsync(x => x.Id == id, ct);
+      // under the row lock: a concurrent redelivery that reopens the row (e.g. a dispute lost) is either
+      // applied before (and then resolved knowingly) or after (and reopens it again), never overwritten
+      var ambient = db.Database.CurrentTransaction != null || global::System.Transactions.Transaction.Current != null;
+      await using var tx = ambient ? null : await db.Database.BeginTransactionAsync(global::System.Data.IsolationLevel.ReadCommitted, ct);
+      var row = await db.FundingLosses.FromSqlInterpolated($@"SELECT * FROM ""FundingLosses"" WHERE ""Id"" = {id} FOR UPDATE")
+        .SingleOrDefaultAsync(ct);
       if (row == null)
         return (FundingLoss?)null;
       row.ResolvedAt = DateTime.UtcNow;
       row.ResolvedBy = resolverId;
       row.ResolutionNote = note;
       await db.SaveChangesAsync(ct);
+      if (tx != null)
+        await tx.CommitAsync(ct);
       return row.ToDomain();
     }
     catch (Exception e) when (e is not OperationCanceledException)

@@ -1,3 +1,10 @@
+## [1.86.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.85.1...v1.86.0) (2026-12-18)
+
+
+### ✨ Features ✨
+
+* fair-share withdrawal fee when a card refund leg fails ([#104](https://github.com/AtomiCloud/nitroso.zinc/issues/104)) ([3c217e5](https://github.com/AtomiCloud/nitroso.zinc/commit/3c217e5b8c717822cd8f7535db1aa8576da8af4e))
+
 ## [1.85.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.85.0...v1.85.1) (2026-12-18)
 
 

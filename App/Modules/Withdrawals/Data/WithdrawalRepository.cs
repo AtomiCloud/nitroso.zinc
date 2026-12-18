@@ -100,6 +100,12 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
     if (search.Status is not null)
       query = query.Where(x => x.Status == (byte)search.Status);
 
+    if (search.Statuses is not null)
+    {
+      var codes = search.Statuses.Select(s => (int)s).Distinct().ToArray();
+      query = query.Where(x => codes.Contains((int)x.Status));
+    }
+
     if (search.Before != null)
     {
       var dt = search.Before?.ToZonedDateTime(TimeOnly.MaxValue, tz);

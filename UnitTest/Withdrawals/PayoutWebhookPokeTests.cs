@@ -740,4 +740,73 @@ public class PayoutWebhookPokeTests
       .Should().Match<AirwallexEvent>(e => e.Name == "payout.transfer.paid" && e.Id == "e");
     AirwallexEventAdapter.ParseWebhookEvent("""{"id":"e","name":"payment_intent.succeeded","data":null}""").Should().BeNull();
   }
+
+  // ---- third review round ----
+
+  [Fact]
+  public async Task Blank_transfer_id_from_the_gateway_never_overwrites_the_stored_one()
+  {
+    var w = Processing("transfer-9");
+    var (service, repo, wallet, _, gateway) = Make(w);
+    gateway.LookupResult = new PayoutStatus { Outcome = PayoutOutcome.Settled, ConfirmationNumber = "  ", GatewayStatus = "PAID" };
+    var id = w.Principal.Id;
+    (await Send(service, "payout.transfer.paid", Flat(id, "payout.transfer.paid", "PAID", $"{id}-1"))).IsSuccess().Should().BeTrue();
+    wallet.WithdrawCalls.Should().Be(0);
+    repo.StatusWrites.Should().BeEmpty();
+    repo.LastPayoutWritten?.ConfirmationNumber.Should().Be("transfer-9");
+  }
+
+  [Fact]
+  public async Task Failed_GET_is_acknowledged_when_no_later_GET_could_transition_the_row()
+  {
+    var id = Guid.NewGuid();
+    // receipt-backed manual completion
+    var receipt = WithdrawalWith(WithdrawStatus.Completed, new WithdrawalPayout { ConfirmationNumber = "transfer-9", Fee = 4m, Attempt = 1 });
+    receipt = receipt with { Principal = receipt.Principal with { Complete = new WithdrawalComplete { CompletedAt = DateTime.UtcNow, CompleterId = "admin", Note = "n", Receipt = "r" } } };
+    // already flagged for post-settlement finance review
+    var flagged = WithdrawalWith(WithdrawStatus.RequireManualIntervention, new WithdrawalPayout { ConfirmationNumber = "transfer-9", Fee = 4m, Attempt = 1, PostSettlementFailure = true });
+    foreach (var w in new[] { receipt, flagged })
+    {
+      var (service, _, _, _, gateway) = Make(w);
+      gateway.LookupResult = null;
+      var wid = w.Principal.Id;
+      (await Send(service, "payout.transfer.failed", Flat(wid, "payout.transfer.failed", "RETURNED", $"{wid}-1"))).IsSuccess().Should().BeTrue();
+    }
+    // a permanent identity mismatch is not retried either
+    var open = WithdrawalWith(WithdrawStatus.Completed, new WithdrawalPayout { ConfirmationNumber = "transfer-9", Fee = 4m, Attempt = 1 });
+    var (s2, _, _, _, g2) = Make(open);
+    g2.ThrowOnLookup = new InvalidOperationException("Airwallex returned a transfer that does not match this payout attempt");
+    var oid = open.Principal.Id;
+    (await Send(s2, "payout.transfer.failed", Flat(oid, "payout.transfer.failed", "RETURNED", $"{oid}-1"))).IsSuccess().Should().BeTrue();
+  }
+
+  [Fact]
+  public async Task Every_request_id_candidate_is_rechecked_so_an_early_one_cannot_mask_the_real_one()
+  {
+    // both candidates are "ours" in shape; the fake only knows one withdrawal,
+    // the other is unknown (NotFound -> ignored) and must not stop the scan
+    var w = Processing();
+    var (service, _, _, _, gateway) = Make(w);
+    gateway.LookupResult = Processing_;
+    var body = JsonSerializer.Serialize(new
+    {
+      id = "evt-11",
+      name = "payout.transfer.processing",
+      data = new { @object = new { request_id = $"{w.Principal.Id}-1" }, other = new { request_id = $"{Guid.NewGuid()}-3" } },
+    });
+    (await Send(service, "payout.transfer.processing", body)).IsSuccess().Should().BeTrue();
+    gateway.LookupCount.Should().Be(1);
+  }
+
+  [Fact]
+  public async Task Envelope_and_payout_keys_match_case_insensitively()
+  {
+    var w = Processing();
+    var (service, repo, _, _, gateway) = Make(w);
+    gateway.LookupResult = Processing_;
+    var body = "{\"Id\":\"e\",\"Name\":\"payout.transfer.sent\",\"Data\":{\"Object\":{\"Id\":\"transfer-9\",\"Request_Id\":\"" + w.Principal.Id + "-1\"}}}";
+    (await Send(service, "payout.transfer.sent", body)).IsSuccess().Should().BeTrue();
+    gateway.LookupCount.Should().Be(1);
+    repo.LastOpenLimit.Should().BeNull("resolved by request id, not the sweep");
+  }
 }

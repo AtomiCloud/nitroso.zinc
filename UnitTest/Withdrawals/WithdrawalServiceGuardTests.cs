@@ -1278,7 +1278,7 @@ public class WithdrawalServiceGuardTests
 
     public Task<Result<Withdrawal?>> Get(Guid id, string? userId)
     {
-      if (withdrawal == null)
+      if (withdrawal == null || id != withdrawal.Principal.Id)
         return Task.FromResult((Result<Withdrawal?>)(Withdrawal?)null);
       // reflect prior status/payout writes, as the DB would
       var status =

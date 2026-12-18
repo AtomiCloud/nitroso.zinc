@@ -1279,7 +1279,11 @@ public class WithdrawalService(
       if (lookup.IsSuccess())
       {
         var gateway = lookup.SuccessOrDefault();
-        var observed = await this.RecordPayoutProgress(id, payout.Attempt, gateway.ConfirmationNumber,
+        // a blank transfer id is no id: never persist it over the real one
+        var gatewayTransferId = string.IsNullOrWhiteSpace(gateway.ConfirmationNumber)
+          ? null
+          : gateway.ConfirmationNumber;
+        var observed = await this.RecordPayoutProgress(id, payout.Attempt, gatewayTransferId,
           gateway.GatewayStatus, gateway.Outcome == PayoutOutcome.Failed ? $"Airwallex reports the transfer failed: {gateway.LastError}. Requeue to retry or mark paid with a receipt." : null);
         if (observed.IsFailure()) return observed.FailureOrDefault();
         switch (gateway.Outcome)
@@ -1305,7 +1309,17 @@ public class WithdrawalService(
         // Processing withdrawal the 6-hourly tin sweep is the safety net; for
         // Completed / parked ones (a late RETURNED, a late PAID) nothing else
         // would ever look, so surface the failure and let the gateway redeliver.
-        if (w.Principal.Status.Status != WithdrawStatus.Processing)
+        // Not where no later GET could still transition the row (a
+        // receipt-backed manual completion, a payout already flagged for
+        // post-settlement finance review) and not for a permanent identity
+        // mismatch (InvalidOperationException from the gateway mapping),
+        // which every retry would hit again.
+        if (
+          w.Principal.Status.Status != WithdrawStatus.Processing
+          && w.Principal.Complete?.Receipt == null
+          && !payout.PostSettlementFailure
+          && lookup.FailureOrDefault() is not InvalidOperationException
+        )
           return lookup.FailureOrDefault();
       }
       else

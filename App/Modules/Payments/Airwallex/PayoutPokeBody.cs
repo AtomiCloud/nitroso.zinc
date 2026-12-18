@@ -71,17 +71,30 @@ public sealed record PayoutPokeBody(
   // The documented payout locations: data.object.<key>, else flat data.<key>
   private static string? Reliable(JsonElement root, string key)
   {
-    if (!root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object)
+    // keys match case-insensitively, as the typed MVC binder did
+    if (!TryGetCI(root, "data", out var data) || data.ValueKind != JsonValueKind.Object)
       return null;
-    foreach (var holder in new[] { data.TryGetProperty("object", out var o) ? o : default, data })
+    foreach (var holder in new[] { TryGetCI(data, "object", out var o) ? o : default, data })
       if (
         holder.ValueKind == JsonValueKind.Object
-        && holder.TryGetProperty(key, out var v)
+        && TryGetCI(holder, key, out var v)
         && v.ValueKind == JsonValueKind.String
         && !string.IsNullOrWhiteSpace(v.GetString())
       )
         return v.GetString()!.Trim();
     return null;
+  }
+
+  private static bool TryGetCI(JsonElement obj, string key, out JsonElement value)
+  {
+    foreach (var prop in obj.EnumerateObject())
+      if (prop.Name.Equals(key, StringComparison.OrdinalIgnoreCase))
+      {
+        value = prop.Value;
+        return true;
+      }
+    value = default;
+    return false;
   }
 
   private static IReadOnlyList<string> Prioritise(string? first, IReadOnlyList<string> rest) =>
@@ -106,7 +119,7 @@ public sealed record PayoutPokeBody(
         {
           if (
             !(skipRootKey && depth == 0)
-            && prop.NameEquals(key)
+            && prop.Name.Equals(key, StringComparison.OrdinalIgnoreCase)
             && prop.Value.ValueKind == JsonValueKind.String
             && !string.IsNullOrWhiteSpace(prop.Value.GetString())
           )

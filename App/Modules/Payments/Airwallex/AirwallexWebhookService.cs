@@ -114,16 +114,25 @@ public class AirwallexWebhookService(
       return new Unit();
     }
 
-    // every candidate request id is tried: an early shallow "request_id" can
-    // belong to something else while ours sits deeper
-    // A candidate that parses as ours but is stale / missing / ineligible must
-    // not mask a later candidate: keep going until one is actually re-checked.
-    foreach (var byRequest in body.RequestIds.Select(PayoutPokeBody.ParseOurWithdrawalId).Where(x => x != null).Distinct())
+    // Every distinct request-id candidate (bounded) is re-checked: an early
+    // generic one that is merely a stale / older-attempt / other withdrawal
+    // must not hide the real one. Each is decided by its own gateway GET.
+    var anyHandled = false;
+    Result<Unit> firstFailure = new Unit();
+    foreach (
+      var byRequest in body
+        .RequestIds.Select(PayoutPokeBody.ParseOurWithdrawalId)
+        .Where(x => x != null)
+        .Distinct()
+    )
     {
       var (outcome, handled) = await PokeOne(withdrawalService, evt, byRequest!.Value, "request id");
-      if (handled || outcome.IsFailure())
-        return outcome;
+      anyHandled |= handled;
+      if (outcome.IsFailure() && firstFailure.IsSuccess())
+        firstFailure = outcome;
     }
+    if (firstFailure.IsFailure() || anyHandled)
+      return firstFailure;
 
     foreach (var transferId in body.TransferIds)
     {

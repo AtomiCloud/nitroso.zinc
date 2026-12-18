@@ -1,6 +1,6 @@
 # Withdrawal by pieces — API contract (Z5 / Z6 / Z7 / A1)
 
-Status: **contract v1.11** — the source of truth for the zinc implementation
+Status: **contract v1.12** — the source of truth for the zinc implementation
 (Z5 quote, Z6 mixed-leg withdrawals, Z7 emails) and the argon screens (A1).
 Change it only by PR, and bump the version line.
 
@@ -184,6 +184,10 @@ The legacy body `{ amount, payNowNumber, method }` keeps working while
 required from argon). Unique per wallet. Same key + same picks → `200` with the
 original withdrawal (no second reserve); same key + different body →
 `409 idempotency_conflict` with the original id in `data.withdrawalId`.
+"Same body" = canonical picks + normalised PayNow name/phone (quoteHash is NOT
+part of it, so a retry with a refreshed quote replays). The flag is checked
+first: while `WalletPiecesEnabled = false` every create (replays included)
+returns `pieces_not_enabled`. `principal.clientRequestId` echoes the key.
 
 ### `PUT /api/v1/Withdrawal/{id}/paynow-details`
 
@@ -213,7 +217,7 @@ reconcile/manual. Allowed when the withdrawal is
 Pending non-absorbed leg (e.g. the new PayNow leg after failover; nothing pays
 automatically). Runs a fresh sync, then:
 
-- refuses `409 sync_unverified` if any non-absorbed leg is unverified;
+- refuses `409 sync_unverified` if any EXECUTABLE leg is unverified;
 - refuses `409 leg_rail_changed` if a Pending card leg no longer qualifies for
   the card rail (age, refund room, card rail disabled); the leg shows
   `railChanged: true` + reason and the admin may switch it to PayNow;
@@ -228,13 +232,15 @@ automatically). Runs a fresh sync, then:
 
 Idempotent: a re-click while anything is in flight changes nothing.
 
-Body may include `expectedLegs: [{ legId, status, gross, net }]` = exactly the
-legs with `executable: true` that argon displayed (absorbed/Completed/Switched
-siblings are NOT sent and NOT compared). Mismatch with the server's current
-executable set → `409 legs_changed`. Body may include `expectedPayNow:
-{ fullName, phone }` (phone normalised `+65-XXXXXXXX`); if the stored PayNow
-details differ → `409 beneficiary_changed`. argon always sends both. Both checks
-run atomically with the claim; nothing is executed on mismatch.
+Body: `{ expectedLegs: [{ legId, status, gross, net, payNow?: { fullName, phone } }] }`
+= exactly the legs with `executable: true` that argon displayed, each PayNow
+leg with the beneficiary argon showed for THAT leg (`leg.payNow`, phone
+`+65-XXXXXXXX`). Absorbed/Completed/Switched siblings are not sent and not
+compared. Any mismatch with the server's executable set → `409 legs_changed`;
+a PayNow beneficiary mismatch → `409 beneficiary_changed`. Checked atomically
+with the claim; nothing executes on mismatch. For `flow: Pieces` there is NO
+`payeeName` override on approve (400 if sent): the admin corrects names via
+`PUT paynow-details` first, which is fenced by the freeze rule.
 
 ### `POST /api/v1/Withdrawal/{id}/sync`
 
@@ -293,6 +299,7 @@ the admin paid by hand.
       "refund": { …WithdrawalRefundRes… },             // CARD legs only, once created, else null
       "payout": { …WithdrawalPayoutRes… },             // PAYNOW legs only, once created, else null (lastError admin-only)
       "receipt": null,                  // PayNow legs: {key, url} once PAID; principal.payoutReceipt is null for Pieces
+      "payNow": null,                // PayNow legs: { fullName, phone } effective beneficiary (frozen at transfer creation; else current stored details)
       "executable": true,            // approve would execute this leg now (Pending non-absorbed, or Processing + unconfirmed + inside redrive window)
       "redrivableUntil": null,       // Processing+unconfirmed legs: end of the 6-day same-attempt re-drive window; past it reconcile/manual only, and it does not block other legs
       "postSettlementFailure": false, // both rails
@@ -361,4 +368,4 @@ special cases.
 - Leg completeness: `Σ gross(legs not SwitchedToPayNow) + Σ fee(SwitchedToPayNow legs) == record.amount` (= totalGross). A replacement PayNow leg has gross = the switched leg's net, fee 0.
 - `definitivelyFailed` is false whenever a leg is `Completed`.
 - Card-leg mark-paid is allowed when `definitivelyFailed` is true (a refund id may be absent if the refund create was definitively refused); the server re-validates.
-- PayNow details can no longer be changed once any PayNow leg of the withdrawal has a transfer created.
+- PayNow details can no longer be changed once any PayNow leg of the withdrawal is not `Pending` (has a payout attempt, or is Processing/Completed/Failed).

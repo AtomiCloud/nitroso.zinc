@@ -237,20 +237,14 @@ public class WithdrawalPiecesService(
     if (!PaymentSync.GatewayShowsMoneyArrived(fact))
       return (0m, fact.Verified, false);
     var authoritative = PaymentSync.AuthoritativeCaptured(fact);
-    // an ambiguous gateway figure still BOUNDS the capture: never more than any
-    // figure the gateway states (the intent's, or what its paid attempts sum to)
-    var bounds = new List<decimal> { book.Captured };
-    if (authoritative != null)
-      bounds.Add(authoritative.Value);
-    else
-    {
-      if (fact.CapturedAmount > 0m)
-        bounds.Add(fact.CapturedAmount);
-      var paid = fact.Attempts.Where(a => PaymentSync.AttemptTookMoney(a.Status) && a.CapturedAmount > 0m).Sum(a => a.CapturedAmount);
-      if (paid > 0m)
-        bounds.Add(paid);
-    }
-    var captured = bounds.Min();
+    // The capture is the SMALLEST of zinc's stored figure and EVERY positive
+    // figure the gateway states (the authoritative one, the intent's own, what
+    // its paid attempts sum to), so no single figure can lift it. When the
+    // gateway states no positive figure at all there is nothing to vouch for:
+    // no room.
+    var paid = fact.Attempts.Where(a => PaymentSync.AttemptTookMoney(a.Status) && a.CapturedAmount > 0m).Sum(a => a.CapturedAmount);
+    var stated = new[] { authoritative ?? 0m, fact.CapturedAmount, paid }.Where(v => v > 0m).ToArray();
+    var captured = stated.Length == 0 ? 0m : Math.Min(book.Captured, stated.Min());
     var live = fact
       .Refunds.Where(r => !IsFailed(r))
       .Select(r => new LiveRefund(r.Id, r.RequestId, r.Amount))

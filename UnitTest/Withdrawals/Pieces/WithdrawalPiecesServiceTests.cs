@@ -313,6 +313,24 @@ public class WithdrawalPiecesServiceTests
   }
 
   [Fact]
+  public async Task Every_figure_the_gateway_states_bounds_the_capture_and_none_means_no_room()
+  {
+    var snap = Snapshot([CardLot(1, 50m)], Payment(1, 50m));
+    GatewayIntentFact F(decimal intent, params decimal[] attempts) => new()
+    {
+      IntentId = "int_1", Status = "SUCCEEDED", CapturedAmount = intent, Verified = true,
+      Attempts = attempts.Select(a => new GatewayAttemptFact { Status = "PAID", CapturedAmount = a }).ToArray(),
+    };
+    async Task<decimal> Card(GatewayIntentFact f) =>
+      (await Service(snap, new FakePiecesSync(Synced(true, f))).Pieces("u")).Get().Pieces.Single().CardAmount;
+
+    (await Card(F(20m, 50m))).Should().Be(20m); // one attempt says 50, the intent says 20
+    (await Card(F(50m, 20m))).Should().Be(20m); // the attempt says 20, the intent 50
+    (await Card(F(0m, 0m, 0m))).Should().Be(0m); // nothing positive stated: nothing to vouch for
+    (await Card(F(50m, 50m))).Should().Be(50m);
+  }
+
+  [Fact]
   public async Task Quote_below_the_fee_is_amount_below_fee()
   {
     var svc = Service(Snapshot([Lot(1, LotSource.PayNow, 1m)]), new FakePiecesSync(Synced(true)),

@@ -1,0 +1,424 @@
+using CSharp_Result;
+using Domain;
+using Domain.Exceptions;
+
+using Domain.Wallet.Lots;
+using Domain.Withdrawal;
+using Domain.Withdrawal.Pieces;
+using static UnitTest.Withdrawals.Pieces.PieceFixtures;
+
+namespace UnitTest.Withdrawals.Pieces;
+
+// The pure rail rules and quote (Domain/Withdrawal/Pieces/WithdrawalQuoter.cs)
+public class WithdrawalQuoterTests
+{
+  private static WithdrawalPiecesException Problem<T>(Result<T> r)
+  {
+    r.IsFailure().Should().BeTrue();
+    return (WithdrawalPiecesException)r.FailureOrDefault()!;
+  }
+
+  private static decimal Fee(decimal gross, decimal pct = 2.5m) =>
+    Math.Round(gross * pct / 100m, 2, MidpointRounding.ToEven);
+
+  // ----------------------------------------------------- the owner's example
+
+  [Fact]
+  public void Owner_example_deposit_paynow_50_then_card_50_spend_60_leaves_40_on_the_card_piece()
+  {
+    var payNowTx = Id(1);
+    var cardTx = Id(2);
+    var state = new LotState(WalletId0);
+    state = LotEngine.Deposit(state, payNowTx, Now.AddDays(-2), 50m, LotSource.PayNow).Get().State;
+    state = LotEngine.Deposit(state, cardTx, Now.AddDays(-1), 50m, LotSource.Card, Id(1002)).Get().State;
+    state = LotEngine.Collect(state, Id(3), 60m).Get().State; // FIFO: PayNow 50 first, then 10 of the card piece
+
+    var inputs = state.Lots.Select(l => l.Source == LotSource.Card
+      ? new PieceInput { Lot = l, Card = new("visa", "4242"), RefundRoom = 50m }
+      : new PieceInput { Lot = l }).ToArray();
+    var pieces = WithdrawalQuoter.Pieces(inputs, Defaults, Now);
+
+    pieces.Where(p => p.Available > 0).Should().ContainSingle()
+      .Which.Should().Match<WithdrawablePiece>(p => p.Source == LotSource.Card && p.Available == 40m
+        && p.CardAmount == 40m && p.PayNowAmount == 0m && p.BlockedAmount == 0m);
+
+    var cardPiece = pieces.Single(p => p.Source == LotSource.Card);
+    var fee = Fee(40m); // 1.00 at 2.5%
+    var quote = WithdrawalQuoter.Quote(Input(pieces, fee, new QuotePick(cardPiece.LotId, 40m))).Get();
+
+    quote.CardLegs.Should().ContainSingle();
+    quote.CardLegs[0].Gross.Should().Be(40m);
+    quote.CardLegs[0].Fee.Should().Be(1.00m); // no PayNow leg: the whole fee comes off the card leg
+    quote.CardLegs[0].Net.Should().Be(39.00m);
+    quote.CardLegs[0].AbsorbedByFee.Should().BeFalse();
+    quote.PayNowLeg.Should().BeNull();
+    quote.NeedsPayNowDetails.Should().BeFalse();
+    (quote.TotalGross, quote.TotalFee, quote.TotalNet).Should().Be((40m, 1.00m, 39.00m));
+  }
+
+  // ------------------------------------------------------------- rail rules
+
+  [Fact]
+  public void Sources_map_to_their_rails()
+  {
+    var pieces = Build(null,
+      Plain(1, LotSource.PayNow, 10m),
+      Plain(2, LotSource.AdminCredit, 10m),
+      Plain(3, LotSource.Unknown, 10m),
+      Plain(4, LotSource.Promo, 10m));
+    pieces.Select(p => (p.PayNowAmount, p.PayNowReason, p.BlockedAmount, p.BlockedReason)).Should().Equal(
+      (10m, "paynow_deposit", 0m, null),
+      (10m, "admin_credit", 0m, null),
+      (10m, "unknown_source", 0m, null),
+      (0m, null, 10m, "promo"));
+    pieces.Should().OnlyContain(p => p.Card == null && p.CardRailUntil == null);
+  }
+
+  [Fact]
+  public void Refund_room_smaller_than_available_splits_the_piece()
+  {
+    var p = Build(null, Card(1, 30m, room: 12.5m)).Single();
+    (p.CardAmount, p.PayNowAmount, p.BlockedAmount).Should().Be((12.5m, 17.5m, 0m));
+    p.PayNowReason.Should().Be("no_refund_room");
+    p.Card.Should().Be(new PieceCard("visa", "4242"));
+  }
+
+  [Fact]
+  public void Refund_room_larger_than_available_is_capped_and_a_negative_room_is_none()
+  {
+    Build(null, Card(1, 30m, room: 99m)).Single().CardAmount.Should().Be(30m);
+    var p = Build(null, Card(1, 30m, room: -5m)).Single();
+    (p.CardAmount, p.PayNowAmount, p.PayNowReason).Should().Be((0m, 30m, "no_refund_room"));
+  }
+
+  [Fact]
+  public void Card_age_boundary_is_177_days_with_the_defaults()
+  {
+    var young = Build(null, Card(1, 10m, 10m, createdAt: Now.AddDays(-176.9))).Single();
+    (young.CardAmount, young.PayNowAmount).Should().Be((10m, 0m));
+
+    var old = Build(null, Card(2, 10m, 10m, createdAt: Now.AddDays(-177))).Single();
+    (old.CardAmount, old.PayNowAmount, old.PayNowReason).Should().Be((0m, 10m, "too_old"));
+    old.CardRailUntil.Should().Be(Now); // created + (180 - 3) days
+  }
+
+  [Fact]
+  public void Age_window_follows_the_config()
+  {
+    var s = new PieceSettings { CardRefundMaxAgeDays = 30, CardRefundSafetyDays = 5 };
+    Build(s, Card(1, 10m, 10m, createdAt: Now.AddDays(-24.9))).Single().CardAmount.Should().Be(10m);
+    Build(s, Card(2, 10m, 10m, createdAt: Now.AddDays(-25))).Single().PayNowReason.Should().Be("too_old");
+  }
+
+  [Fact]
+  public void A_prior_failed_card_leg_moves_the_whole_piece_to_paynow()
+  {
+    var p = Build(null, Card(1, 10m, 10m, failed: true)).Single();
+    (p.CardAmount, p.PayNowAmount, p.PayNowReason).Should().Be((0m, 10m, "card_refund_failed"));
+  }
+
+  [Fact]
+  public void Card_refunds_disabled_moves_card_parts_to_paynow()
+  {
+    var p = Build(new PieceSettings { CardRefundEnabled = false }, Card(1, 10m, 10m)).Single();
+    (p.CardAmount, p.PayNowAmount, p.PayNowReason).Should().Be((0m, 10m, "card_refund_disabled"));
+  }
+
+  [Fact]
+  public void Paynow_mode_disabled_blocks_every_paynow_part()
+  {
+    var s = new PieceSettings { PayNowMode = PayNowMode.Disabled };
+    var pieces = Build(s, Plain(1, LotSource.PayNow, 10m), Card(2, 30m, room: 20m), Card(3, 5m, 5m, failed: true));
+    pieces[0].Should().Match<WithdrawablePiece>(p => p.PayNowAmount == 0 && p.BlockedAmount == 10m && p.BlockedReason == "paynow_disabled" && p.PayNowReason == null);
+    pieces[1].Should().Match<WithdrawablePiece>(p => p.CardAmount == 20m && p.PayNowAmount == 0 && p.BlockedAmount == 10m && p.BlockedReason == "paynow_disabled");
+    pieces[2].Should().Match<WithdrawablePiece>(p => p.CardAmount == 0 && p.BlockedAmount == 5m);
+
+    // the card part is still withdrawable, the blocked rest is not
+    var ok = WithdrawalQuoter.Quote(Input(pieces, 0m, new QuotePick(pieces[1].LotId, 20m)));
+    ok.IsSuccess().Should().BeTrue();
+    Problem(WithdrawalQuoter.Quote(Input(pieces, 0m, new QuotePick(pieces[1].LotId, 25m)))).Code
+      .Should().Be("piece_not_withdrawable");
+    Problem(WithdrawalQuoter.Quote(Input(pieces, 0m, new QuotePick(pieces[0].LotId, 1m)))).Code
+      .Should().Be("piece_not_withdrawable");
+  }
+
+  [Fact]
+  public void Settings_precedence_disabled_then_too_old_then_failed()
+  {
+    var old = Now.AddDays(-200);
+    Build(new PieceSettings { CardRefundEnabled = false }, Card(1, 1m, 1m, old, failed: true)).Single()
+      .PayNowReason.Should().Be("card_refund_disabled");
+    Build(null, Card(2, 1m, 1m, old, failed: true)).Single().PayNowReason.Should().Be("too_old");
+  }
+
+  [Fact]
+  public void Rails_always_add_up_to_available()
+  {
+    var pieces = Build(new PieceSettings { PayNowMode = PayNowMode.Disabled },
+      Card(1, 33.33m, 10m), Plain(2, LotSource.Promo, 4m), Plain(3, LotSource.PayNow, 2.5m));
+    pieces.Should().OnlyContain(p => p.CardAmount + p.PayNowAmount + p.BlockedAmount == p.Available);
+  }
+
+  // ------------------------------------------------------------- the quote
+
+  [Fact]
+  public void Partial_pick_inside_a_piece_uses_the_card_part_first_then_paynow()
+  {
+    var pieces = Build(null, Card(1, 50m, room: 25m));
+    var q = WithdrawalQuoter.Quote(Input(pieces, 0m, new QuotePick(Id(1), 40m))).Get();
+    q.CardLegs.Should().ContainSingle().Which.Gross.Should().Be(25m);
+    q.PayNowLeg!.Gross.Should().Be(15m);
+    q.PayNowLeg.Parts.Should().Equal(new QuotePayNowPart(Id(1), 15m, "no_refund_room"));
+    q.NeedsPayNowDetails.Should().BeTrue();
+
+    // a pick inside the card part never touches PayNow
+    var small = WithdrawalQuoter.Quote(Input(pieces, 0m, new QuotePick(Id(1), 10m))).Get();
+    small.CardLegs.Single().Gross.Should().Be(10m);
+    small.PayNowLeg.Should().BeNull();
+  }
+
+  [Fact]
+  public void One_card_leg_per_picked_card_piece_and_one_paynow_leg_with_parts()
+  {
+    var pieces = Build(null, Card(1, 10m, 10m, Now.AddDays(-3)), Card(2, 10m, 10m, Now.AddDays(-2)),
+      Plain(3, LotSource.PayNow, 7m, Now.AddDays(-4)), Plain(4, LotSource.AdminCredit, 3m, Now.AddDays(-1)));
+    var q = WithdrawalQuoter.Quote(Input(pieces, 0m,
+      new QuotePick(Id(4), 3m), new QuotePick(Id(2), 10m), new QuotePick(Id(1), 4m), new QuotePick(Id(3), 7m))).Get();
+    q.CardLegs.Select(l => (l.LotId, l.Gross)).Should().Equal((Id(1), 4m), (Id(2), 10m)); // createdAt asc
+    q.PayNowLeg!.Gross.Should().Be(10m);
+    q.PayNowLeg.Parts.Select(p => (p.LotId, p.Amount, p.Reason)).Should().Equal(
+      (Id(3), 7m, "paynow_deposit"), (Id(4), 3m, "admin_credit"));
+    q.TotalGross.Should().Be(24m);
+  }
+
+  [Fact]
+  public void Fee_comes_off_the_paynow_leg_first()
+  {
+    var pieces = Build(null, Card(1, 20m, 20m), Plain(2, LotSource.PayNow, 26m));
+    var q = WithdrawalQuoter.Quote(Input(pieces, 1.15m, new QuotePick(Id(1), 20m), new QuotePick(Id(2), 26m))).Get();
+    q.PayNowLeg!.Should().Match<QuotePayNowLeg>(l => l.Gross == 26m && l.Fee == 1.15m && l.Net == 24.85m && !l.AbsorbedByFee);
+    q.CardLegs.Single().Should().Match<QuoteCardLeg>(l => l.Fee == 0m && l.Net == 20m);
+    (q.TotalGross, q.TotalFee, q.TotalNet).Should().Be((46m, 1.15m, 44.85m));
+    q.NeedsPayNowDetails.Should().BeTrue();
+  }
+
+  [Fact]
+  public void A_fee_bigger_than_the_paynow_leg_spills_onto_the_newest_card_leg_first()
+  {
+    var pieces = Build(null,
+      Card(1, 10m, 10m, Now.AddDays(-5)), Card(2, 10m, 10m, Now.AddDays(-1)), Plain(3, LotSource.PayNow, 1m, Now.AddDays(-9)));
+    var q = WithdrawalQuoter.Quote(Input(pieces, 3m,
+      new QuotePick(Id(1), 10m), new QuotePick(Id(2), 10m), new QuotePick(Id(3), 1m))).Get();
+    q.PayNowLeg!.Should().Match<QuotePayNowLeg>(l => l.Fee == 1m && l.Net == 0m && l.AbsorbedByFee);
+    q.CardLegs.Single(l => l.LotId == Id(2)).Fee.Should().Be(2m); // newest piece first
+    q.CardLegs.Single(l => l.LotId == Id(1)).Fee.Should().Be(0m);
+    q.TotalFee.Should().Be(3m);
+    q.NeedsPayNowDetails.Should().BeFalse(); // the only PayNow leg is absorbed
+  }
+
+  [Fact]
+  public void Fee_overflow_moves_to_the_next_newest_card_leg()
+  {
+    var pieces = Build(null, Card(1, 10m, 10m, Now.AddDays(-5)), Card(2, 1m, 1m, Now.AddDays(-1)));
+    var q = WithdrawalQuoter.Quote(Input(pieces, 2.5m, new QuotePick(Id(1), 10m), new QuotePick(Id(2), 1m))).Get();
+    q.CardLegs.Single(l => l.LotId == Id(2)).Should().Match<QuoteCardLeg>(l => l.Fee == 1m && l.Net == 0m && l.AbsorbedByFee);
+    q.CardLegs.Single(l => l.LotId == Id(1)).Should().Match<QuoteCardLeg>(l => l.Fee == 1.5m && l.Net == 8.5m && !l.AbsorbedByFee);
+  }
+
+  [Fact]
+  public void A_leg_reduced_to_zero_is_absorbed_by_the_fee()
+  {
+    var pieces = Build(null, Card(1, 1m, 1m));
+    var q = WithdrawalQuoter.Quote(Input(pieces, 1m, new QuotePick(Id(1), 1m))).Get();
+    q.CardLegs.Single().Should().Match<QuoteCardLeg>(l => l.Net == 0m && l.AbsorbedByFee);
+    q.TotalNet.Should().Be(0m);
+  }
+
+  [Fact]
+  public void Each_leg_fee_is_consistent_gross_minus_fee_is_net()
+  {
+    var pieces = Build(null, Card(1, 30m, 30m), Plain(2, LotSource.PayNow, 5m));
+    var q = WithdrawalQuoter.Quote(Input(pieces, 3.75m, new QuotePick(Id(1), 30m), new QuotePick(Id(2), 5m))).Get();
+    q.CardLegs.Should().OnlyContain(l => l.Gross - l.Fee == l.Net);
+    (q.PayNowLeg!.Gross - q.PayNowLeg.Fee).Should().Be(q.PayNowLeg.Net);
+    (q.CardLegs.Sum(l => l.Fee) + q.PayNowLeg.Fee).Should().Be(3.75m);
+  }
+
+  // --------------------------------------------------------- pick problems
+
+  [Fact]
+  public void Promo_pick_is_not_withdrawable()
+  {
+    var pieces = Build(null, Plain(1, LotSource.Promo, 10m));
+    var e = Problem(WithdrawalQuoter.Quote(Input(pieces, 0m, new QuotePick(Id(1), 5m))));
+    (e.Code, e.Status).Should().Be(("piece_not_withdrawable", 400));
+  }
+
+  [Fact]
+  public void Pick_above_available_is_rejected_with_the_lot_in_the_detail()
+  {
+    var pieces = Build(null, Plain(1, LotSource.PayNow, 10m));
+    var e = Problem(WithdrawalQuoter.Quote(Input(pieces, 0m, new QuotePick(Id(1), 10.01m))));
+    (e.Code, e.Status).Should().Be(("amount_exceeds_available", 400));
+    e.Message.Should().Contain(Id(1).ToString());
+  }
+
+  [Fact]
+  public void Promo_pick_above_available_is_reported_as_exceeding_not_as_blocked()
+  {
+    var pieces = Build(null, Plain(1, LotSource.Promo, 10m));
+    Problem(WithdrawalQuoter.Quote(Input(pieces, 0m, new QuotePick(Id(1), 11m)))).Code.Should().Be("amount_exceeds_available");
+  }
+
+  [Fact]
+  public void Unknown_piece_is_404()
+  {
+    var pieces = Build(null, Plain(1, LotSource.PayNow, 10m));
+    var e = Problem(WithdrawalQuoter.Quote(Input(pieces, 0m, new QuotePick(Id(9), 1m))));
+    (e.Code, e.Status).Should().Be(("piece_not_found", 404));
+  }
+
+  [Theory]
+  [InlineData("0")]
+  [InlineData("-1")]
+  [InlineData("1.001")]
+  [InlineData("0.005")]
+  public void Bad_amounts_are_invalid(string amount)
+  {
+    var pieces = Build(null, Plain(1, LotSource.PayNow, 10m));
+    var e = Problem(WithdrawalQuoter.Quote(Input(pieces, 0m, new QuotePick(Id(1), decimal.Parse(amount, System.Globalization.CultureInfo.InvariantCulture)))));
+    (e.Code, e.Status).Should().Be(("amount_invalid", 400));
+  }
+
+  [Fact]
+  public void Two_decimals_and_trailing_zeros_are_valid()
+  {
+    var pieces = Build(null, Plain(1, LotSource.PayNow, 10m));
+    WithdrawalQuoter.Quote(Input(pieces, 0m, new QuotePick(Id(1), 1.10m))).IsSuccess().Should().BeTrue();
+    WithdrawalQuoter.Quote(Input(pieces, 0m, new QuotePick(Id(1), 1.100m))).IsSuccess().Should().BeTrue();
+  }
+
+  [Fact]
+  public void Duplicate_lot_and_empty_picks_are_invalid()
+  {
+    var pieces = Build(null, Plain(1, LotSource.PayNow, 10m));
+    Problem(WithdrawalQuoter.Quote(Input(pieces, 0m, new QuotePick(Id(1), 1m), new QuotePick(Id(1), 2m)))).Code
+      .Should().Be("amount_invalid");
+    Problem(WithdrawalQuoter.Quote(Input(pieces, 0m))).Code.Should().Be("amount_invalid");
+    Problem(WithdrawalQuoter.NormalisePicks(null)).Code.Should().Be("amount_invalid");
+  }
+
+  [Fact]
+  public void A_fee_above_the_total_is_refused()
+  {
+    var pieces = Build(null, Plain(1, LotSource.PayNow, 10m));
+    Problem(WithdrawalQuoter.Quote(Input(pieces, 10.01m, new QuotePick(Id(1), 10m)))).Code.Should().Be("amount_invalid");
+  }
+
+  // -------------------------------------------------- verified flag + hash
+
+  [Fact]
+  public void Unverified_picked_piece_makes_the_quote_and_its_leg_unverified()
+  {
+    var pieces = Build(null, Card(1, 10m, 10m, verified: false), Card(2, 10m, 10m), Plain(3, LotSource.PayNow, 1m));
+    var q = WithdrawalQuoter.Quote(Input(pieces, 0m, new QuotePick(Id(1), 10m), new QuotePick(Id(2), 10m))).Get();
+    q.Verified.Should().BeFalse();
+    q.CardLegs.Single(l => l.LotId == Id(1)).Verified.Should().BeFalse();
+    q.CardLegs.Single(l => l.LotId == Id(2)).Verified.Should().BeTrue();
+
+    // an unverified piece that is NOT picked does not taint the quote
+    WithdrawalQuoter.Quote(Input(pieces, 0m, new QuotePick(Id(2), 10m), new QuotePick(Id(3), 1m))).Get().Verified.Should().BeTrue();
+  }
+
+  [Fact]
+  public void Hash_is_stable_for_equal_inputs_and_independent_of_pick_order_and_synced_at()
+  {
+    var pieces = Build(null, Card(1, 20m, 20m), Plain(2, LotSource.PayNow, 26m));
+    var a = WithdrawalQuoter.Quote(Input(pieces, 1.15m, new QuotePick(Id(1), 20m), new QuotePick(Id(2), 26m))).Get();
+    var b = WithdrawalQuoter.Quote(Input(pieces, 1.15m, new QuotePick(Id(2), 26m), new QuotePick(Id(1), 20m)) with { SyncedAt = Now.AddSeconds(30) }).Get();
+    b.QuoteHash.Should().Be(a.QuoteHash);
+    a.QuoteHash.Should().MatchRegex("^[A-Za-z0-9_-]+$");
+  }
+
+  [Fact]
+  public void Hash_changes_when_any_leg_or_input_changes()
+  {
+    var pieces = Build(null, Card(1, 20m, 20m), Plain(2, LotSource.PayNow, 26m));
+    string H(IReadOnlyList<WithdrawablePiece> p, decimal fee, string user = "user-1", FeeSpec? spec = null, params QuotePick[] picks) =>
+      WithdrawalQuoter.Quote((Input(p, fee, picks) with { UserId = user, FeeSpec = spec ?? TwoAndHalf })).Get().QuoteHash;
+    var picks = new[] { new QuotePick(Id(1), 20m), new QuotePick(Id(2), 26m) };
+    var baseline = H(pieces, 1.15m, picks: picks);
+
+    var variants = new List<string>
+    {
+      H(pieces, 1.16m, picks: picks), // a fee
+      H(pieces, 1.15m, picks: [new(Id(1), 19.99m), new(Id(2), 26m)]), // a card leg
+      H(pieces, 1.15m, picks: [new(Id(1), 20m), new(Id(2), 25.99m)]), // the paynow leg
+      H(pieces, 1.15m, user: "user-2", picks: picks),
+      H(pieces, 1.15m, spec: new FeeSpec { Percentage = 2.5m, FlatAmount = 0m, Cap = 5m }, picks: picks),
+      H(Build(null, Card(1, 20m, 19m), Plain(2, LotSource.PayNow, 26m)), 1.15m, picks: picks), // rails of a picked piece
+      H(Build(null, Card(1, 21m, 21m), Plain(2, LotSource.PayNow, 26m)), 1.15m, picks: picks), // available of a picked piece
+      H(Build(null, Card(1, 20m, 20m, verified: false), Plain(2, LotSource.PayNow, 26m)), 1.15m, picks: picks), // verified flag
+    };
+    variants.Should().OnlyHaveUniqueItems().And.NotContain(baseline);
+
+    // a piece the quote does not pick is not part of its hash
+    var withExtra = Build(null, Card(1, 20m, 20m), Plain(2, LotSource.PayNow, 26m), Plain(3, LotSource.PayNow, 5m));
+    H(withExtra, 1.15m, picks: picks).Should().Be(baseline);
+  }
+
+  // -------------------------------------------------------- expiry / token
+
+  [Fact]
+  public void Quote_expires_ten_minutes_after_issue_and_the_token_carries_the_issue_time()
+  {
+    var pieces = Build(null, Plain(1, LotSource.PayNow, 10m));
+    var q = WithdrawalQuoter.Quote(Input(pieces, 0m, new QuotePick(Id(1), 1m)) with { IssuedAt = Now.AddMilliseconds(789) }).Get();
+    q.IssuedAt.Should().Be(Now); // whole seconds
+    q.ExpiresAt.Should().Be(Now.AddMinutes(10));
+    QuoteToken.TryParse(q.QuoteHash, out var issued, out var hash).Should().BeTrue();
+    issued.Should().Be(Now);
+    hash.Should().NotBeNullOrEmpty();
+  }
+
+  [Fact]
+  public void Check_valid_expired_changed_malformed()
+  {
+    var pieces = Build(null, Card(1, 20m, 20m));
+    var input = Input(pieces, 0.5m, new QuotePick(Id(1), 20m));
+    var token = WithdrawalQuoter.Quote(input).Get().QuoteHash;
+
+    WithdrawalQuoter.Check(token, input, Now.AddMinutes(9), out var fresh).Should().Be(QuoteTokenCheck.Valid);
+    fresh!.QuoteHash.Should().Be(token);
+    WithdrawalQuoter.Check(token, input with { IssuedAt = Now.AddMinutes(9) }, Now.AddMinutes(9), out _)
+      .Should().Be(QuoteTokenCheck.Valid); // the token's issue time wins, not the request's
+    WithdrawalQuoter.Check(token, input, Now.AddMinutes(10).AddSeconds(1), out _).Should().Be(QuoteTokenCheck.Expired);
+    WithdrawalQuoter.Check(token, input, Now.AddMinutes(-5), out _).Should().Be(QuoteTokenCheck.Expired); // from the future
+    WithdrawalQuoter.Check("not-a-token", input, Now, out _).Should().Be(QuoteTokenCheck.Malformed);
+    WithdrawalQuoter.Check(null, input, Now, out _).Should().Be(QuoteTokenCheck.Malformed);
+
+    // money changed since the quote
+    var changed = Build(null, Card(1, 20m, 10m));
+    WithdrawalQuoter.Check(token, Input(changed, 0.5m, new QuotePick(Id(1), 20m)), Now, out _).Should().Be(QuoteTokenCheck.Changed);
+    WithdrawalQuoter.Check(token, input with { Fee = 0.6m }, Now, out _).Should().Be(QuoteTokenCheck.Changed);
+  }
+
+  [Fact]
+  public void A_client_cannot_extend_a_quote_by_editing_the_issue_time()
+  {
+    var pieces = Build(null, Card(1, 20m, 20m));
+    var input = Input(pieces, 0.5m, new QuotePick(Id(1), 20m));
+    var token = WithdrawalQuoter.Quote(input).Get().QuoteHash;
+    QuoteToken.TryParse(token, out _, out var hash).Should().BeTrue();
+    var forged = QuoteToken.Encode(Now.AddMinutes(30), hash);
+    WithdrawalQuoter.Check(forged, input, Now.AddMinutes(31), out _).Should().Be(QuoteTokenCheck.Changed);
+  }
+
+  [Fact]
+  public void Pieces_are_ordered_by_creation_then_id()
+  {
+    var pieces = Build(null, Plain(3, LotSource.PayNow, 1m, Now.AddDays(-1)), Plain(2, LotSource.PayNow, 1m, Now.AddDays(-2)),
+      Plain(1, LotSource.PayNow, 1m, Now.AddDays(-1)));
+    pieces.Select(p => p.LotId).Should().Equal(Id(2), Id(1), Id(3));
+  }
+}

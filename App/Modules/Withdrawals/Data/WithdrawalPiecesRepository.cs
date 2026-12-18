@@ -1,0 +1,69 @@
+using System.Collections.Immutable;
+using App.Modules.Wallets.Data;
+using App.Modules.Wallets.Data.Lots;
+using App.StartUp.Database;
+using CSharp_Result;
+using Domain.Exceptions;
+using Domain.Wallet.Lots;
+using Domain.Withdrawal.Pieces;
+using Microsoft.EntityFrameworkCore;
+
+namespace App.Modules.Withdrawals.Data;
+
+// Read-only snapshot of a user's pieces and the payments behind them. One
+// RepeatableRead transaction, so the wallet numbers, the pieces and the refund
+// fragments are coherent while a customer operation commits elsewhere.
+// Takes no lock and writes nothing (the money paths own FOR UPDATE).
+public class WithdrawalPiecesRepository(MainDbContext db, ILogger<WithdrawalPiecesRepository> logger)
+  : IWithdrawalPiecesRepository
+{
+  public async Task<Result<PiecesSnapshot?>> Load(string userId, CancellationToken ct = default)
+  {
+    await using var tx = await db.Database.BeginTransactionAsync(global::System.Data.IsolationLevel.RepeatableRead, ct);
+    var wallet = await db.Wallets.AsNoTracking().SingleOrDefaultAsync(w => w.UserId == userId, ct);
+    if (wallet == null)
+      return (PiecesSnapshot?)null;
+
+    var lots = await db.WalletLots.AsNoTracking().Where(l => l.WalletId == wallet.Id)
+      .OrderBy(l => l.CreatedAt).ThenBy(l => l.Id).ToArrayAsync(ct);
+    var domainLots = lots.Select(l => l.ToDomain()).ToImmutableArray();
+    var state = new LotState(wallet.Id) { Balance = wallet.ToRecord(), Lots = domainLots };
+    if (wallet.PiecesBroken || !LotEngine.Matches(state, wallet.ToRecord()))
+    {
+      logger.LogWarning("Pieces of wallet {WalletId} are broken or do not match the wallet numbers", wallet.Id);
+      return new WithdrawalPiecesException(
+        PiecesProblem.PiecesUnavailable,
+        409,
+        "Your wallet pieces are not ready yet. Please contact support."
+      );
+    }
+
+    var paymentIds = lots.Where(l => l.PaymentId != null).Select(l => l.PaymentId!.Value).Distinct().ToArray();
+    var payments = await db.Payments.AsNoTracking().Where(p => paymentIds.Contains(p.Id))
+      .Select(p => new
+      {
+        p.Id, p.ExternalReference, p.Gateway, p.Status, p.CapturedAmount, p.CardBrand, p.CardLast4,
+      }).ToArrayAsync(ct);
+    var fragments = await db.WithdrawalRefunds.AsNoTracking().Where(f => paymentIds.Contains(f.PaymentId))
+      .ToArrayAsync(ct);
+    await tx.CommitAsync(ct);
+
+    var fragmentsByPayment = fragments.Select(f => f.ToDomain()).ToLookup(f => f.PaymentId);
+    return new PiecesSnapshot
+    {
+      WalletId = wallet.Id,
+      Lots = domainLots,
+      Payments = payments.ToDictionary(p => p.Id, p => new PiecePayment
+      {
+        PaymentId = p.Id,
+        IntentId = p.ExternalReference,
+        Gateway = p.Gateway,
+        Status = p.Status,
+        CapturedAmount = p.CapturedAmount,
+        CardBrand = p.CardBrand,
+        CardLast4 = p.CardLast4,
+        Fragments = fragmentsByPayment[p.Id].ToArray(),
+      }),
+    };
+  }
+}

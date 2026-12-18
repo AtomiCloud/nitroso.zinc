@@ -42,6 +42,13 @@ public record GatewayRefundFact
   public required decimal Amount { get; init; }
 
   public required string Status { get; init; }
+
+  // the gateway's refund id and the merchant request id: let a refund room
+  // recognise the zinc fragment that this refund IS (see RefundPool.Room).
+  // Null = not known; the room then errs towards the smaller figure.
+  public string? Id { get; init; }
+
+  public string? RequestId { get; init; }
 }
 
 // What the gateway says about ONE intent. Verified=false means the facts are

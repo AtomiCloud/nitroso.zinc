@@ -1,0 +1,95 @@
+using CSharp_Result;
+using Domain.Payment;
+using Domain.Wallet.Lots;
+
+namespace Domain.Withdrawal.Pieces;
+
+// A funding payment behind a Card piece (lot.PaymentId -> Payments row)
+public record PiecePayment
+{
+  public required Guid PaymentId { get; init; }
+
+  // Payments.ExternalReference: the gateway's payment intent id
+  public required string IntentId { get; init; }
+  public required string Gateway { get; init; }
+  public required string Status { get; init; }
+  public required decimal CapturedAmount { get; init; }
+  public string? CardBrand { get; init; }
+  public string? CardLast4 { get; init; }
+
+  // EVERY refund fragment zinc ever made on this payment, any status. Active
+  // ones (not Failed) claim refund room; a Failed one is a definitively failed
+  // card refund on this intent (Z6's legs will add theirs).
+  public required IReadOnlyList<WithdrawalRefundFragment> Fragments { get; init; }
+}
+
+// One consistent read of a user's pieces
+public record PiecesSnapshot
+{
+  public required Guid WalletId { get; init; }
+  public required IReadOnlyList<WalletLot> Lots { get; init; }
+
+  // PaymentId -> payment, for the lots that have one
+  public required IReadOnlyDictionary<Guid, PiecePayment> Payments { get; init; }
+}
+
+public interface IWithdrawalPiecesRepository
+{
+  // Read-only. null = the user has no wallet. Fails with
+  // WithdrawalPiecesException(pieces_unavailable) when the wallet's pieces are
+  // flagged broken or do not add up to the wallet numbers: nothing is offered
+  // from pieces that cannot be trusted.
+  Task<Result<PiecesSnapshot?>> Load(string userId, CancellationToken ct = default);
+}
+
+// What the per-user gateway sync learned
+public record PiecesSyncResult
+{
+  // when the facts were read (for a fallback to last-known data: when THAT was)
+  public required DateTime SyncedAt { get; init; }
+
+  // every requested intent was read fresh from the gateway
+  public required bool Verified { get; init; }
+
+  // per intent id; an intent missing here has never been read
+  public required IReadOnlyDictionary<string, GatewayIntentFact> Facts { get; init; }
+}
+
+// The per-user Airwallex sync (Z2 IPaymentSyncSource, GET only) with a 60 s
+// per-user cache and an overall timeout (SyncTimeoutSeconds). Never throws:
+// on failure / timeout it answers the last-known facts with Verified = false.
+public interface IWithdrawalPiecesSync
+{
+  Task<PiecesSyncResult> Sync(
+    Guid walletId,
+    string userId,
+    IReadOnlyCollection<string> intentIds,
+    bool fresh,
+    CancellationToken ct = default
+  );
+}
+
+public interface IWithdrawalPiecesConfig
+{
+  // App:WalletPiecesEnabled; everything here is inert when false
+  bool Enabled { get; }
+  int CardRefundMaxAgeDays { get; }
+  int CardRefundSafetyDays { get; }
+
+  // overall budget of one gateway sync (SyncTimeoutSeconds, default 5)
+  TimeSpan SyncTimeout { get; }
+}
+
+public interface IWithdrawalPiecesService
+{
+  // GET /Withdrawal/pieces. fresh = bypass the 60 s sync cache.
+  Task<Result<PiecesView>> Pieces(string userId, bool fresh = false, CancellationToken ct = default);
+
+  // POST /Withdrawal/quote
+  Task<Result<WithdrawalQuote>> Quote(
+    string userId,
+    IEnumerable<QuotePick> picks,
+    bool fresh = false,
+    CancellationToken ct = default
+  );
+}

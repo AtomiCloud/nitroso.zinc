@@ -1,0 +1,193 @@
+using System.Collections.Immutable;
+using CSharp_Result;
+using Domain.Exceptions;
+using Domain.Payment;
+using Domain.Wallet.Lots;
+
+namespace Domain.Withdrawal.Pieces;
+
+// Orchestrates the pure WithdrawalQuoter: loads the user's pieces, runs the
+// per-user Airwallex sync for the payments behind the Card pieces, derives the
+// per-intent refund room, reads the withdrawal settings and the fee, and
+// answers the pieces view / the quote. Read-only: it moves no money and
+// writes nothing.
+public class WithdrawalPiecesService(
+  IWithdrawalPiecesRepository piecesRepo,
+  IWithdrawalPiecesSync sync,
+  IWithdrawalSettingsRepository settingsRepo,
+  IFeeCalculator feeCalculator,
+  IWithdrawalPiecesConfig config,
+  TimeProvider? clock = null
+) : IWithdrawalPiecesService
+{
+  private const string Airwallex = "Airwallex";
+
+  private TimeProvider Clock => clock ?? TimeProvider.System;
+
+  private record Context(
+    ImmutableArray<WithdrawablePiece> Pieces,
+    DateTime SyncedAt,
+    bool Verified,
+    FeeSpec FeeSpec
+  );
+
+  public async Task<Result<PiecesView>> Pieces(string userId, bool fresh = false, CancellationToken ct = default)
+  {
+    var ctx = await this.Build(userId, fresh, ct);
+    if (ctx.IsFailure())
+      return ctx.FailureOrDefault()!;
+    var c = ctx.Get();
+    var shown = c.Pieces.Where(p => p.Available > 0m).ToArray();
+    return new PiecesView
+    {
+      SyncedAt = c.SyncedAt,
+      Verified = c.Verified,
+      FeeSpec = c.FeeSpec,
+      Totals = new PieceTotals(
+        shown.Sum(p => p.Available),
+        shown.Sum(p => p.CardAmount),
+        shown.Sum(p => p.PayNowAmount),
+        shown.Sum(p => p.BlockedAmount)
+      ),
+      Pieces = shown,
+    };
+  }
+
+  public async Task<Result<WithdrawalQuote>> Quote(
+    string userId,
+    IEnumerable<QuotePick> picks,
+    bool fresh = false,
+    CancellationToken ct = default
+  )
+  {
+    if (!config.Enabled)
+      return NotEnabled();
+    // shape errors are answered before anything is read
+    var normalised = WithdrawalQuoter.NormalisePicks(picks);
+    if (normalised.IsFailure())
+      return normalised.FailureOrDefault()!;
+
+    var ctx = await this.Build(userId, fresh, ct);
+    if (ctx.IsFailure())
+      return ctx.FailureOrDefault()!;
+    var c = ctx.Get();
+
+    var fee = await feeCalculator.Compute(FeeType.Withdrawal, WithdrawalQuoter.TotalGross(normalised.Get()));
+    if (fee.IsFailure())
+      return fee.FailureOrDefault()!;
+
+    return WithdrawalQuoter.Quote(
+      new QuoteInput
+      {
+        UserId = userId,
+        Pieces = c.Pieces,
+        Picks = normalised.Get(),
+        FeeSpec = c.FeeSpec,
+        Fee = fee.Get(),
+        SyncedAt = c.SyncedAt,
+        IssuedAt = this.Clock.GetUtcNow().UtcDateTime,
+      }
+    );
+  }
+
+  private static Result<T> NotEnabled<T>() =>
+    new WithdrawalPiecesException(PiecesProblem.NotEnabled, 400, "Withdrawal by pieces is not enabled.");
+
+  private static Result<WithdrawalQuote> NotEnabled() => NotEnabled<WithdrawalQuote>();
+
+  private async Task<Result<Context>> Build(string userId, bool fresh, CancellationToken ct)
+  {
+    if (!config.Enabled)
+      return NotEnabled<Context>();
+    var now = this.Clock.GetUtcNow().UtcDateTime;
+
+    var snapshotR = await piecesRepo.Load(userId, ct);
+    if (snapshotR.IsFailure())
+      return snapshotR.FailureOrDefault()!;
+    var snapshot = snapshotR.Get();
+
+    var settingsR = await settingsRepo.GetCurrent();
+    if (settingsR.IsFailure())
+      return settingsR.FailureOrDefault()!;
+    var wsettings = settingsR.Get()?.Record ?? WithdrawalSettingsRecord.Default;
+    var settings = new PieceSettings
+    {
+      CardRefundEnabled = wsettings.CardRefundEnabled,
+      PayNowMode = wsettings.PayNowMode,
+      CardRefundMaxAgeDays = config.CardRefundMaxAgeDays,
+      CardRefundSafetyDays = config.CardRefundSafetyDays,
+    };
+
+    var specR = await feeCalculator.Current(FeeType.Withdrawal);
+    if (specR.IsFailure())
+      return specR.FailureOrDefault()!;
+
+    if (snapshot == null)
+      return new Context([], now, true, specR.Get());
+
+    // Only the payments behind Card pieces that still hold usable money are
+    // synced and given a refund room
+    var cardLots = snapshot
+      .Lots.Where(l => l.Source == LotSource.Card && l.Usable > 0m)
+      .ToArray();
+    var payments = cardLots
+      .Select(l => l.PaymentId is Guid id && snapshot.Payments.TryGetValue(id, out var p) ? p : null)
+      .Where(p => p is { Gateway: Airwallex })
+      .Select(p => p!)
+      .DistinctBy(p => p.PaymentId)
+      .ToArray();
+    var intentIds = payments.Select(p => p.IntentId).Distinct(StringComparer.Ordinal).ToArray();
+
+    var synced = intentIds.Length == 0
+      ? new PiecesSyncResult { SyncedAt = now, Verified = true, Facts = new Dictionary<string, GatewayIntentFact>() }
+      : await sync.Sync(snapshot.WalletId, userId, intentIds, fresh, ct);
+
+    var inputs = snapshot
+      .Lots.Select(l =>
+      {
+        if (l.Source != LotSource.Card)
+          return new PieceInput { Lot = l };
+        PiecePayment? payment = l.PaymentId is Guid id && snapshot.Payments.TryGetValue(id, out var p) ? p : null;
+        var card = new PieceCard(payment?.CardBrand, payment?.CardLast4);
+        if (l.Usable <= 0m || payment is not { Gateway: Airwallex })
+          return new PieceInput { Lot = l, Card = card, RefundRoom = 0m, Verified = true };
+        var (room, verified) = Room(payment, synced);
+        return new PieceInput
+        {
+          Lot = l,
+          Card = card,
+          RefundRoom = room,
+          Verified = verified,
+          PriorCardLegFailed = payment.Fragments.Any(f => f.Status == RefundFragmentStatus.Failed),
+        };
+      })
+      .ToArray();
+
+    var pieces = WithdrawalQuoter.Pieces(inputs, settings, now);
+    var verifiedAll = inputs.All(i => i.Verified);
+    return new Context(pieces, synced.SyncedAt, verifiedAll, specR.Get());
+  }
+
+  // The refund room of ONE intent, and whether it was read fresh.
+  //   - the gateway says the money did not arrive: no room
+  //   - a gateway fact (fresh or last-known): its captured amount and refund
+  //     list, plus the active zinc fragments it does not list yet (RefundPool.Room)
+  //   - no fact at all (never read): zinc's own books only, captured minus the
+  //     active fragments, flagged unverified. A refund an admin issued by hand
+  //     on the dashboard is invisible here, which is why Approve refuses an
+  //     unverified quote.
+  private static (decimal Room, bool Verified) Room(PiecePayment payment, PiecesSyncResult synced)
+  {
+    if (!synced.Facts.TryGetValue(payment.IntentId, out var fact))
+      return (Math.Max(0m, RefundPool.Room(payment.CapturedAmount, payment.Fragments, [])), false);
+
+    if (!PaymentSync.GatewayShowsMoneyArrived(fact))
+      return (0m, fact.Verified);
+    var captured = PaymentSync.AuthoritativeCaptured(fact) ?? payment.CapturedAmount;
+    var live = fact
+      .Refunds.Where(r => !string.Equals(r.Status, PaymentSync.FailedRefund, StringComparison.OrdinalIgnoreCase))
+      .Select(r => new LiveRefund(r.Id, r.RequestId, r.Amount))
+      .ToArray();
+    return (Math.Max(0m, RefundPool.Room(captured, payment.Fragments, live)), fact.Verified);
+  }
+}

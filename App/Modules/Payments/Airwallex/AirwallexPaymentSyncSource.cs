@@ -148,7 +148,13 @@ public class AirwallexPaymentSyncSource(
           })
           .ToArray(),
         Refunds = refunds
-          .Select(r => new GatewayRefundFact { Amount = r.Amount, Status = r.Status })
+          .Select(r => new GatewayRefundFact
+          {
+            Amount = r.Amount,
+            Status = r.Status,
+            Id = r.Id,
+            RequestId = r.RequestId,
+          })
           .ToArray(),
         Verified = true,
       };

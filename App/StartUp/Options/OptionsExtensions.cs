@@ -147,6 +147,7 @@ public static class OptionsExtensions
           AirwallexEnvironmentGuard.IsAllowed(
             app.Value.Landscape,
             Environment.GetEnvironmentVariable("LANDSCAPE"),
+            payment.Airwallex.AllowLive,
             payment.Airwallex.BaseAddress,
             http.Value.TryGetValue(App.StartUp.Registry.HttpClients.Airwallex, out var c) ? c.BaseAddress : null
           ),

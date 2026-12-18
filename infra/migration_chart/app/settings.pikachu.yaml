@@ -36,12 +36,12 @@ Cache:
   STREAM:
     SSL: false
 # external
-HttpClient:
-  Airwallex:
-    BaseAddress: https://api-demo.airwallex.com
+HttpClient: {}
+# Owner decision 2026-12-18: BB staging runs on the LIVE Airwallex account
+# (real money). Explicit opt-in; every other non-prod landscape uses demo.
 Payment:
   Airwallex:
-    BaseAddress: https://api-demo.airwallex.com
+    AllowLive: true
 Auth:
   Settings:
     Issuer: https://api.descope.com/P2Z1CwarRwCS3WymAQ2js94dnmbo

@@ -10,7 +10,7 @@ public static class AirwallexEnvironmentGuard
   public const string DemoHost = "api-demo.airwallex.com";
 
   public const string Message =
-    "The LIVE Airwallex API is only allowed in the raichu (production) landscape; "
+    "The LIVE Airwallex API is only allowed in the raichu (production) landscape or with Payment.Airwallex.AllowLive = true (explicit opt-in); "
     + "set HttpClient.Airwallex.BaseAddress and Payment.Airwallex.BaseAddress to https://api-demo.airwallex.com";
 
   // Any airwallex.com host other than the demo one counts as live (covers
@@ -31,6 +31,6 @@ public static class AirwallexEnvironmentGuard
     string.Equals(configLandscape, ProductionLandscape, StringComparison.OrdinalIgnoreCase)
     && string.Equals(envLandscape, ProductionLandscape, StringComparison.OrdinalIgnoreCase);
 
-  public static bool IsAllowed(string? configLandscape, string? envLandscape, params string?[] baseAddresses) =>
-    IsProduction(configLandscape, envLandscape) || !baseAddresses.Any(IsLive);
+  public static bool IsAllowed(string? configLandscape, string? envLandscape, bool allowLive, params string?[] baseAddresses) =>
+    IsProduction(configLandscape, envLandscape) || allowLive || !baseAddresses.Any(IsLive);
 }

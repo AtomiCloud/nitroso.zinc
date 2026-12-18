@@ -29,12 +29,35 @@ public class AirwallexEnvironmentGuardTests
   [InlineData("", "", Live, Demo, false)]
   [InlineData(null, null, Live, Demo, false)]
   public void Live_airwallex_is_only_allowed_in_production(string? config, string? env, string? payment, string? http, bool allowed) =>
-    AirwallexEnvironmentGuard.IsAllowed(config, env, payment, http).Should().Be(allowed);
+    AirwallexEnvironmentGuard.IsAllowed(config, env, false, payment, http).Should().Be(allowed);
+
+  [Theory]
+  [InlineData("pikachu", true)]
+  [InlineData("lapras", false)]
+  [InlineData("raichu", false)]
+  public void AllowLive_opts_a_landscape_into_live(string landscape, bool allowLive) =>
+    AirwallexEnvironmentGuard.IsAllowed(landscape, landscape, allowLive, "https://api.airwallex.com", null)
+      .Should().Be(allowLive || landscape == "raichu");
+
+  [Fact]
+  public void Only_pikachu_opts_into_live()
+  {
+    foreach (var l in new[] { "lapras", "pichu", "tauros", "raichu" })
+      ReadConfig(l).Should().NotContain("AllowLive", l);
+    ReadConfig("pikachu").Should().Contain("AllowLive: true");
+  }
+
+  private static string ReadConfig(string landscape)
+  {
+    var dir = AppContext.BaseDirectory;
+    while (dir != null && !File.Exists(Path.Combine(dir, "App", "Config", "settings.yaml")))
+      dir = Path.GetDirectoryName(dir);
+    return File.ReadAllText(Path.Combine(dir!, "App", "Config", $"settings.{landscape}.yaml"));
+  }
 
   [Theory]
   [InlineData("lapras")]
   [InlineData("pichu")]
-  [InlineData("pikachu")]
   [InlineData("tauros")]
   public void Every_non_production_landscape_config_points_at_demo(string landscape)
   {

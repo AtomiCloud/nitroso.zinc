@@ -51,6 +51,29 @@ public class WithdrawalResponsePrivacyTests
     if (approveCalls > 0) proxy.ApproveByMachine.Should().BeTrue("tin is the machine identity");
   }
 
+  // a token that carries tin is the machine even when it also carries admin:
+  // it may not approve a pieces withdrawal; a plain admin may
+  [Theory]
+  [InlineData(new[] { "admin", "tin" }, 403, 0)]
+  [InlineData(new[] { "admin" }, 200, 1)]
+  public async Task Pieces_approval_refuses_any_token_carrying_tin(string[] roles, int status, int approveCalls)
+  {
+    var withdrawal = Example();
+    withdrawal = withdrawal with { Principal = withdrawal.Principal with { Flow = WithdrawalFlow.Pieces } };
+    var service = DispatchProxy.Create<IWithdrawalService, ServiceProxy>(); var proxy = (ServiceProxy)(object)service;
+    proxy.Withdrawal = withdrawal;
+    var c = new WithdrawalController(service, new(), new(), new(), new(), new(), new(),
+      new WithdrawalImageEnricher(new NoFilesStorage()), null!, null!, new Snapshot<WithdrawalOption>(new()), new Auth(roles)) {
+      ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext {
+        User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, "caller")], "test")),
+      } },
+    };
+    var result = await c.Approve(withdrawal.Principal.Id, new(null, []));
+    var actual = result.Result is ObjectResult body ? body.StatusCode ?? 200 : ((StatusCodeResult)result.Result!).StatusCode;
+    actual.Should().Be(status);
+    proxy.Calls.Count(x => x == nameof(IWithdrawalService.Approve)).Should().Be(approveCalls);
+  }
+
   [Fact]
   public async Task A_null_approval_snapshot_element_returns_conflict_before_execution()
   {
@@ -303,11 +326,11 @@ public class WithdrawalResponsePrivacyTests
     }
   }
 
-  private sealed class Auth(string role) : IAuthHelper
+  private sealed class Auth(params string[] roles) : IAuthHelper
   {
-    public IEnumerable<string> FieldToScope(ClaimsPrincipal? user, string field) => [role];
-    public bool HasAll(ClaimsPrincipal? user, string field, params string[] scopes) => scopes.All(x => x == role);
-    public bool HasAny(ClaimsPrincipal? user, string field, params string[] scopes) => scopes.Any(x => x == role);
+    public IEnumerable<string> FieldToScope(ClaimsPrincipal? user, string field) => roles;
+    public bool HasAll(ClaimsPrincipal? user, string field, params string[] scopes) => scopes.All(roles.Contains);
+    public bool HasAny(ClaimsPrincipal? user, string field, params string[] scopes) => scopes.Any(roles.Contains);
     public ILogger<IAuthHelper> Logger => NullLogger<IAuthHelper>.Instance;
   }
   private sealed class Snapshot<T>(T value) : IOptionsSnapshot<T> where T : class

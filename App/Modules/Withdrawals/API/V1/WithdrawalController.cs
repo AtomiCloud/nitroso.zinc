@@ -328,7 +328,9 @@ public partial class WithdrawalController(
     Guid id,
     [FromBody(EmptyBodyBehavior = Microsoft.AspNetCore.Mvc.ModelBinding.EmptyBodyBehavior.Allow)] ApproveWithdrawalReq? req = null)
   {
-    if (!this.CanSeePayoutDiagnostics)
+    // pieces approval is for a human admin only: refuse non-admins AND the
+    // machine identity (a token carrying tin, even alongside admin)
+    if (!this.CanSeePayoutDiagnostics || this.IsMachineCaller)
     {
       var current = await service.Get(id, null);
       if (current.IsFailure()) return await OperationResponse(current.FailureOrDefault()!);

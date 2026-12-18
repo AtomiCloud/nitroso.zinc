@@ -1,4 +1,5 @@
 using Domain;
+using Domain.Withdrawal;
 using Domain.Withdrawal.Pieces;
 
 namespace App.Modules.Withdrawals.API.V1;
@@ -44,8 +45,33 @@ public record WithdrawalQuoteReq
   // null = the caller; staff may name a user
   public string? UserId { get; init; }
 
+  // v1 only: rejected with use_sources (contract v2.0)
   public List<QuotePickReq>? Picks { get; init; }
+
+  // contract v2.0: one source and an amount; the server allocates the pieces
+  public string? Source { get; init; }
+  public decimal? Amount { get; init; }
 }
+
+// contract v2.0: source echo on quotes and withdrawals
+public record WithdrawalSourceRes(string Key, string Kind, PieceCardRes? Card);
+
+public record WithdrawalSourceRowRes(
+  string Key,
+  string Kind,
+  PieceCardRes? Card,
+  decimal Available,
+  bool Verified,
+  DateTime? AvailableUntil,
+  IReadOnlyList<string>? Reasons
+);
+
+public record WithdrawalSourcesRes(
+  DateTime SyncedAt,
+  bool Verified,
+  FeeSpecRes FeeSpec,
+  IReadOnlyList<WithdrawalSourceRowRes> Sources
+);
 
 public record QuoteCardLegRes(
   Guid LotId,
@@ -79,7 +105,8 @@ public record WithdrawalQuoteRes(
   decimal TotalGross,
   decimal TotalFee,
   decimal TotalNet,
-  bool NeedsPayNowDetails
+  bool NeedsPayNowDetails,
+  WithdrawalSourceRes? Source = null
 );
 
 public static class WithdrawalPiecesMapper
@@ -95,6 +122,27 @@ public static class WithdrawalPiecesMapper
     new(s.Percentage, s.FlatAmount, s.Cap);
 
   private static PieceCardRes? ToRes(this PieceCard? c) => c == null ? null : new(c.Brand, c.Last4);
+
+  public static string ToRes(this WithdrawalSourceKind kind) => kind == WithdrawalSourceKind.Card ? "card" : "paynow";
+
+  public static WithdrawalSourceRes? ToRes(this WithdrawalSource? s) =>
+    s == null ? null : new(s.Key, s.Kind.ToRes(), s.Kind == WithdrawalSourceKind.Card ? (s.Card ?? new PieceCard(null, null)).ToRes() : null);
+
+  public static WithdrawalSourcesRes ToRes(this WithdrawalSourcesView v) =>
+    new(
+      Utc(v.SyncedAt),
+      v.Verified,
+      v.FeeSpec.ToRes(),
+      v.Sources.Select(r => new WithdrawalSourceRowRes(
+        r.Key,
+        r.Kind.ToRes(),
+        r.Kind == WithdrawalSourceKind.Card ? (r.Card ?? new PieceCard(null, null)).ToRes() : null,
+        Money(r.Available),
+        r.Verified,
+        r.Kind == WithdrawalSourceKind.Card ? Utc(r.AvailableUntil) : null,
+        r.Kind == WithdrawalSourceKind.PayNow ? r.Reasons : null
+      )).ToArray()
+    );
 
   public static IEnumerable<QuotePick> ToPicks(this WithdrawalQuoteReq req) =>
     (req.Picks ?? []).Select(p => new QuotePick(p.LotId, p.Amount));
@@ -156,6 +204,7 @@ public static class WithdrawalPiecesMapper
       Money(q.TotalGross),
       Money(q.TotalFee),
       Money(q.TotalNet),
-      q.NeedsPayNowDetails
+      q.NeedsPayNowDetails,
+      q.Source.ToRes()
     );
 }

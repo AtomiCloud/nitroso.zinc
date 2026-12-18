@@ -38,6 +38,10 @@ public interface ITransactionGenerator
 
   public TransactionRecord RejectWithdrawalRequest(WithdrawalRecord record);
 
+  // single-source withdrawal: `amount` of the request went back to Usable
+  // (a card refund definitively failed)
+  public TransactionRecord ReturnWithdrawalPart(WithdrawalRecord record, decimal amount, string destination);
+
   public TransactionRecord Deposit(PaymentPrincipal principal);
 
   public TransactionRecord DepositFeeCharge(PaymentPrincipal principal, decimal fee);
@@ -265,6 +269,23 @@ public class TransactionGenerator : ITransactionGenerator
         + $"Usable Account from your Withdraw Reserve Account.",
       Amount = amount,
       Type = TransactionType.WithdrawCancelled,
+      From = Accounts.WithdrawReserve.DisplayName,
+      To = Accounts.Usable.DisplayName,
+    };
+  }
+
+  public TransactionRecord ReturnWithdrawalPart(WithdrawalRecord record, decimal amount, string destination)
+  {
+    var gross = record.Amount;
+    return new TransactionRecord
+    {
+      Name = "Withdrawal Returned to Wallet",
+      Description =
+        $"SGD {amount:0.00} of your withdrawal request of SGD {gross:0.00} could not be refunded to "
+        + $"{destination}. SGD {amount:0.00} has been moved back to your Usable Account from your "
+        + $"Withdraw Reserve Account; you can withdraw it by PayNow.",
+      Amount = amount,
+      Type = TransactionType.WithdrawReturned,
       From = Accounts.WithdrawReserve.DisplayName,
       To = Accounts.Usable.DisplayName,
     };

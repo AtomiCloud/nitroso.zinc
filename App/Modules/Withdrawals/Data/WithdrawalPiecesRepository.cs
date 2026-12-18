@@ -54,7 +54,7 @@ public class WithdrawalPiecesRepository(MainDbContext db, ILogger<WithdrawalPiec
     var payments = await db.Payments.AsNoTracking().Where(p => p.WalletId == wallet.Id && linked.Contains(p.ExternalReference))
       .Select(p => new
       {
-        p.Id, p.ExternalReference, p.Gateway, p.Status, p.CapturedAmount, p.CardBrand, p.CardLast4,
+        p.Id, p.ExternalReference, p.Gateway, p.Status, p.CapturedAmount, p.CardBrand, p.CardLast4, p.CardFingerprint,
       }).ToArrayAsync(ct);
     var allPaymentIds = payments.Select(p => p.Id).ToArray();
     var fragments = await db.WithdrawalRefunds.AsNoTracking().Where(f => allPaymentIds.Contains(f.PaymentId))
@@ -76,6 +76,7 @@ public class WithdrawalPiecesRepository(MainDbContext db, ILogger<WithdrawalPiec
         CapturedAmount = p.CapturedAmount,
         CardBrand = p.CardBrand,
         CardLast4 = p.CardLast4,
+        CardFingerprint = p.CardFingerprint,
         Fragments = fragmentsByPayment[p.Id].ToArray(),
       }),
     };

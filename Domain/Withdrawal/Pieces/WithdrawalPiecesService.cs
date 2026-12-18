@@ -102,6 +102,81 @@ public class WithdrawalPiecesService(
     };
   }
 
+  public async Task<Result<WithdrawalSourcesView>> Sources(string userId, bool fresh = false, CancellationToken ct = default)
+  {
+    var ctx = await this.Build(userId, fresh, ct);
+    if (ctx.IsFailure())
+      return ctx.FailureOrDefault()!;
+    var c = ctx.Get();
+    var rows = WithdrawalSources.Rows(c.Pieces);
+    return new WithdrawalSourcesView
+    {
+      SyncedAt = c.SyncedAt,
+      Verified = rows.All(r => r.Verified),
+      FeeSpec = c.FeeSpec,
+      Sources = rows,
+    };
+  }
+
+  public async Task<Result<WithdrawalQuote>> QuoteSource(
+    string userId,
+    string? source,
+    decimal amount,
+    bool fresh = false,
+    CancellationToken ct = default
+  )
+  {
+    var input = await this.BuildSourceQuoteInput(userId, source, amount, fresh, ct);
+    if (input.IsFailure())
+      return input.FailureOrDefault()!;
+    return WithdrawalQuoter.Quote(input.Get());
+  }
+
+  public async Task<Result<QuoteInput>> BuildSourceQuoteInput(
+    string userId,
+    string? source,
+    decimal amount,
+    bool fresh = false,
+    CancellationToken ct = default,
+    bool exhaustive = false
+  )
+  {
+    if (!config.Enabled)
+      return NotEnabled<QuoteInput>();
+    // shape errors are answered before anything is read
+    var shape = WithdrawalSources.CheckAmount(amount);
+    if (shape.IsFailure())
+      return shape.FailureOrDefault()!;
+    if (string.IsNullOrWhiteSpace(source))
+      return new WithdrawalPiecesException(PiecesProblem.SourceNotFound, 400, "Choose where the money should go.");
+
+    var ctx = await this.Build(userId, fresh, ct, exhaustive);
+    if (ctx.IsFailure())
+      return ctx.FailureOrDefault()!;
+    var c = ctx.Get();
+    var allocated = WithdrawalSources.Allocate(c.Pieces, source, amount);
+    if (allocated.IsFailure())
+      return allocated.FailureOrDefault()!;
+    var (chosen, picks) = allocated.Get();
+    var normalised = WithdrawalQuoter.NormalisePicks(picks);
+    if (normalised.IsFailure())
+      return normalised.FailureOrDefault()!;
+
+    return new QuoteInput
+    {
+      UserId = userId,
+      Pieces = c.Pieces,
+      Picks = normalised.Get(),
+      FeeSpec = c.FeeSpec,
+      // ONE read of the fee spec, on the withdrawal amount (contract v2.0: per withdrawal)
+      Fee = c.FeeSpec.Fee(amount),
+      SyncedAt = c.SyncedAt,
+      IssuedAt = this.Clock.GetUtcNow().UtcDateTime,
+      Key = config.QuoteKey,
+      Source = chosen,
+    };
+  }
+
   private static Result<T> NotEnabled<T>() =>
     new WithdrawalPiecesException(PiecesProblem.NotEnabled, 400, "Withdrawal by pieces is not enabled.");
 
@@ -178,11 +253,14 @@ public class WithdrawalPiecesService(
           return new PieceInput { Lot = l };
         PiecePayment? payment = l.PaymentId is Guid id && snapshot.Payments.TryGetValue(id, out var p) ? p : null;
         var card = new PieceCard(payment?.CardBrand, payment?.CardLast4);
+        var sourceKey = payment is { Gateway: Airwallex }
+          ? WithdrawalSources.CardKey(payment.CardFingerprint, payment.CardBrand, payment.CardLast4, payment.IntentId)
+          : null;
         // No Airwallex payment behind the lot (another gateway, or the reference
         // is missing): the card rail does not exist for it, a fact no sync can
         // change, so it is simply PayNow and nothing is left to verify.
         if (l.Usable <= 0m || payment is not { Gateway: Airwallex })
-          return new PieceInput { Lot = l, Card = card, RefundRoom = 0m, Verified = true };
+          return new PieceInput { Lot = l, Card = card, RefundRoom = 0m, Verified = true, CardSourceKey = sourceKey };
         var eval = IntentRoom.Evaluate(payment.IntentId, rowsByIntent[payment.IntentId], synced);
         var (room, verified) = (eval.Room, eval.Verified);
         var failed = eval.CardRefundFailed;
@@ -197,6 +275,7 @@ public class WithdrawalPiecesService(
           RefundRoom = left,
           Verified = verified,
           PriorCardLegFailed = failed,
+          CardSourceKey = sourceKey,
         };
       })
       .ToArray();

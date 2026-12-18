@@ -184,6 +184,15 @@ public static class LedgerReplay
           change = LotEngine.PrepareWithdrawFifo(state, row.Id, withdrawal.Id, row.Amount, legacy: true);
           withdrawals.Add(withdrawal);
           break;
+        case TransactionType.WithdrawReturned:
+          // Single-source: part of a withdrawal returned to Usable (a card leg whose refund
+          // failed). Always carries its withdrawal id; never more than is still reserved.
+          matched = row.WithdrawalId == null ? null : withdrawals.FirstOrDefault(o => o.Id == row.WithdrawalId
+            && state.Withdrawals.TryGetValue(o.Id, out var held) && held.Sum(s => s.Amount) >= row.Amount);
+          change = matched == null
+            ? Unknown(row, "Unmatched withdrawal return credited as Unknown")
+            : LotEngine.ReturnWithdraw(state, row.Id, matched.Id, row.Amount);
+          break;
         case TransactionType.WithdrawRejected:
         case TransactionType.WithdrawCancelled:
         case TransactionType.WithdrawComplete:

@@ -37,6 +37,8 @@ public record ExportWithdrawalQuery(
 public record CreateWithdrawalReq(decimal Amount = 0, string? PayNowNumber = null, string? Method = null,
   IReadOnlyList<QuotePickReq>? Picks = null, string? QuoteHash = null,
   string? PayNowFullName = null, string? PayNowPhone = null, Guid? ClientRequestId = null,
+  // contract v2.0: single-source create ({ source, amount, ... }); Picks are then refused
+  string? Source = null,
   string? PayeeName = null);
 
 public record ApproveWithdrawalReq(string? PayeeName, IReadOnlyList<ExpectedWithdrawalLegReq>? ExpectedLegs = null);
@@ -94,7 +96,8 @@ public record WithdrawalPrincipalRes(
   PayoutReceiptRes? PayoutReceipt = null,
   string Flow = "Legacy", string? QuoteHash = null, DateTime? SyncedAt = null,
   bool Verified = false, IReadOnlyList<WithdrawalSyncDiffRes>? SyncDiff = null,
-  string? PayNowFullName = null, string? PayNowPhone = null, string? ManualReason = null, Guid? ClientRequestId = null
+  string? PayNowFullName = null, string? PayNowPhone = null, string? ManualReason = null, Guid? ClientRequestId = null,
+  WithdrawalSourceRes? Source = null
 );
 
 // DEPRECATED: rollout-compat shape for GET Withdrawal/fee — use the Fee

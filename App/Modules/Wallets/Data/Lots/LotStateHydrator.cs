@@ -164,6 +164,24 @@ internal static class LotStateHydrator
           withdrawals.Add(new(key, tx, Sum(m => m.FromContainer == Usable && m.ToContainer == WithdrawReserve)));
           break;
         }
+        case TransactionType.WithdrawReturned:
+        {
+          // Part of a single-source withdrawal returned to Usable on exactly its own
+          // pieces. Always explicitly linked; never more than is still reserved.
+          var released = Sum(m => m.FromContainer == WithdrawReserve);
+          if (released.Count == 0)
+            break;
+          if (moves.Any(m => m.FromContainer == WithdrawReserve && m.ToContainer != Usable))
+            throw Fail(tx, "withdrawal return must move reserve to usable only");
+          var open = tx.WithdrawalId == null ? null
+            : withdrawals.FirstOrDefault(o => o.Key == tx.WithdrawalId || o.Tx.WithdrawalId == tx.WithdrawalId);
+          if (open == null)
+            throw Fail(tx, "withdrawal return does not match any open withdrawal reserve");
+          open.Remaining = Subtract(tx, open.Remaining, released);
+          if (open.Remaining.Count == 0)
+            withdrawals.Remove(open);
+          break;
+        }
         case TransactionType.WithdrawComplete:
         case TransactionType.WithdrawFee:
         case TransactionType.WithdrawRejected:

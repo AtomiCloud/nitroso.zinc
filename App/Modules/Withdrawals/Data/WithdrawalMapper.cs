@@ -61,6 +61,9 @@ public static class WithdrawalMapper
     {
       Id = data.Id,
       Flow = (WithdrawalFlow)data.Flow,
+      Source = data.SourceKey == null || data.SourceKind is not byte kind ? null
+        : new WithdrawalSource(data.SourceKey, (WithdrawalSourceKind)kind,
+          (WithdrawalSourceKind)kind == WithdrawalSourceKind.Card ? new PieceCard(data.SourceCardBrand, data.SourceCardLast4) : null),
       ClientRequestId = data.ClientRequestId,
       ClientRequestHash = data.ClientRequestHash,
       QuoteHash = data.QuoteHash,
@@ -98,6 +101,10 @@ public static class WithdrawalMapper
     data.Update(principal.Record).Update(principal.Status);
     data.CreatedAt = principal.CreatedAt;
     data.Flow = (byte)principal.Flow;
+    data.SourceKey = principal.Source?.Key;
+    data.SourceKind = principal.Source is { } source ? (byte)source.Kind : null;
+    data.SourceCardBrand = principal.Source?.Card?.Brand;
+    data.SourceCardLast4 = principal.Source?.Card?.Last4;
     data.ClientRequestId = principal.ClientRequestId;
     data.ClientRequestHash = principal.ClientRequestHash;
     data.QuoteHash = principal.QuoteHash;
@@ -145,6 +152,7 @@ public static class WithdrawalMapper
     },
     CompletedAt = data.CompletedAt, CompleterId = data.CompleterId, Receipt = data.Receipt, PayoutReceipt = data.PayoutReceipt, PayNowFullName = data.PayNowFullName,
     PayNowPhone = data.PayNowPhone, PostSettlementFailure = data.PostSettlementFailure, CreateRefused = data.CreateRefused, DispatchStartedAt = data.DispatchStartedAt,
+    ReturnedAt = data.ReturnedAt,
     Slices = data.Slices.OrderBy(x => x.PieceCreatedAt).ThenBy(x => x.LotId).Select(x => x.ToDomain()).ToArray(),
   };
 
@@ -177,6 +185,7 @@ public static class WithdrawalMapper
     data.PostSettlementFailure = leg.PostSettlementFailure;
     data.CreateRefused = leg.CreateRefused;
     data.DispatchStartedAt = leg.DispatchStartedAt;
+    data.ReturnedAt = leg.ReturnedAt;
     return data;
   }
 

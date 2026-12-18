@@ -83,7 +83,8 @@ public static class WithdrawalMapper
         ? null : new PayoutReceiptRes(w.PayoutReceipt, null),
       w.Flow.ToString(), w.QuoteHash, w.SyncedAt, w.Verified,
       includePayoutDiagnostics ? w.SyncDiff.Select(d => new WithdrawalSyncDiffRes(d.LotId, d.Field, d.Before, d.After)).ToArray() : null,
-      w.Record.PayeeName, w.Record.PayNowNumber, w.ManualReason, w.ClientRequestId
+      w.Record.PayeeName, w.Record.PayNowNumber, w.ManualReason, w.ClientRequestId,
+      w.Source.ToRes()
     );
 
   public static WithdrawalRes ToRes(this Withdrawal w, bool includePayoutDiagnostics = false) =>

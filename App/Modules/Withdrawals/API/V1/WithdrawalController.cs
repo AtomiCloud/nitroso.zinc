@@ -85,15 +85,35 @@ public partial class WithdrawalController(
     return this.ReturnResult(x);
   }
 
+  // contract v2.0: where the money can go back to (one card per card, plus PayNow)
+  [Authorize, HttpGet("sources")]
+  public async Task<ActionResult<WithdrawalSourcesRes>> Sources(
+    [FromQuery] string? userId,
+    [FromServices] IWithdrawalPiecesService pieces
+  )
+  {
+    var target = userId ?? this.Sub() ?? string.Empty;
+    var x = await this.GuardOrAllAsync(target, AuthRoles.Field, AuthRoles.Admin)
+      .ThenAwait(_ => pieces.Sources(target, false, this.HttpContext.RequestAborted))
+      .Then(v => v.ToRes(), Errors.MapNone);
+    return this.ReturnResult(x);
+  }
+
+  // contract v2.0: { source, amount }. A v1 picks body is refused (use_sources).
   [Authorize, HttpPost("quote")]
   public async Task<ActionResult<WithdrawalQuoteRes>> Quote(
     [FromBody] WithdrawalQuoteReq req,
-    [FromServices] IWithdrawalPiecesService pieces
+    [FromServices] IWithdrawalPiecesService pieces,
+    [FromServices] IWithdrawalPiecesConfig config
   )
   {
     var target = req.UserId ?? this.Sub() ?? string.Empty;
     var x = await this.GuardOrAllAsync(target, AuthRoles.Field, AuthRoles.Admin)
-      .ThenAwait(_ => pieces.Quote(target, req.ToPicks(), false, this.HttpContext.RequestAborted))
+      .ThenAwait(_ => !config.Enabled
+        ? Task.FromResult<Result<WithdrawalQuote>>(new WithdrawalPiecesException(PiecesProblem.NotEnabled, 400, "Withdrawal by pieces is not enabled."))
+        : req.Picks != null
+          ? Task.FromResult<Result<WithdrawalQuote>>(new WithdrawalPiecesException(PiecesProblem.UseSources, 400, "Withdraw from one source: send source and amount, not picks."))
+          : pieces.QuoteSource(target, req.Source, req.Amount ?? 0m, false, this.HttpContext.RequestAborted))
       .Then(q => q.ToRes(), Errors.MapNone);
     return this.ReturnResult(x);
   }

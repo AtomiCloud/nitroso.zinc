@@ -5,8 +5,11 @@ namespace App.Error.V1;
 // Problem of the withdrawal-by-pieces endpoints; `code` is the contract's
 // problem code (piece_not_found, amount_invalid, pieces_not_enabled, ...)
 public class WithdrawalPiecesProblem(string code, string detail,
-  App.Modules.Withdrawals.API.V1.WithdrawalQuoteRes? quote = null, Guid? withdrawalId = null) : IDomainProblem
+  App.Modules.Withdrawals.API.V1.WithdrawalQuoteRes? quote = null, Guid? withdrawalId = null, decimal? available = null) : IDomainProblem
 {
+  // amount_exceeds_available on a source quote / create: what the source holds
+  [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  public decimal? Available => available;
   [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
   public Guid? WithdrawalId => withdrawalId;
   [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

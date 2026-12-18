@@ -7,6 +7,10 @@ public enum WithdrawalEmailKind
   Completed,
   PayNowDetailsRequired,
   CancelledUpgrade,
+
+  // single-source (contract v2.0): a card leg's refund failed and its money went
+  // back to the wallet; claimed once per LEG
+  CardRefundReturned,
 }
 
 public static class WithdrawalEmailPolicy
@@ -15,7 +19,10 @@ public static class WithdrawalEmailPolicy
   // PayNow payout email (#87). The one-off cut-over notice is transactional:
   // it tells the user their money request was cancelled, so it is sent even
   // when they opted out of notifications (like the booking Completed email).
-  public static bool AlwaysSent(WithdrawalEmailKind kind) => kind == WithdrawalEmailKind.CancelledUpgrade;
+  // The single-source "card refund failed, the money is back in your wallet,
+  // withdraw it by PayNow" notice is the same kind of money notice: always sent.
+  public static bool AlwaysSent(WithdrawalEmailKind kind) =>
+    kind is WithdrawalEmailKind.CancelledUpgrade or WithdrawalEmailKind.CardRefundReturned;
 
   public static bool HasAddress(UserRecord user) => !string.IsNullOrWhiteSpace(user.Email);
 

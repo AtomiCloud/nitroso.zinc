@@ -120,6 +120,7 @@ public class WithdrawalUpgradeCancelTests
   {
     public Task<Result<EmailSendOutcome>> SendWithdrawalCompleted(Withdrawal w, IReadOnlyList<WithdrawalEmailLeg> legs) => throw new NotSupportedException();
     public Task<Result<EmailSendOutcome>> SendPayNowDetailsRequired(Withdrawal w) => throw new NotSupportedException();
+    public Task<Result<EmailSendOutcome>> SendCardRefundReturned(Withdrawal w, WithdrawalLeg leg) => throw new NotSupportedException();
     public Task<Result<EmailSendOutcome>> SendCancelledUpgrade(Withdrawal w)
     {
       if (h.EmailThrows != null) throw new IOException(h.EmailThrows);

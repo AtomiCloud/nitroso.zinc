@@ -31,11 +31,15 @@ public record ExportWithdrawalQuery(
 
 // Method: "PayNow" (default when omitted, rollout compat) or "CardRefund".
 // PayNowNumber is required for PayNow and must be null/absent for CardRefund.
+// PayeeName (legacy flow): the PayNow account holder's full legal name. Required for PayNow
+// (400 payee_name_required / payee_name_invalid); ignored for CardRefund.
+// PayNowFullName/PayNowPhone: the pieces flow's PayNow details.
 public record CreateWithdrawalReq(decimal Amount = 0, string? PayNowNumber = null, string? Method = null,
   IReadOnlyList<QuotePickReq>? Picks = null, string? QuoteHash = null,
   string? PayNowFullName = null, string? PayNowPhone = null, Guid? ClientRequestId = null,
   // contract v2.0: single-source create ({ source, amount, ... }); Picks are then refused
-  string? Source = null);
+  string? Source = null,
+  string? PayeeName = null);
 
 public record ApproveWithdrawalReq(string? PayeeName, IReadOnlyList<ExpectedWithdrawalLegReq>? ExpectedLegs = null);
 public record ExpectedWithdrawalLegReq(Guid LegId, string Status, decimal Gross, decimal Net, ExpectedPayNowReq? PayNow = null);

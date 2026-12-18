@@ -179,7 +179,7 @@ public class WithdrawalLegLiveServiceTests(WalletPiecesLivePostgres postgres)
       kit.Txs(db2), LegLiveKit.Generator, edges, kit.Manager,
       new App.Modules.Withdrawals.FeeCalculator(new FakeFees(PieceFixtures.TwoAndHalf)), edges,
       new WithdrawalRefundRepository(db2, NullLogger<WithdrawalRefundRepository>.Instance), edges, new LegSettings(rig.Settings));
-    var created = await legacy.Create(legacyUser, new WithdrawalRecord { Amount = 5, Method = WithdrawalMethod.PayNow, PayNowNumber = "+65-91234567" });
+    var created = await legacy.Create(legacyUser, new WithdrawalRecord { Amount = 5, Method = WithdrawalMethod.PayNow, PayNowNumber = "+65-91234567", PayeeName = "Jane Tan" });
     created.IsSuccess().Should().BeTrue(created.FailureOrDefault()?.ToString());
     created.Get().Flow.Should().Be(WithdrawalFlow.Legacy);
     created.Get().Legs.Should().BeEmpty();

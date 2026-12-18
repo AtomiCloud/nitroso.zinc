@@ -84,10 +84,16 @@ public class AirwallexPayoutGateway(AirWallexClient client) : IPayoutGateway
     };
   }
 
-  // PayNow mobile IDs are addressed in E.164 form; local 8-digit numbers get
-  // the Singapore country prefix
-  private static string ToPayNowId(string payNowNumber) =>
-    payNowNumber.StartsWith("+65-") ? payNowNumber
-      : payNowNumber.StartsWith("+65") ? "+65-" + payNowNumber[3..]
-      : "+65-" + payNowNumber;
+  // Airwallex accepts PayNow mobiles only as +65-XXXXXXXX. Only separators
+  // (spaces, "-", "+") are removed, and the result must be (65)? + exactly 8
+  // digits. Anything else (e.g. free text stored before the 2026-07-08
+  // validator, like a UEN "53312345K") is sent UNCHANGED so Airwallex
+  // rejects it and no money moves; stripping letters could turn it into a
+  // real phone number that belongs to someone else.
+  public static string ToPayNowId(string payNowNumber)
+  {
+    var compact = new string(payNowNumber.Where(c => c is not (' ' or '-' or '+')).ToArray());
+    var m = global::System.Text.RegularExpressions.Regex.Match(compact, @"\A(?:65)?([0-9]{8})\z");
+    return m.Success ? "+65-" + m.Groups[1].Value : payNowNumber;
+  }
 }

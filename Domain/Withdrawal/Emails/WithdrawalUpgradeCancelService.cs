@@ -174,23 +174,22 @@ public class WithdrawalUpgradeCancelService(
   private static readonly WithdrawStatus[] ReserveHolding =
     [WithdrawStatus.Pending, WithdrawStatus.Processing, WithdrawStatus.RequireManualIntervention];
 
-  // One filtered query per status (same user, exactly this amount; the filter runs in the database
-  // BEFORE any limit, so no page can hide a sibling). Fail closed on any error.
+  // ONE query over every reserve-holding status at once (same user, exactly this amount; the
+  // filter runs in the database BEFORE the limit, so no page can hide a sibling). A single
+  // statement reads a single snapshot: a sibling moving between statuses mid-check (Processing ->
+  // Pending on a rejected payout or a requeue) is seen in one of them, never missed between two
+  // separate reads. Limit 2 is enough: the target plus any one sibling. Fail closed on any error.
   private static async Task<bool> IsAmbiguous(IWithdrawalService withdrawals, Withdrawal w)
   {
     if (w.Principal.Status.Status != WithdrawStatus.Pending) return false;
     try
     {
-      foreach (var status in ReserveHolding)
+      var batch = await withdrawals.Search(new WithdrawalSearch
       {
-        var batch = await withdrawals.Search(new WithdrawalSearch
-        {
-          UserId = w.User.Id, Status = status, Min = w.Principal.Record.Amount, Max = w.Principal.Record.Amount, Limit = 10,
-        });
-        if (batch.IsFailure()) return true;
-        if (batch.SuccessOrDefault()!.Any(x => x.Id != w.Principal.Id)) return true;
-      }
-      return false;
+        UserId = w.User.Id, Statuses = ReserveHolding, Min = w.Principal.Record.Amount, Max = w.Principal.Record.Amount, Limit = 2,
+      });
+      if (batch.IsFailure()) return true;
+      return batch.SuccessOrDefault()!.Any(x => x.Id != w.Principal.Id);
     }
     catch (Exception) { return true; }
   }

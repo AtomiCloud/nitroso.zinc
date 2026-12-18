@@ -1,10 +1,12 @@
 using System.Reflection;
 using System.Security.Claims;
 using System.Text.Json;
+using App.Error.V1;
 using App.Modules.Withdrawals.API.V1;
 using App.StartUp.Options;
 using App.StartUp.Services.Auth;
 using CSharp_Result;
+using Domain.Exceptions;
 using Domain.Withdrawal;
 using FluentAssertions;
 using Microsoft.AspNetCore.Http;
@@ -20,12 +22,20 @@ public class WithdrawalResponsePrivacyTests
   private const string UserId = "user-1";
   private const string RawError = "provider-body-with-private-payout-details";
 
+  // tin may approve a legacy CARD REFUND; a legacy PayNow payout and every
+  // pieces withdrawal need a human admin
   [Theory]
-  [InlineData(WithdrawalFlow.Legacy, 200)]
-  [InlineData(WithdrawalFlow.Pieces, 403)]
-  public async Task Tin_can_approve_legacy_but_pieces_requires_a_human_admin(WithdrawalFlow flow, int status)
+  [InlineData(WithdrawalFlow.Legacy, WithdrawalMethod.CardRefund, 200, 1)]
+  [InlineData(WithdrawalFlow.Legacy, WithdrawalMethod.PayNow, 403, 1)]
+  [InlineData(WithdrawalFlow.Pieces, WithdrawalMethod.PayNow, 403, 0)]
+  public async Task Tin_can_approve_legacy_card_refunds_but_paynow_and_pieces_require_a_human_admin(
+    WithdrawalFlow flow, WithdrawalMethod method, int status, int approveCalls)
   {
-    var withdrawal = Example(); withdrawal = withdrawal with { Principal = withdrawal.Principal with { Flow = flow } };
+    var withdrawal = Example();
+    withdrawal = withdrawal with { Principal = withdrawal.Principal with {
+      Flow = flow,
+      Record = withdrawal.Principal.Record with { Method = method, PayNowNumber = method == WithdrawalMethod.PayNow ? "91234567" : null },
+    } };
     var service = DispatchProxy.Create<IWithdrawalService, ServiceProxy>(); var proxy = (ServiceProxy)(object)service;
     proxy.Withdrawal = withdrawal;
     var c = new WithdrawalController(service, new(), new(), new(), new(), new(), new(),
@@ -37,7 +47,31 @@ public class WithdrawalResponsePrivacyTests
     var result = await c.Approve(withdrawal.Principal.Id, new(null, []));
     var actual = result.Result is ObjectResult body ? body.StatusCode : ((StatusCodeResult)result.Result!).StatusCode;
     actual.Should().Be(status);
-    proxy.Calls.Count(x => x == nameof(IWithdrawalService.Approve)).Should().Be(flow == WithdrawalFlow.Legacy ? 1 : 0);
+    proxy.Calls.Count(x => x == nameof(IWithdrawalService.Approve)).Should().Be(approveCalls);
+    if (approveCalls > 0) proxy.ApproveByMachine.Should().BeTrue("tin is the machine identity");
+  }
+
+  // a token that carries tin is the machine even when it also carries admin:
+  // it may not approve a pieces withdrawal; a plain admin may
+  [Theory]
+  [InlineData(new[] { "admin", "tin" }, 403, 0)]
+  [InlineData(new[] { "admin" }, 200, 1)]
+  public async Task Pieces_approval_refuses_any_token_carrying_tin(string[] roles, int status, int approveCalls)
+  {
+    var withdrawal = Example();
+    withdrawal = withdrawal with { Principal = withdrawal.Principal with { Flow = WithdrawalFlow.Pieces } };
+    var service = DispatchProxy.Create<IWithdrawalService, ServiceProxy>(); var proxy = (ServiceProxy)(object)service;
+    proxy.Withdrawal = withdrawal;
+    var c = new WithdrawalController(service, new(), new(), new(), new(), new(), new(),
+      new WithdrawalImageEnricher(new NoFilesStorage()), null!, null!, new Snapshot<WithdrawalOption>(new()), new Auth(roles)) {
+      ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext {
+        User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, "caller")], "test")),
+      } },
+    };
+    var result = await c.Approve(withdrawal.Principal.Id, new(null, []));
+    var actual = result.Result is ObjectResult body ? body.StatusCode ?? 200 : ((StatusCodeResult)result.Result!).StatusCode;
+    actual.Should().Be(status);
+    proxy.Calls.Count(x => x == nameof(IWithdrawalService.Approve)).Should().Be(approveCalls);
   }
 
   [Fact]
@@ -216,6 +250,70 @@ public class WithdrawalResponsePrivacyTests
     payout.ToRes().LastError.Should().BeNull();
   }
 
+  [Theory]
+  [InlineData(true, "payee_name_required")]
+  [InlineData(false, "payee_name_invalid")]
+  public async Task Create_payee_name_failures_are_a_400_payee_name_problem(bool required, string code)
+  {
+    var service = DispatchProxy.Create<IWithdrawalService, ServiceProxy>();
+    var proxy = (ServiceProxy)(object)service;
+    proxy.Withdrawal = Example();
+    proxy.CreateFailure = required ? PayeeNameException.RequiredOnRequest() : PayeeNameException.InvalidOnRequest();
+    var controller = new WithdrawalController(
+      service, new(), new(), new(), new(), new(), new(),
+      new WithdrawalImageEnricher(new NoFilesStorage()), null!, null!,
+      new Snapshot<WithdrawalOption>(new()), new Auth("customer"));
+    controller.ControllerContext = new ControllerContext {
+      HttpContext = new DefaultHttpContext {
+        User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, UserId)], "test")),
+      },
+    };
+
+    var response = await controller.Create(UserId, new(100, "91234567", "PayNow"));
+
+    response.Result.Should().BeOfType<StatusCodeResult>().Which.StatusCode.Should().Be(400);
+    var problem = controller.HttpContext.Items["DomainProblemContext"].Should().BeOfType<PayeeNameProblem>().Which;
+    problem.Code.Should().Be(code);
+    problem.Id.Should().Be(code);
+  }
+
+  [Theory]
+  [InlineData("tin", WithdrawalMethod.PayNow, true, 403)]
+  [InlineData("admin", WithdrawalMethod.PayNow, false, 200)]
+  // fails closed: a caller that is not plainly an admin counts as a machine
+  [InlineData("owner", WithdrawalMethod.PayNow, true, 403)]
+  [InlineData("tin", WithdrawalMethod.CardRefund, true, 200)]
+  [InlineData("admin", WithdrawalMethod.CardRefund, false, 200)]
+  public async Task Approve_marks_tin_as_a_machine_caller_and_paynow_refusal_is_403(
+    string role, WithdrawalMethod method, bool byMachine, int status)
+  {
+    var service = DispatchProxy.Create<IWithdrawalService, ServiceProxy>();
+    var proxy = (ServiceProxy)(object)service;
+    var w = Example();
+    proxy.Withdrawal = w with { Principal = w.Principal with { Record = w.Principal.Record with { Method = method } } };
+    var controller = new WithdrawalController(
+      service, new(), new(), new(), new(), new(), new(),
+      new WithdrawalImageEnricher(new NoFilesStorage()), null!, null!,
+      new Snapshot<WithdrawalOption>(new()), new Auth(role));
+    controller.ControllerContext = new ControllerContext {
+      HttpContext = new DefaultHttpContext {
+        User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, UserId)], "test")),
+      },
+    };
+
+    var response = await controller.Approve(proxy.Withdrawal.Principal.Id);
+
+    proxy.ApproveByMachine.Should().Be(byMachine);
+    if (status == 200)
+    {
+      response.Result.Should().BeOfType<OkObjectResult>();
+      return;
+    }
+    response.Result.Should().BeOfType<StatusCodeResult>().Which.StatusCode.Should().Be(403);
+    controller.HttpContext.Items["DomainProblemContext"].Should().BeOfType<PayNowRequiresAdmin>()
+      .Which.Code.Should().Be("paynow_requires_admin");
+  }
+
   private static object Body<T>(ActionResult<T> response) =>
     response.Result.Should().BeOfType<OkObjectResult>().Subject.Value!;
 
@@ -235,26 +333,41 @@ public class WithdrawalResponsePrivacyTests
   public class ServiceProxy : DispatchProxy
   {
     public Withdrawal Withdrawal { get; set; } = null!;
+    public Exception? CreateFailure { get; set; }
+    public bool? ApproveByMachine { get; private set; }
     public List<string> Calls { get; } = [];
     protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
     {
       var method = targetMethod!.Name;
       Calls.Add(method);
       return method switch {
-        nameof(IWithdrawalService.Cancel) or nameof(IWithdrawalService.Create) or nameof(IWithdrawalService.Approve) =>
+        // both Approve overloads take byMachine as their LAST argument
+        nameof(IWithdrawalService.Approve) => Approve((bool)args![^1]!),
+        nameof(IWithdrawalService.Create) when CreateFailure != null =>
+          Task.FromResult<Result<WithdrawalPrincipal>>(CreateFailure),
+        nameof(IWithdrawalService.Cancel) or nameof(IWithdrawalService.Create) =>
           Task.FromResult<Result<WithdrawalPrincipal>>(Withdrawal.Principal),
         nameof(IWithdrawalService.Get) => Task.FromResult<Result<Withdrawal?>>(Withdrawal),
         nameof(IWithdrawalService.Search) => Task.FromResult<Result<IEnumerable<WithdrawalPrincipal>>>(new[] { Withdrawal.Principal }),
         _ => throw new InvalidOperationException("Unexpected service call: " + method),
       };
     }
+    private Task<Result<WithdrawalPrincipal>> Approve(bool byMachine)
+    {
+      ApproveByMachine = byMachine;
+      // mirrors WithdrawalService.Approve's machine-caller guard
+      return Task.FromResult<Result<WithdrawalPrincipal>>(
+        byMachine && Withdrawal.Principal.Record.Method == WithdrawalMethod.PayNow
+          ? (Result<WithdrawalPrincipal>)new PayNowApprovalRequiresAdminException()
+          : Withdrawal.Principal);
+    }
   }
 
-  private sealed class Auth(string role) : IAuthHelper
+  private sealed class Auth(params string[] roles) : IAuthHelper
   {
-    public IEnumerable<string> FieldToScope(ClaimsPrincipal? user, string field) => [role];
-    public bool HasAll(ClaimsPrincipal? user, string field, params string[] scopes) => scopes.All(x => x == role);
-    public bool HasAny(ClaimsPrincipal? user, string field, params string[] scopes) => scopes.Any(x => x == role);
+    public IEnumerable<string> FieldToScope(ClaimsPrincipal? user, string field) => roles;
+    public bool HasAll(ClaimsPrincipal? user, string field, params string[] scopes) => scopes.All(roles.Contains);
+    public bool HasAny(ClaimsPrincipal? user, string field, params string[] scopes) => scopes.Any(roles.Contains);
     public ILogger<IAuthHelper> Logger => NullLogger<IAuthHelper>.Instance;
   }
   private sealed class Snapshot<T>(T value) : IOptionsSnapshot<T> where T : class

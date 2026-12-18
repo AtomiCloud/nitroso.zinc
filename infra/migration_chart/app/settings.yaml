@@ -193,6 +193,19 @@ Terminator:
 KtmbCheck:
   QueueName: ktmb-check
 
+# Airwallex background jobs (gateway-fee sync + sweeps, refund ARN backfill):
+# one pod per tick (advisory lock), first tick a random 2-10 min after start,
+# interval +/- 10%, 100 ms between lookups, on HTTP 429 wait Retry-After (else
+# 1 s, 2 s, 4 s) at most 3 times, then stop the tick until the next one
+BackgroundSync:
+  InitialDelayMinSeconds: 120
+  InitialDelayMaxSeconds: 600
+  IntervalJitterPercent: 10
+  GatewayCallSpacingMs: 100
+  RateLimitMaxRetries: 3
+  RateLimitBaseBackoffMs: 1000
+  MaxRetryAfterSeconds: 60
+
 # recovery retry-before-duplicate: a duplicate-passport booking is recycled
 # from Recovering back to Pending for another purchase attempt until ANY of:
 # MaxRetries recycles, MaxWindowMinutes since its first rejection, or departure

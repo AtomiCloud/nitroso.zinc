@@ -78,6 +78,7 @@ public class AtomiControllerBase(IAuthHelper h) : ControllerBase
           wpe.Available == null ? null : App.Modules.Withdrawals.API.V1.WithdrawalPiecesMapper.Money(wpe.Available.Value))
       ),
       PayeeNameException pne => this.Error(HttpStatusCode.BadRequest, new PayeeNameProblem(pne.Code, pne.Message)),
+      PayNowApprovalRequiresAdminException pra => this.Error(HttpStatusCode.Forbidden, new PayNowRequiresAdmin(pra.Message)),
       InvalidWithdrawalOperationException iwoe => this.Error(
         HttpStatusCode.BadRequest,
         new InvalidWithdrawalOperation(iwoe.Message, iwoe.WithdrawStatus, iwoe.Operation)

@@ -17,7 +17,7 @@ public class GatewayFeeSyncRunnerTests
   {
     public List<GatewayFeeSyncQuery> Queries { get; } = [];
 
-    public Task<Result<GatewayFeeSyncResult>> Sync(GatewayFeeSyncQuery query)
+    public Task<Result<GatewayFeeSyncResult>> Sync(GatewayFeeSyncQuery query, CancellationToken ct = default)
     {
       this.Queries.Add(query);
       return Task.FromResult(answer(this.Queries.Count - 1));
@@ -119,5 +119,21 @@ public class GatewayFeeSyncRunnerTests
     var r = await Runner(service).Drain(GatewayFeeSyncRunner.MaxBatchesPerRun);
 
     r.IsFailure().Should().BeTrue();
+  }
+
+  [Fact]
+  public async Task A_rate_limited_batch_stops_the_run_even_when_more_is_pending()
+  {
+    var service = new FakeSyncService(call =>
+      call == 0 ? Batch(10, hasMore: true) : Batch(3, hasMore: true, "int_throttled") with { RateLimited = true }
+    );
+
+    var r = await Runner(service).Drain(GatewayFeeSyncRunner.MaxBatchesPerRun);
+
+    service.Queries.Should().HaveCount(2, "no batch after the gateway kept throttling");
+    var report = r.SuccessOrDefault();
+    report.RateLimited.Should().BeTrue();
+    report.Batches.Should().Be(2);
+    report.Synced.Should().Be(13);
   }
 }

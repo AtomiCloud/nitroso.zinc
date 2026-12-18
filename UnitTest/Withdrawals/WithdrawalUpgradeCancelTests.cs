@@ -65,6 +65,9 @@ public class WithdrawalUpgradeCancelTests
     public int SearchCount;
     public int SiblingAtSearch;
     public Withdrawal? Sibling;
+    public List<WithdrawalSearch> Searches { get; } = [];
+    // runs right AFTER a sibling read is answered: a concurrent status change between reads
+    public Action? AfterSearch;
     public string? EmailThrows;
     public int Scopes;
     public int OpenScopes;
@@ -98,12 +101,16 @@ public class WithdrawalUpgradeCancelTests
           return Task.FromResult<Result<WithdrawalPrincipal>>(done.Principal);
         case nameof(IWithdrawalService.Search):
           var search = (WithdrawalSearch)a![0]!;
+          H.Searches.Add(search);
           if (++H.SearchCount == H.SiblingAtSearch) H.Store[H.Sibling!.Principal.Id] = H.Sibling!;
           if (H.SearchFails) return Task.FromResult<Result<IEnumerable<WithdrawalPrincipal>>>(new InvalidOperationException("search down"));
-          return Task.FromResult<Result<IEnumerable<WithdrawalPrincipal>>>(
-            H.Store.Values.Where(x => x.User.Id == search.UserId && x.Principal.Status.Status == search.Status
+          var answer = H.Store.Values.Where(x => x.User.Id == search.UserId
+                && (search.Status == null || x.Principal.Status.Status == search.Status)
+                && (search.Statuses == null || search.Statuses.Contains(x.Principal.Status.Status))
                 && (search.Min == null || x.Principal.Record.Amount >= search.Min) && (search.Max == null || x.Principal.Record.Amount <= search.Max))
-              .OrderBy(x => x.Principal.Id).Select(x => x.Principal).Skip(search.Skip).Take(search.Limit).ToArray());
+              .OrderBy(x => x.Principal.Id).Select(x => x.Principal).Skip(search.Skip).Take(search.Limit).ToArray();
+          H.AfterSearch?.Invoke();
+          return Task.FromResult<Result<IEnumerable<WithdrawalPrincipal>>>(answer);
         default: throw new InvalidOperationException("Unexpected service call " + m.Name);
       }
     }
@@ -238,6 +245,22 @@ public class WithdrawalUpgradeCancelTests
     var e = (await h.Service.Run([A], false, token)).SuccessOrDefault()!.Entries[0];
     e.Outcome.Should().Be(UpgradeCancelOutcome.AmbiguousLineage);
     h.Cancels.Should().BeEmpty();
+  }
+
+  // Review residual: the guard used to read each reserve-holding status in its own query, so a
+  // sibling moving Processing -> Pending (payout rejected, requeue) between the Pending read and the
+  // Processing read was in neither answer. It now reads all of them in ONE query.
+  [Fact]
+  public async Task A_sibling_moving_processing_to_pending_between_reads_cannot_slip_through()
+  {
+    var h = Make(W(A, amountOrNull: 40), W(B, WithdrawStatus.Processing, amountOrNull: 40));
+    h.AfterSearch = () => h.Store[B] = W(B, WithdrawStatus.Pending, amountOrNull: 40);
+    (await Dry(h, A)).Entries[0].Outcome.Should().Be(UpgradeCancelOutcome.AmbiguousLineage);
+    var read = h.Searches.Should().ContainSingle("one consistent read per check, never one per status").Subject;
+    read.Status.Should().BeNull();
+    read.Statuses.Should().BeEquivalentTo([WithdrawStatus.Pending, WithdrawStatus.Processing, WithdrawStatus.RequireManualIntervention]);
+    read.Min.Should().Be(40);
+    read.Max.Should().Be(40);
   }
 
   [Fact]
@@ -427,21 +450,10 @@ public class WithdrawalUpgradeCancelTests
   // ---------- real Postgres: migration + at-most-once claims ----------
 
   [LocalPostgresFact]
-  public async Task Isolated_postgres_claims_are_at_most_once_and_status_guarded()
+  public Task Isolated_postgres_claims_are_at_most_once_and_status_guarded() => WithIsolatedPostgres(async root =>
   {
-    var bin = Environment.GetEnvironmentVariable("ZINC_TEST_POSTGRES_BIN")!;
-    var root = Path.Combine(Path.GetTempPath(), $"zinc-z7-{Guid.NewGuid():N}");
-    Directory.CreateDirectory(root);
-    var data = Path.Combine(root, "data");
-    var started = false;
-    try
     {
-      await Run(bin, "initdb", "-D", data, "-U", "z7_test", "-A", "trust", "--no-locale", "--encoding=UTF8");
-      // Unix socket only: this test cannot connect to a remote database.
-      await Run(bin, "pg_ctl", "-D", data, "-l", Path.Combine(root, "postgres.log"), "-o", $"-h '' -k {root}", "-w", "start");
-      started = true;
       await using var db = new MainDbContext(new LocalOptions(root), NullLoggerFactory.Instance);
-      await db.Database.MigrateAsync();
       db.Users.Add(new UserData { Id = "z7-user", Username = "z7" });
       var wallet = Guid.NewGuid();
       db.Wallets.Add(new WalletData { Id = wallet, UserId = "z7-user" });
@@ -480,6 +492,111 @@ public class WithdrawalUpgradeCancelTests
       row.PayoutEmailClaimedAt.Should().NotBeNull();
       row.PayNowDetailsEmailClaimedAt.Should().BeNull();
       row.UpgradeCancelEmailClaimedAt.Should().BeNull();
+    }
+  });
+
+  // The real repository behind the guard, with a CONCURRENT committed transaction moving the
+  // equal-amount sibling Processing -> Pending right after each read the guard makes.
+  [LocalPostgresFact]
+  public Task Isolated_postgres_guard_reads_every_reserve_holding_status_in_one_snapshot() => WithIsolatedPostgres(async root =>
+  {
+    await using var db = new MainDbContext(new LocalOptions(root), NullLoggerFactory.Instance);
+    db.Users.Add(new UserData { Id = "z7-user", Username = "z7" });
+    db.Users.Add(new UserData { Id = "z7-other", Username = "z7o" });
+    var wallet = Guid.NewGuid(); var otherWallet = Guid.NewGuid();
+    db.Wallets.Add(new WalletData { Id = wallet, UserId = "z7-user" });
+    db.Wallets.Add(new WalletData { Id = otherWallet, UserId = "z7-other" });
+    var target = Guid.NewGuid(); var sibling = Guid.NewGuid(); var parked = Guid.NewGuid();
+    var rows = new[]
+    {
+      (target, WithdrawStatus.Pending, 40m, wallet), (sibling, WithdrawStatus.Processing, 40m, wallet),
+      (Guid.NewGuid(), WithdrawStatus.Completed, 40m, wallet), (Guid.NewGuid(), WithdrawStatus.Cancel, 40m, wallet),
+      (Guid.NewGuid(), WithdrawStatus.Rejected, 40m, wallet), (Guid.NewGuid(), WithdrawStatus.Pending, 41m, wallet),
+      (Guid.NewGuid(), WithdrawStatus.Pending, 40m, otherWallet), (parked, WithdrawStatus.RequireManualIntervention, 40m, otherWallet),
+    };
+    foreach (var (id, status, amount, w) in rows)
+      db.Withdrawals.Add(new WithdrawalData { Id = id, CreatedAt = DateTime.UtcNow, Status = (byte)status, Amount = amount, WalletId = w });
+    await db.SaveChangesAsync();
+
+    var repo = new WithdrawalRepository(db, NullLogger<WithdrawalRepository>.Instance);
+    async Task SetSibling(WithdrawStatus status)
+    {
+      await using var other = new MainDbContext(new LocalOptions(root), NullLoggerFactory.Instance);
+      await other.Withdrawals.Where(x => x.Id == sibling)
+        .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, (byte)status));
+    }
+    async Task RejectThePayout() => await SetSibling(WithdrawStatus.Pending);
+
+    // the multi-status filter runs in SQL: only this user's reserve-holding rows of exactly 40
+    var found = (await repo.Search(new WithdrawalSearch
+    {
+      UserId = "z7-user", Min = 40, Max = 40, Limit = 50,
+      Statuses = [WithdrawStatus.Pending, WithdrawStatus.Processing, WithdrawStatus.RequireManualIntervention],
+    })).SuccessOrDefault()!.Select(x => x.Id);
+    found.Should().BeEquivalentTo([target, sibling]);
+
+    // the OLD shape (one query per status, Pending first) misses the sibling under this race
+    var missed = new List<Guid>();
+    foreach (var status in new[] { WithdrawStatus.Pending, WithdrawStatus.Processing, WithdrawStatus.RequireManualIntervention })
+    {
+      missed.AddRange((await repo.Search(new WithdrawalSearch { UserId = "z7-user", Status = status, Min = 40, Max = 40 }))
+        .SuccessOrDefault()!.Select(x => x.Id));
+      await RejectThePayout();
+    }
+    missed.Should().Equal([target], "the separate reads each saw the sibling in the status the next read does not cover");
+
+    // the guard itself: one read, so the sibling is seen whichever side of the race it lands on
+    await SetSibling(WithdrawStatus.Processing);
+    var proxy = DispatchProxy.Create<IWithdrawalService, RepoServiceProxy>();
+    var backing = (RepoServiceProxy)(object)proxy;
+    backing.Repo = repo;
+    backing.AfterSearch = RejectThePayout;
+    var h = new Harness();
+    var service = new WithdrawalUpgradeCancelService(new Scope(h, proxy, new FakeEmail(h)), new Gate(h), new Probe(h), h.Time);
+    var dry = (await service.Run([target], true, null)).SuccessOrDefault()!;
+    dry.Entries[0].Outcome.Should().Be(UpgradeCancelOutcome.AmbiguousLineage);
+    backing.Searches.Should().Be(1, "the guard decides on a single statement, i.e. a single snapshot");
+    (await db.Withdrawals.AsNoTracking().SingleAsync(x => x.Id == sibling)).Status
+      .Should().Be((byte)WithdrawStatus.Pending, "the concurrent change really landed after the guard's read");
+  });
+
+  private class RepoServiceProxy : DispatchProxy
+  {
+    public WithdrawalRepository Repo { get; set; } = null!;
+    public Func<Task>? AfterSearch { get; set; }
+    public int Searches { get; private set; }
+    protected override object? Invoke(MethodInfo? m, object?[]? a) => m!.Name switch
+    {
+      nameof(IWithdrawalService.Get) => this.Repo.Get((Guid)a![0]!, (string?)a[1]),
+      nameof(IWithdrawalService.Search) => this.SearchThenRace((WithdrawalSearch)a![0]!),
+      _ => throw new InvalidOperationException("Unexpected service call " + m.Name),
+    };
+
+    private async Task<Result<IEnumerable<WithdrawalPrincipal>>> SearchThenRace(WithdrawalSearch search)
+    {
+      this.Searches++;
+      var answer = await this.Repo.Search(search);
+      if (this.AfterSearch != null) await this.AfterSearch();
+      return answer;
+    }
+  }
+
+  // Unix socket only: these tests cannot connect to a remote database.
+  private static async Task WithIsolatedPostgres(Func<string, Task> body)
+  {
+    var bin = Environment.GetEnvironmentVariable("ZINC_TEST_POSTGRES_BIN")!;
+    var root = Path.Combine(Path.GetTempPath(), $"zinc-z7-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(root);
+    var data = Path.Combine(root, "data");
+    var started = false;
+    try
+    {
+      await Run(bin, "initdb", "-D", data, "-U", "z7_test", "-A", "trust", "--no-locale", "--encoding=UTF8");
+      await Run(bin, "pg_ctl", "-D", data, "-l", Path.Combine(root, "postgres.log"), "-o", $"-h '' -k {root}", "-w", "start");
+      started = true;
+      await using (var db = new MainDbContext(new LocalOptions(root), NullLoggerFactory.Instance))
+        await db.Database.MigrateAsync();
+      await body(root);
     }
     finally
     {

@@ -1,3 +1,4 @@
+using CSharp_Result;
 using Domain;
 using Domain.Transaction;
 using Domain.Withdrawal;
@@ -242,5 +243,57 @@ public class FairShareFeeTests
     (model.Fee, model.Total, model.Gross).Should().Be(("2.40", "60.00", "62.40"));
     WithdrawalCompletedEmailModel.From(domain with { Principal = principal with { FinalFee = null } }, [card])!.Fee
       .Should().Be("0.00", "an old row has no FinalFee: the leg fees are summed as before");
+  }
+
+  // S$100 from three card pieces: 50 (oldest) + 30 + 20 (newest, carries the quoted 4.00).
+  private static LegWorld ThreePieces() =>
+    new(x => { x.Fees = Four; x.Card(1, 50m, ageDays: 12, fingerprint: "fp_A").Card(2, 30m, ageDays: 6, fingerprint: "fp_A").Card(3, 20m, ageDays: 2, fingerprint: "fp_A"); });
+
+  [Fact]
+  public async Task A_later_failure_releases_part_of_an_earlier_hold()
+  {
+    var w = ThreePieces();
+    var p = await Started(w);
+    p.Legs.Select(l => (l.Gross, l.Fee)).Should().Equal((50m, 0m), (30m, 0m), (20m, 4m));
+    await Fail(w, p, 3); // newest fails: 4% of the 80 still paying (3.20) is held back from its 20
+    w.Now_(p.Id).Legs.Single(l => l.LegNo == 3).FeeRetained.Should().Be(3.20m);
+    Wallet(w).Should().Be((16.80m, 83.20m));
+    await Fail(w, p, 1); // oldest fails: only 30 still paying, fee 1.20 -> 2.00 of the hold goes back with its 50
+    var mid = w.Now_(p.Id);
+    mid.Legs.Single(l => l.LegNo == 3).FeeRetained.Should().Be(1.20m);
+    mid.Legs.Single(l => l.LegNo == 1).FeeRetained.Should().Be(0m);
+    Wallet(w).Should().Be((68.80m, 31.20m));
+    w.AssertPieces();
+    await w.Settle(p, 2);
+
+    var done = w.Now_(p.Id);
+    done.Status.Status.Should().Be(WithdrawStatus.Completed);
+    done.FinalFee.Should().Be(1.20m, "4% of the 30 that was paid");
+    (w.Sum(TransactionType.WithdrawComplete), w.Sum(TransactionType.WithdrawFee), w.Sum(TransactionType.WithdrawReturned))
+      .Should().Be((30m, 1.20m, 68.80m));
+    Wallet(w).Should().Be((68.80m, 0m));
+    Whole(w, 100m);
+  }
+
+  [Fact]
+  public async Task Rejecting_while_a_fee_is_held_releases_the_hold_too()
+  {
+    var w = TwoPieces();
+    var p = await Started(w);
+    await Fail(w, p, 2); // proven: returned, 2.40 held back for the 60 still paying
+    var older = w.Now_(p.Id).Legs.Single(l => l.LegNo == 1);
+    await w.Ok(w.Svc.ObserveRefund(p.Id, 1, older.Attempt, LegGateway.RefundId(older.GetRequestId()), PayoutOutcome.Failed, "FAILED")); // unproven: stays Failed
+    Wallet(w).Should().Be((37.60m, 62.40m));
+
+    w.Gateway.RefundStatusAnswer = id => id.Contains("-L1-")
+      ? Task.FromResult<Result<RefundStatus>>(new RefundStatus { Outcome = PayoutOutcome.Failed, ConfirmationNumber = id, AcquirerReferenceNumber = null })
+      : Task.FromResult<Result<RefundStatus>>(new RefundStatus { Outcome = PayoutOutcome.InFlight, ConfirmationNumber = id, AcquirerReferenceNumber = null });
+    var rejected = await w.Ok(w.Svc.Reject(p.Id, "admin", "card refund failed"));
+    rejected.Status.Status.Should().Be(WithdrawStatus.Rejected);
+    w.Now_(p.Id).Legs.Should().OnlyContain(l => l.FeeRetained == 0m);
+    w.Count(TransactionType.WithdrawFee).Should().Be(0);
+    (w.Sum(TransactionType.WithdrawReturned) + w.Sum(TransactionType.WithdrawRejected)).Should().Be(100m);
+    Wallet(w).Should().Be((100m, 0m));
+    Whole(w, 100m);
   }
 }

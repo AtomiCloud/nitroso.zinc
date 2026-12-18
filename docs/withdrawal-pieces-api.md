@@ -1,6 +1,6 @@
 # Withdrawal by pieces — API contract (Z5 / Z6 / Z7 / A1)
 
-Status: **contract v1.3** — the source of truth for the zinc implementation
+Status: **contract v1.4** — the source of truth for the zinc implementation
 (Z5 quote, Z6 mixed-leg withdrawals, Z7 emails) and the argon screens (A1).
 Change it only by PR, and bump the version line.
 
@@ -281,8 +281,11 @@ Create is customer-only (no `userId`).
 
 ## Problem codes (HTTP 4xx `code`)
 
-Errors use the existing problem JSON; clients match on `code`. `quote_changed`
-adds one top-level field `quote` (a full quote response).
+Errors use zinc's EXISTING problem JSON unchanged: the code is the last path
+segment of the problem `type` URL (clients match the `type` suffix, as argon
+does for `payee_name_required`), and domain fields sit under `data`.
+`quote_changed` carries the fresh quote at `data.quote`. No top-level
+special cases.
 
 | code                       | status | when                                                                                                                          |
 | -------------------------- | ------ | ----------------------------------------------------------------------------------------------------------------------------- |

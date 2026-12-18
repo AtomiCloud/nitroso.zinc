@@ -11,15 +11,25 @@ Applies to **every** withdrawal create path, as the withdrawal's total gross:
 - picks (the total of the picks, not each pick, so one withdrawal cannot be sliced under it)
 
 Below it: `400`, problem code `amount_below_minimum` (message `The minimum withdrawal is S$1.00.`). The check runs
-before anything is read or reserved and before the quote hash is looked at. The minimum gates **new** requests only:
+before anything is reserved and before the quote hash is looked at. The minimum gates **new** requests only:
 a pending row that was already reserved below it can still be approved / rejected.
+
+**Exception: the whole remaining balance.** So nobody's money is stranded under the minimum, an amount equal to the
+WHOLE remaining balance of what the withdrawal draws on is allowed even below the minimum (a partial amount below it is
+still refused, so splitting stays impossible: 12.00 can never become 100 x 0.12, but once withdrawn down to a 0.12
+leftover, that last 0.12 goes out once). "Whole" per path:
+
+- single-source: the amount equals the source's full withdrawable amount (what the quote offers for that source)
+- picks: the total equals everything withdrawable in the wallet (every card + PayNow amount)
+- legacy PayNow / CardRefund: the amount equals the wallet's whole usable balance (CardRefund must still fit the refundable pool)
+
 Range `0.01`–`1000`; change it in the `Withdrawal` settings section.
 
 ## Strict amounts (#16)
 
-One guard, `WithdrawalSources.CheckAmount(amount, minimum)`, shared by pieces and legacy:
+One guard, `WithdrawalSources.CheckAmount(amount, minimum, available)`, shared by pieces and legacy:
 `amount_invalid` for `<= 0` or more than 2 decimals, `amount_exceeds_available` above `WithdrawalQuoter.MaxPick`
-(99,999,999.99), `amount_below_minimum` below the minimum. Legacy **approve** and **manual complete** re-check the
+(99,999,999.99), `amount_below_minimum` below the minimum unless the amount is exactly `available` (the whole remaining balance). Legacy **approve** and **manual complete** re-check the
 *stored* amount (whole positive cents, not oversized) and refuse a historic odd row with `amount_invalid` instead of
 sending it to the gateway; the admin rejects such a row, which releases the exact reserve. The minimum is not re-applied there.
 

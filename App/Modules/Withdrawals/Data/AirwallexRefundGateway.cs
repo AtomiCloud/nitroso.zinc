@@ -118,6 +118,10 @@ public class AirwallexRefundGateway(AirWallexClient client) : IRefundGateway
             AcquirerReferenceNumber = string.IsNullOrWhiteSpace(refund.AcquirerReferenceNumber)
               ? null
               : refund.AcquirerReferenceNumber,
+            RequestId = string.IsNullOrWhiteSpace(refund.RequestId) ? null : refund.RequestId,
+            PaymentIntentId = string.IsNullOrWhiteSpace(refund.PaymentIntentId) ? null : refund.PaymentIntentId,
+            Amount = refund.Amount,
+            Currency = string.IsNullOrWhiteSpace(refund.Currency) ? null : refund.Currency,
           };
         },
         Errors.MapNone

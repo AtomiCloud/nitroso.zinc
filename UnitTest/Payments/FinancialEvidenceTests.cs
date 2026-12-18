@@ -215,6 +215,43 @@ internal static class WebhookRig
     return await webhook.ProcessEvent(evt, ts, json, sig);
   }
 
+  // production entry point: raw bytes -> signature -> window -> dedupe -> handle
+  public static async Task<Result<Unit>> DeliverRaw(PaymentRepositoryRaceTests.LocalOptions o, string json)
+  {
+    await using var db = PaymentRepositoryRaceTests.Ctx(o);
+    var web = Build(db);
+    var raw = System.Text.Encoding.UTF8.GetBytes(json);
+    var ts = NowMs();
+    return await web.ProcessRawWebhook(ts, raw, Calc().Compute(ts, raw).SuccessOrDefault()!);
+  }
+
+  private static AirwallexWebhookService Build(MainDbContext db)
+  {
+    var payments = new PaymentService(
+      new PaymentRepository(db, NullLogger<PaymentRepository>.Instance),
+      new NoGateway(),
+      new App.Modules.Wallets.Data.WalletRepository(
+        db,
+        NullLogger<App.Modules.Wallets.Data.WalletRepository>.Instance,
+        Options.Create(new AppOption { WalletPiecesEnabled = true })
+      ),
+      new TransactionRepository(db, NullLogger<TransactionRepository>.Instance),
+      new TransactionGenerator(),
+      new App.Modules.System.TransactionManager(NullLogger<App.Modules.System.TransactionManager>.Instance),
+      new App.Modules.Withdrawals.FeeCalculator(
+        new App.Modules.Withdrawals.Data.FeeRepository(db, NullLogger<App.Modules.Withdrawals.Data.FeeRepository>.Instance)
+      )
+    );
+    return new AirwallexWebhookService(
+      payments,
+      null!,
+      new AirwallexEventAdapter(),
+      Calc(),
+      NullLogger<AirwallexWebhookService>.Instance,
+      eventStore: new WebhookEventStore(db)
+    );
+  }
+
   public static async Task<int> Count(PaymentRepositoryRaceTests.LocalOptions o, string table, Guid paymentId)
   {
     await using var c = PaymentRepositoryRaceTests.Ctx(o);

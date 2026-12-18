@@ -10,7 +10,7 @@ using Domain.Withdrawal;
 
 namespace App.Modules.Payments.Airwallex;
 
-public class AirwallexWebhookService(
+public partial class AirwallexWebhookService(
   IPaymentService paymentService,
   IWithdrawalService withdrawalService,
   AirwallexEventAdapter adapter,
@@ -18,7 +18,10 @@ public class AirwallexWebhookService(
   ILogger<AirwallexWebhookService> logger,
   IServiceScopeFactory? scopeFactory = null,
   IWithdrawalLegService? legService = null,
-  IPaymentMethodLookup? methodLookup = null
+  IPaymentMethodLookup? methodLookup = null,
+  IWebhookEventStore? eventStore = null,
+  IWithdrawalRefundRepository? refundRepo = null,
+  IRefundGateway? refundGateway = null
 )
 {
   public Task<Result<Unit>> ProcessEvent(
@@ -39,14 +42,25 @@ public class AirwallexWebhookService(
           // payload by sending it once with a wrong signature.
           : new Unauthorized("Incorrect Signature", [], []).ToException()
       )
-      .ThenAwait(_ =>
-        AirwallexEventAdapter.IsRefundEvent(evt)
-          && WithdrawalLegRequestId.TryParse(evt.Data.Payload.RequestId, out var withdrawalId, out var legNo, out var attempt)
-          ? this.ProcessCardLeg(evt, withdrawalId, legNo, attempt)
-        : AirwallexEventAdapter.IsTransferEvent(evt) ? this.ProcessTransfer(evt, payload)
-        : AirwallexEventAdapter.IsRefundEvent(evt) ? this.ProcessRefund(evt)
-        : this.ProcessPayment(evt)
-      );
+      .ThenAwait(_ => this.Dispatch(evt, payload));
+  }
+
+  // Verified event -> handler. A refund event first has its refund identity
+  // checked against our fragment (see VerifyRefundBinding).
+  private async Task<Result<Unit>> Dispatch(AirwallexEvent evt, string payload)
+  {
+    if (AirwallexEventAdapter.IsRefundEvent(evt))
+    {
+      var verdict = await this.VerifyRefundBinding(evt);
+      if (verdict != null)
+        return verdict.Value;
+    }
+    return AirwallexEventAdapter.IsRefundEvent(evt)
+      && WithdrawalLegRequestId.TryParse(evt.Data.Payload.RequestId, out var withdrawalId, out var legNo, out var attempt)
+      ? await this.ProcessCardLeg(evt, withdrawalId, legNo, attempt)
+      : AirwallexEventAdapter.IsTransferEvent(evt) ? await this.ProcessTransfer(evt, payload)
+      : AirwallexEventAdapter.IsRefundEvent(evt) ? await this.ProcessRefund(evt)
+      : await this.ProcessPayment(evt);
   }
 
   // Bind canonical leg keys before the legacy adapters: an L-key must never

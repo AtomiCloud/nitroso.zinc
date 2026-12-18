@@ -201,6 +201,10 @@ public partial class WithdrawalLegService
         "A leg failed after settlement and requires manual finance reconciliation.",
         before.Principal.Status.Status, WithdrawalOperations.Approve);
     if (before.Principal.Legs.Any(l => l.LateSettlementOpen)) return WithdrawalsFrozen();
+    // #14: read the wallet's recently returned attempts BEFORE any money moves: a late settlement found here
+    // freezes the wallet right now (checked again under the lock in ClaimLegs).
+    var wallet = await ProbeWalletReturns(before);
+    if (wallet.IsFailure()) return wallet.FailureOrDefault();
 
     // Fresh gateway read OUTSIDE the claim transaction.
     // Only the executable legs' intents are read: nothing else may block them.
@@ -636,8 +640,24 @@ public partial class WithdrawalLegService
   // binding can never race an outbound send or a re-drive, and a FAILED one cannot race receipt delivery. The
   // lock is released BEFORE any follow-up or effect, so nothing here is re-entrant.
   private async Task<Result<WithdrawalPrincipal>> ObserveRefundGuarded(Guid id, int legNo, int attempt, string refundId,
-    PayoutOutcome outcome, string? status, string? arn)
+    PayoutOutcome outcome, string? status, string? arn, bool verified = false)
   {
+    // #14: a SETTLED event for an attempt whose money already reached the customer another way is only believed
+    // after one fresh gateway read (a reordered / redelivered old event must not raise a false incident and
+    // freeze a wallet). The read happens outside every lock; a gateway that cannot answer makes the event retry.
+    if (outcome == PayoutOutcome.Settled && !verified)
+    {
+      var peek = await withdrawals.Get(id, null);
+      if (peek.IsFailure()) return peek.FailureOrDefault()!;
+      if (peek.Get()?.Principal.Legs.SingleOrDefault(l => l.LegNo == legNo) is { } candidate
+        && LateTarget(candidate) && candidate.LateSettledAt == null && candidate.Attempt == attempt)
+      {
+        var read = await Probe(candidate);
+        if (read.IsFailure()) return read.FailureOrDefault()!;
+        if (read.Get() is not { } confirmed || confirmed.RefundId != refundId)
+          return StaleEvent<WithdrawalPrincipal>($"settled event for refund '{refundId}' but the gateway does not report it settled");
+      }
+    }
     await using var held = payoutLock != null ? await payoutLock.Lock(id) : null;
     return await ObserveRefundPlain(id, legNo, attempt, refundId, outcome, status, arn);
   }
@@ -721,7 +741,7 @@ public partial class WithdrawalLegService
     {
       if (!countInconclusive && checkedLegs > 0 && budget.Elapsed >= TimeSpan.FromSeconds(8)) break;
       checkedLegs++;
-      var step = await ReconcileLate(id, userId, leg);
+      var step = await ReconcileLate(id, leg);
       if (step.IsFailure() && !(step.FailureOrDefault() is StalePayoutEventException)) return step;
       if (step.IsSuccess()) last = step;
     }
@@ -928,8 +948,9 @@ public partial class WithdrawalLegService
     if (fragment == null || fragment.WithdrawalId != p.Id || (leg.RefundFragmentId != null && leg.RefundFragmentId != fragment.Id)
       || (fragment.AirwallexRefundId != null && fragment.AirwallexRefundId != refundId))
       return StaleEvent<(WithdrawalPrincipal, Exception?)>($"refund '{refundId}' does not belong to leg {legNo} attempt {attempt}");
-    // A manually paid leg is never undone, nor re-settled, by an old gateway event.
-    if (leg.Receipt != null)
+    // A manually paid leg is never undone, nor re-settled, by an old gateway event. The one exception is a
+    // refund that really SETTLED for it: the customer was paid twice, which is a finance incident (#14).
+    if (leg.Receipt != null && !(outcome == PayoutOutcome.Settled && LateTarget(leg)))
       return StaleEvent<(WithdrawalPrincipal, Exception?)>("A gateway event cannot change a manually completed leg.");
     var now = Now;
 
@@ -993,7 +1014,8 @@ public partial class WithdrawalLegService
       default: // Failed
       {
         if (fragment.Status == RefundFragmentStatus.Failed && leg.Status == WithdrawalLegStatus.Failed) return (p, null);
-        if (leg.PostSettlementFailure) return (p, null);
+        // a late-settled leg keeps its evidence: a later FAILED event cannot overwrite what really settled
+        if (leg.PostSettlementFailure || leg.LateSettledAt != null) return (p, null);
         var reason = Clip($"Airwallex reports refund '{refundId}' {status?.ToUpperInvariant() ?? "FAILED"}.");
         var recorded = fragment.Status == RefundFragmentStatus.Failed ? fragment : null;
         if (recorded == null)

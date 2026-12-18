@@ -66,7 +66,7 @@ namespace App.Migrations
             migrationBuilder.AddCheckConstraint(
                 name: "CK_WithdrawalLegs_LateSettlement",
                 table: "WithdrawalLegs",
-                sql: "(\"LateSettledAt\" IS NULL OR (\"Rail\" = 0 AND \"Status\" IN (5, 7))) AND (\"LateResolvedAt\" IS NULL OR \"LateSettledAt\" IS NOT NULL)");
+                sql: "(\"LateSettledAt\" IS NULL OR (\"Rail\" = 0 AND \"Status\" IN (2, 5, 7))) AND (\"LateResolvedAt\" IS NULL OR \"LateSettledAt\" IS NOT NULL)");
 
             migrationBuilder.AddCheckConstraint(
                 name: "CK_WithdrawalLegs_ManualClaim",

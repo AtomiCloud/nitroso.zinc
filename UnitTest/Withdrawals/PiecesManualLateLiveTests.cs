@@ -22,6 +22,10 @@ public class PiecesManualLateLiveTests(WalletPiecesLivePostgres postgres)
 
   private static string RefundOf(WithdrawalLeg leg) => LegGateway.RefundId(leg.GetRequestId());
 
+  // the gateway really did settle this refund (a webhook is only believed after one fresh read)
+  private static void Settled(Rig rig, WithdrawalLeg leg) => rig.Gateway.RefundStatuses[RefundOf(leg)] = new RefundStatus {
+    Outcome = PayoutOutcome.Settled, ConfirmationNumber = RefundOf(leg), AcquirerReferenceNumber = "ARN-LATE", GatewayStatus = "SETTLED" };
+
   // The first `Expected` gateway status reads wait (all of them entered) until Release; later reads pass.
   private sealed class ProofGate(LegGateway gateway, int expected)
   {
@@ -217,6 +221,7 @@ public class PiecesManualLateLiveTests(WalletPiecesLivePostgres postgres)
   {
     var (rig, p, leg) = await Returned();
 
+    Settled(rig, leg);
     var late = await rig.Do(s => s.ObserveRefund(p.Id, 1, leg.Attempt, RefundOf(leg), PayoutOutcome.Settled, "SETTLED", "ARN-LATE"));
 
     late.Status.Status.Should().Be(WithdrawStatus.RequireManualIntervention);
@@ -262,8 +267,86 @@ public class PiecesManualLateLiveTests(WalletPiecesLivePostgres postgres)
     (await Listed(DateTime.UtcNow - WithdrawalLegService.LateWatchWindow)).Should().Contain(p.Id);
     (await Listed(DateTime.UtcNow.AddDays(1))).Should().NotContain(p.Id, "returned before the window start");
 
+    Settled(rig, leg);
     await rig.Do(s => s.ObserveRefund(p.Id, 1, leg.Attempt, RefundOf(leg), PayoutOutcome.Settled, "SETTLED", "ARN-LATE"));
     (await Listed(DateTime.UtcNow - WithdrawalLegService.LateWatchWindow)).Should().NotContain(p.Id, "already flagged");
+  }
+
+  [LocalPostgresFact]
+  public async Task A_hand_paid_leg_whose_refund_settles_later_and_a_failed_event_after_it_are_safe_in_postgres()
+  {
+    var rig = await NewRig();
+    await rig.PayNow(20); // withdrawable money, so a refused create below can only be the freeze
+    var (p, leg) = await FailedUnproven(rig);
+    await using (var db = pg.Context())
+    {
+      (await new LateSettlementWatchRepository(db, NullLogger<LateSettlementWatchRepository>.Instance)
+        .RecentlyReturnedWithdrawalIds(DateTime.UtcNow.AddDays(-14), 100)).Get().Should().NotContain(p.Id, "nothing is paid or returned yet");
+    }
+    await rig.Do(s => s.ClaimManualResolution(p.Id, leg.Id, "admin-1", "bank transfer"));
+    await rig.Do(s => s.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([9])));
+    (await rig.Read(p.Id)).Status.Status.Should().Be(WithdrawStatus.Completed);
+    await using (var db = pg.Context())
+    {
+      (await new LateSettlementWatchRepository(db, NullLogger<LateSettlementWatchRepository>.Instance)
+        .RecentlyReturnedWithdrawalIds(DateTime.UtcNow.AddDays(-14), 100)).Get().Should().Contain(p.Id, "a hand-paid attempt is watched too");
+    }
+
+    Settled(rig, leg); // the refund settles after all: the customer was paid twice
+    await rig.Do(s => s.Reconcile(p.Id));
+    var read = await rig.Read(p.Id);
+    (read.Status.Status, read.ManualReason).Should().Be((WithdrawStatus.RequireManualIntervention, "late_settlement_after_return"));
+    (read.Legs.Single().Status, read.Legs.Single().LateSettlementOpen).Should().Be((WithdrawalLegStatus.Completed, true));
+    Code(await rig.TryCreateSource("paynow", 10m)).Should().Be("withdrawals_frozen");
+
+    // a FAILED event afterwards (the gateway flapping) neither breaks the CHECK constraint nor erases the evidence
+    (await rig.Run(s => s.ObserveRefund(p.Id, 1, leg.Attempt, RefundOf(leg), PayoutOutcome.Failed, "FAILED")))
+      .FailureOrDefault().Should().BeOfType<StalePayoutEventException>("a hand-paid leg is never undone by an old gateway event");
+    var after = (await rig.Read(p.Id)).Legs.Single();
+    (after.Status, after.PostSettlementFailure, after.Refund!.Status).Should().Be((WithdrawalLegStatus.Completed, false, RefundFragmentStatus.Settled));
+    await kit.AssertInvariant(rig.Wallet);
+    await rig.Do(s => s.ResolveLateSettlement(p.Id, leg.Id, "admin-1", "recovered from the customer"));
+    (await rig.Read(p.Id)).Status.Status.Should().Be(WithdrawStatus.Completed);
+  }
+
+  [LocalPostgresFact]
+  public async Task Reject_is_refused_while_a_leg_is_claimed_in_postgres_and_the_reserve_stays_put()
+  {
+    var rig = await NewRig();
+    var (p, leg) = await FailedUnproven(rig);
+    await rig.Do(s => s.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by hand"));
+    Code(await rig.Run(s => s.Reject(p.Id, rig.User, "stuck"))).Should().Be("withdrawal_in_flight");
+    Code(await rig.Run(s => s.ReleaseManualResolution(p.Id, leg.Id, "admin-2"))).Should().Be("manual_claim_held");
+    (await Wallet(rig.Wallet)).Should().Be((0m, 30m));
+  }
+
+  [LocalPostgresFact]
+  public async Task The_watch_lists_the_newest_returns_first_and_keeps_a_parked_withdrawal_with_a_moving_card_leg()
+  {
+    var (rigA, a, _) = await Returned();
+    var (rigB, b, _) = await Returned(); // returned after A
+    async Task<IReadOnlyList<Guid>> Listed(int limit)
+    {
+      await using var db = pg.Context();
+      return (await new LateSettlementWatchRepository(db, NullLogger<LateSettlementWatchRepository>.Instance)
+        .RecentlyReturnedWithdrawalIds(DateTime.UtcNow.AddDays(-14), limit)).Get();
+    }
+    (await Listed(1)).Should().Equal(b.Id);
+    (await Listed(2)).Should().BeEquivalentTo(new[] { a.Id, b.Id });
+
+    // two cards: leg 2 returns and settles late (parked) while leg 1 is still in flight: still listed, so it is still reconciled
+    var rig = await NewRig();
+    await rig.Card(20); await rig.Card(30);
+    var p = await rig.CreateSource(Visa, 50m);
+    await rig.ApproveOk(p.Id);
+    await rig.FailCard(p.Id, 2);
+    var two = (await rig.Read(p.Id)).Legs.Single(l => l.LegNo == 2);
+    Settled(rig, two);
+    await rig.Do(s => s.ObserveRefund(p.Id, 2, two.Attempt, RefundOf(two), PayoutOutcome.Settled, "SETTLED", "ARN-LATE"));
+    var parked = await rig.Read(p.Id);
+    (parked.ManualReason, parked.Legs.Single(l => l.LegNo == 1).Status).Should().Be(("late_settlement_after_return", WithdrawalLegStatus.Processing));
+    (await Listed(100)).Should().Contain(p.Id);
+    await kit.AssertInvariant(rig.Wallet);
   }
 
   [LocalPostgresFact]
@@ -285,6 +368,7 @@ public class PiecesManualLateLiveTests(WalletPiecesLivePostgres postgres)
     rig.BeforeSettings = async () => { if (Interlocked.Increment(ref reads) == 2) { inside.TrySetResult(); await go.Task.WaitAsync(TimeSpan.FromSeconds(60)); } };
     var creating = Task.Run(() => rig.TryCreateSource("paynow", 30m));
     await inside.Task.WaitAsync(TimeSpan.FromSeconds(60));
+    Settled(rig, leg);
     var observing = Task.Run(() => rig.Run(s => s.ObserveRefund(first.Id, 1, leg.Attempt, RefundOf(leg), PayoutOutcome.Settled, "SETTLED", "ARN-LATE")));
     await using (var db = pg.Context())
     await using (var monitor = new NpgsqlConnection(db.Database.GetConnectionString()))

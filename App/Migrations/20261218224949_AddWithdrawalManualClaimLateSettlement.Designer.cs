@@ -14,7 +14,7 @@ using Npgsql.EntityFrameworkCore.PostgreSQL.Metadata;
 namespace App.Migrations
 {
     [DbContext(typeof(MainDbContext))]
-    [Migration("20261218223225_AddWithdrawalManualClaimLateSettlement")]
+    [Migration("20261218224949_AddWithdrawalManualClaimLateSettlement")]
     partial class AddWithdrawalManualClaimLateSettlement
     {
         /// <inheritdoc />
@@ -1544,7 +1544,7 @@ namespace App.Migrations
 
                             t.HasCheckConstraint("CK_WithdrawalLegs_Identity", "\"LegNo\" > 0 AND \"Attempt\" >= 0");
 
-                            t.HasCheckConstraint("CK_WithdrawalLegs_LateSettlement", "(\"LateSettledAt\" IS NULL OR (\"Rail\" = 0 AND \"Status\" IN (5, 7))) AND (\"LateResolvedAt\" IS NULL OR \"LateSettledAt\" IS NOT NULL)");
+                            t.HasCheckConstraint("CK_WithdrawalLegs_LateSettlement", "(\"LateSettledAt\" IS NULL OR (\"Rail\" = 0 AND \"Status\" IN (2, 5, 7))) AND (\"LateResolvedAt\" IS NULL OR \"LateSettledAt\" IS NOT NULL)");
 
                             t.HasCheckConstraint("CK_WithdrawalLegs_ManualClaim", "(\"ManualClaimedBy\" IS NULL) = (\"ManualClaimedAt\" IS NULL) AND (\"ManualClaimedBy\" IS NULL OR \"Rail\" = 0)");
 

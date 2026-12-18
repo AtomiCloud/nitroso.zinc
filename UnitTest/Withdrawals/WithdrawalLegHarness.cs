@@ -155,7 +155,7 @@ internal sealed class LegWorld
     var repo = new WorldLegRepo(this);
     return new WithdrawalLegService(repo, Pieces, piecesRepo, Sync, Config, new WorldWallet(this),
       new WorldTransactions(this), new TransactionGenerator(), new WorldManager(this), new WorldRefunds(this),
-      Gateway, Gateway, Gateway, new LegSettings(() => Settings), new WorldWithdrawals(this), new FixedClock(Now), effects: Effects, payoutLock: SendLock);
+      Gateway, Gateway, Gateway, new LegSettings(() => Settings), new WorldWithdrawals(this), new FixedClock(Now), effects: Effects, payoutLock: SendLock, lateWatch: new WorldLateWatch(this));
   }
 
   // ----- funding
@@ -392,6 +392,18 @@ internal sealed class LegWorld
       WithdrawalComplete? complete, WithdrawalPayout? payout = null) => throw new NotSupportedException();
     public Task<Result<Unit?>> Delete(Guid id) => throw new NotSupportedException();
     public Task<Result<int>> ClearReconcileAttempts(Guid id, int attempt) => throw new NotSupportedException();
+  }
+
+  // the fake twin of LateSettlementWatchRepository: every attempt of the wallet whose money reached the customer
+  // another way and whose refund failed (the service applies the window)
+  private sealed class WorldLateWatch(LegWorld w) : ILateSettlementWatch
+  {
+    private IReadOnlyList<Guid> Ids() => w.Store.Keys.Where(id => w.Now_(id).Legs.Any(l => l.Attempt > 0 && l.Refund?.Status == RefundFragmentStatus.Failed
+      && l.LateSettledAt == null && (l.Status is WithdrawalLegStatus.ReturnedToWallet or WithdrawalLegStatus.Cancelled
+        || l.Status == WithdrawalLegStatus.Completed && l.Receipt != null))).ToArray();
+    public Task<Result<IReadOnlyList<Guid>>> RecentlyReturnedWithdrawalIds(DateTime since, int limit) => Task.FromResult<Result<IReadOnlyList<Guid>>>(Ids().Take(limit).ToArray());
+    public Task<Result<IReadOnlyList<Guid>>> RecentlyReturnedWithdrawalIdsOfWallet(Guid walletId, DateTime since, int limit) =>
+      Task.FromResult<Result<IReadOnlyList<Guid>>>(walletId == WalletId0 ? Ids().Take(limit).ToArray() : []);
   }
 
   private sealed class WorldRefunds(LegWorld w) : IWithdrawalRefundRepository

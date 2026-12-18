@@ -7,9 +7,11 @@ namespace App.Modules.Withdrawals;
 
 // #14: tin's sweep only lists Processing withdrawals, so a refund that settles AFTER its leg went back to
 // the wallet (the withdrawal is Rejected / Completed by then) would never be looked at again. Each tick
-// re-reconciles the withdrawals that still have a returned or cancelled card attempt inside the bounded
-// watch window (WithdrawalLegService.LateWatchWindow): a settled refund is parked for finance, a still
-// failed one is left alone. Gateway reads only; every failure is logged and retried next tick.
+// re-reconciles, newest first, the withdrawals that still have a returned, cancelled or hand-paid card
+// attempt inside the bounded watch window (WithdrawalLegService.LateWatchWindow) - a settled refund is parked
+// for finance, a still failed one is left alone - plus withdrawals already parked by a late settlement that
+// still have a card leg moving. Approve also reads a wallet's recent returns itself before any money moves.
+// Gateway reads only; every failure is logged and retried next tick.
 public class LateSettlementWatchWorker(
   IServiceScopeFactory scopeFactory,
   IOptionsMonitor<BackgroundSyncOption> options,
@@ -18,7 +20,7 @@ public class LateSettlementWatchWorker(
 {
   public const string LockKey = "late-settlement-watch";
   public static readonly TimeSpan BaseInterval = TimeSpan.FromHours(6);
-  public const int MaxPerRun = 50;
+  public const int MaxPerRun = 100;
 
   protected override string JobKey => LockKey;
   protected override TimeSpan Interval => BaseInterval;
@@ -39,7 +41,7 @@ public class LateSettlementWatchWorker(
       ct.ThrowIfCancellationRequested();
       try
       {
-        var result = await legs.Reconcile(id, false);
+        var result = await legs.Reconcile(id);
         if (result.IsFailure()) logger.LogWarning(result.FailureOrDefault(), "Late-settlement watch: reconcile of withdrawal {WithdrawalId} failed", id);
         checkedCount++;
       }

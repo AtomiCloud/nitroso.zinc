@@ -76,7 +76,8 @@ public partial class WithdrawalLegService(
   TimeProvider? clock = null,
   IWithdrawalLegEffects? effects = null,
   IWithdrawalPayoutLock? payoutLock = null,
-  ILogger<WithdrawalLegService>? logger = null
+  ILogger<WithdrawalLegService>? logger = null,
+  ILateSettlementWatch? lateWatch = null
 ) : IWithdrawalLegService
 {
   private DateTime Now => (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime;

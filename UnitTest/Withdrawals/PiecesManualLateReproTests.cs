@@ -77,6 +77,7 @@ public class PiecesManualLateReproTests
     var (w, p) = await ReturnedWithdrawal();
     var leg = w.Now_(p.Id).Legs.Single();
 
+    w.Gateway.RefundStatuses[RefundOf(leg)] = Settled(RefundOf(leg)); // the gateway really did settle it
     var late = await w.Svc.ObserveRefund(p.Id, 1, leg.Attempt, RefundOf(leg), PayoutOutcome.Settled, "SETTLED", "ARN-LATE");
 
     // pre-fix: StalePayoutEventException, i.e. the webhook acknowledges it and nothing is recorded

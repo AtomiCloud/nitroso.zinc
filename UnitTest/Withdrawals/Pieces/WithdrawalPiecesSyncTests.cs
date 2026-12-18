@@ -305,6 +305,21 @@ public class WithdrawalPiecesSyncTests
   }
 
   [Fact]
+  public async Task A_batch_that_outlasts_sixty_seconds_does_not_report_its_early_reads_verified()
+  {
+    var (sync, source, clock) = Make();
+    source.Behave = (ids, _) =>
+    {
+      if (ids.Single() == "int_B")
+        clock[0] = Now.AddSeconds(61); // the batch drags on
+      return Task.FromResult<IReadOnlyDictionary<string, GatewayIntentFact>>(ids.ToDictionary(i => i, i => Fact(i, 5m)));
+    };
+    var r = await sync.Sync(WalletId0, "u", ["int_A", "int_B"], true);
+    r.Verified.Should().BeFalse();
+    r.Facts["int_A"].Verified.Should().BeFalse();
+  }
+
+  [Fact]
   public async Task A_caller_cancelling_mid_refresh_still_stops_the_old_fact_being_served_as_fresh()
   {
     var (sync, source, clock) = Make();

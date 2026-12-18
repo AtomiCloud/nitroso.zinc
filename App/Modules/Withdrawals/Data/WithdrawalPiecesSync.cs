@@ -222,7 +222,9 @@ public class WithdrawalPiecesSync(
         intentIds,
         now,
         id =>
-          (facts.TryGetValue(id, out var f) && f.Verified)
+          // what this batch read is as old as the batch's START: a batch that outlasts
+          // the 60 s (SyncTimeoutSeconds can be set up to 60) must not report it verified
+          (facts.TryGetValue(id, out var f) && f.Verified && this.Age(stamp, this.Clock.GetTimestamp()) is { } batchAge && batchAge >= TimeSpan.Zero && batchAge < FreshFor)
           // a fact skipped as fresh must STILL be fresh now: a slow batch can age it out
           || (stillFresh.Contains(id) && before.TryGetValue(id, out var kept) && this.Age(kept.Stamp, this.Clock.GetTimestamp()) is { } age && age >= TimeSpan.Zero && age < FreshFor)
       );

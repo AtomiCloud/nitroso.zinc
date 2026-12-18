@@ -37,6 +37,7 @@ using Domain.Transaction;
 using Domain.User;
 using Domain.Wallet;
 using Domain.Withdrawal;
+using Domain.Withdrawal.Pieces;
 using Microsoft.Extensions.Options;
 
 namespace App.Modules;
@@ -191,6 +192,12 @@ public static class DomainServices
     // hosted service: the matching is inferential, so a human reads the
     // ambiguous bucket before the apply phase writes anything.
     s.AddScoped<RefundReconciliationRunner>();
+
+    // Withdrawal by pieces: pieces view + quote (read-only, behind WalletPiecesEnabled)
+    s.AddScoped<IWithdrawalPiecesRepository, WithdrawalPiecesRepository>();
+    s.AddScoped<IWithdrawalPiecesSync, WithdrawalPiecesSync>();
+    s.AddScoped<IWithdrawalPiecesConfig, WithdrawalPiecesConfig>();
+    s.AddScoped<IWithdrawalPiecesService, WithdrawalPiecesService>().AutoTrace<IWithdrawalPiecesService>();
 
     s.AddScoped<IWithdrawalSettingsRepository, WithdrawalSettingsRepository>()
       .AutoTrace<IWithdrawalSettingsRepository>();

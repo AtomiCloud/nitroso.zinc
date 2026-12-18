@@ -22,6 +22,20 @@ public record FeeSpec
   public decimal? Cap { get; init; }
 
   public static readonly FeeSpec None = new() { Percentage = 0m, FlatAmount = 0m };
+
+  // The fee on `amount`: flat + percentage, rounded to even cents, capped at
+  // the amount and at Cap. The ONE formula (FeeCalculator.Compute and the
+  // withdrawal quote both use it), so a spec read once gives one fee.
+  public decimal Fee(decimal amount)
+  {
+    // degenerate amounts (zero/negative) can never carry a fee — and guarding
+    // here keeps Math.Clamp's min<=max contract intact
+    if (amount <= 0)
+      return 0m;
+    var raw = this.FlatAmount + (amount * this.Percentage / 100m);
+    var fee = Math.Round(raw, 2, MidpointRounding.ToEven);
+    return Math.Clamp(fee, 0m, Math.Min(amount, this.Cap ?? decimal.MaxValue));
+  }
 }
 
 // A queued (or past) fee change event

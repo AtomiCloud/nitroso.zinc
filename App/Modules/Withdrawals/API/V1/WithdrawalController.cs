@@ -11,6 +11,7 @@ using CSharp_Result;
 using Domain;
 using Domain.Wallet;
 using Domain.Withdrawal;
+using Domain.Withdrawal.Pieces;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
@@ -64,6 +65,35 @@ public class WithdrawalController(
     var x = await feeCalculator
       .Current(FeeType.Withdrawal)
       .Then(s => new FeeRes(s.Percentage / 100m), Errors.MapNone);
+    return this.ReturnResult(x);
+  }
+
+  // Withdrawal by pieces (contract: docs/withdrawal-pieces-api.md). Both
+  // endpoints answer 400 pieces_not_enabled while App:WalletPiecesEnabled is
+  // false and touch nothing. Own user, or staff acting for a user via userId.
+  [Authorize, HttpGet("pieces")]
+  public async Task<ActionResult<WithdrawablePiecesRes>> Pieces(
+    [FromQuery] string? userId,
+    [FromServices] IWithdrawalPiecesService pieces
+  )
+  {
+    var target = userId ?? this.Sub() ?? string.Empty;
+    var x = await this.GuardOrAllAsync(target, AuthRoles.Field, AuthRoles.Admin)
+      .ThenAwait(_ => pieces.Pieces(target, false, this.HttpContext.RequestAborted))
+      .Then(v => v.ToRes(), Errors.MapNone);
+    return this.ReturnResult(x);
+  }
+
+  [Authorize, HttpPost("quote")]
+  public async Task<ActionResult<WithdrawalQuoteRes>> Quote(
+    [FromBody] WithdrawalQuoteReq req,
+    [FromServices] IWithdrawalPiecesService pieces
+  )
+  {
+    var target = req.UserId ?? this.Sub() ?? string.Empty;
+    var x = await this.GuardOrAllAsync(target, AuthRoles.Field, AuthRoles.Admin)
+      .ThenAwait(_ => pieces.Quote(target, req.ToPicks(), false, this.HttpContext.RequestAborted))
+      .Then(q => q.ToRes(), Errors.MapNone);
     return this.ReturnResult(x);
   }
 

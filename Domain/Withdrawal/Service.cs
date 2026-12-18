@@ -2005,14 +2005,17 @@ public class WithdrawalService(
     return null;
   }
 
-  public async Task<Result<Unit?>> Delete(Guid id)
-  {
-    var read = await repo.Get(id, null);
-    if (read.IsFailure()) return read.FailureOrDefault();
-    if (read.Get()?.Principal.Flow == WithdrawalFlow.Pieces)
-      return new WithdrawalPiecesException("withdrawal_evidence_required", 409, "Pieces withdrawal evidence must be retained.");
-    return await repo.Delete(id);
-  }
+  // A withdrawal is financial evidence from the moment it is created (it
+  // reserves wallet money; later it holds payout / refund-fragment / leg
+  // history and cascades over them). It is never deleted through a generic
+  // API, whatever its flow or status: reject or cancel it instead.
+  public Task<Result<Unit?>> Delete(Guid id) =>
+    Task.FromResult<Result<Unit?>>(
+      new FinancialEvidenceProtectedException(
+        "Withdrawal",
+        "Withdrawals are financial evidence (reserve, payout and refund history) and cannot be deleted. Reject or cancel the withdrawal instead."
+      )
+    );
 
   public Task<Result<WithdrawalSettingsRecord>> GetCurrentSettings()
   {

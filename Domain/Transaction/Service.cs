@@ -1,4 +1,5 @@
 using CSharp_Result;
+using Domain.Exceptions;
 
 namespace Domain.Transaction;
 
@@ -19,8 +20,15 @@ public class TransactionService(ITransactionRepository repo) : ITransactionServi
     return repo.Create(walletId, record);
   }
 
+  // Ledger rows are append-only financial evidence: they are never deleted
+  // through a generic API. Corrections are new compensating entries.
   public Task<Result<Unit?>> Delete(Guid id)
   {
-    return repo.Delete(id);
+    return Task.FromResult<Result<Unit?>>(
+      new FinancialEvidenceProtectedException(
+        "Transaction",
+        "Ledger transactions are append-only financial evidence and cannot be deleted. Record a compensating entry instead."
+      )
+    );
   }
 }

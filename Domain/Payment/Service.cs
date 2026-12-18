@@ -1,4 +1,5 @@
 using CSharp_Result;
+using Microsoft.Extensions.Logging;
 using Domain.Transaction;
 using Domain.Wallet;
 using Domain.Wallet.Lots;
@@ -12,7 +13,8 @@ public class PaymentService(
   ITransactionRepository transactionRepo,
   ITransactionGenerator generator,
   ITransactionManager transactionManager,
-  IFeeCalculator feeCalculator
+  IFeeCalculator feeCalculator,
+  ILogger<PaymentService>? logger = null
 ) : IPaymentService
 {
   // The full captured amount is deposited first, then the deposit fee (if one
@@ -41,28 +43,45 @@ public class PaymentService(
       });
   }
 
-  // Credits the wallet for a captured payment exactly once. The Deposit
-  // ledger row is linked to the payment (Transactions.PaymentId is UNIQUE),
-  // so a payment that already carries one was credited before: a re-delivered
-  // or out-of-order SUCCEEDED event is acknowledged without touching the
-  // wallet, instead of failing on the unique index and making the gateway
-  // retry the webhook forever.
-  private Task<Result<Payment>> CreditOnce(Payment x)
+  // Credits the wallet for a captured payment exactly once. Two independent
+  // fences:
+  //   1. the Deposit ledger row is linked to the payment (Transactions.PaymentId
+  //      is UNIQUE): a payment that already carries one was credited before;
+  //   2. an immutable credit marker (PaymentCredits, one row per payment, never
+  //      deleted), claimed in the SAME transaction as the deposit. It outlives
+  //      the ledger row: if the linked transaction is ever deleted or missing,
+  //      a redelivered success event still finds the marker and is acknowledged
+  //      WITHOUT touching the wallet (never a second deposit). A marker with no
+  //      ledger row is logged loudly for finance to reconcile by hand.
+  // Either way a re-delivered or out-of-order SUCCEEDED event is acknowledged,
+  // instead of failing and making the gateway retry the webhook forever.
+  private async Task<Result<Payment>> CreditOnce(Payment x)
   {
+    var paymentId = x.Principal.Reference.Id;
+    var claim = await repo.TryMarkCredited(paymentId, x.Wallet.Id, x.Principal.Record.CapturedAmount);
+    if (claim.IsFailure())
+      return claim.FailureOrDefault();
     if (x.Transaction != null)
-      return Task.FromResult((Result<Payment>)x);
+      return x;
+    if (!claim.Get())
+    {
+      logger?.LogError(
+        "Payment '{PaymentId}' already carries a credit marker but has no linked Deposit ledger row: refusing to credit wallet '{WalletId}' a second time; finance must reconcile the missing ledger row",
+        paymentId,
+        x.Wallet.Id
+      );
+      return x;
+    }
     var ledger = generator.Deposit(x.Principal);
     var source = PaymentSource.FromMethod(x.Principal.Record.Method).Source;
-    return walletRepo
+    return await walletRepo
       .Deposit(
         x.Wallet.Id,
         x.Principal.Record.CapturedAmount,
-        new WalletMutation(ledger, source, x.Principal.Reference.Id)
+        new WalletMutation(ledger, source, paymentId)
       )
       .NullToError(x.Wallet.Id.ToString())
-      .ThenAwait(_ =>
-        transactionRepo.Create(x.Wallet.Id, ledger, x.Principal.Reference.Id)
-      )
+      .ThenAwait(_ => transactionRepo.Create(x.Wallet.Id, ledger, paymentId))
       .ThenAwait(_ => this.ChargeDepositFee(x));
   }
 

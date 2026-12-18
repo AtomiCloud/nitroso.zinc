@@ -178,6 +178,9 @@ public class PaymentServiceDepositFeeTests
     public Task<Result<Payment?>> UpdateByRef(string reference, PaymentRecord record) =>
       Task.FromResult<Result<Payment?>>(PaymentWith(record, alreadyCredited));
 
+    public Task<Result<bool>> TryMarkCredited(Guid paymentId, Guid walletId, decimal amount) =>
+      Task.FromResult<Result<bool>>(true);
+
     public Task<Result<Unit?>> DeleteById(Guid id) => throw new NotSupportedException();
 
     public Task<Result<Unit?>> DeleteByRef(string reference) => throw new NotSupportedException();

@@ -112,6 +112,23 @@ public class AirwallexTransferContractTests
   public void PayNow_number_is_always_sent_as_plus65_dash_8_digits(string stored) =>
     AirwallexPayoutGateway.ToPayNowId(stored).Should().Be("+65-80000000");
 
+  [Theory]
+  [InlineData("53312345K")]
+  [InlineData("T12AB3456C")]
+  [InlineData("9123 4567 (mum)")]
+  [InlineData("912345678")]
+  [InlineData("1234567")]
+  public void Anything_but_a_clean_SG_mobile_is_sent_unchanged_so_the_gateway_rejects_it(string stored) =>
+    AirwallexPayoutGateway.ToPayNowId(stored).Should().Be(stored);
+
+  [Fact]
+  public async Task Refund_calls_keep_the_account_default_version()
+  {
+    var (client, rec) = Make();
+    await client.GetRefund("rf_1");
+    rec.Calls.Should().NotBeEmpty().And.OnlyContain(c => c.Version == null);
+  }
+
   // property order and whitespace don't matter to Airwallex; values and names do
   private static string Canon(string json)
   {

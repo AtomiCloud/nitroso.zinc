@@ -157,6 +157,9 @@ public class AirWallexClient(
   // SnatcherSeal ran real transfers with. Only transfer calls send it:
   // payment intents, refunds and webhooks keep the account default.
   // https://www.airwallex.com/docs/api/versioning
+  // Do NOT bump past 2026-06-30 without code changes: that version replaces
+  // the top-level failure_reason (read as FailureDescription) with a failure
+  // object, which would silently drop the payout error text.
   public const string TransferApiVersion = "2026-02-27";
   public const string ApiVersionHeader = "x-api-version";
 

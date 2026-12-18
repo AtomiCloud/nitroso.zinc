@@ -42,6 +42,9 @@ public class WalletRepository(MainDbContext db, ILogger<WalletRepository> logger
 
   private async Task FinishMoney(WalletData wallet, LotState? state, WalletMutation? mutation, string operation, decimal amount, decimal collect = 0)
   {
+    if (!PiecesEnabled && (mutation?.Strict == true || mutation?.Picks != null || mutation?.Slices != null))
+      throw new Domain.Exceptions.WithdrawalPiecesException("pieces_not_enabled", 400,
+        "An exact piece operation requires wallet pieces to be enabled.");
     if (PiecesEnabled) await pieces.Apply(wallet, state, mutation, operation, amount, collect);
     // A contextual operation is flushed by TransactionRepository.Create so the
     // ledger FK and every wallet/piece change commit in the same transaction.

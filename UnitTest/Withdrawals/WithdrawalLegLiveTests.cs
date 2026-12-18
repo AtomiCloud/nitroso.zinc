@@ -238,6 +238,29 @@ public class WithdrawalLegLiveTests(WalletPiecesLivePostgres postgres) : IClassF
   private static LegLiveKit.Line PayNow(LegLiveKit.Fund piece, decimal amount, decimal fee = 0) => new(piece, amount, fee, WithdrawalLegRail.PayNow);
 
   [LocalPostgresFact]
+  public async Task Exact_money_intent_fails_closed_when_the_pieces_feature_is_off()
+  {
+    var (wallet, user) = await kit.NewWallet();
+    var piece = await kit.Deposit(wallet, 10, LotSource.Card);
+    var record = new WithdrawalRecord { Amount = 4, Method = WithdrawalMethod.Pieces, PayNowNumber = null };
+    var ledger = LegLiveKit.Generator.CreateWithdrawalRequest(record) with { WithdrawalId = Guid.NewGuid() };
+    await using (var db = postgres.Context())
+    {
+      var disabled = new WalletRepository(db, NullLogger<WalletRepository>.Instance,
+        Options.Create(new AppOption { WalletPiecesEnabled = false }));
+      var act = () => kit.Manager.Start(async () => await disabled.PrepareWithdraw(wallet, 4,
+        new WalletMutation(ledger) { Picks = [new LotPick(piece.Lot, 4)] }));
+      await act.Should().ThrowAsync<Domain.Exceptions.WithdrawalPiecesException>()
+        .Where(e => e.Code == "pieces_not_enabled");
+    }
+    var books = await kit.Books(wallet);
+    books.Wallet.Usable.Should().Be(10);
+    books.Wallet.WithdrawReserve.Should().Be(0);
+    books.Rows.Should().NotContain(t => t.WithdrawalId == ledger.WithdrawalId);
+    await kit.AssertInvariant(wallet);
+  }
+
+  [LocalPostgresFact]
   public async Task Create_reserves_exactly_the_picked_non_fifo_slices_and_persists_the_leg_graph()
   {
     var (wallet, user) = await kit.NewWallet();

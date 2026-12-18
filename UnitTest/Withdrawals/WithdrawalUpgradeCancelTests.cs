@@ -51,6 +51,8 @@ public class WithdrawalUpgradeCancelTests
     public List<Guid> Cancels { get; } = [];
     public HashSet<Guid> FailCancel { get; } = [];
     public List<Guid> Emails { get; } = [];
+    public List<string?> EmailTo { get; } = [];
+    public string? EmailAfterCancel;
     public HashSet<Guid> EmailClaimed { get; } = [];
     public bool Gate = true;
     public bool Pieces;
@@ -82,6 +84,8 @@ public class WithdrawalUpgradeCancelTests
             Status = new() { Status = WithdrawStatus.Cancel },
             Complete = new() { CompletedAt = DateTime.UtcNow, CompleterId = (string)a[1]!, Note = (string)a[2]!, Receipt = null },
           } };
+          if (H.EmailAfterCancel != null)
+            done = done with { User = done.User with { Record = done.User.Record with { Email = H.EmailAfterCancel } } };
           H.Store[id] = done;
           return Task.FromResult<Result<WithdrawalPrincipal>>(done.Principal);
         default: throw new InvalidOperationException("Unexpected service call " + m.Name);
@@ -100,6 +104,7 @@ public class WithdrawalUpgradeCancelTests
       if (!WithdrawalEmailPolicy.ShouldSend(w.User.Record, WithdrawalEmailKind.CancelledUpgrade)) return Task.FromResult<Result<EmailSendOutcome>>(EmailSendOutcome.SkippedOptOut);
       if (!h.EmailClaimed.Add(w.Principal.Id)) return Task.FromResult<Result<EmailSendOutcome>>(EmailSendOutcome.SkippedAlreadySent);
       h.Emails.Add(w.Principal.Id);
+      h.EmailTo.Add(w.User.Record.Email);
       return Task.FromResult<Result<EmailSendOutcome>>(EmailSendOutcome.Sent);
     }
   }
@@ -263,6 +268,16 @@ public class WithdrawalUpgradeCancelTests
     // 3 reads (plan) + 3 apply units of work, never nested or shared
     h.Scopes.Should().Be(6);
     h.MaxOpenScopes.Should().Be(1);
+  }
+
+  [Fact]
+  public async Task The_notice_goes_to_the_address_on_file_after_the_cancel_not_the_planned_snapshot()
+  {
+    var h = Make(W(A, email: "old@example.com"));
+    h.EmailAfterCancel = "new@example.com";
+    var token = (await Dry(h, A)).ConfirmToken;
+    await h.Service.Run([A], false, token);
+    h.EmailTo.Should().Equal("new@example.com");
   }
 
   [Fact]

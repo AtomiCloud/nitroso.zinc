@@ -23,15 +23,30 @@ public record WithdrawalCompletedEmailModel
   public required string Total { get; init; }
   public required string Gross { get; init; }
 
+  // every leg was swallowed by the fee: nothing was paid out
+  public bool FeeOnly { get; init; }
+
   public bool HasLegs => this.CardLegs.Count > 0 || this.PayNowLegs.Count > 0;
 
-  // null when nothing was actually paid (no completed, non-absorbed leg)
+  // null when there is nothing to report (no completed leg and no fee-absorbed leg)
   public static WithdrawalCompletedEmailModel? From(Withdrawal withdrawal, IReadOnlyList<WithdrawalEmailLeg> legs)
   {
     var paid = legs
       .Where(l => l.Status == WithdrawalEmailLegStatus.Completed && !l.AbsorbedByFee && l.Net > 0)
       .ToArray();
-    if (paid.Length == 0) return null;
+    if (paid.Length == 0)
+    {
+      // a withdrawal whose every leg was absorbed by the fee is complete too: tell the customer
+      var absorbed = legs.Where(l => l.AbsorbedByFee).ToArray();
+      var open = legs.Any(l => !l.AbsorbedByFee && l.Status is WithdrawalEmailLegStatus.Pending
+        or WithdrawalEmailLegStatus.Processing or WithdrawalEmailLegStatus.Failed);
+      if (absorbed.Length == 0 || open) return null;
+      var fee0 = absorbed.Sum(l => l.Fee);
+      return new WithdrawalCompletedEmailModel
+      {
+        CardLegs = [], PayNowLegs = [], Fee = Money(fee0), Total = Money(0), Gross = Money(fee0), FeeOnly = true,
+      };
+    }
     var cardLegs = paid
       .Where(l => l.Rail == WithdrawalEmailLegRail.Card)
       .Select(l => new CardLegLine(CardLabel(l.CardBrand, l.CardLast4), Money(l.Net), StatementNote))

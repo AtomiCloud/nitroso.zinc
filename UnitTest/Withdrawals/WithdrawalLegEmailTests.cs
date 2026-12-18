@@ -120,6 +120,18 @@ public class WithdrawalLegEmailTests
   }
 
   [Fact]
+  public void A_withdrawal_whose_every_leg_was_absorbed_by_the_fee_still_gets_a_fee_only_completion()
+  {
+    var a = Card(0, fee: 0.40m, status: WithdrawalEmailLegStatus.Skipped, absorbed: true);
+    var b = PayNow(0, fee: 0.60m) with { Status = WithdrawalEmailLegStatus.Skipped, AbsorbedByFee = true };
+    var m = WithdrawalCompletedEmailModel.From(W(), [a, b])!;
+    (m.FeeOnly, m.Fee, m.Total, m.Gross, m.HasLegs).Should().Be((true, "1.00", "0.00", "1.00", false));
+    // still-open legs mean the withdrawal is not final: nothing yet
+    WithdrawalCompletedEmailModel.From(W(), [a, Card(5, status: WithdrawalEmailLegStatus.Processing)]).Should().BeNull();
+    WithdrawalCompletedEmailModel.From(W(), []).Should().BeNull();
+  }
+
+  [Fact]
   public void Failover_gives_each_PayNow_leg_its_own_line()
   {
     var m = WithdrawalCompletedEmailModel.From(W(), [PayNow(24.85m, 1.15m), PayNow(20m, 0m, name: null, phone: null)])!;
@@ -320,6 +332,23 @@ public class WithdrawalLegEmailTests
     t.Should().Contain("Visa •••• 4242 — SGD 20.00").And.Contain("PayNow to TAN AH KOW")
       .And.Contain("Fee: SGD 1.90").And.Contain("Total paid: SGD 44.85").And.NotContain("0005").And.NotContain("American");
     Regex(t, "Visa").Should().Be(1);
+  }
+
+  [EmailTemplateFact]
+  public async Task Template_mentions_attached_receipts_only_when_there_are_attachments()
+  {
+    var byHand = Text(await RenderCompleted(W(), PayNow(10, paidByHand: true)));
+    byHand.Should().Contain("PayNow to TAN AH KOW").And.NotContain("receipt PDF");
+    Text(await RenderCompleted(W(), PayNow(10))).Should().Contain("receipt PDF");
+  }
+
+  [EmailTemplateFact]
+  public async Task Template_fee_only_completion_says_nothing_was_paid_out()
+  {
+    var a = Card(0, fee: 0.40m, status: WithdrawalEmailLegStatus.Skipped, absorbed: true);
+    var t = Text(await RenderCompleted(W(), a));
+    t.Should().Contain("Your withdrawal is complete").And.Contain("covered by the withdrawal fee, so nothing was paid out")
+      .And.Contain("Fee: SGD 0.40").And.Contain("Total paid: SGD 0.00").And.NotContain("Refunded to your card");
   }
 
   [EmailTemplateFact]

@@ -32,8 +32,14 @@ public class WithdrawalEmailClaimRepository(MainDbContext db) : IWithdrawalEmail
         .ExecuteUpdateAsync(s => s.SetProperty(x => x.UpgradeCancelEmailClaimedAt, now)),
       _ => 0,
     };
-    var tracked = db.ChangeTracker.Entries<WithdrawalData>().FirstOrDefault(x => x.Entity.Id == id);
-    if (tracked != null) await tracked.ReloadAsync();
+    // The claim is committed: whatever happens next, the caller must learn it won. Syncing the
+    // tracked copy is best effort (a failure here must not turn a won claim into a lost email).
+    try
+    {
+      var tracked = db.ChangeTracker.Entries<WithdrawalData>().FirstOrDefault(x => x.Entity.Id == id);
+      if (tracked != null) await tracked.ReloadAsync();
+    }
+    catch (Exception) { /* detached next to the claim: nothing else reads this tracked row */ }
     return changed == 1;
   }
 }

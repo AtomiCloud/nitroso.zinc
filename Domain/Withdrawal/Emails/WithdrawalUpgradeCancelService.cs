@@ -194,7 +194,7 @@ public class WithdrawalUpgradeCancelService(
     try
     {
       if (p.CancelledByTool)
-        return await scope.Run((_, mail) => Notify(mail, Describe(p, UpgradeCancelOutcome.AlreadyCancelled, "already cancelled by this tool"), w));
+        return await scope.Run((withdrawals, mail) => Notify(withdrawals, mail, Describe(p, UpgradeCancelOutcome.AlreadyCancelled, "already cancelled by this tool"), p.Id));
       if (!p.Eligible) return Describe(p, UpgradeCancelOutcome.NotEligible, NotEligibleReason(p));
 
       // the NORMAL cancel path: the reserved money returns to the same pieces.
@@ -205,7 +205,7 @@ public class WithdrawalUpgradeCancelService(
         var cancelled = await withdrawals.Cancel(p.Id, w.User.Id, Note);
         if (cancelled.IsFailure())
           return Describe(p, UpgradeCancelOutcome.Failed, cancelled.FailureOrDefault()!.Message);
-        return await Notify(mail, Describe(p, UpgradeCancelOutcome.Cancelled), w);
+        return await Notify(withdrawals, mail, Describe(p, UpgradeCancelOutcome.Cancelled), p.Id);
       });
     }
     catch (Exception ex)
@@ -214,11 +214,20 @@ public class WithdrawalUpgradeCancelService(
     }
   }
 
-  // the money side is done and final; a notice failure is reported, not fatal
-  private static async Task<UpgradeCancelEntry> Notify(IWithdrawalEmailService email, UpgradeCancelEntry entry, Withdrawal w)
+  // The money side is done and final; a notice failure is reported, not fatal.
+  // The withdrawal is RE-READ so the notice goes to the user's current address
+  // (it may have changed or been erased since the plan was read) and only for
+  // a withdrawal that is really cancelled by this tool.
+  private static async Task<UpgradeCancelEntry> Notify(
+    IWithdrawalService withdrawals, IWithdrawalEmailService email, UpgradeCancelEntry entry, Guid id)
   {
     try
     {
+      var fresh = await withdrawals.Get(id, null);
+      var w = fresh.IsSuccess() ? fresh.SuccessOrDefault() : null;
+      if (w == null) return entry with { EmailError = "could not reload the withdrawal to send the notice" };
+      if (w.Principal.Status.Status != WithdrawStatus.Cancel || w.Principal.Complete?.Note != Note)
+        return entry with { EmailError = "the withdrawal is no longer cancelled by this tool; no notice sent" };
       var sent = await email.SendCancelledUpgrade(w);
       return sent.IsFailure()
         ? entry with { EmailError = sent.FailureOrDefault()!.Message }

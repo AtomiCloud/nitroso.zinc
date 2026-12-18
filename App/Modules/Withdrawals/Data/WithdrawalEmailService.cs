@@ -50,9 +50,18 @@ public class WithdrawalEmailService(
             && !l.AbsorbedByFee && !l.PaidByHand && l.ReceiptPdf is not { Length: > 0 }))
         return EmailSendOutcome.SkippedReceiptPending;
 
+      var receipts = legs
+        .Where(l => l.Rail == WithdrawalEmailLegRail.PayNow && l.Status == WithdrawalEmailLegStatus.Completed
+          && !l.AbsorbedByFee && l.ReceiptPdf is { Length: > 0 })
+        .Select((l, i) => new SmtpAttachment(
+          $"withdrawal-{withdrawal.Principal.Id}-paynow-{i + 1}.pdf", "application/pdf", l.ReceiptPdf!))
+        .ToArray();
       var vars = new Dictionary<string, object?>(this.Common(withdrawal))
       {
         ["hasLegs"] = true,
+        ["feeOnly"] = model.FeeOnly,
+        // the email only mentions attached receipts when there really are some
+        ["hasReceipts"] = receipts.Length > 0,
         ["hasCardLegs"] = model.CardLegs.Count > 0,
         ["cardLegs"] = model.CardLegs.Select(c => new { label = c.Label, amount = c.Amount, statementNote = c.StatementNote }).ToArray(),
         ["hasPayNow"] = model.PayNowLegs.Count > 0,
@@ -65,12 +74,6 @@ public class WithdrawalEmailService(
       var html = await renderer.RenderEmail(CompletedTemplate, vars);
       if (html.IsFailure()) return html.FailureOrDefault()!;
 
-      var receipts = legs
-        .Where(l => l.Rail == WithdrawalEmailLegRail.PayNow && l.Status == WithdrawalEmailLegStatus.Completed
-          && !l.AbsorbedByFee && l.ReceiptPdf is { Length: > 0 })
-        .Select((l, i) => new SmtpAttachment(
-          $"withdrawal-{withdrawal.Principal.Id}-paynow-{i + 1}.pdf", "application/pdf", l.ReceiptPdf!))
-        .ToArray();
       var message = new SmtpEmailMessage
       {
         To = withdrawal.User.Record.Email!,

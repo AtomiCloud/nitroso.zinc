@@ -37,7 +37,12 @@ export default function WithdrawalCompleted({
       previewText="Your withdrawal has been paid."
     >
       {'{{#if hasLegs}}'}
+      {'{{#if feeOnly}}'}
+      <Heading>Your withdrawal is complete, {userName}</Heading>
+      <Text>The whole amount was covered by the withdrawal fee, so nothing was paid out.</Text>
+      {'{{else}}'}
       <Heading>Your withdrawal is paid, {userName}</Heading>
+      {'{{/if}}'}
       {'{{#if hasCardLegs}}'}
       <Text>Refunded to your card(s):</Text>
       {'{{#each cardLegs}}'}
@@ -65,7 +70,7 @@ export default function WithdrawalCompleted({
         <br />
         Withdrawal ID: {withdrawalId}
       </Text>
-      {'{{#if hasPayNow}}'}
+      {'{{#if hasReceipts}}'}
       <Text>Your PayNow payout receipt PDF(s) are attached. Keep it for your records.</Text>
       {'{{/if}}'}
       {'{{else}}'}

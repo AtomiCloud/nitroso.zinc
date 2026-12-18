@@ -89,7 +89,7 @@ public partial class WithdrawalLegService
   {
     var list = legs.ToArray();
     return RoomIntents(list).Concat(list
-        .Where(l => l.Rail == WithdrawalLegRail.PayNow && l.Status == WithdrawalLegStatus.Pending)
+        .Where(l => l.Rail == WithdrawalLegRail.PayNow && l.Status is WithdrawalLegStatus.Pending or WithdrawalLegStatus.Processing)
         .SelectMany(l => l.Slices.Where(s => s.Source is not (LotSource.PayNow or LotSource.AdminCredit) && s.PaymentIntentId != null)
           .Select(s => s.PaymentIntentId!)))
       .Distinct(StringComparer.Ordinal).ToArray();
@@ -247,6 +247,31 @@ public partial class WithdrawalLegService
       fundLeft[intent] = left - slice.Amount;
     }
     return (verified, null);
+  }
+
+  private async Task<Exception?> RedriveFunding(Withdrawal w, LegFacts facts, IReadOnlyList<WithdrawalLeg> legs)
+  {
+    var settingsR = await settingsRepo.GetCurrent();
+    if (settingsR.IsFailure()) return settingsR.FailureOrDefault();
+    var settings = settingsR.Get()?.Record ?? WithdrawalSettingsRecord.Default;
+    var snapshotR = await piecesRepo.Load(w.Wallet.UserId);
+    if (snapshotR.IsFailure()) return snapshotR.FailureOrDefault();
+    if (snapshotR.Get() is not { } snapshot) return Problem(PiecesProblem.PiecesUnavailable, 409, "The wallet has no pieces.");
+    var rowsByIntent = snapshot.Payments.Values.Where(x => x.Gateway == AirwallexGateway).GroupBy(x => x.IntentId, StringComparer.Ordinal)
+      .ToDictionary(g => g.Key, g => (IReadOnlyList<PiecePayment>)g.ToArray(), StringComparer.Ordinal);
+    var roomLeft = new Dictionary<string, decimal>(StringComparer.Ordinal);
+    var fundLeft = new Dictionary<string, decimal>(StringComparer.Ordinal);
+    foreach (var leg in legs.OrderBy(l => l.LegNo))
+    {
+      var (verified, reason) = PayNowFunding(leg, snapshot, rowsByIntent, facts, settings, CardWindow, Now, roomLeft, fundLeft);
+      // a card rail that reopened after the claim does not stop the re-send of the SAME request: only
+      // funding that is no longer proven or is gone does
+      if (reason != null && reason != PieceReason.CardRailAvailable)
+        return Problem("leg_rail_changed", 409, $"PayNow leg {leg.LegNo} cannot be re-sent: its funding is not eligible ({reason}). Reconcile it or resolve it manually.");
+      if (!verified)
+        return Problem("sync_unverified", 409, $"Fresh gateway data is missing for the funding of PayNow leg {leg.LegNo}. Re-sync and try again.");
+    }
+    return null;
   }
 
   // Card money on this intent still in the customer's hands (usable, or held by a booking that may return):
@@ -427,6 +452,13 @@ public partial class WithdrawalLegService
         redrive = markedLegs.Where(l => redriveIds.Contains(l.Id)).OrderBy(l => l.LegNo).ToArray();
       }
     }
+
+    // Review #2/#3: a re-drive of an unconfirmed PayNow leg may be the FIRST real send (a claim committed but
+    // never submitted), so its card funding must still be eligible now. Nothing is claimed or changed on refusal;
+    // an already-existing payout stays with reconcile.
+    var redrivePayNow = redrive.Where(l => l.Rail == WithdrawalLegRail.PayNow).ToArray();
+    if (redrivePayNow.Length > 0 && await RedriveFunding(w, facts ?? NoFacts(false), redrivePayNow) is { } ineligible)
+      return ineligible;
 
     // Validate every PayNow submission BEFORE any leg is claimed or any fragment planned.
     var paynow = new Dictionary<Guid, (string Name, string Phone)>();

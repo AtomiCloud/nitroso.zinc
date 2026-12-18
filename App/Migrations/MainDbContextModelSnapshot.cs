@@ -1744,6 +1744,8 @@ namespace App.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("AirwallexRefundId");
+
                     b.HasIndex("PaymentId");
 
                     b.HasIndex("RequestId")

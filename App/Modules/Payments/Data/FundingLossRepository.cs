@@ -61,12 +61,15 @@ public class FundingLossRepository(MainDbContext db, ILogger<FundingLossReposito
     try
     {
       var refund = (short)FundingLossKind.Refund;
+      var failed = (byte)global::Domain.Withdrawal.RefundFragmentStatus.Failed;
       return await db.FundingLosses.AsNoTracking().AnyAsync(x => x.Freezes && x.ResolvedAt == null
         // bound to this wallet, or not bound yet (the payment row appeared after the event) but on one of its intents
         && (x.WalletId == walletId
           || (x.WalletId == null && db.Payments.Any(p => p.WalletId == walletId && p.Gateway == Gateway && p.ExternalReference == x.PaymentIntentId)))
-        // a hand-made refund that was reconciled to a withdrawal (a zinc fragment carries its id) is not a loss
-        && !(x.Kind == refund && db.WithdrawalRefunds.Any(r => r.AirwallexRefundId == x.GatewayObjectId)), ct);
+        // a hand-made refund reconciled to a withdrawal is not a loss, but only on CONSISTENT evidence: a
+        // fragment that is not Failed, carries this refund id, on the same intent, for the same amount
+        && !(x.Kind == refund && db.WithdrawalRefunds.Any(r => r.AirwallexRefundId == x.GatewayObjectId
+          && r.PaymentIntentId == x.PaymentIntentId && r.Amount == x.Amount && r.Status != failed)), ct);
     }
     catch (Exception e) when (e is not OperationCanceledException)
     {

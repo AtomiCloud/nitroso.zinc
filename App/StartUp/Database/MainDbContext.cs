@@ -337,6 +337,8 @@ public class MainDbContext(
     // the gateway idempotency key is unique by construction; the index makes
     // webhook routing by request id an O(1) lookup and enforces the invariant
     withdrawalRefund.HasIndex(x => x.RequestId).IsUnique();
+    // review #3: the funding-loss freeze check correlates hand-made refunds to fragments by refund id
+    withdrawalRefund.HasIndex(x => x.AirwallexRefundId);
 
     // price breakdown captured at purchase: owned JSON, same convention as
     // PaymentData.Statuses; NULL column = booking predates persistence

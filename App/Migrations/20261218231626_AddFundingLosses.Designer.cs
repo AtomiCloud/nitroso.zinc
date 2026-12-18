@@ -14,7 +14,7 @@ using Npgsql.EntityFrameworkCore.PostgreSQL.Metadata;
 namespace App.Migrations
 {
     [DbContext(typeof(MainDbContext))]
-    [Migration("20261218224142_AddFundingLosses")]
+    [Migration("20261218231626_AddFundingLosses")]
     partial class AddFundingLosses
     {
         /// <inheritdoc />
@@ -1698,6 +1698,8 @@ namespace App.Migrations
                         .HasColumnType("uuid");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("AirwallexRefundId");
 
                     b.HasIndex("PaymentId");
 

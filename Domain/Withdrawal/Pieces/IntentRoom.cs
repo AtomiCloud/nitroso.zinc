@@ -77,10 +77,14 @@ public static class IntentRoom
     var paid = fact.Attempts.Where(a => PaymentSync.AttemptTookMoney(a.Status) && a.CapturedAmount > 0m).Sum(a => a.CapturedAmount);
     var stated = new[] { authoritative ?? 0m, fact.CapturedAmount, paid }.Where(v => v > 0m).ToArray();
     var captured = stated.Length == 0 ? 0m : Math.Min(stored, stated.Min());
+    // a live gateway refund is zinc's only on CONSISTENT evidence: a fragment that is not Failed, names
+    // it (request id or refund id) and claims the same amount. A Failed fragment against a live refund,
+    // or a mismatched amount, is contradictory and counts as money gone outside zinc (fail closed).
+    var claims = fragments.Where(f => f.Status != RefundFragmentStatus.Failed).ToArray();
     var foreign = fact
-      .Refunds.Where(r => !IsFailed(r)
-        && !(r.RequestId != null && ours.Contains(r.RequestId))
-        && !(r.Id != null && ourRefundIds.Contains(r.Id)))
+      .Refunds.Where(r => !IsFailed(r) && !claims.Any(f => f.Amount == r.Amount
+        && ((r.RequestId != null && string.Equals(f.RequestId, r.RequestId, StringComparison.Ordinal))
+          || (r.Id != null && string.Equals(f.AirwallexRefundId, r.Id, StringComparison.Ordinal)))))
       .Sum(r => r.Amount);
     var shortCapture = stated.Length == 0 ? 0m : Math.Max(0m, stored - stated.Min());
     var live = fact

@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using CSharp_Result;
 using Domain.Exceptions;
+using Domain.Payment;
 using Domain.Wallet.Lots;
 using Domain.Withdrawal;
 using Domain.Withdrawal.Pieces;
@@ -181,6 +182,51 @@ public class FundingEligibilityTests
     Code(await w.Approve(p.Id)).Should().Be("leg_rail_changed");
     w.Now_(p.Id).Legs.Single().RailChangedReason.Should().Be(PieceReason.FundingReversed);
     w.Gateway.PayoutCalls.Should().BeEmpty();
+  }
+
+  [Theory]
+  [InlineData(true)]   // the card intent was refunded by hand after the claim
+  [InlineData(false)]  // the card intent can no longer be read
+  public async Task F2_F3_a_paynow_re_drive_of_card_money_needs_eligible_funding_now(bool reversed)
+  {
+    var w = new LegWorld(x => { x.Card(1, 50m); x.Settings = CardRefundsOff; });
+    var p = await w.Create(LegWorld.Picks((1, 50m)));
+    w.Gateway.PayoutBehavior = _ => new TimeoutException("Synthetic lost transfer response");
+    (await w.Approve(p.Id)).IsFailure().Should().BeTrue();
+    w.Now_(p.Id).Legs.Single().Status.Should().Be(WithdrawalLegStatus.Processing); // claimed, outcome unknown
+    w.Gateway.PayoutBehavior = null;
+
+    if (reversed) { w.ExternalRefundIntent = "int_1"; w.ExternalRefunded = 50m; }
+    else w.Unread.Add("int_1");
+    Code(await w.Approve(p.Id)).Should().Be(reversed ? "leg_rail_changed" : "sync_unverified");
+    w.Gateway.PayoutCalls.Should().HaveCount(1, "the re-drive could be the first real send of card money");
+
+    // funding proven again: the SAME request is re-sent (idempotent at the gateway)
+    w.ExternalRefunded = 0m; w.Unread.Clear();
+    (await w.Approve(p.Id)).IsSuccess().Should().BeTrue();
+    w.Gateway.PayoutCalls.Should().HaveCount(2);
+    w.Gateway.PayoutCalls[1].Should().BeEquivalentTo(w.Gateway.PayoutCalls[0]);
+  }
+
+  [Fact]
+  public async Task F3_only_consistent_zinc_evidence_explains_a_gateway_refund()
+  {
+    PiecesSyncResult Facts(params GatewayRefundFact[] r) => UnitTest.Withdrawals.Pieces.PieceWorld.Synced(true,
+      UnitTest.Withdrawals.Pieces.PieceWorld.Fact("int_1", 50m, true, r));
+    WithdrawalRefundFragment Frag(decimal amount, RefundFragmentStatus status, string? refundId = "rf_1") =>
+      UnitTest.Withdrawals.Pieces.PieceWorld.Fragment(1, amount, "wd-1-L1-1", status, refundId);
+    PiecePayment Pay(params WithdrawalRefundFragment[] f) => UnitTest.Withdrawals.Pieces.PieceWorld.Payment(1, 50m, f);
+    decimal Loss(PiecePayment pay, GatewayRefundFact r) => IntentRoom.Evaluate("int_1", [pay], Facts(r)).ForeignLoss;
+
+    var settled = new GatewayRefundFact { Amount = 20m, Status = "SETTLED", Id = "rf_1", RequestId = "wd-1-L1-1" };
+    Loss(Pay(Frag(20m, RefundFragmentStatus.Settled)), settled).Should().Be(0m);                                  // id + request + amount
+    Loss(Pay(Frag(20m, RefundFragmentStatus.Created, null)), settled with { Id = "rf_x" }).Should().Be(0m);      // request id only
+    Loss(Pay(Frag(20m, RefundFragmentStatus.Settled)), settled with { RequestId = null }).Should().Be(0m);       // refund id only (reconciled)
+    Loss(Pay(Frag(15m, RefundFragmentStatus.Settled)), settled).Should().Be(20m, "the amounts disagree");
+    Loss(Pay(Frag(20m, RefundFragmentStatus.Failed)), settled).Should().Be(20m, "zinc says it failed, the gateway says it moved money");
+    Loss(Pay(), settled with { Status = "FAILED" }).Should().Be(0m, "a failed refund moved no money");
+    Loss(Pay(), settled with { Status = "CANCELLED" }).Should().Be(0m);
+    Loss(Pay(), settled).Should().Be(20m);
   }
 
   // ------------------------------------------------------------------ #6 unclassified money is not cash

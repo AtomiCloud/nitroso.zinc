@@ -39,6 +39,11 @@ namespace App.Migrations
                 });
 
             migrationBuilder.CreateIndex(
+                name: "IX_WithdrawalRefunds_AirwallexRefundId",
+                table: "WithdrawalRefunds",
+                column: "AirwallexRefundId");
+
+            migrationBuilder.CreateIndex(
                 name: "IX_FundingLosses_Kind_GatewayObjectId",
                 table: "FundingLosses",
                 columns: new[] { "Kind", "GatewayObjectId" },
@@ -55,6 +60,10 @@ namespace App.Migrations
         {
             migrationBuilder.DropTable(
                 name: "FundingLosses");
+
+            migrationBuilder.DropIndex(
+                name: "IX_WithdrawalRefunds_AirwallexRefundId",
+                table: "WithdrawalRefunds");
         }
     }
 }

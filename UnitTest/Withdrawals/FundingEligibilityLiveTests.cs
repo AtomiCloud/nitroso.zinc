@@ -227,13 +227,27 @@ public class FundingEligibilityLiveTests(WalletPiecesLivePostgres postgres)
       (await Losses(db).Record(Refund(refundId, card.Intent!, "SETTLED"))).Get().Active.Should().BeTrue();
     await using (var db = pg.Context())
       (await Losses(db).IsWalletFrozen(rig.Wallet)).Get().Should().BeTrue();
+    WithdrawalRefundData Recon(decimal amount, string intent, RefundFragmentStatus status, string tag) => new() {
+      Id = Guid.NewGuid(), CreatedAt = DateTime.UtcNow, Status = (byte)status, Amount = amount,
+      PaymentIntentId = intent, AirwallexRefundId = refundId, RequestId = $"{withdrawal.Id}-recon-{tag}",
+      WithdrawalId = withdrawal.Id, PaymentId = card.Payment!.Value, SettledAt = DateTime.UtcNow,
+    };
+    // contradictory evidence never lifts the freeze: another amount, another intent, or a failed fragment
+    foreach (var (bad, tag) in new[] {
+      (Recon(10m, card.Intent!, RefundFragmentStatus.Settled, "a"), "amount"),
+      (Recon(40m, "int_someone_else", RefundFragmentStatus.Settled, "b"), "intent"),
+      (Recon(40m, card.Intent!, RefundFragmentStatus.Failed, "c"), "failed"),
+    })
+    {
+      await using var db = pg.Context();
+      db.WithdrawalRefunds.Add(bad);
+      await db.SaveChangesAsync();
+      (await Losses(db).IsWalletFrozen(rig.Wallet)).Get().Should().BeTrue($"a fragment with the wrong {tag} explains nothing");
+    }
+    // the refund ops reconciled to the withdrawal it fulfilled: same refund id, intent and amount (40)
     await using (var db = pg.Context())
     {
-      db.WithdrawalRefunds.Add(new WithdrawalRefundData {
-        Id = Guid.NewGuid(), CreatedAt = DateTime.UtcNow, Status = (byte)RefundFragmentStatus.Settled, Amount = 10m,
-        PaymentIntentId = card.Intent!, AirwallexRefundId = refundId, RequestId = $"{withdrawal.Id}-recon-{refundId}",
-        WithdrawalId = withdrawal.Id, PaymentId = card.Payment!.Value, SettledAt = DateTime.UtcNow,
-      });
+      db.WithdrawalRefunds.Add(Recon(40m, card.Intent!, RefundFragmentStatus.Settled, "ok"));
       await db.SaveChangesAsync();
       (await Losses(db).IsWalletFrozen(rig.Wallet)).Get().Should().BeFalse();
     }

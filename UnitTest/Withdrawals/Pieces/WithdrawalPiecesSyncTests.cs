@@ -277,6 +277,34 @@ public class WithdrawalPiecesSyncTests
   }
 
   [Fact]
+  public async Task Queueing_for_the_wallet_does_not_eat_the_reads_own_budget()
+  {
+    var (sync, source, clock) = Make(TimeSpan.FromMilliseconds(300));
+    var release = new TaskCompletionSource();
+    var first = true;
+    source.Behave = async (ids, ct) =>
+    {
+      if (first)
+      {
+        first = false;
+        await release.Task; // the request in front holds the turn for a while
+      }
+      else
+        await Task.Delay(120, ct); // a read that needs 120 ms
+      return ids.ToDictionary(i => i, i => Fact(i, 5m));
+    };
+    var front = sync.Sync(WalletId0, "u", ["int_A"], true);
+    await Task.Delay(30);
+    var queued = sync.Sync(WalletId0, "u", ["int_B"], true);
+    await Task.Delay(250); // the queued one has waited most of ITS wait budget
+    release.SetResult();
+    await front;
+    var r = await queued;
+    r.Facts["int_B"].Verified.Should().BeTrue(); // and still got its own full read budget
+    clock[0] = Now.AddSeconds(1);
+  }
+
+  [Fact]
   public async Task A_caller_cancelling_mid_refresh_still_stops_the_old_fact_being_served_as_fresh()
   {
     var (sync, source, clock) = Make();

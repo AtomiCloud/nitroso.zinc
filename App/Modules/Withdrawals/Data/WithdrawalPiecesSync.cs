@@ -12,7 +12,8 @@ namespace App.Modules.Withdrawals.Data;
 //     from it only when every requested intent was read verified less than 60 s
 //     ago (fresh = true bypasses it). Per intent, so a refresh of one set of
 //     intents can never be undone by an older answer for another set;
-//   - an overall SyncTimeoutSeconds budget for the whole read;
+//   - a SyncTimeoutSeconds budget for waiting for the wallet's turn and the
+//     same again for the read itself;
 //   - the fallback: on timeout / failure / an unread intent, the LAST-KNOWN
 //     fact of each intent (never one the source alone vouches for, since only
 //     our own record carries its read time) with Verified = false, stamped with
@@ -150,15 +151,21 @@ public class WithdrawalPiecesSync(
     if (!fresh && this.TryServeFresh(walletId, intentIds) is { } hit)
       return hit;
 
+    // Waiting for the wallet's turn has a budget of its own, and the read gets
+    // a full one once it has the turn: queueing behind another request can never
+    // leave a request with only a few milliseconds to read (and so never makes
+    // the intents it reaches look like they failed)
+    using var waiting = CancellationTokenSource.CreateLinkedTokenSource(ct);
+    waiting.CancelAfter(config.SyncTimeout);
     using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
-    budget.CancelAfter(config.SyncTimeout);
     var readLock = ReadLocks.GetOrAdd(walletId, _ => new SemaphoreSlim(1, 1));
     var held = false;
     long seq = 0;
     try
     {
-      await readLock.WaitAsync(budget.Token);
+      await readLock.WaitAsync(waiting.Token);
       held = true;
+      budget.CancelAfter(config.SyncTimeout);
       // somebody may have refreshed while we waited for our turn
       if (!fresh && this.TryServeFresh(walletId, intentIds) is { } meanwhile)
         return meanwhile;
@@ -257,9 +264,10 @@ public class WithdrawalPiecesSync(
 
   private PiecesSyncResult? TryServeFresh(Guid walletId, IReadOnlyCollection<string> intentIds)
   {
+    var snap = this.Snapshot(walletId, intentIds);
+    // sampled AFTER the snapshot (which may have waited for the lock)
     var now = this.Clock.GetUtcNow().UtcDateTime;
     var stamp = this.Clock.GetTimestamp();
-    var snap = this.Snapshot(walletId, intentIds);
     return intentIds.All(id => snap.TryGetValue(id, out var k) && k.Vouched && this.Age(k.Stamp, stamp) is { } age && age >= TimeSpan.Zero && age < FreshFor)
       ? Assemble(snap, intentIds, now, _ => true)
       : null;

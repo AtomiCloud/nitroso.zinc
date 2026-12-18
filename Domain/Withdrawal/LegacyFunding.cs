@@ -1,36 +1,34 @@
-using CSharp_Result;
-using Domain.Wallet.Lots;
-
 namespace Domain.Withdrawal;
 
 // What backs a legacy (whole-withdrawal) reserve, read inside the money
-// transaction. Promotional is every promotional credit the wallet's ledger
-// ever received (promotional credit is never reversed). ReservedFromPromo is
-// the exact promotional part of one withdrawal's reserve when provenance is
-// known: the lot movements pieces recorded for its WithdrawRequest, else a
-// clean ledger replay. Replayed is the wallet's replayed pieces (the same
-// pure LedgerReplay the pieces cutover uses) when that replay is clean and
-// matches the wallet's balances exactly; null when it is not.
+// transaction. Promotional is the promotional credit still counted against
+// withdrawals: from its pieces (recorded lots, else a clean replay of its
+// ledger with the same pure LedgerReplay the pieces cutover uses) it is every
+// promo piece still in the wallet plus promo the pieces show paid out through
+// a withdrawal — only promo a booking, fee or outflow consumed stops counting;
+// when neither can be trusted, EVERY promotional credit the ledger ever
+// received (promo is never reversed). FromPieces says which.
+// ReservedFromPromo is the exact promotional part of one withdrawal's reserve
+// when pieces RECORDED its lots (null otherwise).
 public record LegacyFunding(decimal Promotional, decimal Usable, decimal WithdrawReserve, decimal? ReservedFromPromo,
-  LotState? Replayed = null);
+  bool FromPieces = false);
 
 // Legacy withdrawals predate per-piece provenance. Promotional credit must
 // never leave the wallet as money, on either rail (a card refund of a promo
 // balance is promo cash-out too). Rules:
-//   - Known provenance: a reserve holding ANY promotional slice is never
-//     approved. A new reserve is created only if the slices the ledger replay
-//     (and later the pieces cutover) will attribute to it — oldest pieces
-//     first, promotional included, exactly as LedgerReplay replays every
-//     legacy WithdrawRequest — contain no promotional piece.
-//   - Unknown provenance (the replay reports an issue or does not match the
-//     wallet): promotional credit is assumed spent LAST and assumed to sit in
-//     Usable/WithdrawReserve (the worst place for a withdrawal):
+//   - Recorded provenance: a reserve holding ANY promotional slice is never
+//     approved.
+//   - Otherwise an aggregate rule, never an attribution of pieces to one
+//     withdrawal: promotional credit still held is assumed to sit in Usable /
+//     WithdrawReserve (the worst place for a withdrawal), so the non-promo
+//     money that may back withdrawal reserves is
 //       cashBacking = Usable + WithdrawReserve - min(Promotional, Usable + WithdrawReserve)
-//     and every legacy withdrawal reserve together must fit inside it:
+//     and every legacy withdrawal reserve of the wallet together must fit:
 //       create:  WithdrawReserve + amount <= cashBacking   (amount <= Usable - promo still held)
 //       approve: WithdrawReserve          <= cashBacking
-//     Conservative: such a wallet may be refused until an admin resolves it by
-//     hand, but promotional credit is never paid out.
+//     With a trusted replay, promo spent on bookings no longer counts; with
+//     the lifetime total (fallback) the wallet may be refused until an admin
+//     resolves it by hand. Either way promotional credit is never paid out.
 // Only a FIRST approval (Pending) is gated: a re-drive resends a payout that
 // was already approved, and refusing it would strand money already in flight.
 public static class LegacyPromoRule
@@ -41,16 +39,10 @@ public static class LegacyPromoRule
     return held - Math.Min(Math.Max(0m, f.Promotional), Math.Max(0m, held));
   }
 
-  public static bool CanCreate(LegacyFunding f, decimal amount)
-  {
-    if (f.Replayed is not { } state)
-      return f.WithdrawReserve + amount <= CashBacking(f);
-    var change = LotEngine.PrepareWithdrawFifo(state, Guid.NewGuid(), Guid.NewGuid(), amount, legacy: true);
-    if (change.IsFailure())
-      return false;
-    var promo = state.Lots.Where(l => l.Source == LotSource.Promo).Select(l => l.Id).ToHashSet();
-    return change.SuccessOrDefault()!.Movements.All(m => !promo.Contains(m.LotId));
-  }
+  public static decimal MaxNewReserve(LegacyFunding f) => Math.Max(0m, CashBacking(f) - f.WithdrawReserve);
+
+  public static bool CanCreate(LegacyFunding f, decimal amount) =>
+    f.WithdrawReserve + amount <= CashBacking(f);
 
   public static bool CanApprove(LegacyFunding f) =>
     f.ReservedFromPromo is { } promo ? promo <= 0m : f.WithdrawReserve <= CashBacking(f);

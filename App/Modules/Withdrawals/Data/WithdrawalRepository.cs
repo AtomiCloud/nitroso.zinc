@@ -417,27 +417,51 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
         if (slices.Count > 0)
           reservedFromPromo = slices.Where(s => s.Source == (short)Domain.Wallet.Lots.LotSource.Promo).Sum(s => s.Amount);
       }
-      // No recorded provenance (App:WalletPiecesEnabled off): replay the
-      // wallet's ledger with the same pure LedgerReplay the pieces cutover
-      // uses. Trusted only when the replay is clean (no failure, no ambiguous
-      // or amount-only match, no metadata issue) and its pieces equal the
-      // wallet's balances exactly; otherwise the caller falls back to the
-      // conservative rule.
-      Domain.Wallet.Lots.LotState? replayed = null;
-      if (reservedFromPromo == null)
+      // Promotional credit still counted against withdrawals, from pieces when
+      // they can be trusted: the wallet's persisted lots when they equal its
+      // balances, else a clean replay of its ledger (no failure, no ambiguous
+      // or amount-only match, no metadata issue) that equals its balances
+      // exactly. Promo only stops counting when a booking, fee or outflow
+      // consumed it: promo pieces still in any container count, AND promo the
+      // pieces show leaving through a withdrawal (oldest-first attribution of
+      // a historical payout) keeps counting, so it can never be withdrawn a
+      // second time as the cash it displaced. Otherwise the lifetime total
+      // above stands (the conservative fallback).
+      var reserveContainer = (short)Domain.Wallet.Lots.LotContainer.WithdrawReserve;
+      var balance = new WalletRecord { Usable = wallet.Usable, BookingReserve = wallet.BookingReserve, WithdrawReserve = wallet.WithdrawReserve };
+      var promoSource = (short)Domain.Wallet.Lots.LotSource.Promo;
+      var lots = await db.WalletLots.AsNoTracking().Where(l => l.WalletId == walletId)
+        .Select(l => new { l.Source, l.Usable, l.BookingReserve, l.WithdrawReserve }).ToListAsync();
+      var fromPieces = false;
+      if (lots.Count > 0)
+      {
+        if (lots.Sum(l => l.Usable) == balance.Usable && lots.Sum(l => l.BookingReserve) == balance.BookingReserve
+            && lots.Sum(l => l.WithdrawReserve) == balance.WithdrawReserve)
+        {
+          var paidOut = await db.LotMovements.AsNoTracking()
+            .Where(m => m.Lot.WalletId == walletId && m.Lot.Source == promoSource
+              && m.FromContainer == reserveContainer && m.ToContainer == null)
+            .SumAsync(m => (decimal?)m.Amount) ?? 0m;
+          promo = lots.Where(l => l.Source == promoSource).Sum(l => l.Usable + l.BookingReserve + l.WithdrawReserve) + paidOut;
+          fromPieces = true;
+        }
+      }
+      else
       {
         var loaded = await App.Modules.Wallets.Data.Lots.WalletPiecesReplay.Load(db, walletId);
-        var balance = new WalletRecord { Usable = wallet.Usable, BookingReserve = wallet.BookingReserve, WithdrawReserve = wallet.WithdrawReserve };
         if (App.Modules.Wallets.Data.Lots.WalletPiecesReplay.CanActivate(loaded)
             && Domain.Wallet.Lots.LotEngine.Matches(loaded.Replay.State, balance))
         {
-          replayed = loaded.Replay.State;
-          var promoLots = replayed.Lots.Where(l => l.Source == Domain.Wallet.Lots.LotSource.Promo).Select(l => l.Id).ToHashSet();
-          if (withdrawalId is { } wid && replayed.Withdrawals.TryGetValue(wid, out var held))
-            reservedFromPromo = held.Where(x => promoLots.Contains(x.LotId)).Sum(x => x.Amount);
+          var promoLots = loaded.Replay.State.Lots.Where(l => l.Source == Domain.Wallet.Lots.LotSource.Promo).ToList();
+          var promoIds = promoLots.Select(l => l.Id).ToHashSet();
+          var paidOut = loaded.Replay.Movements
+            .Where(m => promoIds.Contains(m.LotId) && m.From == Domain.Wallet.Lots.LotContainer.WithdrawReserve && m.To == null)
+            .Sum(m => m.Amount);
+          promo = promoLots.Sum(l => l.Usable + l.BookingReserve + l.WithdrawReserve) + paidOut;
+          fromPieces = true;
         }
       }
-      return new LegacyFunding(promo, wallet.Usable, wallet.WithdrawReserve, reservedFromPromo, replayed);
+      return new LegacyFunding(promo, wallet.Usable, wallet.WithdrawReserve, reservedFromPromo, fromPieces);
     }
     catch (Exception e)
     {

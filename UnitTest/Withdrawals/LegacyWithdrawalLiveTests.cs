@@ -636,10 +636,9 @@ public class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres) : ICla
     await using var db = postgres.Context();
     var repo = new WithdrawalRepository(db, NullLogger<WithdrawalRepository>.Instance);
 
-    // pieces off: the clean ledger replay attributes the reserve oldest-first (PayNow)
+    // pieces off: a clean ledger replay says SGD 10 promo is still held; no per-reserve provenance
     var replayed = (await repo.LegacyFunding(rig.Wallet, id)).Get();
-    (replayed.Promotional, replayed.Usable, replayed.WithdrawReserve, replayed.ReservedFromPromo).Should().Be((10m, 40m, 20m, 0m));
-    replayed.Replayed.Should().NotBeNull();
+    replayed.Should().Be(new LegacyFunding(10m, 40m, 20m, null, true));
     LegacyPromoRule.CanApprove(replayed).Should().BeTrue();
 
     // pieces recorded this reserve's lots: SGD 5 came from a promotional lot
@@ -670,6 +669,40 @@ public class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres) : ICla
 
     Rig.Ok(await rig.CreatePayNow(50));
     (await rig.Books()).Should().Be((0m, 50m));
+  }
+
+  // a signup promo OLDER than the cash must not block withdrawing the cash
+  [LocalPostgresFact]
+  public async Task Legacy_withdrawal_of_cash_beside_an_older_unspent_promo_is_created_and_approved()
+  {
+    var rig = await NewRig();
+    await rig.Promo(10);
+    await rig.PayNowDeposit(50);
+
+    (await rig.CreatePayNow(50.01m)).IsFailure().Should().BeTrue();
+    var w = Rig.Ok(await rig.CreatePayNow(50));
+    (await rig.CreatePayNow(1)).IsFailure().Should().BeTrue("the SGD 10 left is the promotional credit");
+    Rig.Ok(await rig.Run(s => s.Approve(w.Id)));
+    rig.Gateway.PayoutCalls.Should().ContainSingle();
+    (await rig.Books()).Should().Be((10m, 50m));
+  }
+
+  // the replay attributes a historical payout oldest-first, promo included:
+  // that promo is gone as money, so it must keep counting — never withdrawn
+  // a second time as the cash it displaced
+  [LocalPostgresFact]
+  public async Task Promo_a_past_withdrawal_carried_out_still_blocks_the_cash_it_displaced()
+  {
+    var rig = await NewRig();
+    await rig.Promo(10);
+    await rig.PayNowDeposit(50);
+    var w = Rig.Ok(await rig.CreatePayNow(50));
+    Rig.Ok(await rig.Run(s => s.Approve(w.Id)));
+    Rig.Ok(await rig.Run(s => s.CompletePayout(w.Id, LegGateway.TransferId($"{w.Id}-1"), 1)));
+    (await rig.Books()).Should().Be((10m, 0m));
+
+    (await rig.CreatePayNow(10)).IsFailure().Should().BeTrue("SGD 50 of cash was already paid out; the SGD 10 left is promo");
+    (await rig.CreatePayNow(0.01m)).IsFailure().Should().BeTrue();
   }
 
   [LocalPostgresFact]

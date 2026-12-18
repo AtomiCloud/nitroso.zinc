@@ -151,7 +151,7 @@ public class WithdrawalService(
     var funding = fundingR.SuccessOrDefault()!;
     if (LegacyPromoRule.CanCreate(funding, amount))
       return w;
-    var max = Math.Max(0m, LegacyPromoRule.CashBacking(funding) - funding.WithdrawReserve);
+    var max = LegacyPromoRule.MaxNewReserve(funding);
     return new InvalidWithdrawalOperationException(
       $"Promotional credit (SGD {funding.Promotional:0.00}) cannot be withdrawn — at most SGD {Math.Floor(max * 100) / 100:0.00} of this balance can be withdrawn",
       WithdrawStatus.Pending,
@@ -1450,7 +1450,9 @@ public class WithdrawalService(
       await using (held)
       {
         (resolved, healthyWait) = await this.ReconcileCardRefund(id, payout);
-        if (resolved == null)
+        // stamped on every look that did not settle the row, failed ones too,
+        // so a row whose lookups keep failing rotates to the back of the sweep
+        if (resolved == null || resolved.Value.IsFailure())
           await this.StampCardCheck(id, payout.Attempt);
       }
       if (resolved != null)

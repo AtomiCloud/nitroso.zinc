@@ -776,7 +776,7 @@ public class PayoutWebhookPokeTests
     // a permanent identity mismatch is not retried either
     var open = WithdrawalWith(WithdrawStatus.Completed, new WithdrawalPayout { ConfirmationNumber = "transfer-9", Fee = 4m, Attempt = 1 });
     var (s2, _, _, _, g2) = Make(open);
-    g2.ThrowOnLookup = new InvalidOperationException("Airwallex returned a transfer that does not match this payout attempt");
+    g2.ThrowOnLookup = new Domain.Exceptions.PayoutIdentityMismatchException("Airwallex returned a transfer that does not match this payout attempt");
     var oid = open.Principal.Id;
     (await Send(s2, "payout.transfer.failed", Flat(oid, "payout.transfer.failed", "RETURNED", $"{oid}-1"))).IsSuccess().Should().BeTrue();
   }
@@ -844,5 +844,26 @@ public class PayoutWebhookPokeTests
     repo.FindByTransferCalls.Should().Be(1);
     gateway.LookupCount.Should().Be(1, "the withdrawal that owns the transfer was re-checked");
     repo.LastOpenLimit.Should().BeNull();
+  }
+
+  [Fact]
+  public async Task Local_lookup_infrastructure_failure_for_a_completed_payout_is_redelivered()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Completed, new WithdrawalPayout { ConfirmationNumber = "transfer-9", Fee = 4m, Attempt = 1 });
+    var (service, _, _, _, gateway) = Make(w);
+    gateway.ThrowOnLookup = new IOException("token cache unavailable");
+    var id = w.Principal.Id;
+    (await Send(service, "payout.transfer.failed", Flat(id, "payout.transfer.failed", "RETURNED", $"{id}-1")))
+      .IsFailure().Should().BeTrue();
+  }
+
+  [Fact]
+  public async Task Stale_failure_exception_does_not_carry_the_gateway_failure_text()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Rejected, new WithdrawalPayout { ConfirmationNumber = "transfer-9", Fee = 4m, Attempt = 1 });
+    var (service, _, _, _, _) = Make(w);
+    var r = await service.FailPayout(w.Principal.Id, "SECRET beneficiary Jane Tan account 123", 1);
+    r.IsFailure().Should().BeTrue();
+    r.FailureOrDefault()!.Message.Should().NotContain("SECRET").And.NotContain("Jane Tan");
   }
 }

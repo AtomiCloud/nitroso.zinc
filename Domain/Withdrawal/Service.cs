@@ -1312,13 +1312,22 @@ public class WithdrawalService(
         // Not where no later GET could still transition the row (a
         // receipt-backed manual completion, a payout already flagged for
         // post-settlement finance review) and not for a permanent identity
-        // mismatch (InvalidOperationException from the gateway mapping),
+        // mismatch (PayoutIdentityMismatchException from the gateway mapping),
         // which every retry would hit again.
+        // Decide from the CURRENT row, not the snapshot taken before the GET:
+        // a concurrent reconcile may have just completed it.
+        var fresh = await repo.Get(id, null);
+        var current = fresh.IsSuccess() ? fresh.SuccessOrDefault() : null;
+        // unreadable row: our own DB trouble, let the gateway redeliver
+        if (fresh.IsFailure())
+          return fresh.FailureOrDefault();
+        var cur = current?.Principal;
         if (
-          w.Principal.Status.Status != WithdrawStatus.Processing
-          && w.Principal.Complete?.Receipt == null
-          && !payout.PostSettlementFailure
-          && IsTransientLookupFailure(lookup.FailureOrDefault())
+          cur?.Payout != null
+          && cur.Status.Status != WithdrawStatus.Processing
+          && cur.Complete?.Receipt == null
+          && !cur.Payout.PostSettlementFailure
+          && !IsPermanentLookupFailure(lookup.FailureOrDefault())
         )
           return lookup.FailureOrDefault();
       }
@@ -1367,16 +1376,19 @@ public class WithdrawalService(
     );
   }
 
-  // Only a lookup failure that a later retry could plausibly fix is worth a
-  // redelivery: transport errors, timeouts, 408/429 and 5xx. A deterministic
-  // 4xx, an identity mismatch or an unparseable body would fail every retry
-  // the same way.
-  private static bool IsTransientLookupFailure(Exception e) =>
+  // A lookup failure that is PERMANENT (every retry fails the same way) is not
+  // worth a redelivery: a deterministic 4xx (other than 408/429) or a
+  // gateway identity mismatch. Everything else — transport errors, timeouts,
+  // 5xx, and failures on OUR side of the lookup (token cache, config) — may
+  // clear on a retry, and losing a late RETURNED/PAID is worse than a bounded
+  // redelivery.
+  private static bool IsPermanentLookupFailure(Exception e) =>
     e switch
     {
-      HttpRequestException h => h.StatusCode is null or System.Net.HttpStatusCode.RequestTimeout
-        or System.Net.HttpStatusCode.TooManyRequests or >= System.Net.HttpStatusCode.InternalServerError,
-      TaskCanceledException or TimeoutException => true,
+      PayoutIdentityMismatchException => true,
+      HttpRequestException { StatusCode: { } code } =>
+        (int)code is >= 400 and < 500
+        && code is not (System.Net.HttpStatusCode.RequestTimeout or System.Net.HttpStatusCode.TooManyRequests),
       _ => false,
     };
 
@@ -1866,7 +1878,8 @@ public class WithdrawalService(
               return Task.FromResult((Result<WithdrawalPrincipal>)w.Principal);
 
             if (status is not (WithdrawStatus.Processing or WithdrawStatus.Completed))
-              return Stale($"failure event for withdrawal '{id}' in '{status}': {reason}");
+              // never embed the gateway's failure text: the transaction manager logs this
+              return Stale($"failure event for withdrawal '{id}' in '{status}'");
 
             // a failure event for a superseded attempt must not release the
             // claim of the attempt currently in flight

@@ -54,7 +54,7 @@ public class AirwallexPayoutGateway(AirWallexClient client) : IPayoutGateway
   {
     if (transfer == null) return new PayoutStatus { Outcome = PayoutOutcome.NotFound, ConfirmationNumber = null };
     if (transfer.RequestId != requestId || (confirmationNumber != null && transfer.Id != confirmationNumber))
-      return new InvalidOperationException("Airwallex returned a transfer that does not match this payout attempt; resolve manually.");
+      return new Domain.Exceptions.PayoutIdentityMismatchException("Airwallex returned a transfer that does not match this payout attempt; resolve manually.");
     var status = (transfer.Status ?? "").ToUpperInvariant();
     var outcome = AirwallexTransferStatuses.Settled.Contains(status) ? PayoutOutcome.Settled
       : AirwallexTransferStatuses.Failed.Contains(status) ? PayoutOutcome.Failed : PayoutOutcome.InFlight;

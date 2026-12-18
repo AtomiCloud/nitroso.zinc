@@ -222,6 +222,29 @@ public class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres) : ICla
 
   private static string RefundId(Guid id, int attempt, int index) => LegGateway.RefundId($"{id}-{attempt}-{index}");
 
+  // The send lock opens the scope's connection before any money transaction
+  // starts; a failed transaction under it must still roll back every write.
+  [LocalPostgresFact]
+  public async Task A_failed_money_transaction_under_the_send_lock_still_rolls_back()
+  {
+    var rig = await NewRig();
+    await using var db = postgres.Context();
+    var ghost = $"ghost-{Guid.NewGuid():N}";
+    await using (await new WithdrawalPayoutDeliveryRepository(db).Lock(Guid.NewGuid()))
+    {
+      var failed = await Rig.Manager(db).Start<int>(async () =>
+      {
+        db.Users.Add(new UserData { Id = ghost, Username = ghost });
+        await db.SaveChangesAsync();
+        return new InvalidOperationException("synthetic failure after a write");
+      });
+      failed.IsFailure().Should().BeTrue();
+    }
+    await using var verify = postgres.Context();
+    (await verify.Users.AnyAsync(u => u.Id == ghost)).Should().BeFalse("the write must roll back with its transaction");
+    _ = rig;
+  }
+
   // ------------------------------------------------------------ #5 serialization
 
   [LocalPostgresFact]

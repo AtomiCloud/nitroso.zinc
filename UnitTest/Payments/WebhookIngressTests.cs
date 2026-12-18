@@ -360,12 +360,14 @@ public class WebhookIngressTests
     public required AirwallexWebhookService Web;
     public required SpyWithdrawalProxy Spy;
     public required RefundGatewayStub Gateway;
+    public required FakeFundingLosses Losses;
   }
 
   private static Evidence NewEvidence(WithdrawalRefundFragment? fragment, RefundStatus? lookup = null, bool lookupFails = false)
   {
     var spy = DispatchProxy.Create<IWithdrawalService, SpyWithdrawalProxy>();
     var gw = new RefundGatewayStub { Lookup = lookup, Fails = lookupFails };
+    var losses = new FakeFundingLosses();
     var web = new AirwallexWebhookService(
       new PaymentLookup(),
       spy,
@@ -373,9 +375,10 @@ public class WebhookIngressTests
       Calc,
       NullLogger<AirwallexWebhookService>.Instance,
       refundRepo: new FragmentRepo(fragment),
-      refundGateway: gw
+      refundGateway: gw,
+      fundingLoss: losses
     );
-    return new Evidence { Web = web, Spy = (SpyWithdrawalProxy)(object)spy, Gateway = gw };
+    return new Evidence { Web = web, Spy = (SpyWithdrawalProxy)(object)spy, Gateway = gw, Losses = losses };
   }
 
   private static Task<Result<Unit>> Deliver(Evidence e, string json) =>
@@ -476,11 +479,14 @@ public class WebhookIngressTests
   }
 
   [Fact]
-  public async Task A_refund_we_did_not_mint_is_still_acknowledged_and_ignored()
+  public async Task A_refund_we_did_not_mint_is_recorded_as_a_funding_loss_and_never_bound()
   {
+    // review #3b: a refund made outside zinc (dashboard, support) is a loss of the deposit's funding:
+    // it is recorded (freezing the wallet) and never bound to or settled on a withdrawal
     var e = NewEvidence(null);
     (await Deliver(e, RefundEvent("hand-made-in-dashboard"))).IsSuccess().Should().BeTrue();
     e.Spy.Calls.Should().BeEmpty();
+    e.Losses.Recorded.Should().ContainSingle(o => o.Kind == FundingLossKind.Refund && o.GatewayObjectId == "rf_1" && o.PaymentIntentId == Intent);
   }
 
   private static RefundStatus Good() =>

@@ -90,6 +90,7 @@ public class Server(
       .AddProblemDetailsService(errorPortal.CurrentValue, app.CurrentValue)
       .AddValidatorsFromAssembly(Assembly.GetExecutingAssembly());
     services.AddControllers();
+    services.AddCustomerRateLimiter();
 
     services.AddEndpointsApiExplorer();
     services
@@ -239,6 +240,8 @@ public class Server(
 
     if (auth.CurrentValue.Enabled)
       webapp.UseAuthService();
+    // after authentication: the limiter keys on the JWT subject
+    webapp.UseRateLimiter();
     webapp.MapControllers();
     webapp.Run();
   }

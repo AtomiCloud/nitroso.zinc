@@ -27,6 +27,12 @@ public class WithdrawalOption
   [Range(0, 3650)]
   public int CardRefundSafetyDays { get; set; } = 3;
 
+  // The smallest withdrawal a customer can request, on every path (legacy PayNow / card
+  // refund, single-source, picks), in SGD. Stops splitting a withdrawal into many tiny ones
+  // (a percentage fee rounds to 0 per request) and the gateway / staff cost of dust payouts.
+  [Range(0.01, 1000)]
+  public decimal MinWithdrawalAmount { get; set; } = 1.00m;
+
   // overall budget of the per-user Airwallex sync behind the pieces / quote
   // endpoints; on timeout the last-known data is used and verified = false
   [Range(1, 60)]

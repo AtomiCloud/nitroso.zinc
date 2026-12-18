@@ -13,6 +13,10 @@ public static class PiecesProblem
   public const string AmountInvalid = "amount_invalid"; // 400
   public const string AmountExceedsAvailable = "amount_exceeds_available"; // 400
 
+  // 400: below the minimum withdrawal (Withdrawal:MinWithdrawalAmount, default 1.00). A tiny
+  // withdrawal costs a gateway call and rounds a percentage fee to 0, so splitting is capped here
+  public const string AmountBelowMinimum = "amount_below_minimum";
+
   // 400: the fee eats the whole withdrawal (totalNet <= 0): such a withdrawal is never created
   public const string AmountBelowFee = "amount_below_fee";
 

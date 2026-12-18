@@ -66,6 +66,9 @@
     },
     "Withdrawal": {
       "$ref": "#/definitions/Withdrawal"
+    },
+    "CustomerLimits": {
+      "$ref": "#/definitions/CustomerLimits"
     }
   },
   "definitions": {
@@ -1474,6 +1477,43 @@
           "type": "integer",
           "format": "int32",
           "maximum": 3650.0,
+          "minimum": 1.0
+        },
+        "MinWithdrawalAmount": {
+          "type": "number",
+          "format": "decimal",
+          "maximum": 1000.0,
+          "minimum": 0.01
+        }
+      }
+    },
+    "CustomerLimits": {
+      "title": "CustomerLimitsOption",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "CreateRequestsPerMinute": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 10000.0,
+          "minimum": 1.0
+        },
+        "ReadRequestsPerMinute": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 10000.0,
+          "minimum": 1.0
+        },
+        "MaxOutstandingPaymentIntents": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 100.0,
+          "minimum": 1.0
+        },
+        "OutstandingPaymentIntentWindowHours": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 720.0,
           "minimum": 1.0
         }
       }

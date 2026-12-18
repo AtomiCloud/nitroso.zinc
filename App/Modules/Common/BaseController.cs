@@ -87,6 +87,10 @@ public class AtomiControllerBase(IAuthHelper h) : ControllerBase
         HttpStatusCode.Conflict,
         new InvalidUserWipeOperation(iuwe.Message, iuwe.UserId, iuwe.Reason)
       ),
+      TooManyOutstandingPaymentsException tmope => this.Error(
+        HttpStatusCode.TooManyRequests,
+        new TooManyOutstandingPayments(tmope.Message, tmope.Limit, tmope.Outstanding)
+      ),
       InsufficientRefundablePoolException irpe => this.Error(
         HttpStatusCode.Conflict,
         new InsufficientRefundablePool(irpe.Message, irpe.Required, irpe.Available)

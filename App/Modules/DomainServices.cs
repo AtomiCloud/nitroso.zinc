@@ -231,6 +231,7 @@ public static class DomainServices
     s.AddScoped<IDiscountRepository, DiscountRepository>().AutoTrace<IDiscountRepository>();
 
     // payment
+    s.AddScoped<IPaymentIntentLimits, App.Modules.Payments.Data.PaymentIntentLimits>();
     s.AddScoped<IPaymentService, PaymentService>().AutoTrace<IPaymentService>();
 
     s.AddScoped<IPaymentRepository, PaymentRepository>().AutoTrace<IPaymentRepository>();

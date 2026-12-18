@@ -578,6 +578,28 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
     }
   }
 
+  // unpaid intents of a wallet created at or after `since`: any status but the terminal
+  // SUCCEEDED / CANCELLED (the same two PaymentStatusGuard treats as final)
+  public async Task<Result<int>> CountOutstanding(Guid walletId, DateTime since)
+  {
+    try
+    {
+      return await db
+        .Payments.AsNoTracking()
+        .CountAsync(x =>
+          x.WalletId == walletId
+          && x.CreatedAt >= since
+          && x.Status.ToUpper() != "SUCCEEDED"
+          && x.Status.ToUpper() != "CANCELLED"
+        );
+    }
+    catch (Exception e)
+    {
+      logger.LogError(e, "Failed counting outstanding Payments of wallet '{WalletId}'", walletId);
+      throw;
+    }
+  }
+
   public async Task<Result<PaymentPrincipal>> Create(
     Guid walletId,
     PaymentReference reference,

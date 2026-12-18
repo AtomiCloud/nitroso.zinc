@@ -16,6 +16,9 @@ public interface IPaymentRepository
 
   Task<Result<PaymentPrincipal>> Create(Guid walletId, PaymentReference r, PaymentRecord record);
 
+  // unpaid (not SUCCEEDED / CANCELLED) payment intents of the wallet created at or after `since`
+  Task<Result<int>> CountOutstanding(Guid walletId, DateTime since);
+
   Task<Result<Payment?>> UpdateById(Guid id, PaymentRecord record);
 
   Task<Result<Payment?>> UpdateByRef(string reference, PaymentRecord record);

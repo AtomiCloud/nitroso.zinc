@@ -57,6 +57,12 @@ public class WithdrawalService(
     if (piecesConfig?.Enabled == true || record.Method == WithdrawalMethod.Pieces)
       return Task.FromResult<Result<WithdrawalPrincipal>>(new WithdrawalPiecesException(
         "withdrawal_flow_upgraded", 400, "Choose the pieces to withdraw and request a quote."));
+    // whole cents, > 0, not absurdly large, and at least the minimum withdrawal (abuse review
+    // #10 / #16): refused BEFORE anything is reserved
+    var amountCheck = Pieces.WithdrawalSources.CheckAmount(
+      record.Amount, piecesConfig?.MinWithdrawalAmount ?? Pieces.WithdrawalSources.DefaultMinimum);
+    if (amountCheck.IsFailure())
+      return Task.FromResult<Result<WithdrawalPrincipal>>(amountCheck.FailureOrDefault()!);
     // PayNow pays a named account holder: the customer must give the payee's
     // full legal name up front (stored, then used at approval unless an admin
     // overrides it). Card refunds return to the funding cards, so any name is
@@ -384,6 +390,10 @@ public class WithdrawalService(
           .DoAwait(DoType.MapErrors, w => this.ReleaseVettedFragments(w, release))
           .ThenAwait(async w =>
           {
+            // a stored amount that is not whole positive cents cannot be paid out: reject it instead
+            var storedAmount = Pieces.WithdrawalSources.CheckAmount(w.Principal.Record.Amount);
+            if (storedAmount.IsFailure())
+              return (Result<WithdrawalPrincipal>)storedAmount.FailureOrDefault()!;
             // manual completion charges the same fee as the automated payout:
             // the admin pays out the net amount and the fee is collected into
             // the fee account, so both paths produce an identical ledger
@@ -485,6 +495,12 @@ public class WithdrawalService(
               );
               return Task.FromResult((Result<(Withdrawal, WithdrawalPayout, bool)>)r);
             }
+            // never send a stored amount that is not whole positive cents (a historic row from
+            // before the strict create guard); the admin rejects it, releasing the exact reserve.
+            // The minimum is NOT re-applied: it gates new requests, not money already reserved
+            var storedAmount = Pieces.WithdrawalSources.CheckAmount(w.Principal.Record.Amount);
+            if (storedAmount.IsFailure())
+              return Task.FromResult((Result<(Withdrawal, WithdrawalPayout, bool)>)storedAmount.FailureOrDefault()!);
             if (w.Principal.Payout?.PostSettlementFailure == true)
               return Task.FromResult((Result<(Withdrawal, WithdrawalPayout, bool)>)new InvalidWithdrawalOperationException(
                 "This payout failed after settlement and requires manual finance reconciliation.", status, WithdrawalOperations.Approve));

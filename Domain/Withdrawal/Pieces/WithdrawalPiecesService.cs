@@ -80,6 +80,11 @@ public class WithdrawalPiecesService(
     var normalised = WithdrawalQuoter.NormalisePicks(picks);
     if (normalised.IsFailure())
       return normalised.FailureOrDefault()!;
+    // the minimum applies to the withdrawal as a whole (the picks' total), so a withdrawal
+    // cannot be sliced under it by spreading it over many tiny picks
+    var min = WithdrawalSources.CheckAmount(WithdrawalQuoter.TotalGross(normalised.Get()), config.MinWithdrawalAmount);
+    if (min.IsFailure())
+      return min.FailureOrDefault()!;
 
     var ctx = await this.Build(userId, fresh, ct, exhaustive);
     if (ctx.IsFailure())
@@ -144,7 +149,7 @@ public class WithdrawalPiecesService(
     if (!config.Enabled)
       return NotEnabled<QuoteInput>();
     // shape errors are answered before anything is read
-    var shape = WithdrawalSources.CheckAmount(amount);
+    var shape = WithdrawalSources.CheckAmount(amount, config.MinWithdrawalAmount);
     if (shape.IsFailure())
       return shape.FailureOrDefault()!;
     if (string.IsNullOrWhiteSpace(source))

@@ -172,6 +172,9 @@ public static class OptionsExtensions
     // Register Withdrawal Options
     services.RegisterOption<WithdrawalOption>(WithdrawalOption.Key);
 
+    // Per-customer abuse limits (rate limits, outstanding payment intents)
+    services.RegisterOption<CustomerLimitsOption>(CustomerLimitsOption.Key);
+
     // Register SMTP Options
     services
       .RegisterOption<Dictionary<string, SmtpOption>>(SmtpOption.Key)

@@ -1,3 +1,4 @@
+using App.StartUp.Services;
 using System.Net.Mime;
 using App.StartUp.Registry;
 using App.Utility;
@@ -8,12 +9,13 @@ using Domain.Withdrawal;
 using Domain.Withdrawal.Pieces;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 
 namespace App.Modules.Withdrawals.API.V1;
 
 public partial class WithdrawalController
 {
-  [Authorize, HttpPost]
+  [Authorize, EnableRateLimiting(RateLimitPolicies.Create), HttpPost]
   public async Task<ActionResult<WithdrawalRes>> CreatePieces(
     [FromBody] CreateWithdrawalReq req, [FromServices] IWithdrawalLegService legs,
     [FromServices] IWithdrawalPiecesConfig config)

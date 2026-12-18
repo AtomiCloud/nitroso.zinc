@@ -15,6 +15,7 @@ public class WithdrawalPiecesConfig(
   public bool Enabled => app.Value.WalletPiecesEnabled;
   public int CardRefundMaxAgeDays => withdrawal.Value.CardRefundMaxAgeDays;
   public int CardRefundSafetyDays => withdrawal.Value.CardRefundSafetyDays;
+  public decimal MinWithdrawalAmount => withdrawal.Value.MinWithdrawalAmount;
   public TimeSpan SyncTimeout => TimeSpan.FromSeconds(withdrawal.Value.SyncTimeoutSeconds);
 
   // domain-separated from every other use of the app's encryption secret

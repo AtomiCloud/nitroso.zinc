@@ -1,3 +1,4 @@
+using App.StartUp.Services;
 using System.Net.Mime;
 using System.Text;
 using App.Error.V1;
@@ -15,6 +16,7 @@ using Domain.Withdrawal;
 using Domain.Withdrawal.Pieces;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Extensions.Options;
 
 namespace App.Modules.Withdrawals.API.V1;
@@ -72,7 +74,7 @@ public partial class WithdrawalController(
   // Withdrawal by pieces (contract: docs/withdrawal-pieces-api.md). Both
   // endpoints answer 400 pieces_not_enabled while App:WalletPiecesEnabled is
   // false and touch nothing. Own user, or staff acting for a user via userId.
-  [Authorize, HttpGet("pieces")]
+  [Authorize, EnableRateLimiting(RateLimitPolicies.Read), HttpGet("pieces")]
   public async Task<ActionResult<WithdrawablePiecesRes>> Pieces(
     [FromQuery] string? userId,
     [FromServices] IWithdrawalPiecesService pieces
@@ -86,7 +88,7 @@ public partial class WithdrawalController(
   }
 
   // contract v2.0: where the money can go back to (one card per card, plus PayNow)
-  [Authorize, HttpGet("sources")]
+  [Authorize, EnableRateLimiting(RateLimitPolicies.Read), HttpGet("sources")]
   public async Task<ActionResult<WithdrawalSourcesRes>> Sources(
     [FromQuery] string? userId,
     [FromServices] IWithdrawalPiecesService pieces
@@ -100,7 +102,7 @@ public partial class WithdrawalController(
   }
 
   // contract v2.0: { source, amount }. A v1 picks body is refused (use_sources).
-  [Authorize, HttpPost("quote")]
+  [Authorize, EnableRateLimiting(RateLimitPolicies.Read), HttpPost("quote")]
   public async Task<ActionResult<WithdrawalQuoteRes>> Quote(
     [FromBody] WithdrawalQuoteReq req,
     [FromServices] IWithdrawalPiecesService pieces,
@@ -287,7 +289,7 @@ public partial class WithdrawalController(
     );
   }
 
-  [Authorize, HttpPost("{userId}")]
+  [Authorize, EnableRateLimiting(RateLimitPolicies.Create), HttpPost("{userId}")]
   public async Task<ActionResult<WithdrawalPrincipalRes>> Create(
     string userId,
     [FromBody] CreateWithdrawalReq req
@@ -397,7 +399,7 @@ public partial class WithdrawalController(
   // How much the user could withdraw via card refunds right now: captured
   // card payments inside the refund window, minus refunds already issued
   // against them. Owner-or-staff visibility, same as the withdrawal listing.
-  [Authorize, HttpGet("refundable/{userId}")]
+  [Authorize, EnableRateLimiting(RateLimitPolicies.Read), HttpGet("refundable/{userId}")]
   public async Task<ActionResult<RefundablePoolRes>> Refundable(string userId)
   {
     var x = await this.GuardOrAllAsync(userId, AuthRoles.Field, AuthRoles.Admin)

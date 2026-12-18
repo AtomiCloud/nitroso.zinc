@@ -144,12 +144,22 @@ public static class WithdrawalSources
     return (source, picks.ToImmutable());
   }
 
-  public static Result<decimal> CheckAmount(decimal amount)
+  // the minimum when nothing is configured (Withdrawal:MinWithdrawalAmount)
+  public const decimal DefaultMinimum = 1.00m;
+
+  // The one amount guard of every withdrawal create path (legacy PayNow / CardRefund,
+  // single-source and picks) and of the stored amount at approve / manual complete:
+  //   amount_invalid           <= 0 or more than 2 decimals
+  //   amount_exceeds_available more than MaxPick (no wallet can hold it)
+  //   amount_below_minimum     below `minimum` (pass 0 to skip: stored historic rows)
+  public static Result<decimal> CheckAmount(decimal amount, decimal minimum = 0m)
   {
     if (amount <= 0m || decimal.Round(amount, 2, MidpointRounding.ToEven) != amount)
       return Problem(PiecesProblem.AmountInvalid, 400, "The amount must be greater than 0 with at most 2 decimal places.");
     if (amount > WithdrawalQuoter.MaxPick)
       return Problem(PiecesProblem.AmountExceedsAvailable, 400, $"{amount} exceeds the money available.");
+    if (amount < minimum)
+      return Problem(PiecesProblem.AmountBelowMinimum, 400, $"The minimum withdrawal is S${minimum:0.00}.");
     return amount;
   }
 

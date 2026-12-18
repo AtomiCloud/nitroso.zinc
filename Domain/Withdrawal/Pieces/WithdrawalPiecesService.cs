@@ -158,22 +158,10 @@ public class WithdrawalPiecesService(
     // use the card rail draws on it.
     // every payment row on those intents counts, including ones whose own lots
     // are used up: their refund fragments still claim the intent's room
-    var books = snapshot
+    var rowsByIntent = snapshot
       .Payments.Values.Where(p => p.Gateway == Airwallex && intentIds.Contains(p.IntentId, StringComparer.Ordinal))
       .GroupBy(p => p.IntentId, StringComparer.Ordinal)
-      .ToDictionary(
-        g => g.Key,
-        g => new IntentBook(
-          // only rows that really hold the captured money state it: a duplicate
-          // row still at REQUIRES_PAYMENT_METHOD (captured 0) says nothing
-          g.Where(p => string.Equals(p.Status, "SUCCEEDED", StringComparison.OrdinalIgnoreCase) && p.CapturedAmount > 0m)
-            .Select(p => p.CapturedAmount)
-            .DefaultIfEmpty(0m)
-            .Min(),
-          g.SelectMany(p => p.Fragments).DistinctBy(f => f.Id).ToArray()
-        ),
-        StringComparer.Ordinal
-      );
+      .ToDictionary(g => g.Key, g => (IReadOnlyList<PiecePayment>)g.ToArray(), StringComparer.Ordinal);
     var roomLeft = new Dictionary<string, decimal>(StringComparer.Ordinal);
     var inputs = snapshot
       .Lots.OrderBy(l => l.CreatedAt)
@@ -189,9 +177,9 @@ public class WithdrawalPiecesService(
         // change, so it is simply PayNow and nothing is left to verify.
         if (l.Usable <= 0m || payment is not { Gateway: Airwallex })
           return new PieceInput { Lot = l, Card = card, RefundRoom = 0m, Verified = true };
-        var book = books[payment.IntentId];
-        var (room, verified, gatewayFailed) = Room(payment.IntentId, book, synced);
-        var failed = gatewayFailed || book.Fragments.Any(f => f.Status == RefundFragmentStatus.Failed);
+        var eval = IntentRoom.Evaluate(payment.IntentId, rowsByIntent[payment.IntentId], synced);
+        var (room, verified) = (eval.Room, eval.Verified);
+        var failed = eval.CardRefundFailed;
         if (!roomLeft.TryGetValue(payment.IntentId, out var left))
           left = room;
         if (WithdrawalQuoter.WholePieceReason(settings, l, failed, now) == null)
@@ -211,51 +199,4 @@ public class WithdrawalPiecesService(
     var verifiedAll = inputs.All(i => i.Verified);
     return new Context(pieces, synced.SyncedAt, verifiedAll, specR.Get());
   }
-
-  // everything zinc knows about one intent: the smallest captured amount any of
-  // its payment rows states, and every refund fragment on any of them
-  private record IntentBook(decimal Captured, IReadOnlyList<WithdrawalRefundFragment> Fragments);
-
-  // The refund room of ONE intent, whether it was read fresh, and whether the
-  // gateway shows a FAILED refund that is one of ours (a card refund on this
-  // intent has definitively failed, even if zinc has not recorded it yet).
-  //   - the gateway says the money did not arrive: no room
-  //   - a gateway fact (fresh or last-known): its refund list plus the active
-  //     zinc fragments it does not list yet (RefundPool.Room). The captured
-  //     amount is the SMALLER of the stored and the gateway's figure; when the
-  //     gateway's figure is ambiguous (e.g. two attempts took money) the stored
-  //     one is used and the piece is NOT verified
-  //   - no fact at all (never read, e.g. the very first sync failed): NO card
-  //     room. zinc's books cannot see a refund an admin issued by hand on the
-  //     dashboard, so offering the card here could overstate it; the money goes
-  //     to PayNow, unverified, and a later verified sync restores the card
-  private static (decimal Room, bool Verified, bool GatewayFailed) Room(string intentId, IntentBook book, PiecesSyncResult synced)
-  {
-    if (!synced.Facts.TryGetValue(intentId, out var fact))
-      return (0m, false, false);
-
-    if (!PaymentSync.GatewayShowsMoneyArrived(fact))
-      return (0m, fact.Verified, false);
-    var authoritative = PaymentSync.AuthoritativeCaptured(fact);
-    // The capture is the SMALLEST of zinc's stored figure and EVERY positive
-    // figure the gateway states (the authoritative one, the intent's own, what
-    // its paid attempts sum to), so no single figure can lift it. When the
-    // gateway states no positive figure at all there is nothing to vouch for:
-    // no room.
-    var paid = fact.Attempts.Where(a => PaymentSync.AttemptTookMoney(a.Status) && a.CapturedAmount > 0m).Sum(a => a.CapturedAmount);
-    var stated = new[] { authoritative ?? 0m, fact.CapturedAmount, paid }.Where(v => v > 0m).ToArray();
-    var captured = stated.Length == 0 ? 0m : Math.Min(book.Captured, stated.Min());
-    var live = fact
-      .Refunds.Where(r => !IsFailed(r))
-      .Select(r => new LiveRefund(r.Id, r.RequestId, r.Amount))
-      .ToArray();
-    var ours = book.Fragments.Select(f => f.RequestId).ToHashSet(StringComparer.Ordinal);
-    var ourRefundIds = book.Fragments.Where(f => f.AirwallexRefundId != null).Select(f => f.AirwallexRefundId!).ToHashSet(StringComparer.Ordinal);
-    var gatewayFailed = fact.Refunds.Any(r =>
-      IsFailed(r) && ((r.RequestId != null && ours.Contains(r.RequestId)) || (r.Id != null && ourRefundIds.Contains(r.Id))));
-    return (Math.Max(0m, RefundPool.Room(captured, book.Fragments, live)), fact.Verified && authoritative != null, gatewayFailed);
-  }
-
-  private static bool IsFailed(GatewayRefundFact r) =>
-    string.Equals(r.Status, PaymentSync.FailedRefund, StringComparison.OrdinalIgnoreCase);
 }

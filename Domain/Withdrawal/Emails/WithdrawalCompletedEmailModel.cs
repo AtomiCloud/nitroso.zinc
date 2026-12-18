@@ -1,0 +1,126 @@
+using System.Globalization;
+using System.Text;
+
+namespace Domain.Withdrawal;
+
+public record CardLegLine(string Label, string Amount, string StatementNote);
+
+public record PayNowLegLine(string PayeeName, string MaskedPhone, string Amount);
+
+// What the completed email says, computed once and independent of the
+// template engine. Display strings only; HTML escaping is the renderer's job
+// (Handlebars {{ }} escapes), but free text coming from the gateway (card
+// brand) is also reduced to a safe character set here.
+public record WithdrawalCompletedEmailModel
+{
+  // exact copy from the API contract (Emails / Z7)
+  public const string StatementNote =
+    "shows on your statement as AIRWALLEX; if this card was cancelled, the bank still credits the account it belonged to";
+
+  public required IReadOnlyList<CardLegLine> CardLegs { get; init; }
+  public required IReadOnlyList<PayNowLegLine> PayNowLegs { get; init; }
+  public required string Fee { get; init; }
+  public required string Total { get; init; }
+  public required string Gross { get; init; }
+
+  // every leg was swallowed by the fee: nothing was paid out
+  public bool FeeOnly { get; init; }
+
+  public bool HasLegs => this.CardLegs.Count > 0 || this.PayNowLegs.Count > 0;
+
+  // null when there is nothing to report (no completed leg and no fee-absorbed leg)
+  public static WithdrawalCompletedEmailModel? From(Withdrawal withdrawal, IReadOnlyList<WithdrawalEmailLeg> legs)
+  {
+    var paid = legs
+      .Where(l => l.Status == WithdrawalEmailLegStatus.Completed && !l.AbsorbedByFee && l.Net > 0)
+      .ToArray();
+    if (paid.Length == 0)
+    {
+      // a withdrawal whose every leg was absorbed by the fee is complete too: tell the customer
+      var absorbed = legs.Where(l => l.AbsorbedByFee).ToArray();
+      var open = legs.Any(l => !l.AbsorbedByFee && l.Status is WithdrawalEmailLegStatus.Pending
+        or WithdrawalEmailLegStatus.Processing or WithdrawalEmailLegStatus.Failed);
+      if (absorbed.Length == 0 || open) return null;
+      var fee0 = absorbed.Sum(l => l.Fee);
+      return new WithdrawalCompletedEmailModel
+      {
+        CardLegs = [], PayNowLegs = [], Fee = Money(fee0), Total = Money(0), Gross = Money(fee0), FeeOnly = true,
+      };
+    }
+    var cardLegs = paid
+      .Where(l => l.Rail == WithdrawalEmailLegRail.Card)
+      .Select(l => new CardLegLine(CardLabel(l.CardBrand, l.CardLast4), Money(l.Net), StatementNote))
+      .ToArray();
+    var payNowLegs = paid
+      .Where(l => l.Rail == WithdrawalEmailLegRail.PayNow)
+      .Select(l => new PayNowLegLine(
+        (l.PayNowFullName ?? withdrawal.Principal.Record.PayeeName)?.Trim() ?? string.Empty,
+        MaskPhone(l.PayNowPhone ?? withdrawal.Principal.Record.PayNowNumber),
+        Money(l.Net)))
+      .ToArray();
+    // fee of every leg that was paid, swallowed by the fee, or switched to PayNow
+    // (contract v1.3: a switched card leg keeps its audit gross/fee/net but only
+    // its fee stays reserved; its money is the NEW PayNow leg, so its gross and
+    // net are ignored here). Cancelled and skipped legs carry no fee.
+    var fee = legs
+      .Where(l => l.Status is WithdrawalEmailLegStatus.Completed or WithdrawalEmailLegStatus.SwitchedToPayNow
+        || l.AbsorbedByFee)
+      .Sum(l => l.Fee);
+    var total = paid.Sum(l => l.Net);
+    return new WithdrawalCompletedEmailModel
+    {
+      CardLegs = cardLegs,
+      PayNowLegs = payNowLegs,
+      Fee = Money(fee),
+      Total = Money(total),
+      Gross = Money(total + fee),
+    };
+  }
+
+  public static string Money(decimal v) =>
+    Math.Round(v, 2, MidpointRounding.ToEven).ToString("0.00", CultureInfo.InvariantCulture);
+
+  // "visa" + "4242" -> "Visa •••• 4242". Brand is gateway text: only letters,
+  // digits, space and '-' survive; last4 must be exactly 4 digits.
+  public static string CardLabel(string? brand, string? last4)
+  {
+    var b = DisplayBrand(brand);
+    var l4 = last4 is { Length: 4 } && last4.All(char.IsAsciiDigit) ? last4 : null;
+    return (b, l4) switch
+    {
+      (not null, not null) => $"{b} •••• {l4}",
+      (not null, null) => $"{b} card",
+      (null, not null) => $"Card •••• {l4}",
+      _ => "Card",
+    };
+  }
+
+  private static string? DisplayBrand(string? brand)
+  {
+    if (string.IsNullOrWhiteSpace(brand)) return null;
+    var sb = new StringBuilder();
+    foreach (var c in brand.Trim())
+      if (char.IsAsciiLetterOrDigit(c) || c is ' ' or '-') sb.Append(c);
+    var clean = sb.ToString().Trim();
+    if (clean.Length == 0) return null;
+    if (clean.Length > 24) clean = clean[..24];
+    return clean.ToLowerInvariant() switch
+    {
+      "visa" => "Visa",
+      "mastercard" or "master" => "Mastercard",
+      "amex" or "americanexpress" or "american express" => "American Express",
+      "unionpay" => "UnionPay",
+      "jcb" => "JCB",
+      "discover" => "Discover",
+      "diners" or "dinersclub" => "Diners Club",
+      _ => char.ToUpperInvariant(clean[0]) + clean[1..].ToLowerInvariant(),
+    };
+  }
+
+  // stored "+65-91234567" (or a legacy bare number) -> "+65-****4567"
+  public static string MaskPhone(string? stored)
+  {
+    var digits = new string((stored ?? string.Empty).Where(char.IsAsciiDigit).ToArray());
+    return digits.Length >= 4 ? "+65-****" + digits[^4..] : "+65-****";
+  }
+}

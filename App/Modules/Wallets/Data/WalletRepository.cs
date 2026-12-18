@@ -31,7 +31,14 @@ public class WalletRepository(MainDbContext db, ILogger<WalletRepository> logger
 
   private async Task<LotState?> BeforeMoney(WalletData wallet)
   {
-    if (!PiecesEnabled) return null;
+    if (!PiecesEnabled)
+    {
+      if (PiecesStrictMode.Active)
+        throw new PiecesStrictViolationException("Strict piece mode requires App:WalletPiecesEnabled");
+      return null;
+    }
+    if (PiecesStrictMode.Active && wallet.PiecesBroken)
+      throw new PiecesStrictViolationException($"Wallet {wallet.Id} pieces are already broken; reconcile before moving money");
     if (global::System.Transactions.Transaction.Current == null && db.Database.CurrentTransaction == null)
     {
       pieces.Broken(wallet, "Money operation has no enclosing transaction");
@@ -53,6 +60,8 @@ public class WalletRepository(MainDbContext db, ILogger<WalletRepository> logger
 
   private async Task FinishMoney(WalletData wallet, LotState? state, WalletMutation? mutation, string operation, decimal amount, decimal collect = 0)
   {
+    if (PiecesEnabled && PiecesStrictMode.Active && state == null)
+      throw new PiecesStrictViolationException($"Wallet {wallet.Id} has no piece state for {operation}");
     if (PiecesEnabled) await pieces.Apply(wallet, state, mutation, operation, amount, collect);
     // A contextual operation is flushed by TransactionRepository.Create so the
     // ledger FK and every wallet/piece change commit in the same transaction.

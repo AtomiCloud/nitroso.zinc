@@ -1222,6 +1222,9 @@ namespace App.Migrations
                         .HasMaxLength(4096)
                         .HasColumnType("character varying(4096)");
 
+                    b.Property<DateTime?>("PayNowDetailsEmailClaimedAt")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<string>("PayNowNumber")
                         .IsRequired()
                         .HasMaxLength(64)
@@ -1283,6 +1286,9 @@ namespace App.Migrations
                         .HasDefaultValueSql("'[]'::jsonb");
 
                     b.Property<DateTime?>("SyncedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("UpgradeCancelEmailClaimedAt")
                         .HasColumnType("timestamp with time zone");
 
                     b.Property<bool>("Verified")

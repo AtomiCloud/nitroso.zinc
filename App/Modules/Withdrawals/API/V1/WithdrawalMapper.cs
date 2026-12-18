@@ -33,6 +33,7 @@ public static class WithdrawalMapper
     {
       WithdrawalMethod.PayNow => "PayNow",
       WithdrawalMethod.CardRefund => "CardRefund",
+      WithdrawalMethod.Pieces => "Pieces",
       _ => throw new ArgumentOutOfRangeException(nameof(method), method, null),
     };
 
@@ -48,7 +49,7 @@ public static class WithdrawalMapper
   public static WithdrawalRecordRes ToRes(this WithdrawalRecord record) =>
     new(record.Amount, record.PayNowNumber, record.Method.ToRes());
 
-  public static WithdrawalRefundRes ToRes(this WithdrawalRefundFragment fragment) =>
+  public static WithdrawalRefundRes ToRes(this WithdrawalRefundFragment fragment, bool includePayoutDiagnostics = false) =>
     new(
       fragment.PaymentIntentId,
       fragment.AirwallexRefundId,
@@ -57,7 +58,7 @@ public static class WithdrawalMapper
       fragment.CreatedAt,
       fragment.SettledAt,
       fragment.AcquirerReferenceNumber,
-      fragment.LastError,
+      includePayoutDiagnostics ? fragment.LastError : null,
       fragment.GatewayStatus,
       fragment.GatewayCheckedAt
     );
@@ -77,9 +78,12 @@ public static class WithdrawalMapper
       w.Complete?.ToRes(),
       w.Payout?.ToRes(includePayoutDiagnostics),
       w.Record.PayeeName,
-      w.PayoutReceipt == null || w.Payout?.PostSettlementFailure == true
+      w.Flow == WithdrawalFlow.Pieces || w.PayoutReceipt == null || w.Payout?.PostSettlementFailure == true
         || w.Payout?.GatewayStatus is "FAILED" or "CANCELLED" or "REJECTED" or "RETURNED"
-        ? null : new PayoutReceiptRes(w.PayoutReceipt, null)
+        ? null : new PayoutReceiptRes(w.PayoutReceipt, null),
+      w.Flow.ToString(), w.QuoteHash, w.SyncedAt, w.Verified,
+      includePayoutDiagnostics ? w.SyncDiff.Select(d => new WithdrawalSyncDiffRes(d.LotId, d.Field, d.Before, d.After)).ToArray() : null,
+      w.Record.PayeeName, w.Record.PayNowNumber, w.ManualReason, w.ClientRequestId
     );
 
   public static WithdrawalRes ToRes(this Withdrawal w, bool includePayoutDiagnostics = false) =>
@@ -88,8 +92,29 @@ public static class WithdrawalMapper
       w.User.ToRes(),
       w.Completer?.ToRes(),
       w.Wallet.ToRes(),
-      w.Refunds.Select(x => x.ToRes())
-    );
+      w.Refunds.Select(x => x.ToRes(includePayoutDiagnostics))
+    ) { Legs = w.Principal.Flow == WithdrawalFlow.Legacy ? [] : w.Principal.Legs.Select(l => l.ToRes(includePayoutDiagnostics, w.Principal.Record)).ToArray() };
+
+  public static WithdrawalLegRes ToRes(this WithdrawalLeg leg, bool includePayoutDiagnostics = false, WithdrawalRecord? record = null) =>
+    new(leg.Id, leg.Rail.ToString(), leg.Status.ToString(), leg.AbsorbedByFee,
+      WithdrawalPiecesMapper.Money(leg.Gross), WithdrawalPiecesMapper.Money(leg.Fee), WithdrawalPiecesMapper.Money(leg.Net),
+      leg.Verified, leg.Rail != WithdrawalLegRail.Card || leg.Card == null ? null : new PieceCardRes(leg.Card.Brand, leg.Card.Last4),
+      leg.Slices.Select(s => new WithdrawalLegSliceRes(s.LotId, WithdrawalPiecesMapper.Money(s.Amount), s.Source.ToString(), s.PieceCreatedAt)).ToArray(),
+      leg.Rail == WithdrawalLegRail.Card ? leg.Refund?.ToRes(includePayoutDiagnostics) : null,
+      leg.Rail == WithdrawalLegRail.PayNow && leg.Payout is { } payout
+        ? payout.ToRes(includePayoutDiagnostics) with { DefinitivelyFailed = leg.DefinitivelyFailed } : null,
+      leg.DefinitivelyFailed, leg.CompletedAt, LegReceipt(leg),
+      leg.RailChanged, leg.RailChangedReason, leg.IsExecutable(DateTime.UtcNow), leg.RedrivableUntil(),
+      leg.PostSettlementFailure || leg.Payout?.PostSettlementFailure == true,
+      leg.Rail == WithdrawalLegRail.PayNow ? new PayNowBeneficiaryRes(leg.PayNowFullName ?? record?.PayeeName, leg.PayNowPhone ?? record?.PayNowNumber) : null);
+
+  private static PayoutReceiptRes? LegReceipt(WithdrawalLeg leg)
+  {
+    if (leg.Receipt is { } manual) return new PayoutReceiptRes(manual, null);
+    if (leg.PostSettlementFailure || leg.Payout?.PostSettlementFailure == true
+      || leg.Payout?.GatewayStatus?.ToUpperInvariant() is "FAILED" or "CANCELLED" or "REJECTED" or "RETURNED") return null;
+    return leg.PayoutReceipt is { } pdf ? new PayoutReceiptRes(pdf, null) : null;
+  }
 
   public static string ToRes(this RefundMatchVerdict verdict) =>
     verdict switch

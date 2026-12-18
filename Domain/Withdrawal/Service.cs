@@ -19,7 +19,9 @@ public class WithdrawalService(
   IRefundGateway refundGateway,
   IWithdrawalSettingsRepository settingsRepo,
   IWithdrawalSettlementEffects? settlementEffects = null,
-  IWithdrawalPayoutLock? payoutLock = null
+  IWithdrawalPayoutLock? payoutLock = null,
+  IWithdrawalLegService? legService = null,
+  Domain.Withdrawal.Pieces.IWithdrawalPiecesConfig? piecesConfig = null
 ) : IWithdrawalService
 {
   private const int DefaultRefundWindowDays = IWithdrawalService.DefaultRefundWindowDays;
@@ -52,6 +54,9 @@ public class WithdrawalService(
     int refundWindowDays = DefaultRefundWindowDays
   )
   {
+    if (piecesConfig?.Enabled == true || record.Method == WithdrawalMethod.Pieces)
+      return Task.FromResult<Result<WithdrawalPrincipal>>(new WithdrawalPiecesException(
+        "withdrawal_flow_upgraded", 400, "Choose the pieces to withdraw and request a quote."));
     // PayNow pays a named account holder: the customer must give the payee's
     // full legal name up front (stored, then used at approval unless an admin
     // overrides it). Card refunds return to the funding cards, so any name is
@@ -230,9 +235,11 @@ public class WithdrawalService(
     return byIntent;
   }
 
-  public Task<Result<WithdrawalPrincipal>> Cancel(Guid id, string userId, string note)
+  public async Task<Result<WithdrawalPrincipal>> Cancel(Guid id, string userId, string note)
   {
-    return transactionManager.Start(
+    var routed = await RouteLegs(id, s => s.Cancel(id, userId, note));
+    if (routed != null) return routed.Value;
+    return await transactionManager.Start(
       () =>
         repo.Get(id, userId)
           .NullToError(id.ToString())
@@ -265,6 +272,8 @@ public class WithdrawalService(
   // verified at the gateway that no money left, so refunding is safe.
   public async Task<Result<WithdrawalPrincipal>> Reject(Guid id, string completerId, string note)
   {
+    var routed = await RouteLegs(id, s => s.Reject(id, completerId, note));
+    if (routed != null) return routed.Value;
     var read = await repo.Get(id, null).NullToError(id.ToString());
     if (read.IsFailure()) return read.FailureOrDefault();
     var current = read.SuccessOrDefault();
@@ -332,6 +341,8 @@ public class WithdrawalService(
     Stream receipt
   )
   {
+    var routed = await RouteLegs(id, _ => RefuseWholePieces("Use mark-paid on the definitively failed leg."));
+    if (routed != null) return routed.Value;
     var read = await repo.Get(id, null).NullToError(id.ToString());
     if (read.IsFailure())
       return read.FailureOrDefault();
@@ -428,6 +439,8 @@ public class WithdrawalService(
     bool byMachine = false
   )
   {
+    var routed = await RouteLegs(id, s => s.Approve(id, payeeName));
+    if (routed != null) return routed.Value;
     // Phase 1 (claim): Pending -> Processing with a fresh attempt number, in
     // ONE transaction so two concurrent approves can never both claim the
     // withdrawal. A withdrawal already Processing WITHOUT a confirmation
@@ -834,6 +847,11 @@ public class WithdrawalService(
     string? acquirerReferenceNumber = null
   )
   {
+    var routed = await RouteLegs(id, s =>
+      WithdrawalLegRequestId.TryParse(requestId, out var withdrawalId, out var legNo, out var legAttempt) && withdrawalId == id
+        ? s.ObserveRefund(id, legNo, legAttempt, refundId, PayoutOutcome.Settled, "SETTLED", acquirerReferenceNumber)
+        : RefuseWholePieces("A valid leg request identifier is required to settle this refund."));
+    if (routed != null) return routed.Value;
     // Step 1 (own transaction): record the evidence. The settlement is real
     // money regardless of any staleness fencing below — committing it first
     // means a stale event's rollback can never erase what actually happened,
@@ -965,6 +983,12 @@ public class WithdrawalService(
     string? acquirerReferenceNumber
   )
   {
+    if (WithdrawalLegRequestId.TryParse(requestId, out var legWithdrawal, out var legNo, out var legAttempt))
+    {
+      if (legService == null) return new WithdrawalPiecesException("pieces_not_enabled", 400, "Withdrawal leg handling is unavailable.");
+      return await legService.ObserveRefund(legWithdrawal, legNo, legAttempt, refundId,
+        PayoutOutcome.InFlight, gatewayStatus, acquirerReferenceNumber).Then(_ => new Unit(), Errors.MapNone);
+    }
     var read = await refundRepo.GetByRequestId(requestId);
     if (read.IsFailure())
       return read.FailureOrDefault();
@@ -996,6 +1020,11 @@ public class WithdrawalService(
     int? attempt
   )
   {
+    var routed = await RouteLegs(id, s =>
+      WithdrawalLegRequestId.TryParse(requestId, out var withdrawalId, out var legNo, out var legAttempt) && withdrawalId == id
+        ? s.ObserveRefund(id, legNo, legAttempt, refundId, PayoutOutcome.Failed, "FAILED")
+        : RefuseWholePieces("A valid leg request identifier is required to fail this refund."));
+    if (routed != null) return routed.Value;
     // Step 1 (own transaction): record the terminal failure. The fragment
     // releases its claim on the funding payment's refundable amount, and the
     // evidence survives any staleness fencing below.
@@ -1077,6 +1106,8 @@ public class WithdrawalService(
     string? completerId = null
   )
   {
+    var routed = await RouteLegs(id, _ => RefuseWholePieces("A leg identifier is required to settle a pieces withdrawal."));
+    if (routed != null) return routed.Value;
     var result = await transactionManager.Start(
       () =>
         repo.Get(id, null)
@@ -1175,9 +1206,11 @@ public class WithdrawalService(
   // on the Airwallex dashboard, an admin finalizes it through the same
   // idempotent path the webhook would have taken (the transactional guard
   // still prevents any race with a late webhook).
-  public Task<Result<WithdrawalPrincipal>> ForceCompletePayout(Guid id, string completerId)
+  public async Task<Result<WithdrawalPrincipal>> ForceCompletePayout(Guid id, string completerId)
   {
-    return repo.Get(id, null)
+    var routed = await RouteLegs(id, s => s.Reconcile(id));
+    if (routed != null) return routed.Value;
+    return await repo.Get(id, null)
       .NullToError(id.ToString())
       .ThenAwait(w =>
       {
@@ -1243,6 +1276,8 @@ public class WithdrawalService(
   // moves money itself.
   public async Task<Result<WithdrawalPrincipal>> Reconcile(Guid id, bool countInconclusive = true)
   {
+    var routed = await RouteLegs(id, s => s.Reconcile(id));
+    if (routed != null) return routed.Value;
     var read = await repo.Get(id, null).NullToError(id.ToString());
     if (read.IsFailure())
       return read.FailureOrDefault();
@@ -1535,6 +1570,8 @@ public class WithdrawalService(
   // GuardCardRequeue, which asks the gateway before anything is written.
   public async Task<Result<WithdrawalPrincipal>> Requeue(Guid id)
   {
+    var routed = await RouteLegs(id, _ => RefuseWholePieces("Resolve the individual failed leg; whole-withdrawal requeue is unsafe."));
+    if (routed != null) return routed.Value;
     var read = await repo.Get(id, null).NullToError(id.ToString());
     if (read.IsFailure())
       return read.FailureOrDefault();
@@ -1859,6 +1896,8 @@ public class WithdrawalService(
   public async Task<Result<WithdrawalPrincipal>> RecordPayoutProgress(
     Guid id, int? attempt, string? transferId, string? gatewayStatus, string? lastError = null)
   {
+    var routed = await RouteLegs(id, _ => RefuseWholePieces("A leg identifier is required to update a pieces payout."));
+    if (routed != null) return routed.Value;
     await using var held = payoutLock != null && gatewayStatus is "FAILED" or "CANCELLED" or "REJECTED" or "RETURNED"
       ? await payoutLock.Lock(id) : null;
     return await transactionManager.Start(() => repo.Get(id, null).NullToError(id.ToString()).ThenAwait(w =>
@@ -1887,6 +1926,8 @@ public class WithdrawalService(
 
   public async Task<Result<WithdrawalPrincipal>> FailPayout(Guid id, string reason, int? attempt)
   {
+    var routed = await RouteLegs(id, _ => RefuseWholePieces("A leg identifier is required to fail a pieces payout."));
+    if (routed != null) return routed.Value;
     // Park without collecting or releasing reserve. The admin can explicitly
     // requeue a provably dead transfer, or complete a verified manual payment.
     await using var held = payoutLock == null ? null : await payoutLock.Lock(id);
@@ -1941,9 +1982,26 @@ public class WithdrawalService(
   private static Task<Result<WithdrawalPrincipal>> Stale(string message) =>
     Task.FromResult((Result<WithdrawalPrincipal>)new StalePayoutEventException(message));
 
-  public Task<Result<Unit?>> Delete(Guid id)
+  private static Task<Result<WithdrawalPrincipal>> RefuseWholePieces(string detail) =>
+    Task.FromResult<Result<WithdrawalPrincipal>>(new WithdrawalPiecesException("leg_required", 409, detail));
+
+  private async Task<Result<WithdrawalPrincipal>?> RouteLegs(Guid id,
+    Func<IWithdrawalLegService, Task<Result<WithdrawalPrincipal>>> action)
   {
-    return repo.Delete(id);
+    var read = await repo.Get(id, null);
+    if (read.IsFailure()) return (Result<WithdrawalPrincipal>)read.FailureOrDefault();
+    if (read.Get()?.Principal.Flow == WithdrawalFlow.Pieces)
+      return legService == null ? await RefuseWholePieces("Withdrawal leg handling is unavailable.") : await action(legService);
+    return null;
+  }
+
+  public async Task<Result<Unit?>> Delete(Guid id)
+  {
+    var read = await repo.Get(id, null);
+    if (read.IsFailure()) return read.FailureOrDefault();
+    if (read.Get()?.Principal.Flow == WithdrawalFlow.Pieces)
+      return new WithdrawalPiecesException("withdrawal_evidence_required", 409, "Pieces withdrawal evidence must be retained.");
+    return await repo.Delete(id);
   }
 
   public Task<Result<WithdrawalSettingsRecord>> GetCurrentSettings()

@@ -4,8 +4,13 @@ namespace App.Error.V1;
 
 // Problem of the withdrawal-by-pieces endpoints; `code` is the contract's
 // problem code (piece_not_found, amount_invalid, pieces_not_enabled, ...)
-public class WithdrawalPiecesProblem(string code, string detail) : IDomainProblem
+public class WithdrawalPiecesProblem(string code, string detail,
+  App.Modules.Withdrawals.API.V1.WithdrawalQuoteRes? quote = null, Guid? withdrawalId = null) : IDomainProblem
 {
+  [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  public Guid? WithdrawalId => withdrawalId;
+  [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  public App.Modules.Withdrawals.API.V1.WithdrawalQuoteRes? Quote => quote;
   [JsonIgnore] public string Id => code;
   [JsonIgnore] public string Title => "Withdrawal pieces problem";
   [JsonIgnore] public string Version => "v1";

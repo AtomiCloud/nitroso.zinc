@@ -81,7 +81,7 @@ public class CreateWithdrawalReqValidatorTests
   [InlineData("PayNow", "91234567", null)]
   [InlineData("CardRefund", null, "Jane Tan")]
   public void Payee_name_does_not_fail_request_validation(string method, string? payNow, string? name) =>
-    validator.Validate(new CreateWithdrawalReq(100m, payNow, method, name)).IsValid.Should().BeTrue();
+    validator.Validate(new CreateWithdrawalReq(100m, payNow, method, PayeeName: name)).IsValid.Should().BeTrue();
 
   [Fact]
   public void Payee_name_binds_from_camel_case_json_and_reaches_the_paynow_record()
@@ -96,7 +96,7 @@ public class CreateWithdrawalReqValidatorTests
 
   [Fact]
   public void Card_refund_request_drops_any_payee_name() =>
-    new CreateWithdrawalReq(100m, null, "CardRefund", "Jane Tan").ToDomain().PayeeName.Should().BeNull();
+    new CreateWithdrawalReq(100m, null, "CardRefund", PayeeName: "Jane Tan").ToDomain().PayeeName.Should().BeNull();
 
   [Fact]
   public void Legacy_body_without_payee_name_still_binds() =>

@@ -63,6 +63,18 @@ public class WithdrawalPiecesApiTests
   private static IDomainProblem? Problem(WithdrawalController c) =>
     c.HttpContext.Items["DomainProblemContext"] as IDomainProblem;
 
+  [Theory]
+  [InlineData(false, "pieces_not_enabled")]
+  [InlineData(true, "amount_invalid")]
+  public async Task Null_create_pick_is_a_problem_response_and_feature_gate_runs_before_projection(bool enabled, string code)
+  {
+    var c = Controller("customer");
+    var req = new CreateWithdrawalReq(Picks: new QuotePickReq[] { null! }, ClientRequestId: Guid.NewGuid());
+    var result = await c.CreatePieces(req, null!, new FakePiecesConfig { Enabled = enabled });
+    (result.Result as StatusCodeResult)!.StatusCode.Should().Be(400);
+    Problem(c).Should().BeOfType<WithdrawalPiecesProblem>().Which.Code.Should().Be(code);
+  }
+
   [Fact]
   public async Task Pieces_json_has_exactly_the_contract_shape()
   {

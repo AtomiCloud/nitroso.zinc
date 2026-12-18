@@ -1,0 +1,149 @@
+using App.Modules.Withdrawals.Data;
+using App.StartUp.Database;
+using CSharp_Result;
+using Domain;
+using Domain.Exceptions;
+using Domain.Payment;
+using Domain.Transaction;
+using Domain.Wallet;
+using Domain.Wallet.Lots;
+using Domain.Withdrawal;
+using Domain.Withdrawal.Pieces;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
+using UnitTest.Wallets;
+using UnitTest.Withdrawals.Pieces;
+
+
+namespace UnitTest.Withdrawals;
+
+// Shared rig for the real-Postgres service tests (Z6b create/cancel, Z6c execution): the REAL
+// WithdrawalLegService, WithdrawalPiecesService, quoter and every repository (wallet, transaction,
+// withdrawal, leg, pieces, refund) on a throwaway Unix-socket PostgreSQL; opt-in with
+// ZINC_TEST_POSTGRES_BIN. Only gateways, storage, per-user sync and withdrawal settings are fakes.
+// Synthetic rows only. Every call builds a fresh DbContext + service graph, like one request scope.
+public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
+{
+  private protected readonly WalletPiecesLivePostgres pg = postgres;
+  private protected readonly LegLiveKit kit = new(postgres);
+
+
+  private protected sealed class Rig(WithdrawalLegLiveBase t, Guid wallet, string user)
+  {
+    public Guid Wallet { get; } = wallet;
+    public string User { get; } = user;
+    public LegGateway Gateway { get; } = new();
+    public FakePiecesConfig Config { get; } = new();
+    public Dictionary<string, decimal> Captured { get; } = [];
+    public WithdrawalSettingsRecord? Settings { get; set; } = new() { CardRefundEnabled = true, PayNowMode = PayNowMode.Enabled, SweepEnabled = false };
+    public Func<Task>? BeforeSettings { get; set; }
+
+    public async Task<LegLiveKit.Fund> Card(decimal amount)
+    {
+      var fund = await t.kit.Deposit(Wallet, amount, LotSource.Card);
+      Captured[fund.Intent!] = amount;
+      return fund;
+    }
+    public Task<LegLiveKit.Fund> PayNow(decimal amount) => t.kit.Deposit(Wallet, amount, LotSource.PayNow);
+
+    private sealed class HookSettings(Rig rig) : IWithdrawalSettingsRepository
+    {
+      public async Task<Result<WithdrawalSettingsPrincipal?>> GetCurrent()
+      {
+        if (rig.BeforeSettings != null) await rig.BeforeSettings();
+        return await new LegSettings(rig.Settings).GetCurrent();
+      }
+      public Task<Result<WithdrawalSettingsPrincipal>> Create(WithdrawalSettingsRecord record) => throw new NotSupportedException();
+    }
+
+    // one fresh DbContext + service graph per call, like one request scope
+    public (IWithdrawalLegService Svc, IWithdrawalPiecesService Pieces, MainDbContext Db) Build()
+    {
+      var db = t.pg.Context();
+      var piecesRepo = new WithdrawalPiecesRepository(db, NullLogger<WithdrawalPiecesRepository>.Instance);
+      var sync = new FakePiecesSync {
+        Answer = intents => new PiecesSyncResult {
+          SyncedAt = DateTime.UtcNow, Verified = Verified,
+          Facts = intents.ToDictionary(i => i, i => new GatewayIntentFact {
+            IntentId = i, Status = "SUCCEEDED", Verified = Verified, CapturedAmount = Captured[i],
+            Refunds = Gateway.Refunds.Where(r => r.Value.PaymentIntentId == i).Select(r => new GatewayRefundFact {
+              Amount = r.Value.Amount, Status = "ACCEPTED", Id = r.Key, RequestId = r.Value.RequestId }).ToArray(),
+          }),
+        },
+      };
+      var settings = new HookSettings(this);
+      var fees = new App.Modules.Withdrawals.FeeCalculator(new FakeFees(PieceFixtures.TwoAndHalf));
+      var pieces = new WithdrawalPiecesService(piecesRepo, sync, settings, fees, Config);
+      var svc = new WithdrawalLegService(t.kit.Legs(db), pieces, piecesRepo, sync, Config, t.kit.Wallets(db), t.kit.Txs(db),
+        LegLiveKit.Generator, t.kit.Manager, new WithdrawalRefundRepository(db, NullLogger<WithdrawalRefundRepository>.Instance),
+        Gateway, Gateway, Gateway, new LegSettings(Settings),
+        new WithdrawalRepository(db, NullLogger<WithdrawalRepository>.Instance));
+      return (svc, pieces, db);
+    }
+    public bool Verified { get; set; } = true;
+
+    public async Task<WithdrawalPrincipal> Create(params (LegLiveKit.Fund Piece, decimal Amount)[] picks) =>
+      Ok(await TryCreate(null, picks));
+
+    public async Task<Result<WithdrawalPrincipal>> TryCreate(string? name, params (LegLiveKit.Fund Piece, decimal Amount)[] picks)
+    {
+      var asked = picks.Select(p => new QuotePick(p.Piece.Lot, p.Amount)).ToArray();
+      var (svc, pieces, db) = Build();
+      await using var _ = db;
+      var quote = (await pieces.Quote(User, asked, true)).Get();
+      var withPayNow = quote.NeedsPayNowDetails;
+      return await svc.Create(User, new CreatePiecesWithdrawal(asked, quote.QuoteHash,
+        withPayNow ? "  TAN AH KOW " : null, withPayNow ? "+65 9123 4567" : null, Guid.NewGuid()));
+    }
+
+    public async Task<Result<WithdrawalPrincipal>> Run(Func<IWithdrawalLegService, Task<Result<WithdrawalPrincipal>>> call)
+    {
+      var (svc, _, db) = Build();
+      await using var _ = db;
+      return await call(svc);
+    }
+
+    public async Task<WithdrawalPrincipal> Do(Func<IWithdrawalLegService, Task<Result<WithdrawalPrincipal>>> call) => Ok(await Run(call));
+
+    public static WithdrawalPrincipal Ok(Result<WithdrawalPrincipal> r)
+    {
+      r.IsSuccess().Should().BeTrue(r.FailureOrDefault()?.ToString());
+      return r.Get();
+    }
+
+    public async Task<WithdrawalPrincipal> Read(Guid id)
+    {
+      await using var db = t.pg.Context();
+      var read = await new WithdrawalRepository(db, NullLogger<WithdrawalRepository>.Instance).Get(id, null);
+      return read.Get()!.Principal;
+    }
+
+    public async Task Settle(Guid id, int legNo)
+    {
+      var leg = (await Read(id)).Legs.Single(l => l.LegNo == legNo);
+      if (leg.Rail == WithdrawalLegRail.Card)
+        await Do(s => s.ObserveRefund(id, legNo, leg.Attempt, LegGateway.RefundId(leg.GetRequestId()), PayoutOutcome.Settled, "SETTLED", "ARN-1"));
+      else
+        await Do(s => s.ObservePayout(id, legNo, leg.Attempt, LegGateway.TransferId(leg.GetRequestId()), PayoutOutcome.Settled, "PAID"));
+    }
+
+  }
+
+  private protected async Task<Rig> NewRig()
+  {
+    var (wallet, user) = await kit.NewWallet();
+    return new Rig(this, wallet, user);
+  }
+
+  private protected static string Code(Result<WithdrawalPrincipal> r) => r.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Subject.Code;
+
+  private protected async Task<(decimal Net, decimal Fee, int Completes, int Fees)> Ledger(Guid wallet)
+  {
+    var books = await kit.Books(wallet);
+    return (books.Rows.Where(t => t.TransactionType == (short)TransactionType.WithdrawComplete).Sum(t => t.Amount),
+      books.Rows.Where(t => t.TransactionType == (short)TransactionType.WithdrawFee).Sum(t => t.Amount),
+      books.Rows.Count(t => t.TransactionType == (short)TransactionType.WithdrawComplete),
+      books.Rows.Count(t => t.TransactionType == (short)TransactionType.WithdrawFee));
+  }
+}

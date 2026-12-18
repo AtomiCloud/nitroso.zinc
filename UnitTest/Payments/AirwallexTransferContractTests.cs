@@ -55,7 +55,8 @@ public class AirwallexTransferContractTests
     AirwallexPayoutGateway.BuildRequest(new PayoutRequest
     {
       RequestId = "6cd344e4-73e0-40a9-9500-dc96697a467e-2",
-      Amount = 1.00m,
+      // as Postgres numeric hands it back: the column scale, not 2
+      Amount = 1.00000000m,
       PayNowNumber = "+65 8000 0000",
       PayeeName = "TAN AH KOW",
       Reference = "BUNNYBOOKER WITHDRAWAL $1.00 MINUS 0% FEES 6cd344e4-73e0-40a9-9500-dc96697a467e",
@@ -84,6 +85,70 @@ public class AirwallexTransferContractTests
       """;
     Canon(call.Body!).Should().Be(Canon(expected));
   }
+
+  // validation_failed 011 on transfer_amount (BB staging S$1, 2026-12-19): the body carried 1.00000000
+  [Theory]
+  [InlineData("1.00000000", "1.00")]
+  [InlineData("1", "1.00")]
+  [InlineData("9.6", "9.60")]
+  [InlineData("9.60000000", "9.60")]
+  [InlineData("12176.89", "12176.89")]
+  [InlineData("0.01", "0.01")]
+  public async Task Every_amount_sent_to_Airwallex_has_exactly_two_decimals(string stored, string wire)
+  {
+    var amount = decimal.Parse(stored, System.Globalization.CultureInfo.InvariantCulture);
+    var (client, rec) = Make();
+    await client.CreateTransfer(AirwallexPayoutGateway.BuildRequest(new PayoutRequest
+    {
+      RequestId = "r-1", Amount = amount, PayNowNumber = "80000000", PayeeName = "TAN AH KOW", Reference = "R", Remarks = "R",
+    }));
+    await client.CreateRefund(new AirwallexCreateRefundReq { RequestId = "rf-1", PaymentIntentId = "int_1", Amount = amount, Reason = "R" });
+    await client.CreateIntent(new AirwallexCreateIntentReq { RequestId = Guid.NewGuid(), Amount = amount, Currency = "SGD", MerchantOrderId = Guid.NewGuid() });
+
+    rec.Calls.Should().HaveCount(3);
+    rec.Calls[0].Body.Should().Contain($"\"transfer_amount\":{wire},");
+    rec.Calls[1].Body.Should().Contain($"\"amount\":{wire},");
+    rec.Calls[2].Body.Should().Contain($"\"amount\":{wire},");
+    foreach (var c in rec.Calls)
+      System.Text.RegularExpressions.Regex.Matches(c.Body!, @"""(?:transfer_)?amount"":(-?[0-9.]+)")
+        .Should().ContainSingle().Which.Groups[1].Value.Should().MatchRegex(@"\A[0-9]+\.[0-9]{2}\z");
+  }
+
+  [Theory]
+  [InlineData("1.005")]
+  [InlineData("0.001")]
+  [InlineData("0")]
+  [InlineData("-1")]
+  public async Task A_payout_with_sub_cent_or_non_positive_amount_is_refused_before_anything_is_sent(string stored)
+  {
+    var (client, rec) = Make();
+    var result = await new AirwallexPayoutGateway(client).CreatePayout(new PayoutRequest
+    {
+      RequestId = "r-1", Amount = decimal.Parse(stored, System.Globalization.CultureInfo.InvariantCulture),
+      PayNowNumber = "80000000", PayeeName = "TAN AH KOW", Reference = "R", Remarks = "R",
+    });
+    result.IsFailure().Should().BeTrue();
+    result.FailureOrDefault().Should().BeOfType<Domain.Exceptions.PayoutRejectedException>();
+    rec.Calls.Should().BeEmpty();
+  }
+
+  [Theory]
+  [InlineData("1.005")]
+  [InlineData("0")]
+  public async Task A_refund_with_sub_cent_or_non_positive_amount_is_refused_before_anything_is_sent(string stored)
+  {
+    var (client, rec) = Make();
+    var result = await new AirwallexRefundGateway(client).CreateRefund(new RefundRequest
+    {
+      RequestId = "rf-1", PaymentIntentId = "int_1", Amount = decimal.Parse(stored, System.Globalization.CultureInfo.InvariantCulture),
+    });
+    result.IsFailure().Should().BeTrue();
+    rec.Calls.Should().BeEmpty();
+  }
+
+  [Fact]
+  public void The_converter_refuses_sub_cent_amounts_instead_of_rounding() =>
+    FluentActions.Invoking(() => AirwallexMoney.Format(1.005m)).Should().Throw<InvalidOperationException>();
 
   [Fact]
   public async Task Transfer_lookups_use_the_same_pinned_version()

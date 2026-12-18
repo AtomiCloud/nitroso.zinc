@@ -45,8 +45,11 @@ public class WithdrawalCardRefundTests
     public required FakePayoutGateway PayNowGateway { get; init; }
   }
 
-  private static Harness Make(Withdrawal? withdrawal, decimal? minimum = null)
+  private static Harness Make(Withdrawal? withdrawal, decimal? minimum = null, decimal? usable = null)
   {
+    // usable: the wallet's whole usable balance (the legacy minimum is waived for exactly that amount)
+    if (usable != null && withdrawal != null)
+      withdrawal = withdrawal with { Wallet = withdrawal.Wallet with { Record = withdrawal.Wallet.Record with { Usable = usable.Value } } };
     var repo = new FakeWithdrawalRepository(withdrawal);
     var wallet = new FakeWalletRepository(withdrawal);
     var txn = new FakeTransactionRepository();
@@ -357,6 +360,49 @@ public class WithdrawalCardRefundTests
 
     below.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Which.Code.Should().Be("amount_below_minimum");
     at.IsSuccess().Should().BeTrue();
+  }
+
+  // owner decision: the WHOLE usable balance may be withdrawn even when it is under the minimum
+  [Theory]
+  [InlineData(WithdrawalMethod.PayNow)]
+  [InlineData(WithdrawalMethod.CardRefund)]
+  public async Task Create_of_the_whole_usable_balance_is_accepted_even_under_the_minimum(WithdrawalMethod method)
+  {
+    var h = Make(WithdrawalWith(WithdrawStatus.Pending, method), usable: 0.40m);
+    h.Refunds.FundingPayments = [Payment(200m, 10)];
+
+    var result = await h.Service.Create("user-1", LegacyRecord(method, 0.40m));
+
+    result.IsSuccess().Should().BeTrue(result.FailureOrDefault()?.ToString());
+    h.Wallet.PrepareWithdrawCalls.Should().Be(1);
+  }
+
+  [Theory]
+  [InlineData(WithdrawalMethod.PayNow)]
+  [InlineData(WithdrawalMethod.CardRefund)]
+  public async Task Create_of_a_partial_amount_under_the_minimum_is_still_refused(WithdrawalMethod method)
+  {
+    var h = Make(WithdrawalWith(WithdrawStatus.Pending, method), usable: 5.00m);
+    h.Refunds.FundingPayments = [Payment(200m, 10)];
+
+    var result = await h.Service.Create("user-1", LegacyRecord(method, 0.40m));
+
+    result.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Which.Code.Should().Be("amount_below_minimum");
+    h.Wallet.PrepareWithdrawCalls.Should().Be(0);
+    h.Txn.Records.Should().BeEmpty();
+  }
+
+  // the whole-balance exception waives only the minimum: the card rail still needs its refundable pool
+  [Fact]
+  public async Task Create_of_the_whole_usable_balance_by_card_still_has_to_fit_the_refundable_pool()
+  {
+    var h = Make(WithdrawalWith(WithdrawStatus.Pending, WithdrawalMethod.CardRefund), usable: 0.40m);
+    h.Refunds.FundingPayments = [Payment(0.10m, 10)];
+
+    var result = await h.Service.Create("user-1", LegacyRecord(WithdrawalMethod.CardRefund, 0.40m));
+
+    result.FailureOrDefault().Should().BeOfType<InsufficientRefundablePoolException>();
+    h.Wallet.PrepareWithdrawCalls.Should().Be(0);
   }
 
   // #16: legacy create accepted any positive precision / size

@@ -95,10 +95,13 @@ public static class WithdrawalSources
   //   amount_invalid           amount <= 0, more than 2 decimals, or absurdly large
   //   source_not_found         no card source with that key holds money
   //   amount_exceeds_available amount > what the source holds (data.available)
+  //   amount_below_minimum     amount < `minimum`, unless it is the source's whole withdrawable
+  //                            amount (a leftover under the minimum may be withdrawn in full)
   public static Result<(WithdrawalSource Source, ImmutableArray<QuotePick> Picks)> Allocate(
     IEnumerable<WithdrawablePiece> all,
     string? sourceKey,
-    decimal amount
+    decimal amount,
+    decimal minimum = 0m
   )
   {
     var shape = CheckAmount(amount);
@@ -131,6 +134,8 @@ public static class WithdrawalSources
     if (amount > available)
       return new WithdrawalPiecesException(PiecesProblem.AmountExceedsAvailable, 400,
         $"{amount:0.00} exceeds the {available:0.00} available in this source.", available: available);
+    var min = CheckAmount(amount, minimum, available);
+    if (min.IsFailure()) return min.FailureOrDefault()!;
 
     var picks = ImmutableArray.CreateBuilder<QuotePick>();
     var left = amount;
@@ -151,14 +156,19 @@ public static class WithdrawalSources
   // single-source and picks) and of the stored amount at approve / manual complete:
   //   amount_invalid           <= 0 or more than 2 decimals
   //   amount_exceeds_available more than MaxPick (no wallet can hold it)
-  //   amount_below_minimum     below `minimum` (pass 0 to skip: stored historic rows)
-  public static Result<decimal> CheckAmount(decimal amount, decimal minimum = 0m)
+  //   amount_below_minimum     below `minimum` (pass 0 to skip: stored historic rows), UNLESS
+  //                            `amount` is exactly `available` - the WHOLE remaining balance of
+  //                            what this withdrawal can draw on (a source / everything withdrawable
+  //                            / the wallet's usable balance, per path). A leftover under the
+  //                            minimum can always be withdrawn in full, so nobody's money is
+  //                            stranded; any partial amount below it stays refused (no splitting)
+  public static Result<decimal> CheckAmount(decimal amount, decimal minimum = 0m, decimal? available = null)
   {
     if (amount <= 0m || decimal.Round(amount, 2, MidpointRounding.ToEven) != amount)
       return Problem(PiecesProblem.AmountInvalid, 400, "The amount must be greater than 0 with at most 2 decimal places.");
     if (amount > WithdrawalQuoter.MaxPick)
       return Problem(PiecesProblem.AmountExceedsAvailable, 400, $"{amount} exceeds the money available.");
-    if (amount < minimum)
+    if (amount < minimum && amount != available)
       return Problem(PiecesProblem.AmountBelowMinimum, 400, $"The minimum withdrawal is S${minimum:0.00}.");
     return amount;
   }

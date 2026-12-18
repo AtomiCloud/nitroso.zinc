@@ -57,10 +57,10 @@ public class WithdrawalService(
     if (piecesConfig?.Enabled == true || record.Method == WithdrawalMethod.Pieces)
       return Task.FromResult<Result<WithdrawalPrincipal>>(new WithdrawalPiecesException(
         "withdrawal_flow_upgraded", 400, "Choose the pieces to withdraw and request a quote."));
-    // whole cents, > 0, not absurdly large, and at least the minimum withdrawal (abuse review
-    // #10 / #16): refused BEFORE anything is reserved
-    var amountCheck = Pieces.WithdrawalSources.CheckAmount(
-      record.Amount, piecesConfig?.MinWithdrawalAmount ?? Pieces.WithdrawalSources.DefaultMinimum);
+    // whole cents, > 0, not absurdly large (abuse review #16): refused BEFORE anything is read or
+    // reserved. The minimum withdrawal (#10) is checked below, once the wallet is loaded, because
+    // the whole usable balance may be withdrawn even when it is under the minimum
+    var amountCheck = Pieces.WithdrawalSources.CheckAmount(record.Amount);
     if (amountCheck.IsFailure())
       return Task.FromResult<Result<WithdrawalPrincipal>>(amountCheck.FailureOrDefault()!);
     // PayNow pays a named account holder: the customer must give the payee's
@@ -85,6 +85,18 @@ public class WithdrawalService(
         walletRepo
           .GetByUserId(userId)
           .NullToError(userId)
+          // at least the minimum withdrawal (abuse review #10), unless this is the wallet's WHOLE
+          // usable balance (a leftover under the minimum is never stranded). Still BEFORE the
+          // reserve moves, so a refused request locks nothing
+          .ThenAwait(w =>
+          {
+            var min = Pieces.WithdrawalSources.CheckAmount(
+              record.Amount,
+              piecesConfig?.MinWithdrawalAmount ?? Pieces.WithdrawalSources.DefaultMinimum,
+              w.Principal.Record.Usable
+            );
+            return Task.FromResult<Result<WalletAggregate>>(min.IsFailure() ? min.FailureOrDefault()! : w);
+          })
           // method policy: the admin-configured withdrawal settings decide
           // which rails accept NEW withdrawals right now (existing
           // withdrawals are unaffected — approve/webhooks run regardless)

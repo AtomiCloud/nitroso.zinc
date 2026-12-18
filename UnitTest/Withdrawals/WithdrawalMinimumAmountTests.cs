@@ -106,4 +106,93 @@ public class WithdrawalMinimumAmountTests
     Code(await w.TryQuoteSource(Fp, 0m)).Should().Be("amount_invalid");
     Code(await w.TryQuoteSource(Fp, 100_000_000m)).Should().Be("amount_exceeds_available");
   }
+
+  // ---- the exception: the WHOLE remaining balance may always be withdrawn (owner decision) ----
+
+  [Theory]
+  [InlineData(Fp)]
+  [InlineData("paynow")]
+  public async Task A_leftover_source_under_the_minimum_can_be_withdrawn_in_full(string source)
+  {
+    var w = new LegWorld(x => x.Card(1, 0.40m, ageDays: 10, fingerprint: "fp_A").PayNow(3, 0.40m));
+    (await w.TryQuoteSource(source, 0.40m)).IsSuccess().Should().BeTrue();
+    var p = await w.CreateSource(source, 0.40m);
+    p.Record.Amount.Should().Be(0.40m);
+    w.State.Balance.WithdrawReserve.Should().Be(0.40m);
+  }
+
+  [Theory]
+  [InlineData(Fp)]
+  [InlineData("paynow")]
+  public async Task A_partial_amount_under_the_minimum_is_still_refused_when_the_source_holds_more(string source)
+  {
+    var w = new LegWorld(x => x.Card(1, 5m, ageDays: 10, fingerprint: "fp_A").PayNow(3, 5m));
+    Code(await w.TryQuoteSource(source, 0.40m)).Should().Be("amount_below_minimum");
+    Code(await w.TryCreateSource(source, 0.40m)).Should().Be("amount_below_minimum");
+    w.Store.Should().BeEmpty();
+    // the minimum itself, as a partial, is fine
+    (await w.TryQuoteSource(source, 1.00m)).IsSuccess().Should().BeTrue();
+    // and so is everything
+    (await w.TryQuoteSource(source, 5.00m)).IsSuccess().Should().BeTrue();
+  }
+
+  [Fact]
+  public async Task The_exception_is_per_source_a_small_amount_of_another_source_does_not_count()
+  {
+    // 0.40 on the card, 5.00 on PayNow: 0.40 is the card's whole balance (allowed), but not PayNow's
+    var w = new LegWorld(x => x.Card(1, 0.40m, ageDays: 10, fingerprint: "fp_A").PayNow(3, 5m));
+    (await w.TryQuoteSource(Fp, 0.40m)).IsSuccess().Should().BeTrue();
+    Code(await w.TryQuoteSource("paynow", 0.40m)).Should().Be("amount_below_minimum");
+  }
+
+  [Theory]
+  [InlineData("paynow")]
+  [InlineData(Fp)]
+  public async Task Splitting_stays_impossible_only_the_last_leftover_may_go_out_under_the_minimum(string source)
+  {
+    var w = source == "paynow"
+      ? new LegWorld(x => x.PayNow(3, 12m))
+      : new LegWorld(x => x.Card(1, 12m, ageDays: 10, fingerprint: "fp_A"));
+    // 12.00 in the wallet: 100 x 0.12 can never be made
+    for (var i = 0; i < 100; i++)
+      Code(await w.TryCreateSource(source, 0.12m)).Should().Be("amount_below_minimum");
+    w.Store.Should().BeEmpty();
+
+    // withdraw down to a 0.12 leftover (11.88 is a normal withdrawal)
+    (await w.CreateSource(source, 11.88m)).Record.Amount.Should().Be(11.88m);
+    // the leftover is the whole remaining balance: allowed once ...
+    (await w.CreateSource(source, 0.12m)).Record.Amount.Should().Be(0.12m);
+    // ... and then nothing is left to split
+    (await w.TryCreateSource(source, 0.12m)).IsFailure().Should().BeTrue();
+    w.Store.Should().HaveCount(2);
+  }
+
+  [Fact]
+  public async Task Picks_covering_everything_withdrawable_are_allowed_under_the_minimum()
+  {
+    var w = new LegWorld(x => x.Card(1, 0.40m, ageDays: 10, fingerprint: "fp_A"));
+    (await w.Pieces.Quote(LegWorld.UserId, LegWorld.Picks((1, 0.40m)), true)).IsSuccess().Should().BeTrue();
+    (await w.Create(LegWorld.Picks((1, 0.40m)))).Record.Amount.Should().Be(0.40m);
+  }
+
+  [Fact]
+  public async Task Picks_covering_everything_across_several_pieces_are_allowed_under_the_minimum()
+  {
+    var w = new LegWorld(x => x.Card(1, 0.30m, ageDays: 10, fingerprint: "fp_A").PayNow(3, 0.20m));
+    (await w.Create(LegWorld.Picks((1, 0.30m), (3, 0.20m)))).Record.Amount.Should().Be(0.50m);
+  }
+
+  [Fact]
+  public async Task Picks_that_are_not_everything_stay_under_the_minimum_rule()
+  {
+    var larger = new LegWorld(x => x.Card(1, 5m, ageDays: 10, fingerprint: "fp_A"));
+    Code(await larger.Pieces.Quote(LegWorld.UserId, LegWorld.Picks((1, 0.40m)), true)).Should().Be("amount_below_minimum");
+
+    // two small pieces, only one picked: not the whole wallet
+    var two = new LegWorld(x => x.Card(1, 0.30m, ageDays: 10, fingerprint: "fp_A").PayNow(3, 0.20m));
+    Code(await two.Pieces.Quote(LegWorld.UserId, LegWorld.Picks((1, 0.30m)), true)).Should().Be("amount_below_minimum");
+    // one piece only partly picked: not the whole wallet either
+    Code(await two.Pieces.Quote(LegWorld.UserId, LegWorld.Picks((1, 0.10m), (3, 0.20m)), true)).Should().Be("amount_below_minimum");
+    two.Store.Should().BeEmpty();
+  }
 }

@@ -1,6 +1,6 @@
 # Withdrawal by pieces — API contract (Z5 / Z6 / Z7 / A1)
 
-Status: **contract v1** — the source of truth for the zinc implementation
+Status: **contract v1.1** — the source of truth for the zinc implementation
 (Z5 quote, Z6 mixed-leg withdrawals, Z7 emails) and the argon screens (A1).
 Change it only by PR, and bump the version line.
 
@@ -260,23 +260,31 @@ the admin paid by hand.
 }
 ```
 
-Legacy withdrawals keep `flow: "Legacy"` and `legs: []`.
+Legacy withdrawals keep `flow: "Legacy"` and `legs: []`. For `flow: "Pieces"`
+the existing `record` is filled as: `amount` = totalGross, `method` =
+`"Pieces"`, `payNowNumber` = `payNowPhone` or null.
+
+Create is customer-only (no `userId`).
 
 ## Problem codes (HTTP 4xx `code`)
 
-| code                       | status | when                                                  |
-| -------------------------- | ------ | ----------------------------------------------------- |
-| `piece_not_found`          | 404    | a pick's lotId is not this user's piece               |
-| `piece_not_withdrawable`   | 400    | the pick hits a blocked part (promo, paynow_disabled) |
-| `amount_invalid`           | 400    | ≤ 0, more than 2 dp, or duplicate lotId in picks      |
-| `amount_exceeds_available` | 400    | pick > piece available (detail names the lotId)       |
-| `quote_changed`            | 409    | create: hash mismatch or expired; body has `quote`    |
-| `paynow_details_required`  | 400    | PayNow part present but name/phone missing            |
-| `paynow_phone_invalid`     | 400    | phone not an SG mobile                                |
-| `payee_name_invalid`       | 400    | name length/characters                                |
-| `withdrawal_flow_upgraded` | 400    | legacy create body while pieces are on                |
-| `sync_unverified`          | 409    | approve while a leg is unverified                     |
-| `leg_not_failed`           | 409    | switch/mark-paid on a leg not definitively failed     |
+Errors use the existing problem JSON; clients match on `code`. `quote_changed`
+adds one top-level field `quote` (a full quote response).
+
+| code                       | status | when                                                                                                        |
+| -------------------------- | ------ | ----------------------------------------------------------------------------------------------------------- |
+| `piece_not_found`          | 404    | a pick's lotId is not this user's piece                                                                     |
+| `piece_not_withdrawable`   | 400    | the pick hits a blocked part (promo, paynow_disabled)                                                       |
+| `amount_invalid`           | 400    | ≤ 0, more than 2 dp, or duplicate lotId in picks                                                            |
+| `amount_exceeds_available` | 400    | pick > piece available (detail names the lotId)                                                             |
+| `quote_changed`            | 409    | create: hash mismatch or expired; body has `quote`                                                          |
+| `paynow_details_required`  | 400    | PayNow part present but name/phone missing                                                                  |
+| `paynow_phone_invalid`     | 400    | phone not an SG mobile                                                                                      |
+| `payee_name_invalid`       | 400    | name length/characters                                                                                      |
+| `withdrawal_flow_upgraded` | 400    | legacy create body while pieces are on                                                                      |
+| `sync_unverified`          | 409    | approve while a leg is unverified                                                                           |
+| `pieces_not_enabled`       | 400    | pieces/quote/new create while `WalletPiecesEnabled = false` (argon then shows the legacy form; also on 404) |
+| `leg_not_failed`           | 409    | switch/mark-paid on a leg not definitively failed                                                           |
 
 ## Emails (Z7)
 

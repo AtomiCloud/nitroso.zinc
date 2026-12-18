@@ -162,19 +162,20 @@ public static class PaymentMethodBackfill
   public static string PlanHash(IEnumerable<MethodBackfillItem> items)
   {
     var sb = new StringBuilder("method-backfill\n");
+    // every field is length-prefixed (null distinct from empty), so no value can
+    // shift a boundary and make two different plans serialise to the same bytes
+    static void Field(StringBuilder sb, string? v) =>
+      sb.Append(v is null ? "-" : v.Length.ToString(System.Globalization.CultureInfo.InvariantCulture) + ":" + v).Append(';');
     foreach (var i in items.Where(x => x.IsApplicable).OrderBy(x => x.PaymentId))
-      sb.Append(i.PaymentId)
-        .Append('|')
-        .Append(i.IntentId)
-        .Append('|')
-        .Append(i.Method)
-        .Append('|')
-        .Append(i.CardBrand)
-        .Append('|')
-        .Append(i.CardLast4)
-        .Append('|')
-        .Append(i.CardFingerprint)
-        .Append('\n');
+    {
+      Field(sb, i.PaymentId.ToString());
+      Field(sb, i.IntentId);
+      Field(sb, i.Method);
+      Field(sb, i.CardBrand);
+      Field(sb, i.CardLast4);
+      Field(sb, i.CardFingerprint);
+      sb.Append('\n');
+    }
     var hash = SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString()));
     return Convert.ToHexString(hash)[..32].ToLowerInvariant();
   }

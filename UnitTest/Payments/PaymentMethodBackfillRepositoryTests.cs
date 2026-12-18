@@ -131,7 +131,7 @@ public class PaymentMethodBackfillRepositoryTests
   }
 
   [PaymentRacePostgresFact]
-  public async Task An_existing_card_value_is_kept_and_null_card_fields_pass_through()
+  public async Task A_row_with_stray_card_values_is_skipped_never_half_merged()
   {
     await PaymentRepositoryRaceTests.WithDatabase(async o =>
     {
@@ -145,13 +145,98 @@ public class PaymentMethodBackfillRepositoryTests
       }
 
       await using (var c = PaymentRepositoryRaceTests.Ctx(o))
-        (await Repo(c).WriteMethodIfNull(id, IntentOf(id), new CapturedMethod("card", "visa", null, null))).Get().Written
-          .Should().BeTrue();
+        (await Repo(c).WriteMethodIfNull(id, IntentOf(id), Visa)).Get().Written.Should().BeFalse();
 
-      var row2 = await Read(o, id);
-      row2.CardBrand.Should().Be("mastercard");
-      row2.CardLast4.Should().BeNull();
-      row2.CardFingerprint.Should().BeNull();
+      var after = await Read(o, id);
+      (after.Method, after.CardBrand, after.CardLast4, after.CardFingerprint).Should().Be((null, "mastercard", null, null));
+    });
+  }
+
+  [PaymentRacePostgresFact]
+  public async Task A_concurrent_delete_of_the_deposit_ledger_row_stops_the_write()
+  {
+    await PaymentRepositoryRaceTests.WithDatabase(async o =>
+    {
+      var id = await PaymentRepositoryRaceTests.SeedPending(o);
+      await Credit(o, id);
+
+      // an admin's delete of the ledger row, not yet committed
+      await using var deleter = PaymentRepositoryRaceTests.Ctx(o);
+      var scope = new System.Transactions.TransactionScope(
+        System.Transactions.TransactionScopeOption.RequiresNew,
+        new System.Transactions.TransactionOptions { IsolationLevel = System.Transactions.IsolationLevel.ReadCommitted },
+        System.Transactions.TransactionScopeAsyncFlowOption.Enabled
+      );
+      await deleter.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM \"Transactions\" WHERE \"PaymentId\" = {id}");
+
+      var write = Task.Run(async () =>
+      {
+        using var own = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeOption.Suppress, System.Transactions.TransactionScopeAsyncFlowOption.Enabled);
+        await using var c = PaymentRepositoryRaceTests.Ctx(o);
+        return await Repo(c).WriteMethodIfNull(id, IntentOf(id), Visa);
+      });
+      await Task.Delay(500);
+      write.IsCompleted.Should().BeFalse("the write must wait on the ledger row lock");
+      scope.Complete();
+      scope.Dispose();
+
+      (await write).Get().Written.Should().BeFalse("the Deposit row is gone");
+      (await Read(o, id)).Method.Should().BeNull();
+    });
+  }
+
+  [PaymentRacePostgresFact]
+  public async Task A_context_that_tracked_the_row_before_the_backfill_cannot_write_it_back_stale()
+  {
+    await PaymentRepositoryRaceTests.WithDatabase(async o =>
+    {
+      var id = await PaymentRepositoryRaceTests.SeedPending(o);
+      await Credit(o, id);
+
+      await using var stale = PaymentRepositoryRaceTests.Ctx(o);
+      (await stale.Payments.SingleAsync(x => x.Id == id)).Method.Should().BeNull();
+      await using (var c = PaymentRepositoryRaceTests.Ctx(o))
+        (await Repo(c).WriteMethodIfNull(id, IntentOf(id), Visa)).Get().Written.Should().BeTrue();
+
+      // a later event without a method (status moves, nothing else about the row)
+      var evt = new PaymentRecord
+      {
+        Amount = 40m,
+        CapturedAmount = 0m,
+        Currency = "SGD",
+        LastUpdated = DateTime.UtcNow,
+        Status = "REQUIRES_PAYMENT_METHOD",
+        AdditionalData = JsonDocument.Parse("{}"),
+      };
+      (await Repo(stale).UpdateById(id, evt)).IsSuccess().Should().BeTrue();
+
+      var row = await Read(o, id);
+      row.Status.Should().Be("REQUIRES_PAYMENT_METHOD");
+      (row.Method, row.CardBrand, row.CardLast4, row.CardFingerprint).Should().Be(("card", "visa", "4242", "fp_1"));
+    });
+  }
+
+  [PaymentRacePostgresFact]
+  public async Task A_webhook_with_hostile_card_metadata_still_saves_and_credits_the_row()
+  {
+    await PaymentRepositoryRaceTests.WithDatabase(async o =>
+    {
+      var id = await PaymentRepositoryRaceTests.SeedPending(o);
+      var json = "{\"name\":\"payment_intent.succeeded\",\"data\":{\"object\":{\"id\":\"int_x\",\"request_id\":\"" + id
+        + "\",\"amount\":40,\"captured_amount\":40,\"currency\":\"SGD\",\"status\":\"SUCCEEDED\",\"latest_payment_attempt\":"
+        + "{\"status\":\"PAID\",\"payment_method\":{\"type\":\"card\",\"card\":{\"brand\":\"vi\\u0000sa\",\"last4\":\"42\\u00004\",\"fingerprint\":\"fp\\u0000x\"}}}}}}";
+      var evt = JsonSerializer.Deserialize<App.Modules.Payments.Airwallex.AirwallexEvent>(json)!;
+      var (_, record, _) = new App.Modules.Payments.Airwallex.AirwallexEventAdapter().ProcessEvent(evt);
+
+      await using (var c = PaymentRepositoryRaceTests.Ctx(o))
+        (await Repo(c).UpdateById(id, record)).IsSuccess().Should().BeTrue();
+
+      var row = await Read(o, id);
+      row.Status.Should().Be("SUCCEEDED");
+      row.Method.Should().Be("card");
+      row.CardBrand.Should().BeNull();
+      row.CardLast4.Should().BeNull();
+      row.CardFingerprint.Should().BeNull();
     });
   }
 

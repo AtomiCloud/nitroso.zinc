@@ -295,6 +295,26 @@ public class PaymentMethodBackfillTests
   // ---- service ----
 
   [Fact]
+  public void The_plan_hash_has_unambiguous_field_boundaries()
+  {
+    var a = new MethodBackfillItem
+    {
+      Kind = MethodBackfillKind.WillWrite,
+      PaymentId = Guid.Empty,
+      IntentId = "i",
+      Method = "card",
+      CardBrand = "ab",
+      CardLast4 = null,
+      CardFingerprint = "c",
+      Evidence = "",
+    };
+    var b = a with { CardBrand = "a", CardLast4 = null, CardFingerprint = "bc" };
+    var c = a with { CardBrand = null, CardLast4 = "", CardFingerprint = "abc" };
+
+    new[] { a, b, c }.Select(x => PaymentMethodBackfill.PlanHash([x])).Distinct().Should().HaveCount(3);
+  }
+
+  [Fact]
   public async Task Dry_run_reports_and_writes_nothing()
   {
     var (service, store, source, _) = Make();

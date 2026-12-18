@@ -364,9 +364,12 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
 
   // One atomic conditional UPDATE: Postgres re-evaluates the WHERE against the
   // committed row after waiting for a concurrent writer, so a webhook that
-  // filled Method first makes this a no-op. Existing card values are kept
-  // (COALESCE). Status, amounts, LastUpdated, wallets and the ledger are never
-  // touched.
+  // filled Method first makes this a no-op. The row must still be exactly what
+  // the plan saw: no method AND no card values (a row with stray card values is
+  // skipped, never half-merged), for the planned intent, and its Deposit ledger
+  // row is locked (FOR SHARE, in a CTE Postgres never inlines) so a concurrent
+  // delete of it cannot slip past. Status, amounts, LastUpdated, wallets and
+  // the ledger are never touched.
   public async Task<Result<MethodBackfillWriteResult>> WriteMethodIfNull(
     Guid paymentId,
     string intentId,
@@ -378,15 +381,23 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
     {
       var deposit = (short)global::Domain.Transaction.TransactionType.Deposit;
       var changed = await db.Database.ExecuteSqlInterpolatedAsync(
-        $@"UPDATE ""Payments"" p SET
+        $@"WITH ledger AS (
+             SELECT 1 FROM ""Transactions"" t
+             WHERE t.""PaymentId"" = {paymentId} AND t.""TransactionType"" = {deposit}
+             FOR SHARE
+           )
+           UPDATE ""Payments"" p SET
              ""Method"" = {method.Method},
-             ""CardBrand"" = COALESCE(p.""CardBrand"", {method.CardBrand}),
-             ""CardLast4"" = COALESCE(p.""CardLast4"", {method.CardLast4}),
-             ""CardFingerprint"" = COALESCE(p.""CardFingerprint"", {method.CardFingerprint})
+             ""CardBrand"" = {method.CardBrand},
+             ""CardLast4"" = {method.CardLast4},
+             ""CardFingerprint"" = {method.CardFingerprint}
            WHERE p.""Id"" = {paymentId}
              AND p.""ExternalReference"" = {intentId}
              AND p.""Method"" IS NULL
-             AND EXISTS (SELECT 1 FROM ""Transactions"" t WHERE t.""PaymentId"" = p.""Id"" AND t.""TransactionType"" = {deposit})",
+             AND p.""CardBrand"" IS NULL
+             AND p.""CardLast4"" IS NULL
+             AND p.""CardFingerprint"" IS NULL
+             AND EXISTS (SELECT 1 FROM ledger)",
         ct
       );
       return changed == 1
@@ -522,9 +533,19 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
       var fresh = await db
         .Payments.AsNoTracking()
         .Where(x => x.Id == id)
-        .Select(x => new { x.Status, x.CapturedAmount })
+        .Select(x => new { x.Status, x.CapturedAmount, x.Method, x.CardBrand, x.CardLast4, x.CardFingerprint })
         .FirstAsync();
-      if (fresh.Status != v1.Status || fresh.CapturedAmount != v1.CapturedAmount)
+      // the method columns count too: the payment-method backfill writes them
+      // without moving status or captured, and a stale tracked copy would be
+      // written back over it
+      if (
+        fresh.Status != v1.Status
+        || fresh.CapturedAmount != v1.CapturedAmount
+        || fresh.Method != v1.Method
+        || fresh.CardBrand != v1.CardBrand
+        || fresh.CardLast4 != v1.CardLast4
+        || fresh.CardFingerprint != v1.CardFingerprint
+      )
       {
         // stale tracked instance: refresh it (and its Deposit ledger link,
         // which CompleteById's exactly-once credit check relies on)
@@ -623,9 +644,19 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
       var fresh = await db
         .Payments.AsNoTracking()
         .Where(x => x.ExternalReference == reference)
-        .Select(x => new { x.Status, x.CapturedAmount })
+        .Select(x => new { x.Status, x.CapturedAmount, x.Method, x.CardBrand, x.CardLast4, x.CardFingerprint })
         .FirstAsync();
-      if (fresh.Status != v1.Status || fresh.CapturedAmount != v1.CapturedAmount)
+      // the method columns count too: the payment-method backfill writes them
+      // without moving status or captured, and a stale tracked copy would be
+      // written back over it
+      if (
+        fresh.Status != v1.Status
+        || fresh.CapturedAmount != v1.CapturedAmount
+        || fresh.Method != v1.Method
+        || fresh.CardBrand != v1.CardBrand
+        || fresh.CardLast4 != v1.CardLast4
+        || fresh.CardFingerprint != v1.CardFingerprint
+      )
       {
         // stale tracked instance: refresh it (and its Deposit ledger link,
         // which CompleteById's exactly-once credit check relies on)

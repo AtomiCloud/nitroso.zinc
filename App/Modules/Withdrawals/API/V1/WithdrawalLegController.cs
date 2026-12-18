@@ -48,9 +48,12 @@ public partial class WithdrawalController
 
   [Authorize, HttpPut("{id:guid}/paynow-details")]
   public async Task<ActionResult<WithdrawalRes>> PayNowDetails(Guid id,
-    [FromBody] PayNowDetailsReq req, [FromServices] IWithdrawalLegService legs)
+    [FromBody] PayNowDetailsReq req, [FromServices] IWithdrawalLegService legs,
+    [FromQuery] string? userId = null)
   {
-    var result = await legs.SetPayNowDetails(id, this.Sub() ?? string.Empty, req.PayNowFullName, req.PayNowPhone);
+    var target = userId ?? this.Sub() ?? string.Empty;
+    var result = await this.GuardOrAllAsync(target, AuthRoles.Field, AuthRoles.Admin)
+      .ThenAwait(_ => legs.SetPayNowDetails(id, target, req.PayNowFullName, req.PayNowPhone));
     return this.ReturnResult(await FullLegResponse(result));
   }
 

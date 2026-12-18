@@ -225,7 +225,7 @@ public class WithdrawalPiecesSyncTests
     var (sync, source, clock) = Make(TimeSpan.FromMilliseconds(250));
     source.Behave = async (ids, ct) =>
     {
-      await Task.Delay(100, ct); // every chunk of four takes 100 ms: nine intents cannot fit in 250 ms
+      await Task.Delay(150, ct); // every chunk of four takes 150 ms: nine intents cannot fit in 250 ms
       return ids.ToDictionary(i => i, i => Fact(i, 5m));
     };
     var all = Enumerable.Range(1, 9).Select(i => $"int_{i}").ToArray();
@@ -369,6 +369,21 @@ public class WithdrawalPiecesSyncTests
     var r = await sync.Sync(WalletId0, "u", ["int_A", "int_B"], true);
     r.Verified.Should().BeFalse();
     r.Facts["int_A"].Verified.Should().BeFalse();
+  }
+
+  [Fact]
+  public async Task A_slow_chunk_mate_does_not_throw_away_what_its_siblings_read_for_a_customer()
+  {
+    var (sync, source, _) = Make(TimeSpan.FromMilliseconds(150));
+    source.Behave = async (ids, ct) =>
+    {
+      if (ids.Contains("int_D"))
+        await Task.Delay(220, ct); // slower than the 150 ms customer budget, but inside the chunk backstop (300 ms)
+      return ids.ToDictionary(i => i, i => Fact(i, 6m));
+    };
+    var r = await sync.Sync(WalletId0, "u", ["int_A", "int_B", "int_C", "int_D"], false);
+    r.Verified.Should().BeTrue();
+    r.Facts.Keys.Should().BeEquivalentTo("int_A", "int_B", "int_C", "int_D");
   }
 
   [Fact]

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using Domain.Payment;
 using Domain.Withdrawal.Pieces;
 using Microsoft.Extensions.Caching.Memory;
@@ -172,10 +173,6 @@ public class WithdrawalPiecesSync(
     {
       await readLock.WaitAsync(waiting.Token);
       held = true;
-      // customer reads are time-boxed as a whole; an exhaustive (approve) read has
-      // no overall deadline, every chunk has its own backstop instead
-      if (!exhaustive)
-        budget.CancelAfter(config.SyncTimeout);
       // somebody may have refreshed while we waited for our turn
       if (!fresh && this.TryServeFresh(walletId, intentIds) is { } meanwhile)
         return meanwhile;
@@ -205,12 +202,19 @@ public class WithdrawalPiecesSync(
       // parallel (its own gate of 4, each gateway call under its own 5 s timeout,
       // an unreadable intent comes back unverified, never as an exception). The
       // chunk's own deadline is only a backstop for a source that hangs outright.
+      // Customer reads are time-boxed SOFTLY: once SyncTimeout has passed no NEW
+      // chunk is started, but one already in flight is allowed to finish (to its
+      // backstop) so a slow sibling cannot throw away what its chunk-mates read.
+      // An exhaustive (approve) read has no overall deadline at all.
+      var startedAt = Stopwatch.GetTimestamp();
       foreach (var chunk in order.Chunk(ReadConcurrency))
       {
+        if (!exhaustive && Stopwatch.GetElapsedTime(startedAt) >= config.SyncTimeout)
+          break; // out of time: the rest is not read, the next request carries on
         foreach (var id in chunk)
           cache.Set(AttemptKey(walletId, id), Interlocked.Increment(ref sequence), LastKnownFor);
         using var chunkBudget = CancellationTokenSource.CreateLinkedTokenSource(budget.Token);
-        chunkBudget.CancelAfter(config.SyncTimeout * ChunkBackstop);
+        chunkBudget.CancelAfter(config.SyncTimeout * (exhaustive ? ChunkBackstop : 2));
         try
         {
           var got = await source.Fetch(walletId, chunk, true, chunkBudget.Token);
@@ -225,8 +229,8 @@ public class WithdrawalPiecesSync(
         catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
         {
           logger.LogWarning("Withdrawal pieces sync could not read intents of wallet '{WalletId}': {ErrorType}", walletId, e.GetType().Name);
-          if (budget.IsCancellationRequested)
-            break; // out of time: the rest is not read
+          if (!exhaustive)
+            break; // a customer read that hit its backstop gives up on the rest
         }
       }
       var now = this.Clock.GetUtcNow().UtcDateTime;

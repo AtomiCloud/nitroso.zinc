@@ -1,3 +1,10 @@
+## [1.79.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.78.1...v1.79.0) (2026-12-18)
+
+
+### ✨ Features ✨
+
+* **payments:** record the payment method and card on every payment ([#89](https://github.com/AtomiCloud/nitroso.zinc/issues/89)) ([69d3609](https://github.com/AtomiCloud/nitroso.zinc/commit/69d36098ca4eabb04681672587da198a675209ae))
+
 ## [1.78.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.78.0...v1.78.1) (2026-12-18)
 
 

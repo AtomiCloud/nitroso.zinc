@@ -88,6 +88,68 @@ public class WithdrawalPiecesSyncTests
   }
 
   [Fact]
+  public async Task A_batch_finishing_late_never_overwrites_a_newer_read()
+  {
+    var (sync, source, clock) = Make();
+    var release = new TaskCompletionSource();
+    var slow = true;
+    source.Behave = async (ids, _) =>
+    {
+      if (slow)
+      {
+        slow = false;
+        await release.Task; // the OLD batch: started at Now, finishes last, carries the pre-refund fact
+        return ids.ToDictionary(i => i, i => Fact(i, 10m));
+      }
+      return ids.ToDictionary(i => i, i => Fact(i, 3m)); // the newer batch sees the dashboard refund
+    };
+    var old = sync.Sync(WalletId0, "u", One, true);
+    clock[0] = Now.AddSeconds(10);
+    var newer = await sync.Sync(WalletId0, "u", One, true);
+    newer.Facts["int_1"].CapturedAmount.Should().Be(3m);
+    release.SetResult();
+    await old;
+    clock[0] = Now.AddSeconds(11);
+    var served = await sync.Sync(WalletId0, "u", One, false);
+    served.Facts["int_1"].CapturedAmount.Should().Be(3m);
+    served.SyncedAt.Should().Be(Now.AddSeconds(10));
+    source.Calls.Should().Be(2);
+  }
+
+  [Fact]
+  public async Task A_failed_refresh_stops_the_old_fact_being_served_as_a_fresh_cache_hit()
+  {
+    var (sync, source, clock) = Make(TimeSpan.FromMilliseconds(50));
+    await sync.Sync(WalletId0, "u", One, false); // verified at 0
+    clock[0] = Now.AddSeconds(20);
+    var good = source.Behave;
+    source.Behave = async (_, ct) => { await Task.Delay(TimeSpan.FromSeconds(30), ct); return null!; };
+    (await sync.Sync(WalletId0, "u", One, true)).Verified.Should().BeFalse(); // the forced refresh times out
+    clock[0] = Now.AddSeconds(21);
+    source.Behave = good;
+    var again = await sync.Sync(WalletId0, "u", One, false);
+    source.Calls.Should().Be(3); // not served from the old entry
+    (again.Verified, again.SyncedAt).Should().Be((true, Now.AddSeconds(21)));
+  }
+
+  [Fact]
+  public async Task Facts_are_stamped_when_the_read_began_not_when_the_batch_ended()
+  {
+    var (sync, source, clock) = Make();
+    source.Behave = (ids, _) =>
+    {
+      clock[0] = Now.AddSeconds(5); // the batch takes 5 s
+      return Task.FromResult<IReadOnlyDictionary<string, GatewayIntentFact>>(ids.ToDictionary(i => i, i => Fact(i, 10m)));
+    };
+    var r = await sync.Sync(WalletId0, "u", ["int_A", "int_B"], false);
+    r.SyncedAt.Should().Be(Now);
+    clock[0] = Now.AddSeconds(62);
+    source.Behave = (ids, _) => Task.FromResult<IReadOnlyDictionary<string, GatewayIntentFact>>(ids.ToDictionary(i => i, i => Fact(i, 10m)));
+    await sync.Sync(WalletId0, "u", ["int_A"], false);
+    source.Calls.Should().Be(2); // 62 s after the START: A is no longer fresh
+  }
+
+  [Fact]
   public async Task A_fact_only_the_source_vouches_for_carries_no_time_so_it_is_not_used()
   {
     var (sync, source, _) = Make();

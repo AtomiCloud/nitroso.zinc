@@ -17,6 +17,11 @@ namespace App.Modules.Withdrawals.Data;
 //     our own record carries its read time) with Verified = false, stamped with
 //     the time the OLDEST fact used was really read. An intent never read has
 //     no fact at all.
+// A fact is stamped with the time its read STARTED (it is at least that fresh,
+// never fresher), and a read never overwrites a newer fact, so batches that
+// finish out of order cannot resurrect an older answer. A failed refresh marks
+// what it was meant to refresh as suspect: still usable as last-known, never a
+// cache hit again until a successful read.
 // The source is always asked fresh = true: stacking its own cache under this
 // one would let a result be older than the time it is stamped with.
 // Never throws, except when the caller itself cancels.
@@ -32,7 +37,10 @@ public class WithdrawalPiecesSync(
   private static readonly TimeSpan LastKnownFor = TimeSpan.FromHours(24);
 
   // a fact the gateway vouched for (Verified) and when we read it
-  private record Known(GatewayIntentFact Fact, DateTime ReadAt);
+  private record Known(GatewayIntentFact Fact, DateTime ReadAt, bool Suspect = false);
+
+  // serialises the check-then-set of a fact
+  private static readonly object Gate = new();
 
   private TimeProvider Clock => clock ?? TimeProvider.System;
 
@@ -40,6 +48,28 @@ public class WithdrawalPiecesSync(
 
   private Known? Recall(Guid walletId, string intentId) =>
     cache.TryGetValue(KnownKey(walletId, intentId), out Known? k) ? k : null;
+
+  // keeps the newest read: an older batch finishing late cannot overwrite it
+  private void Remember(Guid walletId, string intentId, GatewayIntentFact fact, DateTime readAt)
+  {
+    lock (Gate)
+    {
+      var existing = this.Recall(walletId, intentId);
+      if (existing == null || existing.ReadAt <= readAt)
+        cache.Set(KnownKey(walletId, intentId), new Known(fact, readAt), LastKnownFor);
+    }
+  }
+
+  // a refresh of this intent failed: keep the fact as last-known, stop serving it as fresh
+  private void Suspect(Guid walletId, string intentId, DateTime startedAt)
+  {
+    lock (Gate)
+    {
+      var existing = this.Recall(walletId, intentId);
+      if (existing != null && existing.ReadAt <= startedAt && !existing.Suspect)
+        cache.Set(KnownKey(walletId, intentId), existing with { Suspect = true }, LastKnownFor);
+    }
+  }
 
   // the facts we hold for these intents; `isFresh` says which were just vouched
   // for (they stay Verified), the rest are last-known (flagged unverified)
@@ -72,7 +102,7 @@ public class WithdrawalPiecesSync(
     var start = this.Clock.GetUtcNow().UtcDateTime;
     if (
       !fresh
-      && intentIds.All(id => this.Recall(walletId, id) is { } k && start - k.ReadAt < FreshFor && start >= k.ReadAt)
+      && intentIds.All(id => this.Recall(walletId, id) is { Suspect: false } k && start - k.ReadAt < FreshFor && start >= k.ReadAt)
     )
       return this.FromKnown(walletId, intentIds, start, _ => true);
 
@@ -84,9 +114,11 @@ public class WithdrawalPiecesSync(
       var now = this.Clock.GetUtcNow().UtcDateTime;
       foreach (var id in intentIds)
         if (facts.TryGetValue(id, out var fact) && fact.Verified)
-          cache.Set(KnownKey(walletId, id), new Known(fact, now), LastKnownFor);
+          this.Remember(walletId, id, fact, start); // when the read began, not when it ended
+        else
+          this.Suspect(walletId, id, start);
       // every intent we hold a fact for: just read (verified) or last-known (flagged)
-      return this.FromKnown(walletId, intentIds, now, id => facts.TryGetValue(id, out var f) && f.Verified);
+      return this.FromKnown(walletId, intentIds, now, id => facts.TryGetValue(id, out var f) && f.Verified && this.Recall(walletId, id) is { Suspect: false } k && k.ReadAt >= start);
     }
     catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
     {
@@ -97,6 +129,8 @@ public class WithdrawalPiecesSync(
         walletId,
         e.GetType().Name
       );
+      foreach (var id in intentIds)
+        this.Suspect(walletId, id, start);
       return this.FromKnown(walletId, intentIds, this.Clock.GetUtcNow().UtcDateTime, _ => false);
     }
   }

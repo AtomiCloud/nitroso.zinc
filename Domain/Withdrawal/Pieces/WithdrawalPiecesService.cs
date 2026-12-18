@@ -155,7 +155,10 @@ public class WithdrawalPiecesService(
     // lot: several lots (or, in bad data, several payment rows) on one intent
     // share ONE budget, the oldest lot first, and only a lot that can really
     // use the card rail draws on it.
-    var books = payments
+    // every payment row on those intents counts, including ones whose own lots
+    // are used up: their refund fragments still claim the intent's room
+    var books = snapshot
+      .Payments.Values.Where(p => p.Gateway == Airwallex && intentIds.Contains(p.IntentId, StringComparer.Ordinal))
       .GroupBy(p => p.IntentId, StringComparer.Ordinal)
       .ToDictionary(
         g => g.Key,
@@ -175,6 +178,9 @@ public class WithdrawalPiecesService(
           return new PieceInput { Lot = l };
         PiecePayment? payment = l.PaymentId is Guid id && snapshot.Payments.TryGetValue(id, out var p) ? p : null;
         var card = new PieceCard(payment?.CardBrand, payment?.CardLast4);
+        // No Airwallex payment behind the lot (another gateway, or the reference
+        // is missing): the card rail does not exist for it, a fact no sync can
+        // change, so it is simply PayNow and nothing is left to verify.
         if (l.Usable <= 0m || payment is not { Gateway: Airwallex })
           return new PieceInput { Lot = l, Card = card, RefundRoom = 0m, Verified = true };
         var book = books[payment.IntentId];

@@ -281,6 +281,27 @@ public class WithdrawalPiecesServiceTests
   }
 
   [Fact]
+  public async Task A_sibling_payment_row_with_a_used_up_lot_still_claims_its_fragments()
+  {
+    var open = Fragment(2, 30m, "wd-9-0"); // reserved on the sibling row, not yet listed by the gateway
+    var snap = Snapshot([CardLot(1, 30m), new WalletLot(Id(2), WalletId0, LotSource.Card, Id(1002), Now.AddDays(-4), 30m, 0m, 0, 30m)],
+      Payment(1, 50m), Payment(2, 50m, open) with { IntentId = "int_1" });
+    var p = (await Service(snap, new FakePiecesSync(Synced(true, Fact("int_1", 50m)))).Pieces("u")).Get().Pieces.Single();
+    p.CardAmount.Should().Be(20m); // 50 - 30 reserved elsewhere on the same intent
+  }
+
+  [Fact]
+  public async Task A_card_lot_without_an_airwallex_payment_is_plain_paynow_with_nothing_to_verify()
+  {
+    var snap = Snapshot([new WalletLot(Id(1), WalletId0, LotSource.Card, null, Now.AddDays(-2), 10m, 10m, 0, 0)]);
+    var sync = new FakePiecesSync(Synced(true));
+    var view = (await Service(snap, sync).Pieces("u")).Get();
+    var p = view.Pieces.Single();
+    (p.CardAmount, p.PayNowAmount, p.PayNowReason, p.Verified).Should().Be((0m, 10m, "no_refund_room", true));
+    sync.Calls.Should().BeEmpty();
+  }
+
+  [Fact]
   public async Task With_no_gateway_history_at_all_there_is_no_card_room()
   {
     var snap = Snapshot([CardLot(1, 30m)], Payment(1, 30m));

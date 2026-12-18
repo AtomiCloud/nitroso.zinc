@@ -33,6 +33,7 @@ public static class WithdrawalMapper
     {
       WithdrawalMethod.PayNow => "PayNow",
       WithdrawalMethod.CardRefund => "CardRefund",
+      WithdrawalMethod.Pieces => "Pieces",
       _ => throw new ArgumentOutOfRangeException(nameof(method), method, null),
     };
 
@@ -48,7 +49,7 @@ public static class WithdrawalMapper
   public static WithdrawalRecordRes ToRes(this WithdrawalRecord record) =>
     new(record.Amount, record.PayNowNumber, record.Method.ToRes());
 
-  public static WithdrawalRefundRes ToRes(this WithdrawalRefundFragment fragment) =>
+  public static WithdrawalRefundRes ToRes(this WithdrawalRefundFragment fragment, bool includePayoutDiagnostics = false) =>
     new(
       fragment.PaymentIntentId,
       fragment.AirwallexRefundId,
@@ -57,7 +58,7 @@ public static class WithdrawalMapper
       fragment.CreatedAt,
       fragment.SettledAt,
       fragment.AcquirerReferenceNumber,
-      fragment.LastError,
+      includePayoutDiagnostics ? fragment.LastError : null,
       fragment.GatewayStatus,
       fragment.GatewayCheckedAt
     );
@@ -77,9 +78,12 @@ public static class WithdrawalMapper
       w.Complete?.ToRes(),
       w.Payout?.ToRes(includePayoutDiagnostics),
       w.Record.PayeeName,
-      w.PayoutReceipt == null || w.Payout?.PostSettlementFailure == true
+      w.Flow == WithdrawalFlow.Pieces || w.PayoutReceipt == null || w.Payout?.PostSettlementFailure == true
         || w.Payout?.GatewayStatus is "FAILED" or "CANCELLED" or "REJECTED" or "RETURNED"
-        ? null : new PayoutReceiptRes(w.PayoutReceipt, null)
+        ? null : new PayoutReceiptRes(w.PayoutReceipt, null),
+      w.Flow.ToString(), w.QuoteHash, w.SyncedAt, w.Verified,
+      includePayoutDiagnostics ? w.SyncDiff.Select(d => new WithdrawalSyncDiffRes(d.LotId, d.Field, d.Before, d.After)).ToArray() : null,
+      w.Record.PayeeName, w.Record.PayNowNumber, w.ManualReason
     );
 
   public static WithdrawalRes ToRes(this Withdrawal w, bool includePayoutDiagnostics = false) =>
@@ -88,8 +92,17 @@ public static class WithdrawalMapper
       w.User.ToRes(),
       w.Completer?.ToRes(),
       w.Wallet.ToRes(),
-      w.Refunds.Select(x => x.ToRes())
-    );
+      w.Refunds.Select(x => x.ToRes(includePayoutDiagnostics))
+    ) { Legs = w.Principal.Flow == WithdrawalFlow.Legacy ? [] : w.Principal.Legs.Select(l => l.ToRes(includePayoutDiagnostics)).ToArray() };
+
+  public static WithdrawalLegRes ToRes(this WithdrawalLeg leg, bool includePayoutDiagnostics = false) =>
+    new(leg.Id, leg.Rail.ToString(), leg.Status.ToString(), leg.AbsorbedByFee,
+      WithdrawalPiecesMapper.Money(leg.Gross), WithdrawalPiecesMapper.Money(leg.Fee), WithdrawalPiecesMapper.Money(leg.Net),
+      leg.Verified, leg.Card == null ? null : new PieceCardRes(leg.Card.Brand, leg.Card.Last4),
+      leg.Slices.Select(s => new WithdrawalLegSliceRes(s.LotId, WithdrawalPiecesMapper.Money(s.Amount), s.Source.ToString(), s.PieceCreatedAt)).ToArray(),
+      leg.Refund?.ToRes(includePayoutDiagnostics), leg.Payout?.ToRes(includePayoutDiagnostics), leg.DefinitivelyFailed, leg.CompletedAt,
+      leg.PostSettlementFailure || (leg.Receipt ?? leg.PayoutReceipt) is not { } receipt ? null : new PayoutReceiptRes(receipt, null),
+      leg.RailChanged, leg.RailChangedReason);
 
   public static string ToRes(this RefundMatchVerdict verdict) =>
     verdict switch

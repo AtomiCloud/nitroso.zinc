@@ -43,7 +43,16 @@ public class WithdrawalImageEnricher(IWithdrawalStorage storage) : IWithdrawalIm
 
   public async Task<Result<WithdrawalRes>> Enrich(WithdrawalRes booking)
   {
-    return await this.Enrich(booking.Principal)
-      .Select(principal => booking with { Principal = principal });
+    var principal = await this.Enrich(booking.Principal);
+    if (principal.IsFailure()) return principal.FailureOrDefault();
+    var legs = new List<WithdrawalLegRes>();
+    foreach (var leg in booking.Legs)
+    {
+      if (leg.Receipt is not { } receipt) { legs.Add(leg); continue; }
+      var signed = await storage.Get(receipt.Key);
+      if (signed.IsFailure()) return signed.FailureOrDefault();
+      legs.Add(leg with { Receipt = receipt with { Url = signed.Get() } });
+    }
+    return booking with { Principal = principal.Get(), Legs = legs };
   }
 }

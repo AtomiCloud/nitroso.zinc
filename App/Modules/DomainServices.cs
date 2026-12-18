@@ -195,6 +195,8 @@ public static class DomainServices
     s.AddScoped<IWithdrawalPiecesSync, WithdrawalPiecesSync>();
     s.AddScoped<IWithdrawalPiecesConfig, WithdrawalPiecesConfig>();
     s.AddScoped<IWithdrawalPiecesService, WithdrawalPiecesService>().AutoTrace<IWithdrawalPiecesService>();
+    s.AddScoped<IWithdrawalLegRepository, WithdrawalLegRepository>();
+    s.AddScoped<IWithdrawalLegService, WithdrawalLegService>().AutoTrace<IWithdrawalLegService>();
 
     s.AddScoped<IWithdrawalSettingsRepository, WithdrawalSettingsRepository>()
       .AutoTrace<IWithdrawalSettingsRepository>();

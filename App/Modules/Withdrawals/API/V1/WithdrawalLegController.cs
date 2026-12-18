@@ -1,0 +1,72 @@
+using System.Net.Mime;
+using App.StartUp.Registry;
+using App.Utility;
+using CSharp_Result;
+using Domain;
+using Domain.Exceptions;
+using Domain.Withdrawal;
+using Domain.Withdrawal.Pieces;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+
+namespace App.Modules.Withdrawals.API.V1;
+
+public partial class WithdrawalController
+{
+  [Authorize, HttpPost]
+  public async Task<ActionResult<WithdrawalRes>> CreatePieces(
+    [FromBody] CreateWithdrawalReq req, [FromServices] IWithdrawalLegService legs,
+    [FromServices] IWithdrawalPiecesConfig config)
+  {
+    var user = this.Sub() ?? string.Empty;
+    Result<WithdrawalPrincipal> created;
+    if (req.Picks == null)
+    {
+      if (config.Enabled)
+        created = new WithdrawalPiecesException("withdrawal_flow_upgraded", 400, "Choose the pieces to withdraw and request a quote.");
+      else
+        created = await createWithdrawalReqValidator.ValidateAsyncResult(req, "Invalid CreateWithdrawalReq")
+          .ThenAwait(r => service.Create(user, r.ToDomain(), this.RefundWindowDays));
+    }
+    else
+      created = await legs.Create(user, new CreatePiecesWithdrawal(
+        req.Picks.Select(p => new QuotePick(p.LotId, p.Amount)).ToArray(), req.QuoteHash,
+        req.PayNowFullName, req.PayNowPhone), this.HttpContext.RequestAborted);
+    var response = await FullLegResponse(created);
+    if (response.IsFailure()) return this.ReturnResult(response);
+    return this.CreatedAtAction(nameof(Get), new { id = response.Get().Principal.Id }, response.Get());
+  }
+
+  [Authorize, HttpPost("{id:guid}/cancel")]
+  public async Task<ActionResult<WithdrawalRes>> CancelPieces(Guid id,
+    [FromBody] CancelWithdrawalReq req, [FromServices] IWithdrawalLegService legs)
+  {
+    var result = await cancelWithdrawalReqValidator.ValidateAsyncResult(req, "Invalid CancelWithdrawalReq")
+      .ThenAwait(_ => legs.Cancel(id, this.Sub() ?? string.Empty, req.Note));
+    return this.ReturnResult(await FullLegResponse(result));
+  }
+
+  [Authorize, HttpPut("{id:guid}/paynow-details")]
+  public async Task<ActionResult<WithdrawalRes>> PayNowDetails(Guid id,
+    [FromBody] PayNowDetailsReq req, [FromServices] IWithdrawalLegService legs)
+  {
+    var result = await legs.SetPayNowDetails(id, this.Sub() ?? string.Empty, req.PayNowFullName, req.PayNowPhone);
+    return this.ReturnResult(await FullLegResponse(result));
+  }
+
+  private Task<Result<WithdrawalRes>> FullLegResponse(Result<WithdrawalPrincipal> principal) =>
+    principal.ToAsyncResult().ThenAwait(p => service.Get(p.Id, null).NullToError(p.Id.ToString()))
+      .Then(w => w.ToRes(this.CanSeePayoutDiagnostics), Errors.MapNone).ThenAwait(enrich.Enrich);
+
+  private async Task<ActionResult<WithdrawalPrincipalRes>> OperationResponse(Result<WithdrawalPrincipal> result)
+  {
+    if (result.IsSuccess() && result.Get().Flow == WithdrawalFlow.Pieces)
+    {
+      var full = await FullLegResponse(result);
+      if (full.IsFailure()) return this.ReturnUnitResult((Result<Unit>)full.FailureOrDefault());
+      return this.Ok(full.Get());
+    }
+    return this.ReturnResult(await result.Then(p => p.ToRes(this.CanSeePayoutDiagnostics), Errors.MapNone)
+      .ToAsyncResult().ThenAwait(enrich.Enrich));
+  }
+}

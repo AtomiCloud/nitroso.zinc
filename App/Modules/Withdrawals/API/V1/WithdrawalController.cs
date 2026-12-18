@@ -23,7 +23,7 @@ namespace App.Modules.Withdrawals.API.V1;
 [Consumes(MediaTypeNames.Application.Json)]
 [Route("api/v{version:apiVersion}/[controller]")]
 [Route("api/v{version:apiVersion}/withdrawals")]
-public class WithdrawalController(
+public partial class WithdrawalController(
   IWithdrawalService service,
   CreateWithdrawalReqValidator createWithdrawalReqValidator,
   RejectWithdrawalReqValidator rejectWithdrawalReqValidator,
@@ -298,11 +298,9 @@ public class WithdrawalController(
     var userId = this.Sub();
     var withdrawal = await rejectWithdrawalReqValidator
       .ValidateAsyncResult(req, "Invalid RejectWithdrawalReq")
-      .ThenAwait(x => service.Reject(id, userId!, req.Note))
-      .Then(x => x.ToRes(this.CanSeePayoutDiagnostics), Errors.MapNone)
-      .ThenAwait(enrich.Enrich);
+      .ThenAwait(x => service.Reject(id, userId!, req.Note));
 
-    return this.ReturnResult(withdrawal);
+    return await OperationResponse(withdrawal);
   }
 
   // Initiates the automated Airwallex payout: Pending -> Processing; the
@@ -318,10 +316,8 @@ public class WithdrawalController(
     [FromBody(EmptyBodyBehavior = Microsoft.AspNetCore.Mvc.ModelBinding.EmptyBodyBehavior.Allow)] ApproveWithdrawalReq? req = null)
   {
     var x = await service
-      .Approve(id, this.RefundWindowDays, req?.PayeeName)
-      .Then(w => w.ToRes(this.CanSeePayoutDiagnostics), Errors.MapNone)
-      .ThenAwait(enrich.Enrich);
-    return this.ReturnResult(x);
+      .Approve(id, this.RefundWindowDays, req?.PayeeName);
+    return await OperationResponse(x);
   }
 
   // The withdrawal settings in effect right now (defaults when never
@@ -370,10 +366,8 @@ public class WithdrawalController(
   {
     var userId = this.Sub();
     var x = await service
-      .ForceCompletePayout(id, userId!)
-      .Then(w => w.ToRes(this.CanSeePayoutDiagnostics), Errors.MapNone)
-      .ThenAwait(enrich.Enrich);
-    return this.ReturnResult(x);
+      .ForceCompletePayout(id, userId!);
+    return await OperationResponse(x);
   }
 
   // Reconciliation sweep entry (tin every 6h, or an admin): looks the
@@ -382,10 +376,8 @@ public class WithdrawalController(
   public async Task<ActionResult<WithdrawalPrincipalRes>> Reconcile(Guid id)
   {
     var x = await service
-      .Reconcile(id)
-      .Then(w => w.ToRes(this.CanSeePayoutDiagnostics), Errors.MapNone)
-      .ThenAwait(enrich.Enrich);
-    return this.ReturnResult(x);
+      .Reconcile(id);
+    return await OperationResponse(x);
   }
 
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/payout-receipt")]

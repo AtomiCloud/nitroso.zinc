@@ -1,0 +1,53 @@
+using App.Modules.Common;
+using App.StartUp.Options;
+using Domain.Withdrawal;
+using Microsoft.Extensions.Options;
+
+namespace App.Modules.Withdrawals;
+
+// #14: tin's sweep only lists Processing withdrawals, so a refund that settles AFTER its leg went back to
+// the wallet (the withdrawal is Rejected / Completed by then) would never be looked at again. Each tick
+// re-reconciles the withdrawals that still have a returned or cancelled card attempt inside the bounded
+// watch window (WithdrawalLegService.LateWatchWindow): a settled refund is parked for finance, a still
+// failed one is left alone. Gateway reads only; every failure is logged and retried next tick.
+public class LateSettlementWatchWorker(
+  IServiceScopeFactory scopeFactory,
+  IOptionsMonitor<BackgroundSyncOption> options,
+  ILogger<LateSettlementWatchWorker> logger
+) : SingleRunnerJob(scopeFactory, options, logger)
+{
+  public const string LockKey = "late-settlement-watch";
+  public static readonly TimeSpan BaseInterval = TimeSpan.FromHours(6);
+  public const int MaxPerRun = 50;
+
+  protected override string JobKey => LockKey;
+  protected override TimeSpan Interval => BaseInterval;
+
+  protected override async Task Run(IServiceProvider services, CancellationToken ct)
+  {
+    var watch = services.GetRequiredService<ILateSettlementWatch>();
+    var legs = services.GetRequiredService<IWithdrawalLegService>();
+    var listed = await watch.RecentlyReturnedWithdrawalIds(DateTime.UtcNow - WithdrawalLegService.LateWatchWindow, MaxPerRun);
+    if (listed.IsFailure())
+    {
+      logger.LogError(listed.FailureOrDefault(), "Late-settlement watch could not list withdrawals; retrying next tick");
+      return;
+    }
+    var checkedCount = 0;
+    foreach (var id in listed.Get())
+    {
+      ct.ThrowIfCancellationRequested();
+      try
+      {
+        var result = await legs.Reconcile(id, false);
+        if (result.IsFailure()) logger.LogWarning(result.FailureOrDefault(), "Late-settlement watch: reconcile of withdrawal {WithdrawalId} failed", id);
+        checkedCount++;
+      }
+      catch (Exception e) when (e is not OperationCanceledException)
+      {
+        logger.LogError(e, "Late-settlement watch: reconcile of withdrawal {WithdrawalId} threw", id);
+      }
+    }
+    logger.LogInformation("Late-settlement watch: {Checked} of {Listed} recently returned withdrawal(s) reconciled", checkedCount, listed.Get().Count);
+  }
+}

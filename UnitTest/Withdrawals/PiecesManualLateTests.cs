@@ -1,0 +1,273 @@
+using CSharp_Result;
+using Domain;
+using Domain.Exceptions;
+using Domain.Transaction;
+using Domain.Withdrawal;
+using Domain.Withdrawal.Pieces;
+using static UnitTest.Withdrawals.Pieces.PieceFixtures;
+
+namespace UnitTest.Withdrawals;
+
+// Abuse review findings #13 / #14 (the exploit repros live in PiecesManualLateReproTests): the claim / release
+// / resolve behaviour, the freeze, and the bounded reconcile window, on the fake-edge harness.
+public class PiecesManualLateTests
+{
+  private const string Fp = "card:fp_A";
+
+  private static string Code<T>(Result<T> r) =>
+    r.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Subject.Code;
+
+  private static string RefundOf(WithdrawalLeg leg) => LegGateway.RefundId(leg.GetRequestId());
+
+  private static RefundStatus SettledAnswer(string refundId) => new() {
+    Outcome = PayoutOutcome.Settled, ConfirmationNumber = refundId, AcquirerReferenceNumber = "ARN-LATE", GatewayStatus = "SETTLED",
+  };
+
+  // single-source card withdrawal of `amount`, approved, its (only) leg failed but NOT yet provable: return pending
+  private static async Task<(LegWorld World, WithdrawalPrincipal P, WithdrawalLeg Leg)> FailedUnproven(decimal amount = 30m)
+  {
+    var w = new LegWorld(x => x.Card(1, amount, ageDays: 3, fingerprint: "fp_A"));
+    var p = await w.CreateSource(Fp, amount);
+    await w.Ok(w.Approve(p.Id));
+    var leg = w.Now_(p.Id).Legs.Single();
+    await w.Ok(w.Svc.ObserveRefund(p.Id, 1, leg.Attempt, RefundOf(leg), PayoutOutcome.Failed, "FAILED"));
+    w.Now_(p.Id).ManualReason.Should().Be("card_refund_returning");
+    return (w, p, w.Now_(p.Id).Legs.Single());
+  }
+
+  private static async Task<(LegWorld World, WithdrawalPrincipal P, WithdrawalLeg Leg)> Returned()
+  {
+    var (w, p, leg) = await FailedUnproven();
+    w.Gateway.ConfirmFailedRefund(RefundOf(leg));
+    await w.Ok(w.Svc.Sync(p.Id));
+    var read = w.Now_(p.Id);
+    read.Status.Status.Should().Be(WithdrawStatus.Rejected);
+    return (w, p, read.Legs.Single());
+  }
+
+  // ------------------------------------------------------------------ #13
+
+  [Fact]
+  public async Task A_claim_suppresses_the_automatic_return_and_then_mark_paid_is_allowed()
+  {
+    var (w, p, leg) = await FailedUnproven();
+    w.Gateway.ConfirmFailedRefund(RefundOf(leg));
+
+    var claimed = await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by hand, card is closed"));
+
+    (claimed.Status.Status, claimed.ManualReason).Should().Be((WithdrawStatus.RequireManualIntervention, "manual_resolution_claimed"));
+    var held = w.Now_(p.Id).Legs.Single();
+    (held.ManualClaimedBy, held.ManualClaimNote).Should().Be(("admin-1", "paying by hand, card is closed"));
+    held.ManualClaimedAt.Should().NotBeNull();
+    // every path that used to return the money now refuses the claimed leg
+    await w.Ok(w.Svc.Sync(p.Id));
+    await w.Ok(w.Svc.Reconcile(p.Id));
+    w.Now_(p.Id).Legs.Single().Status.Should().Be(WithdrawalLegStatus.Failed);
+    w.Count(TransactionType.WithdrawReturned).Should().Be(0);
+    w.State.Balance.WithdrawReserve.Should().Be(30m);
+
+    var paid = await w.Ok(w.Svc.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([1])));
+    paid.Status.Status.Should().Be(WithdrawStatus.Completed);
+    w.Now_(p.Id).Legs.Single().Status.Should().Be(WithdrawalLegStatus.Completed);
+    w.Count(TransactionType.WithdrawReturned).Should().Be(0);
+    w.State.Balance.WithdrawReserve.Should().Be(0m);
+    w.Sum(TransactionType.WithdrawComplete).Should().BeGreaterThan(0m);
+  }
+
+  [Fact]
+  public async Task A_claim_needs_a_reason_a_failed_leg_and_a_single_holder()
+  {
+    var (w, p, leg) = await FailedUnproven();
+    w.Gateway.ConfirmFailedRefund(RefundOf(leg));
+    Code(await w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "  ")).Should().Be("manual_claim_note_required");
+    Code(await w.Svc.ClaimManualResolution(p.Id, leg.Id, "", "why")).Should().Be("manual_claim_note_required");
+    Code(await w.Svc.ClaimManualResolution(p.Id, Guid.NewGuid(), "admin-1", "why")).Should().Be("manual_claim_not_applicable");
+    // an unprovable failure cannot be claimed (the gateway must still confirm the exact attempt)
+    w.Gateway.RefundStatuses.Clear();
+    Code(await w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "why")).Should().Be("leg_not_failed");
+
+    w.Gateway.ConfirmFailedRefund(RefundOf(leg));
+    await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "why"));
+    (await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "again"))).Id.Should().Be(p.Id, "the same admin re-claiming is a no-op");
+    w.Now_(p.Id).Legs.Single().ManualClaimNote.Should().Be("why");
+    Code(await w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-2", "mine")).Should().Be("manual_claim_held");
+  }
+
+  [Fact]
+  public async Task A_claim_after_the_return_is_refused_so_nobody_pays_by_hand_on_top()
+  {
+    var (w, p, leg) = await Returned();
+    Code(await w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "why")).Should().Be("leg_already_returned");
+    Code(await w.Svc.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([1]))).Should().Be("leg_not_failed");
+    w.State.Balance.Usable.Should().Be(30m);
+    w.State.Balance.WithdrawReserve.Should().Be(0m);
+  }
+
+  [Fact]
+  public async Task Releasing_a_claim_gives_the_leg_back_to_the_automatic_return_right_away()
+  {
+    var (w, p, leg) = await FailedUnproven();
+    w.Gateway.ConfirmFailedRefund(RefundOf(leg));
+    await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "looking into it"));
+    (await w.Svc.ReleaseManualResolution(Guid.NewGuid(), leg.Id, "admin-1")).IsFailure().Should().BeTrue();
+
+    await w.Ok(w.Svc.ReleaseManualResolution(p.Id, leg.Id, "admin-1"));
+
+    var read = w.Now_(p.Id);
+    read.Legs.Single().Status.Should().Be(WithdrawalLegStatus.ReturnedToWallet);
+    read.Legs.Single().ManualClaimed.Should().BeFalse();
+    read.Status.Status.Should().Be(WithdrawStatus.Rejected);
+    (w.State.Balance.Usable, w.State.Balance.WithdrawReserve).Should().Be((30m, 0m));
+    Code(await w.Svc.ReleaseManualResolution(p.Id, leg.Id, "admin-1")).Should().Be("manual_claim_not_held");
+  }
+
+  // ------------------------------------------------------------------ #14
+
+  [Fact]
+  public async Task A_late_settlement_is_recorded_once_keeps_the_ledger_untouched_and_freezes_the_wallet_until_resolved()
+  {
+    var (w, p, leg) = await Returned();
+    var ledgerBefore = w.Ledger.Count;
+    var before = w.State.Balance;
+
+    var late = await w.Ok(w.Svc.ObserveRefund(p.Id, 1, leg.Attempt, RefundOf(leg), PayoutOutcome.Settled, "SETTLED", "ARN-LATE"));
+
+    (late.Status.Status, late.ManualReason).Should().Be((WithdrawStatus.RequireManualIntervention, "late_settlement_after_return"));
+    var flagged = w.Now_(p.Id).Legs.Single();
+    flagged.LateSettledAt.Should().NotBeNull();
+    flagged.LateSettlementOpen.Should().BeTrue();
+    flagged.Status.Should().Be(WithdrawalLegStatus.ReturnedToWallet, "the money movement itself is untouched: finance decides");
+    flagged.Refund!.Status.Should().Be(RefundFragmentStatus.Settled, "the evidence shows what really happened");
+    flagged.Refund.AirwallexRefundId.Should().Be(RefundOf(leg));
+    (w.Ledger.Count, w.State.Balance).Should().Be((ledgerBefore, before));
+
+    // replayed events and reconcile are idempotent no-ops
+    await w.Ok(w.Svc.ObserveRefund(p.Id, 1, leg.Attempt, RefundOf(leg), PayoutOutcome.Settled, "SETTLED", "ARN-LATE"));
+    w.Gateway.RefundStatuses[RefundOf(leg)] = SettledAnswer(RefundOf(leg));
+    await w.Ok(w.Svc.Reconcile(p.Id));
+    w.Now_(p.Id).Legs.Single().LateSettledAt.Should().Be(flagged.LateSettledAt);
+
+    // the wallet is frozen: no new withdrawal, whatever the source
+    var key = Guid.NewGuid();
+    Code(await w.TryCreateSource("paynow", 10m, key: key)).Should().Be("withdrawals_frozen");
+    Code(await w.Svc.Reject(p.Id, "admin-1", "no")).Should().Be("withdrawal_in_flight");
+
+    // finance resolves it: the withdrawal is Rejected again and withdrawing works
+    Code(await w.Svc.ResolveLateSettlement(p.Id, leg.Id, "admin-1", " ")).Should().Be("late_resolution_note_required");
+    var resolved = await w.Ok(w.Svc.ResolveLateSettlement(p.Id, leg.Id, "admin-1", "debited 30.00 from the wallet, ticket F-1"));
+    (resolved.Status.Status, resolved.ManualReason).Should().Be((WithdrawStatus.Rejected, (string?)null));
+    var closed = w.Now_(p.Id).Legs.Single();
+    (closed.LateResolvedBy, closed.LateSettlementOpen).Should().Be(("admin-1", false));
+    Code(await w.Svc.ResolveLateSettlement(p.Id, leg.Id, "admin-1", "again")).Should().Be("late_settlement_not_open");
+    (await w.TryCreateSource("paynow", 10m, key: Guid.NewGuid())).IsSuccess().Should().BeTrue();
+    // a resolved incident stays resolved when the same event is replayed
+    await w.Ok(w.Svc.ObserveRefund(p.Id, 1, leg.Attempt, RefundOf(leg), PayoutOutcome.Settled, "SETTLED", "ARN-LATE"));
+    w.Now_(p.Id).Status.Status.Should().Be(WithdrawStatus.Rejected);
+  }
+
+  [Fact]
+  public async Task A_frozen_wallet_still_answers_a_create_replay_and_refuses_to_approve_other_withdrawals()
+  {
+    var w = new LegWorld(x => x.Card(1, 30m, ageDays: 3, fingerprint: "fp_A").PayNow(2, 20m, ageDays: 2));
+    var first = await w.CreateSource(Fp, 30m);
+    var key = Guid.NewGuid();
+    var second = (await w.TryCreateSource("paynow", 20m, key: key)).Get();
+    await w.Ok(w.Approve(first.Id));
+    var leg = w.Now_(first.Id).Legs.Single();
+    w.Gateway.ConfirmFailedRefund(RefundOf(leg));
+    await w.Ok(w.Svc.ObserveRefund(first.Id, 1, leg.Attempt, RefundOf(leg), PayoutOutcome.Failed, "FAILED"));
+    w.Now_(first.Id).Status.Status.Should().Be(WithdrawStatus.Rejected);
+    await w.Ok(w.Svc.ObserveRefund(first.Id, 1, leg.Attempt, RefundOf(leg), PayoutOutcome.Settled, "SETTLED", "ARN-LATE"));
+
+    // the OTHER withdrawal of this wallet cannot be approved while the incident is open
+    var refused = await w.Approve(second.Id);
+    refused.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Which.Code.Should().Be("withdrawals_frozen");
+    w.Gateway.PayoutCalls.Should().BeEmpty();
+    // ... but a retried create of an EXISTING request still answers with the original
+    var replay = await w.Svc.Create(LegWorld.UserId, CreatePiecesWithdrawal.FromSource("paynow", 20m, null, LegWorld.Name, LegWorld.Phone, key));
+    replay.IsSuccess().Should().BeTrue(replay.FailureOrDefault()?.ToString());
+    replay.Get().Id.Should().Be(second.Id);
+
+    await w.Ok(w.Svc.ResolveLateSettlement(first.Id, leg.Id, "admin-1", "recovered, F-2"));
+    (await w.Approve(second.Id)).IsSuccess().Should().BeTrue();
+  }
+
+  [Fact]
+  public async Task A_refund_that_settles_while_another_leg_is_still_moving_parks_without_collecting_and_resumes_after_resolve()
+  {
+    var w = new LegWorld(x => x.Card(1, 20m, ageDays: 3, fingerprint: "fp_A").Card(2, 30m, ageDays: 2, fingerprint: "fp_A"));
+    var p = await w.CreateSource(Fp, 50m);
+    await w.Ok(w.Approve(p.Id));
+    var both = w.Now_(p.Id).Legs;
+    var (one, two) = (both.Single(l => l.LegNo == 1), both.Single(l => l.LegNo == 2));
+    w.Gateway.ConfirmFailedRefund(RefundOf(two));
+    await w.Ok(w.Svc.ObserveRefund(p.Id, 2, two.Attempt, RefundOf(two), PayoutOutcome.Failed, "FAILED"));
+    w.Now_(p.Id).Legs.Single(l => l.LegNo == 2).Status.Should().Be(WithdrawalLegStatus.ReturnedToWallet);
+
+    await w.Ok(w.Svc.ObserveRefund(p.Id, 2, two.Attempt, RefundOf(two), PayoutOutcome.Settled, "SETTLED", "ARN-LATE"));
+    w.Now_(p.Id).ManualReason.Should().Be("late_settlement_after_return");
+    // the other leg settles meanwhile: nothing is collected while the incident is open
+    await w.Settle(w.Now_(p.Id), 1);
+    var parked = w.Now_(p.Id);
+    (parked.Status.Status, parked.ManualReason, parked.ReserveCollectedAt).Should().Be((WithdrawStatus.RequireManualIntervention, "late_settlement_after_return", (DateTime?)null));
+    w.Count(TransactionType.WithdrawComplete).Should().Be(0);
+
+    await w.Ok(w.Svc.ResolveLateSettlement(p.Id, two.Id, "admin-1", "handled"));
+    var done = w.Now_(p.Id);
+    done.Status.Status.Should().Be(WithdrawStatus.Completed);
+    done.ReserveCollectedAt.Should().NotBeNull();
+    w.Count(TransactionType.WithdrawComplete).Should().BeGreaterThan(0);
+    w.State.Balance.WithdrawReserve.Should().Be(0m);
+  }
+
+  [Fact]
+  public async Task A_cancelled_attempt_of_a_rejected_withdrawal_is_watched_too_and_resolving_restores_Rejected()
+  {
+    var (w, p, leg) = await FailedUnproven();
+    w.Gateway.ConfirmFailedRefund(RefundOf(leg));
+    // the admin rejects while the return is still pending: the proven failed leg is cancelled with the withdrawal
+    var rejected = await w.Ok(w.Svc.Reject(p.Id, "admin-1", "card refund failed"));
+    rejected.Status.Status.Should().Be(WithdrawStatus.Rejected);
+    w.Now_(p.Id).Legs.Single().Status.Should().Be(WithdrawalLegStatus.Cancelled);
+
+    w.Gateway.RefundStatuses[RefundOf(leg)] = SettledAnswer(RefundOf(leg));
+    await w.Ok(w.Svc.Reconcile(p.Id));
+
+    var read = w.Now_(p.Id);
+    (read.Status.Status, read.ManualReason).Should().Be((WithdrawStatus.RequireManualIntervention, "late_settlement_after_return"));
+    read.Legs.Single().LateSettledAt.Should().NotBeNull();
+    Code(await w.TryCreateSource("paynow", 10m)).Should().Be("withdrawals_frozen");
+    await w.Ok(w.Svc.ResolveLateSettlement(p.Id, leg.Id, "admin-1", "recovered"));
+    w.Now_(p.Id).Status.Status.Should().Be(WithdrawStatus.Rejected);
+  }
+
+  [Fact]
+  public async Task Reconcile_only_watches_a_returned_attempt_for_the_bounded_window()
+  {
+    var (w, p, leg) = await Returned();
+    w.Gateway.RefundStatuses[RefundOf(leg)] = SettledAnswer(RefundOf(leg));
+    // the same attempt, but its money went back to the wallet longer ago than the window
+    w.Store[p.Id] = w.Store[p.Id] with { Legs = w.Store[p.Id].Legs.Select(l => l with {
+      ReturnedAt = Now - WithdrawalLegService.LateWatchWindow - TimeSpan.FromHours(1) }).ToArray() };
+
+    await w.Ok(w.Svc.Reconcile(p.Id));
+
+    var read = w.Now_(p.Id);
+    (read.Status.Status, read.Legs.Single().LateSettledAt).Should().Be((WithdrawStatus.Rejected, (DateTime?)null));
+    (await w.TryCreateSource("paynow", 10m)).IsSuccess().Should().BeTrue("outside the window nothing is looked at");
+  }
+
+  [Fact]
+  public async Task Reconcile_inside_the_window_looks_but_a_still_failed_refund_changes_nothing()
+  {
+    var (w, p, leg) = await Returned();
+    var before = w.Now_(p.Id);
+    w.Gateway.ConfirmFailedRefund(RefundOf(leg)); // still failed at the gateway
+    await w.Ok(w.Svc.Reconcile(p.Id));
+    w.Gateway.RefundStatusAnswer = _ => Task.FromResult<Result<RefundStatus>>(new TimeoutException("synthetic gateway timeout"));
+    await w.Ok(w.Svc.Reconcile(p.Id));
+    var after = w.Now_(p.Id);
+    (after.Status.Status, after.Legs.Single().LateSettledAt).Should().Be((WithdrawStatus.Rejected, (DateTime?)null));
+    after.Legs.Single().Should().BeEquivalentTo(before.Legs.Single());
+  }
+}

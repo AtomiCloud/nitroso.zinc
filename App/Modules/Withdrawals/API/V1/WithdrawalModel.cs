@@ -128,10 +128,17 @@ public record WithdrawalLegRes(Guid Id, string Rail, string Status, bool Absorbe
   bool Executable = false, DateTime? RedrivableUntil = null, bool PostSettlementFailure = false,
   PayNowBeneficiaryRes? PayNow = null,
   // money of a returned leg kept as fee because a fee-carrying leg failed (fair-share fee)
-  decimal FeeRetained = 0m);
+  decimal FeeRetained = 0m,
+  // #13 an admin holds this failed card leg for manual resolution (the automatic return is suppressed)
+  bool ManualClaimed = false, string? ManualClaimedBy = null, DateTime? ManualClaimedAt = null, string? ManualClaimNote = null,
+  // #14 a refund settled after this leg's money went back to the wallet; open until an admin resolves it
+  DateTime? LateSettledAt = null, bool LateSettlementOpen = false, DateTime? LateResolvedAt = null, string? LateResolutionNote = null);
 public record PayNowBeneficiaryRes(string? FullName, string? Phone);
 
 public record PayNowDetailsReq(string? PayNowFullName, string? PayNowPhone);
+
+// the reason an admin gives when claiming a failed card leg for manual resolution / resolving a late settlement
+public record LegNoteReq(string? Note);
 
 // GET Withdrawal/refundable/{userId}: how much the user could withdraw via
 // card refunds right now, and the window that pool was computed over

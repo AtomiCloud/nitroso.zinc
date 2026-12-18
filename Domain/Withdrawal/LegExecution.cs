@@ -192,7 +192,7 @@ public partial class WithdrawalLegService
     if (!MatchesExpected(before.Principal, expectedLegs)) return LegsChanged();
     if (BeneficiaryChanged(before.Principal, expectedLegs)) return BeneficiaryMoved();
     if (before.Principal.Status.Status is WithdrawStatus.Completed or WithdrawStatus.Rejected or WithdrawStatus.Cancel
-      || before.Principal.ReserveCollectedAt != null)
+      || before.Principal.ReserveCollectedAt != null || before.Principal.Complete != null)
       return new InvalidWithdrawalOperationException(
         "Approve requires a withdrawal that is Pending, Processing or waiting for manual intervention.",
         before.Principal.Status.Status, WithdrawalOperations.Approve);
@@ -200,6 +200,7 @@ public partial class WithdrawalLegService
       return new InvalidWithdrawalOperationException(
         "A leg failed after settlement and requires manual finance reconciliation.",
         before.Principal.Status.Status, WithdrawalOperations.Approve);
+    if (before.Principal.Legs.Any(l => l.LateSettlementOpen)) return WithdrawalsFrozen();
 
     // Fresh gateway read OUTSIDE the claim transaction.
     // Only the executable legs' intents are read: nothing else may block them.
@@ -283,10 +284,16 @@ public partial class WithdrawalLegService
     if (!MatchesExpected(p, expectedLegs)) return LegsChanged();
     // The beneficiary is re-read under the lock: a concurrent change moves no money.
     if (BeneficiaryChanged(p, expectedLegs)) return BeneficiaryMoved();
-    if (p.ReserveCollectedAt != null || p.Status.Status is WithdrawStatus.Completed or WithdrawStatus.Rejected or WithdrawStatus.Cancel
+    if (p.ReserveCollectedAt != null || p.Complete != null || p.Status.Status is WithdrawStatus.Completed or WithdrawStatus.Rejected or WithdrawStatus.Cancel
       || p.Legs.Any(l => l.PostSettlementFailure || l.Payout?.PostSettlementFailure == true))
       return new InvalidWithdrawalOperationException("Approve is not allowed in the current state.", p.Status.Status, WithdrawalOperations.Approve);
 
+    // #14: no money leaves a wallet that has an unresolved late settlement (under the wallet lock, so a
+    // concurrent late-settlement commit is seen)
+    if (p.Legs.Any(l => l.LateSettlementOpen)) return WithdrawalsFrozen();
+    var frozen = await legsRepo.HasOpenLateSettlement(w.Wallet.Id);
+    if (frozen.IsFailure()) return frozen.FailureOrDefault();
+    if (frozen.Get()) return WithdrawalsFrozen();
     var legs = p.Legs;
     var pending = legs.Where(l => l.Status == WithdrawalLegStatus.Pending && !l.AbsorbedByFee).OrderBy(l => l.LegNo).ToArray();
     // Re-drive only inside the gateway idempotency window, on BOTH rails: the same attempt, request id and payload.
@@ -684,11 +691,14 @@ public partial class WithdrawalLegService
     if (peek.IsFailure()) return peek.FailureOrDefault();
     var w0 = peek.Get();
     var userId = w0.Wallet.UserId;
-    if (w0.Principal.Status.Status is WithdrawStatus.Rejected or WithdrawStatus.Cancel) return w0.Principal;
+    // #14: an ended withdrawal is only looked at for recently returned attempts (a late settlement), for a bounded window
+    var ended = w0.Principal.Status.Status is WithdrawStatus.Rejected or WithdrawStatus.Cancel;
+    var watched = w0.Principal.Legs.Where(l => LateWatched(w0.Principal, l, Now)).OrderBy(l => l.LegNo).ToArray();
+    if (ended && watched.Length == 0) return w0.Principal;
     Result<WithdrawalPrincipal> last = w0.Principal;
 
     // Gateway reads happen outside any lock; every state change goes through the guarded observers.
-    var candidates = w0.Principal.Legs.Where(l => l.Attempt > 0 && l.Receipt == null && !l.PostSettlementFailure
+    var candidates = w0.Principal.Legs.Where(l => !ended && l.Attempt > 0 && l.Receipt == null && !l.PostSettlementFailure
       && (countInconclusive || l.Rail == WithdrawalLegRail.PayNow));
     var ordered = countInconclusive ? candidates.OrderBy(l => l.LegNo)
       : candidates.OrderBy(l => l.Payout?.GatewayCheckedAt != null).ThenBy(l => l.Payout?.GatewayCheckedAt).ThenBy(l => l.LegNo);
@@ -704,6 +714,14 @@ public partial class WithdrawalLegService
       Result<WithdrawalPrincipal> step = leg.Rail == WithdrawalLegRail.Card
         ? await ReconcileCard(id, userId, leg, processing, failed, countInconclusive)
         : await ReconcilePayNow(id, userId, leg, processing, failed, countInconclusive);
+      if (step.IsFailure() && !(step.FailureOrDefault() is StalePayoutEventException)) return step;
+      if (step.IsSuccess()) last = step;
+    }
+    foreach (var leg in watched)
+    {
+      if (!countInconclusive && checkedLegs > 0 && budget.Elapsed >= TimeSpan.FromSeconds(8)) break;
+      checkedLegs++;
+      var step = await ReconcileLate(id, userId, leg);
       if (step.IsFailure() && !(step.FailureOrDefault() is StalePayoutEventException)) return step;
       if (step.IsSuccess()) last = step;
     }
@@ -941,6 +959,9 @@ public partial class WithdrawalLegService
 
       case PayoutOutcome.Settled:
       {
+        // #14: this exact refund really settled although its leg already went back to the wallet (or was
+        // cancelled with its withdrawal): never acknowledge it as stale, park it for finance (LegLate.cs).
+        if (LateTarget(leg)) return await RecordLateSettlement(w, leg, fragment, refundId, arn, now);
         // A terminal failure dominates an older settlement event.
         if (fragment.Status == RefundFragmentStatus.Failed || leg.PostSettlementFailure || leg.Status == WithdrawalLegStatus.Failed)
           return StaleEvent<(WithdrawalPrincipal, Exception?)>($"settled event for refund '{refundId}' but leg {legNo} already failed");

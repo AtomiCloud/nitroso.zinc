@@ -109,7 +109,9 @@ public static class WithdrawalMapper
       leg.RailChanged, leg.RailChangedReason, leg.IsExecutable(DateTime.UtcNow), leg.RedrivableUntil(),
       leg.PostSettlementFailure || leg.Payout?.PostSettlementFailure == true,
       leg.Rail == WithdrawalLegRail.PayNow ? new PayNowBeneficiaryRes(leg.PayNowFullName ?? record?.PayeeName, leg.PayNowPhone ?? record?.PayNowNumber) : null,
-      WithdrawalPiecesMapper.Money(leg.FeeRetained));
+      WithdrawalPiecesMapper.Money(leg.FeeRetained),
+      leg.ManualClaimed, includePayoutDiagnostics ? leg.ManualClaimedBy : null, leg.ManualClaimedAt, includePayoutDiagnostics ? leg.ManualClaimNote : null,
+      leg.LateSettledAt, leg.LateSettlementOpen, leg.LateResolvedAt, includePayoutDiagnostics ? leg.LateResolutionNote : null);
 
   private static PayoutReceiptRes? LegReceipt(WithdrawalLeg leg)
   {

@@ -339,6 +339,8 @@ internal sealed class LegWorld
   {
     public Task<Result<DomainWithdrawal?>> FindByClientRequestId(Guid walletId, Guid key) =>
       Task.FromResult<Result<DomainWithdrawal?>>(walletId == WalletId0 && w.Store.Values.FirstOrDefault(p => p.ClientRequestId == key) is { } p ? w.Read(p) : null);
+    public Task<Result<bool>> HasOpenLateSettlement(Guid walletId) =>
+      Task.FromResult<Result<bool>>(walletId == WalletId0 && w.Store.Values.Any(p => p.Legs.Any(l => l.LateSettlementOpen)));
     public Task<Result<WalletPrincipal?>> LockWallet(string userId) =>
       Task.FromResult<Result<WalletPrincipal?>>(userId == UserId ? new WalletPrincipal { Id = WalletId0, UserId = UserId, Record = w.State.Balance } : null);
 

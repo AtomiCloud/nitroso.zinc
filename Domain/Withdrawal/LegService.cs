@@ -44,6 +44,11 @@ public interface IWithdrawalLegService
   Task<Result<WithdrawalPrincipal>> SetPayNowDetails(Guid id, string userId, string? name, string? phone);
   Task<Result<WithdrawalPrincipal>> SwitchToPayNow(Guid id, Guid legId);
   Task<Result<WithdrawalPrincipal>> MarkPaid(Guid id, Guid legId, string completerId, Stream receipt);
+  // #13: durable admin claim of a failed single-source card leg BEFORE paying it by hand (suppresses the automatic return)
+  Task<Result<WithdrawalPrincipal>> ClaimManualResolution(Guid id, Guid legId, string claimedBy, string note);
+  Task<Result<WithdrawalPrincipal>> ReleaseManualResolution(Guid id, Guid legId, string releasedBy);
+  // #14: closes the finance incident of a refund that settled after its leg went back to the wallet
+  Task<Result<WithdrawalPrincipal>> ResolveLateSettlement(Guid id, Guid legId, string resolvedBy, string note);
   Task<Result<WithdrawalPrincipal>> Reconcile(Guid id);
   Task<Result<WithdrawalPrincipal>> Reconcile(Guid id, bool countInconclusive) => Reconcile(id);
   Task<Result<WithdrawalPrincipal>> ObserveRefund(Guid id, int legNo, int attempt, string refundId,
@@ -140,6 +145,10 @@ public partial class WithdrawalLegService(
       if (existing.IsFailure()) return existing.FailureOrDefault();
       if (request.ReplayOnly && existing.Get() == null)
         return Problem(PiecesProblem.UseSources, 400, "Withdraw from one source: send source and amount, not picks.");
+      // #14: a wallet with an unresolved late settlement withdraws nothing new (a replay above still answers)
+      var frozen = await legsRepo.HasOpenLateSettlement(locked.Get().Id);
+      if (frozen.IsFailure()) return frozen.FailureOrDefault();
+      if (frozen.Get() && existing.Get() == null) return WithdrawalsFrozen();
       var detailsR = Details(request.PayNowFullName, request.PayNowPhone, false);
       if (detailsR.IsFailure())
         return existing.Get() is { Principal: var saved }

@@ -1,3 +1,10 @@
+## [1.87.5](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.87.4...v1.87.5) (2026-12-19)
+
+
+### 🐛 Bug Fixes 🐛
+
+* card, unknown and reversed funding never becomes PayNow cash (review [#2](https://github.com/AtomiCloud/nitroso.zinc/issues/2) [#3](https://github.com/AtomiCloud/nitroso.zinc/issues/3) [#6](https://github.com/AtomiCloud/nitroso.zinc/issues/6)) ([#109](https://github.com/AtomiCloud/nitroso.zinc/issues/109)) ([735b7f4](https://github.com/AtomiCloud/nitroso.zinc/commit/735b7f44d84d33802fbf8f55d035a6dc515e91a4)), closes [#108](https://github.com/AtomiCloud/nitroso.zinc/issues/108) [#108](https://github.com/AtomiCloud/nitroso.zinc/issues/108)
+
 ## [1.87.4](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.87.3...v1.87.4) (2026-12-19)
 
 

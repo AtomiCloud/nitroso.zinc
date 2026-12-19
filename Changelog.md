@@ -1,3 +1,10 @@
+## [1.87.4](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.87.3...v1.87.4) (2026-12-19)
+
+
+### 🐛 Bug Fixes 🐛
+
+* manual mark-paid of a returned card leg needs a durable claim; a refund settling after its return is a finance incident ([#106](https://github.com/AtomiCloud/nitroso.zinc/issues/106)) ([9c0add7](https://github.com/AtomiCloud/nitroso.zinc/commit/9c0add7d7170fb2b4c25be213a12be2831545bda)), closes [#108](https://github.com/AtomiCloud/nitroso.zinc/issues/108)
+
 ## [1.87.3](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.87.2...v1.87.3) (2026-12-18)
 
 

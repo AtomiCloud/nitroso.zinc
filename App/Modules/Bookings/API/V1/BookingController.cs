@@ -128,6 +128,9 @@ public class BookingController(
   // monthly rollup (net = gross − ktmbCost − gateway fees; internal fees are
   // revenue and excluded from the cost side); and revenue-by-component over
   // the persisted purchase price breakdowns.
+  // OWNER-ONLY MONEY (!A174): the endpoint stays open to admins, but every money
+  // field is null unless the caller is an effective owner (see BookingModel).
+  // Owners get the full response.
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpGet("analysis")]
   public async Task<ActionResult<BookingAnalysisRes>> Analysis(
     [FromQuery] BookingAnalysisQueryReq query,
@@ -136,12 +139,11 @@ public class BookingController(
   {
     // non-owners only see history from RangeClamp.NonOwnerFloor onward — a
     // clamp, not an error (same gate on every analysis/P&L endpoint)
+    var owner = this.HasRoleIgnoreCase(AuthRoles.Owner);
     var x = await analysisValidator
       .ValidateAsyncResult(query, "Invalid BookingAnalysisQueryReq")
-      .ThenAwait(q =>
-        analysisRepo.Analyze(q.ToDomain().ClampHistory(this.HasRoleIgnoreCase(AuthRoles.Owner)))
-      )
-      .Then(a => a.ToRes(), Errors.MapAll);
+      .ThenAwait(q => analysisRepo.Analyze(q.ToDomain().ClampHistory(owner)))
+      .Then(a => a.ToRes(owner), Errors.MapAll);
     return this.ReturnResult(x);
   }
 
@@ -236,18 +238,18 @@ public class BookingController(
   // free). BoostedAt falls back to the booking's CreatedAt for boosts that
   // predate the PrioritizedAt stamp; GrantedBy identifies admin-granted
   // boosts from this release onward (null before, and for self-boosts).
+  // OWNER-ONLY MONEY (!A174): Fee is null for a plain admin (use Free to tell free boosts apart).
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpGet("analysis/boosts")]
   public async Task<ActionResult<BookingBoostPageRes>> Boosts(
     [FromQuery] BookingBoostQueryReq query,
     [FromServices] BookingBoostQueryReqValidator boostValidator
   )
   {
+    var owner = this.HasRoleIgnoreCase(AuthRoles.Owner);
     var x = await boostValidator
       .ValidateAsyncResult(query, "Invalid BookingBoostQueryReq")
-      .ThenAwait(q =>
-        analysisRepo.Boosts(q.ToDomain().ClampHistory(this.HasRoleIgnoreCase(AuthRoles.Owner)))
-      )
-      .Then(p => p.ToRes(), Errors.MapAll);
+      .ThenAwait(q => analysisRepo.Boosts(q.ToDomain().ClampHistory(owner)))
+      .Then(p => p.ToRes(owner), Errors.MapAll);
     return this.ReturnResult(x);
   }
 

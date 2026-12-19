@@ -99,48 +99,50 @@ public static class BookingMapper
       Estimate = req.Estimate ?? false,
     };
 
-  public static BookingAnalysisRowRes ToRes(this BookingAnalysisRow r) =>
+  // `owner` gates every money field (owner decision !A174): false => null, never 0. Deliberately a required
+  // parameter so no caller can forget to decide.
+  public static BookingAnalysisRowRes ToRes(this BookingAnalysisRow r, bool owner) =>
     new(
       r.Date.ToStandardDateFormat(),
       r.Direction.ToRes(),
       r.Time.ToStandardTimeFormat(),
       r.TicketsCompleted,
-      r.GrossRevenue,
-      r.KtmbCost
+      owner ? r.GrossRevenue : null,
+      owner ? r.KtmbCost : null
     );
 
-  public static DirectionBreakdownRes ToRes(this DirectionBreakdown d) =>
-    new(d.Direction.ToRes(), d.Tickets, d.Gross, d.KtmbCost);
+  public static DirectionBreakdownRes ToRes(this DirectionBreakdown d, bool owner) =>
+    new(d.Direction.ToRes(), d.Tickets, owner ? d.Gross : null, owner ? d.KtmbCost : null);
 
-  public static MonthlyAnalysisRes ToRes(this MonthlyAnalysisRow m) =>
+  public static MonthlyAnalysisRes ToRes(this MonthlyAnalysisRow m, bool owner) =>
     new(
       m.Month,
-      m.Gross,
-      m.KtmbCost,
-      m.GatewayPaymentFees,
-      m.GatewayPayoutFees,
-      m.InternalFees,
-      m.Net,
-      m.ByDirection.Select(d => d.ToRes())
+      owner ? m.Gross : null,
+      owner ? m.KtmbCost : null,
+      owner ? m.GatewayPaymentFees : null,
+      owner ? m.GatewayPayoutFees : null,
+      owner ? m.InternalFees : null,
+      owner ? m.Net : null,
+      m.ByDirection.Select(d => d.ToRes(owner))
     );
 
-  public static BookingAnalysisRes ToRes(this BookingAnalysis a) =>
+  public static BookingAnalysisRes ToRes(this BookingAnalysis a, bool owner) =>
     new(
-      a.Rows.Select(r => r.ToRes()),
+      a.Rows.Select(r => r.ToRes(owner)),
       new BookingAnalysisSummaryRes(
         a.Summary.TotalTickets,
-        a.Summary.TotalGross,
-        a.Summary.TotalKtmbCost,
-        new DepositSummaryRes(a.Summary.Deposits.Count, a.Summary.Deposits.Captured),
+        owner ? a.Summary.TotalGross : null,
+        owner ? a.Summary.TotalKtmbCost : null,
+        new DepositSummaryRes(a.Summary.Deposits.Count, owner ? a.Summary.Deposits.Captured : null),
         new InternalFeesRes(
-          a.Summary.InternalFees.Deposit,
-          a.Summary.InternalFees.Withdrawal,
-          a.Summary.InternalFees.Priority,
-          a.Summary.InternalFees.Termination
+          owner ? a.Summary.InternalFees.Deposit : null,
+          owner ? a.Summary.InternalFees.Withdrawal : null,
+          owner ? a.Summary.InternalFees.Priority : null,
+          owner ? a.Summary.InternalFees.Termination : null
         ),
         new GatewayFeesRes(
-          a.Summary.GatewayFees.Payments,
-          a.Summary.GatewayFees.Payouts,
+          owner ? a.Summary.GatewayFees.Payments : null,
+          owner ? a.Summary.GatewayFees.Payouts : null,
           new GatewayFeeCoverageRes(
             a.Summary.GatewayFees.Coverage.PaymentsWithFee,
             a.Summary.GatewayFees.Coverage.PaymentsTotal
@@ -150,14 +152,14 @@ public static class BookingMapper
           a.Summary.KtmbActualCoverage.WithActual,
           a.Summary.KtmbActualCoverage.Total
         ),
-        a.Summary.ByDirection.Select(d => d.ToRes())
+        a.Summary.ByDirection.Select(d => d.ToRes(owner))
       ),
-      a.Monthly.Select(m => m.ToRes()),
+      a.Monthly.Select(m => m.ToRes(owner)),
       a.Components.Select(c => new PriceComponentRes(
         c.Kind,
         c.Name,
         c.TimesApplied,
-        c.TotalDelta
+        owner ? c.TotalDelta : null
       )),
       new ComponentsCoverageRes(a.ComponentsCoverage.WithBreakdown, a.ComponentsCoverage.Total)
     );
@@ -245,7 +247,7 @@ public static class BookingMapper
       Skip = req.Skip ?? 0,
     };
 
-  public static BookingBoostRes ToRes(this BookingBoost b) =>
+  public static BookingBoostRes ToRes(this BookingBoost b, bool owner) =>
     new(
       b.BookingId,
       b.UserId,
@@ -253,14 +255,14 @@ public static class BookingMapper
       b.Date.ToStandardDateFormat(),
       b.Time.ToStandardTimeFormat(),
       b.Direction.ToRes(),
-      b.Fee,
+      owner ? b.Fee : null,
       b.Free,
       b.BoostedAt,
       b.GrantedBy
     );
 
-  public static BookingBoostPageRes ToRes(this BookingBoostPage p) =>
-    new(p.Total, p.Items.Select(b => b.ToRes()));
+  public static BookingBoostPageRes ToRes(this BookingBoostPage p, bool owner) =>
+    new(p.Total, p.Items.Select(b => b.ToRes(owner)));
 
   // KTMB ticket cost
   public static KtmbCostChangeRes ToRes(this KtmbCostChange c) =>

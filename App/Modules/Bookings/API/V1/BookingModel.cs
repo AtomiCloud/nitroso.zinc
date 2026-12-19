@@ -189,6 +189,12 @@ public record BookingQueuePositionRes(
 // RefValid = that key resolves to a real object in block storage
 public record BookingTicketHealthRes(bool HasRef, bool RefValid);
 
+// OWNER-ONLY MONEY (owner decision !A174): every money amount on this response — revenue, KTMB cost,
+// gateway/internal fees, net, deposits captured and pricing-component deltas — is returned ONLY to an
+// effective owner. For a plain admin those fields are null (the endpoint stays open to admins: ticket
+// counts, dates, directions, months, component names and the coverage counts are still returned), so a
+// null is "not permitted", never zero. Same rule on BookingBoostRes.Fee.
+//
 // Sales/revenue analysis. Revenue figures are GROSS; costs are what leaves
 // BunnyBooker's pocket: KtmbCost (admin-configured effective-dated ticket
 // cost; 0 for every row when never configured) and Airwallex's own gateway
@@ -201,8 +207,8 @@ public record BookingAnalysisRowRes(
   string Direction,
   string Time,
   int TicketsCompleted,
-  decimal GrossRevenue,
-  decimal KtmbCost
+  decimal? GrossRevenue,
+  decimal? KtmbCost
 );
 
 // one travel-demand row — argon's hand-added contract shape, exactly
@@ -307,15 +313,15 @@ public record BookingPnlTerminalRowRes(
   BookingPnlTerminalInfrastructureRes Infrastructure
 );
 
-public record DepositSummaryRes(int Count, decimal Captured);
+public record DepositSummaryRes(int Count, decimal? Captured);
 
 // Priority is NET (charges minus refunds); Termination = collected cost of
 // terminated bookings minus what was refunded
 public record InternalFeesRes(
-  decimal Deposit,
-  decimal Withdrawal,
-  decimal Priority,
-  decimal Termination
+  decimal? Deposit,
+  decimal? Withdrawal,
+  decimal? Priority,
+  decimal? Termination
 );
 
 // gateway-fee sync coverage over the range's captured intents — fees post
@@ -329,14 +335,14 @@ public record KtmbActualCoverageRes(int WithActual, int Total);
 
 // Airwallex's own fees: Payments = fees on captured intents (money in),
 // Payouts = fees on transfers + card refunds (money out)
-public record GatewayFeesRes(decimal Payments, decimal Payouts, GatewayFeeCoverageRes Coverage);
+public record GatewayFeesRes(decimal? Payments, decimal? Payouts, GatewayFeeCoverageRes Coverage);
 
 // per-direction slice of the completed rows
 public record DirectionBreakdownRes(
   string Direction,
   int Tickets,
-  decimal Gross,
-  decimal KtmbCost
+  decimal? Gross,
+  decimal? KtmbCost
 );
 
 // One SGT calendar month ("MM-yyyy").
@@ -345,19 +351,19 @@ public record DirectionBreakdownRes(
 // fee revenue that month — context only, never subtracted.
 public record MonthlyAnalysisRes(
   string Month,
-  decimal Gross,
-  decimal KtmbCost,
-  decimal GatewayPaymentFees,
-  decimal GatewayPayoutFees,
-  decimal InternalFees,
-  decimal Net,
+  decimal? Gross,
+  decimal? KtmbCost,
+  decimal? GatewayPaymentFees,
+  decimal? GatewayPayoutFees,
+  decimal? InternalFees,
+  decimal? Net,
   IEnumerable<DirectionBreakdownRes> ByDirection
 );
 
 // one pricing component's aggregate: kind = "policy" (signed delta) |
 // "discount" (negative) | "priorityFee" (positive) — ranks which components
 // make or lose money over the range
-public record PriceComponentRes(string Kind, string Name, int TimesApplied, decimal TotalDelta);
+public record PriceComponentRes(string Kind, string Name, int TimesApplied, decimal? TotalDelta);
 
 // breakdown persistence started with the release that added it — completed
 // bookings without a stored breakdown are excluded from Components
@@ -365,8 +371,8 @@ public record ComponentsCoverageRes(int WithBreakdown, int Total);
 
 public record BookingAnalysisSummaryRes(
   int TotalTickets,
-  decimal TotalGross,
-  decimal TotalKtmbCost,
+  decimal? TotalGross,
+  decimal? TotalKtmbCost,
   DepositSummaryRes Deposits,
   InternalFeesRes InternalFees,
   GatewayFeesRes GatewayFees,
@@ -387,6 +393,8 @@ public record BookingAnalysisRes(
 // to the booking's CreatedAt for boosts predating the PrioritizedAt stamp;
 // GrantedBy = the admin's sub when an admin boosted someone else's booking
 // (stamped from this release onward, null before and for self-boosts)
+// Fee is owner-only money (!A174): null for a plain admin, indistinguishable from "free" by Fee alone —
+// use Free to tell them apart.
 public record BookingBoostRes(
   Guid BookingId,
   string UserId,

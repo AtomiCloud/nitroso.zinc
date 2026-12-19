@@ -1,3 +1,10 @@
+## [1.95.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.94.0...v1.95.0) (2026-12-19)
+
+
+### ✨ Features ✨
+
+* automatic reconcile worker settles in-flight payouts every minute ([#119](https://github.com/AtomiCloud/nitroso.zinc/issues/119)) ([d0aa55e](https://github.com/AtomiCloud/nitroso.zinc/commit/d0aa55e06a85688f8f9f72fa9b9606c07491bf32))
+
 ## [1.94.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.93.0...v1.94.0) (2026-12-19)
 
 

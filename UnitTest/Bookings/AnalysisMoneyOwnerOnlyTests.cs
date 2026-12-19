@@ -198,8 +198,8 @@ public class AnalysisMoneyOwnerOnlyTests
 
     page.Total.Should().Be(2);
     page.Items.Should().OnlyContain(b => b.Fee == null);
-    page.Items.Select(b => b.Free).Should().Equal(false, true);
-    page.Items.Select(b => b.GrantedBy).Should().Equal(null, "admin-1");
+    page.Items.Select(b => b.Free).Should().Equal(new[] { false, true });
+    page.Items.Select(b => b.GrantedBy).Should().Equal(new string?[] { null, "admin-1" });
     Json(page).Should().NotContain("24.24");
   }
 
@@ -209,7 +209,7 @@ public class AnalysisMoneyOwnerOnlyTests
     var res = await Controller(AuthRoles.Admin, AuthRoles.Owner).Boosts(new BookingBoostQueryReq(null, null, null, null), new BookingBoostQueryReqValidator());
     var page = res.Result.Should().BeOfType<OkObjectResult>().Which.Value.Should().BeOfType<BookingBoostPageRes>().Subject;
 
-    page.Items.Select(b => b.Fee).Should().Equal(24.24m, null);
+    page.Items.Select(b => b.Fee).Should().Equal(new decimal?[] { 24.24m, null });
   }
 
   // analysis/travel never carried a money figure — pinned so one cannot be added without this suite noticing

@@ -474,7 +474,11 @@ public class WithdrawalService(
         return guard.FailureOrDefault();
     }
 
-    return await transactionManager.Start(
+    // a legacy card refund completed by hand owes the customer the same completion email as an automatic
+    // one: the completing transaction stamps CardRefundEmailDueAt (like SettleRefundFragment) and the email
+    // goes out after the commit. `deliver` is set inside the closure and read only after the commit.
+    var deliver = false;
+    var completed = await transactionManager.Start(
       () =>
         repo.Get(id, null)
           .NullToError(id.ToString())
@@ -544,9 +548,27 @@ public class WithdrawalService(
                   Fee = fee, Direction = AdminAuditDirections.Debit, Reason = string.IsNullOrEmpty(note) ? null : note,
                   Beneficiaries = w.Principal.Record.Method == WithdrawalMethod.PayNow
                     ? [new PayNowBeneficiary(w.Principal.Record.PayeeName, w.Principal.Record.PayNowNumber)] : [],
-                })));
+                }))
+              .ThenAwait(async p =>
+              {
+                if (w.Principal.Record.Method != WithdrawalMethod.CardRefund || w.Principal.Flow != WithdrawalFlow.Legacy)
+                  return (Result<WithdrawalPrincipal>)p;
+                var marked = await repo.MarkCardRefundEmailDue(id);
+                if (marked.IsFailure())
+                  return (Result<WithdrawalPrincipal>)marked.FailureOrDefault();
+                deliver = marked.SuccessOrDefault() == 1;
+                return (Result<WithdrawalPrincipal>)p;
+              }));
           })
     );
+    // After commit, outside the money transaction: a failed email can only be logged.
+    if (completed.IsSuccess() && deliver && settlementEffects != null)
+    {
+      await settlementEffects.TryDeliver(id);
+      var refreshed = await repo.Get(id, null);
+      if (refreshed.IsSuccess() && refreshed.SuccessOrDefault() is { } fresh) return fresh.Principal;
+    }
+    return completed;
   }
 
   public async Task<Result<WithdrawalPrincipal>> Approve(Guid id, int refundWindowDays, string? payeeName,

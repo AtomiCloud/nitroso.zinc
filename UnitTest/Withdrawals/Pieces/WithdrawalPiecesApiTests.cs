@@ -133,9 +133,10 @@ public class WithdrawalPiecesApiTests
   public async Task Sources_json_has_exactly_the_contract_shape()
   {
     var (c, svc) = World();
-    var json = Json(OkValue(await c.Sources(null, svc)));
+    var json = Json(OkValue(await c.Sources(null, svc, On)));
 
-    Keys(json).Should().Equal("syncedAt", "verified", "feeSpec", "sources");
+    Keys(json).Should().Equal("syncedAt", "verified", "feeSpec", "sources", "minWithdrawalAmount");
+    json.GetProperty("minWithdrawalAmount").GetDecimal().Should().Be(1m, "the configured minimum is exposed so clients do not hard-code it");
     json.GetProperty("verified").GetBoolean().Should().BeTrue();
     var sources = json.GetProperty("sources").EnumerateArray().ToArray();
     sources.Select(x => x.GetProperty("key").GetString()).Should().Equal("card:visa-4242", "paynow");
@@ -195,6 +196,46 @@ public class WithdrawalPiecesApiTests
     json.GetProperty("source").GetProperty("card").GetProperty("brand").GetString().Should().Be("visa");
   }
 
+  // answers only GetCurrentSettings (the one service call settings/current makes)
+  public class SettingsOnlyService : System.Reflection.DispatchProxy
+  {
+    protected override object? Invoke(System.Reflection.MethodInfo? method, object?[]? args) =>
+      method?.Name == "GetCurrentSettings"
+        ? Task.FromResult<Result<WithdrawalSettingsRecord>>(
+          new WithdrawalSettingsRecord { CardRefundEnabled = true, PayNowMode = PayNowMode.Enabled, SweepEnabled = false })
+        : throw new NotSupportedException(method?.Name);
+  }
+
+  [Theory]
+  [InlineData(1.00, "1.00")]
+  [InlineData(2.5, "2.50")]
+  [InlineData(0.5, "0.50")]
+  public async Task Settings_current_exposes_the_configured_minimum_withdrawal(double min, string wire)
+  {
+    var controller = new WithdrawalController(
+      System.Reflection.DispatchProxy.Create<Domain.Withdrawal.IWithdrawalService, SettingsOnlyService>(), new(), new(), new(), new(), new(), new(),
+      new WithdrawalImageEnricher(new NoFilesStorage()), null!, null!,
+      new Snapshot<WithdrawalOption>(new()), new Auth("customer"));
+
+    var res = await controller.GetSettings(new FakePiecesConfig { Enabled = true, MinWithdrawalAmount = (decimal)min });
+
+    var json = Json(OkValue(res));
+    Keys(json).Should().Equal("cardRefundEnabled", "payNowMode", "sweepEnabled", "minWithdrawalAmount");
+    json.GetProperty("minWithdrawalAmount").GetDecimal().Should().Be(decimal.Parse(wire, System.Globalization.CultureInfo.InvariantCulture));
+    // the old fields are unchanged for clients that do not read the new one
+    (json.GetProperty("cardRefundEnabled").GetBoolean(), json.GetProperty("payNowMode").GetString(), json.GetProperty("sweepEnabled").GetBoolean())
+      .Should().Be((true, "Enabled", false));
+  }
+
+  [Fact]
+  public async Task Sources_expose_the_configured_minimum_withdrawal()
+  {
+    var (c, svc) = World();
+    var json = Json(OkValue(await c.Sources(null, svc, new FakePiecesConfig { Enabled = true, MinWithdrawalAmount = 5m })));
+    json.GetProperty("minWithdrawalAmount").GetDecimal().Should().Be(5m);
+    Keys(json).Take(4).Should().Equal("syncedAt", "verified", "feeSpec", "sources");
+  }
+
   [Fact]
   public void Money_is_rounded_half_even_to_two_places()
   {
@@ -238,7 +279,7 @@ public class WithdrawalPiecesApiTests
     Problem(c).Should().BeOfType<WithdrawalPiecesProblem>().Which.Code.Should().Be("pieces_not_enabled");
     c.HttpContext.Items.Clear();
 
-    var s = await c.Sources(null, disabled);
+    var s = await c.Sources(null, disabled, On);
     (s.Result as StatusCodeResult)?.StatusCode.Should().Be(400);
     Problem(c).Should().BeOfType<WithdrawalPiecesProblem>().Which.Code.Should().Be("pieces_not_enabled");
     c.HttpContext.Items.Clear();
@@ -264,14 +305,14 @@ public class WithdrawalPiecesApiTests
     var (c, svc) = World("customer");
     var other = await c.Pieces("someone-else", svc);
     (other.Result as StatusCodeResult)?.StatusCode.Should().Be(403);
-    (await c.Sources("someone-else", svc)).Result.Should().BeOfType<StatusCodeResult>().Which.StatusCode.Should().Be(403);
+    (await c.Sources("someone-else", svc, On)).Result.Should().BeOfType<StatusCodeResult>().Which.StatusCode.Should().Be(403);
     var otherQuote = await c.Quote(new WithdrawalQuoteReq { UserId = "someone-else", Source = "paynow", Amount = 1m }, svc, On);
     (otherQuote.Result as StatusCodeResult)?.StatusCode.Should().Be(403);
-    var own = await c.Sources(Me, svc);
+    var own = await c.Sources(Me, svc, On);
     own.Result.Should().BeOfType<OkObjectResult>();
 
     var (admin, svc2) = World(App.StartUp.Registry.AuthRoles.Admin);
-    (await admin.Sources("someone-else", svc2)).Result.Should().BeOfType<OkObjectResult>();
+    (await admin.Sources("someone-else", svc2, On)).Result.Should().BeOfType<OkObjectResult>();
     (await admin.Quote(new WithdrawalQuoteReq { UserId = "someone-else", Source = "paynow", Amount = 1m }, svc2, On)).Result
       .Should().BeOfType<OkObjectResult>();
   }

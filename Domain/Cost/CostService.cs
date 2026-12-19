@@ -1,4 +1,5 @@
 using CSharp_Result;
+using Domain.Audit;
 using Domain.Discount;
 using Domain.Timings;
 using Microsoft.Extensions.Logging;
@@ -11,9 +12,16 @@ public class CostService(
   IDiscountRepository discountRepo,
   IDiscountMatcher discountMatcher,
   IDiscountCalculator discountCalculator,
-  ILogger<CostService> logger
+  ILogger<CostService> logger,
+  ITransactionManager? transaction = null,
+  IAdminAuditLog? audit = null
 ) : ICostService
 {
+  // pricing config change + its admin audit row commit together or not at all (no transaction manager:
+  // tests that do not wire one run the action directly and record nothing)
+  private Task<Result<T>> InTransaction<T>(Func<Task<Result<T>>> action) =>
+    transaction == null ? action() : transaction.Start(action);
+
   public Task<Result<IEnumerable<CostPrincipal>>> History()
   {
     return costRepo.History();
@@ -21,7 +29,8 @@ public class CostService(
 
   public Task<Result<CostPrincipal>> Create(CostRecord record)
   {
-    return costRepo.Create(record);
+    return this.InTransaction(() =>
+      costRepo.Create(record).ThenAwait(c => audit.Pass(c, PricingAudit.CostCreated(c))));
   }
 
   public Task<Result<CostPrincipal?>> GetCurrent()
@@ -36,17 +45,42 @@ public class CostService(
 
   public Task<Result<CostPolicyPrincipal>> CreatePolicy(CostPolicyRecord record)
   {
-    return policyRepo.Create(record);
+    return this.InTransaction(() =>
+      policyRepo.Create(record).ThenAwait(p => audit.Pass(p, PricingAudit.PolicyCreated(p))));
   }
 
   public Task<Result<CostPolicyPrincipal?>> UpdatePolicy(Guid id, CostPolicyRecord record)
   {
-    return policyRepo.Update(id, record);
+    return this.InTransaction<CostPolicyPrincipal?>(async () =>
+    {
+      var before = await this.PolicyRecord(id);
+      if (before.IsFailure()) return before.FailureOrDefault()!;
+      var updated = await policyRepo.Update(id, record);
+      // an unknown policy changes nothing and so leaves no row
+      if (updated.IsFailure() || updated.SuccessOrDefault() is not { } p) return updated;
+      return await audit.Pass<CostPolicyPrincipal?>(p, PricingAudit.PolicyUpdated(p, before.SuccessOrDefault()));
+    });
   }
 
   public Task<Result<Unit?>> DeletePolicy(Guid id)
   {
-    return policyRepo.Delete(id);
+    return this.InTransaction<Unit?>(async () =>
+    {
+      var before = await this.PolicyRecord(id);
+      if (before.IsFailure()) return before.FailureOrDefault()!;
+      var deleted = await policyRepo.Delete(id);
+      if (deleted.IsFailure() || deleted.SuccessOrDefault() == null) return deleted;
+      return await audit.Pass<Unit?>(deleted.SuccessOrDefault(), PricingAudit.PolicyDeleted(id, before.SuccessOrDefault()));
+    });
+  }
+
+  // the policy as it is now (null when unknown), for the audit row of an update or delete
+  private async Task<Result<CostPolicyRecord?>> PolicyRecord(Guid id)
+  {
+    if (audit == null) return (CostPolicyRecord?)null;
+    var all = await policyRepo.List();
+    if (all.IsFailure()) return all.FailureOrDefault()!;
+    return all.SuccessOrDefault().FirstOrDefault(p => p.Id == id)?.Record;
   }
 
   // The breakdown always adds up: base (newest Cost row) + one line per

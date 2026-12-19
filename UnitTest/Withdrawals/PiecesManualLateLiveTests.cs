@@ -338,6 +338,53 @@ public class PiecesManualLateLiveTests(WalletPiecesLivePostgres postgres)
     await kit.AssertInvariant(rig.Wallet);
   }
 
+  // a claimed leg is that admin's to pay: any other admin is refused (no override), the claimer releases first
+  [LocalPostgresFact]
+  public async Task Only_the_admin_holding_the_claim_can_mark_the_leg_paid()
+  {
+    var rig = await NewRig();
+    var (p, leg) = await FailedUnproven(rig);
+    await rig.Do(s => s.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying it by hand"));
+
+    // another admin (even one holding the owner role: there is no override) is refused, and nothing moves
+    rig.Actor.Id = "admin-2";
+    Code(await rig.Run(s => s.MarkPaid(p.Id, leg.Id, "admin-2", new MemoryStream([1])))).Should().Be("manual_claim_held");
+    var held = await rig.Read(p.Id);
+    (held.Legs.Single().Status, held.Legs.Single().Receipt, held.Legs.Single().ManualClaimedBy)
+      .Should().Be((WithdrawalLegStatus.Failed, (string?)null, "admin-1"));
+    (held.Status.Status, held.ReserveCollectedAt).Should().Be((WithdrawStatus.RequireManualIntervention, (DateTime?)null));
+    (await Wallet(rig.Wallet)).Should().Be((0m, 30m));
+    (await Count(rig.Wallet, TransactionType.WithdrawComplete)).Should().Be(0);
+    await using (var db = pg.Context())
+      (await db.AdminAuditEvents.CountAsync(x => x.WithdrawalId == p.Id && x.Type == Domain.Audit.AdminAuditTypes.WithdrawalLegMarkPaid))
+        .Should().Be(0, "a refused mark-paid leaves no audit row");
+
+    // the other admin cannot release it for them either; the holder can mark it paid
+    Code(await rig.Run(s => s.ReleaseManualResolution(p.Id, leg.Id, "admin-2"))).Should().Be("manual_claim_held");
+    rig.Actor.Id = "admin-1";
+    var paid = await rig.Run(s => s.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([7])));
+    paid.IsSuccess().Should().BeTrue(paid.FailureOrDefault()?.ToString());
+    (await rig.Read(p.Id)).Status.Status.Should().Be(WithdrawStatus.Completed);
+    (await Wallet(rig.Wallet)).Should().Be((0m, 0m));
+    await using var check = pg.Context();
+    (await check.AdminAuditEvents.CountAsync(x => x.WithdrawalId == p.Id && x.Type == Domain.Audit.AdminAuditTypes.WithdrawalLegMarkPaid)).Should().Be(1);
+  }
+
+  [LocalPostgresFact]
+  public async Task After_the_holder_releases_nobody_can_mark_it_paid_without_claiming_again()
+  {
+    var rig = await NewRig();
+    var (p, leg) = await FailedUnproven(rig);
+    await rig.Do(s => s.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying it by hand"));
+    await rig.Do(s => s.ReleaseManualResolution(p.Id, leg.Id, "admin-1"));
+
+    // released: the claim is gone, so mark-paid is refused for everybody, including the previous holder
+    // (the leg may already be on its way back to the wallet, which is also a refusal)
+    foreach (var admin in new[] { "admin-1", "admin-2" })
+      Code(await rig.Run(s => s.MarkPaid(p.Id, leg.Id, admin, new MemoryStream([1])))).Should().BeOneOf("manual_claim_required", "leg_not_failed");
+    (await Count(rig.Wallet, TransactionType.WithdrawComplete)).Should().Be(0);
+  }
+
   [LocalPostgresFact]
   public async Task Reject_is_refused_while_a_leg_is_claimed_in_postgres_and_the_reserve_stays_put()
   {

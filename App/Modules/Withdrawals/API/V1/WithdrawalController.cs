@@ -91,13 +91,14 @@ public partial class WithdrawalController(
   [Authorize, EnableRateLimiting(RateLimitPolicies.Read), HttpGet("sources")]
   public async Task<ActionResult<WithdrawalSourcesRes>> Sources(
     [FromQuery] string? userId,
-    [FromServices] IWithdrawalPiecesService pieces
+    [FromServices] IWithdrawalPiecesService pieces,
+    [FromServices] IWithdrawalPiecesConfig config
   )
   {
     var target = userId ?? this.Sub() ?? string.Empty;
     var x = await this.GuardOrAllAsync(target, AuthRoles.Field, AuthRoles.Admin)
       .ThenAwait(_ => pieces.Sources(target, false, this.HttpContext.RequestAborted))
-      .Then(v => v.ToRes(), Errors.MapNone);
+      .Then(v => v.ToRes() with { MinWithdrawalAmount = WithdrawalPiecesMapper.Money(config.MinWithdrawalAmount) }, Errors.MapNone);
     return this.ReturnResult(x);
   }
 
@@ -377,22 +378,25 @@ public partial class WithdrawalController(
   // same JWT bearer authentication the AdminOrTin endpoints already pass
   // (the policy only ADDS a roles check on top).
   [Authorize, HttpGet("settings/current")]
-  public async Task<ActionResult<WithdrawalSettingsRes>> GetSettings()
+  public async Task<ActionResult<WithdrawalSettingsRes>> GetSettings(
+    [FromServices] IWithdrawalPiecesConfig config
+  )
   {
-    var x = await service.GetCurrentSettings().Then(s => s.ToRes(), Errors.MapNone);
+    var x = await service.GetCurrentSettings().Then(s => s.ToRes() with { MinWithdrawalAmount = WithdrawalPiecesMapper.Money(config.MinWithdrawalAmount) }, Errors.MapNone);
     return this.ReturnResult(x);
   }
 
   // Replace the withdrawal settings (insert-only latest, like PrioritySettings)
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("settings")]
   public async Task<ActionResult<WithdrawalSettingsRes>> SetSettings(
-    [FromBody] SetWithdrawalSettingsReq req
+    [FromBody] SetWithdrawalSettingsReq req,
+    [FromServices] IWithdrawalPiecesConfig config
   )
   {
     var x = await setWithdrawalSettingsReqValidator
       .ValidateAsyncResult(req, "Invalid SetWithdrawalSettingsReq")
       .ThenAwait(r => service.CreateSettings(r.ToDomain()))
-      .Then(s => s.Record.ToRes(), Errors.MapNone);
+      .Then(s => s.Record.ToRes() with { MinWithdrawalAmount = WithdrawalPiecesMapper.Money(config.MinWithdrawalAmount) }, Errors.MapNone);
     return this.ReturnResult(x);
   }
 

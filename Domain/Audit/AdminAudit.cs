@@ -38,6 +38,32 @@ public static class AdminAuditTypes
   public const string PaymentResyncRestore = "payment.resync_restore";
   public const string PaymentMethodBackfill = "payment.method_backfill";
   public const string WalletPiecesBackfill = "wallet.pieces_backfill";
+
+  // (4) booking money actions an admin or tin performs (the owner's own self-service is not recorded)
+  public const string BookingRefund = "booking.refund";
+  public const string BookingComplete = "booking.complete";
+  public const string BookingCompleteNoCollect = "booking.complete_no_collect";
+  public const string BookingRevert = "booking.revert";
+  public const string BookingDuplicate = "booking.duplicate";
+  public const string BookingRecoveryExpire = "booking.recovery_expire";
+  public const string BookingCancel = "booking.cancel";
+  public const string BookingTerminate = "booking.terminate";
+  public const string BookingPurchase = "booking.purchase";
+  public const string BookingPrioritize = "booking.prioritize";
+
+  // (5) pricing configuration: what every later customer is charged
+  public const string PricingCostCreate = "pricing.cost.create";
+  public const string PricingCostPolicyCreate = "pricing.cost_policy.create";
+  public const string PricingCostPolicyUpdate = "pricing.cost_policy.update";
+  public const string PricingCostPolicyDelete = "pricing.cost_policy.delete";
+  public const string PricingDiscountCreate = "pricing.discount.create";
+  public const string PricingDiscountUpdate = "pricing.discount.update";
+  public const string PricingDiscountDelete = "pricing.discount.delete";
+  public const string PricingPrioritySettings = "pricing.priority_settings.set";
+  public const string PricingPriorityAccessAdd = "pricing.priority_access.add";
+  public const string PricingPriorityAccessRemove = "pricing.priority_access.remove";
+  public const string PricingKtmbCost = "pricing.ktmb_cost.set";
+  public const string PricingKtmbFx = "pricing.ktmb_fx.set";
 }
 
 public static class AdminAuditDirections

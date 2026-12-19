@@ -182,6 +182,14 @@ public partial class WithdrawalLegService
   private static WithdrawalPiecesException ManualClaimRequired() => Problem("manual_claim_required", 409,
     "This failed card leg goes back to the wallet automatically. Claim it for manual resolution before paying it by hand.");
 
+  // A claimed leg is that admin's to pay: nobody else may mark it paid (no owner override either: the claimer
+  // releases it first, then the next admin claims it). Same code as a second claim / a foreign release.
+  private static WithdrawalPiecesException? ClaimHeldByAnother(WithdrawalLeg leg, string completerId) =>
+    leg.ManualClaimed && leg.ManualClaimedBy != completerId
+      ? Problem("manual_claim_held", 409,
+        "This leg is claimed for manual resolution by another admin. Only that admin can mark it paid, or release the claim first.")
+      : null;
+
   public async Task<Result<WithdrawalPrincipal>> MarkPaid(Guid id, Guid legId, string completerId, Stream receipt)
   {
     var peek = await withdrawals.Get(id, null).NullToError(id.ToString());
@@ -190,6 +198,7 @@ public partial class WithdrawalLegService
     if (before?.DefinitivelyFailed != true)
       return Problem("leg_not_failed", 409, "Manual payment requires a definitively failed leg.");
     if (ClaimRequired(peek.Get().Principal, before) && !before.ManualClaimed) return ManualClaimRequired();
+    if (ClaimHeldByAnother(before, completerId) is { } heldEarly) return heldEarly;
     var proof = await ProveFailure(before);
     if (proof.IsFailure()) return proof.FailureOrDefault();
     return await AfterCommit(await Money<WithdrawalPrincipal>(async () => {
@@ -202,6 +211,7 @@ public partial class WithdrawalLegService
         return Problem("leg_not_failed", 409, "Manual payment requires a definitively failed leg.");
       // re-decided under the wallet + withdrawal lock, where the automatic return also decides
       if (ClaimRequired(p, leg) && !leg.ManualClaimed) return ManualClaimRequired();
+      if (ClaimHeldByAnother(leg, completerId) is { } held) return held;
       var saved = await storage.Save(receipt);
       if (saved.IsFailure()) return saved.FailureOrDefault();
       return await Audited(await SaveAndRollup(w, p.Legs.Select(l => l.Id != legId ? l : l with {

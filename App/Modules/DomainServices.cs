@@ -147,6 +147,9 @@ public static class DomainServices
 
     // Admin
     s.AddScoped<IAdminService, AdminService>().AutoTrace<IAdminService>();
+    // append-only admin money audit trail (!A162); written inside each audited action's transaction
+    s.AddScoped<App.Modules.Admin.Data.IAdminAuditActor, App.Modules.Admin.Data.HttpAdminAuditActor>();
+    s.AddScoped<Domain.Audit.IAdminAuditLog, App.Modules.Admin.Data.AdminAuditLog>();
 
     // Withdrawal
     s.AddScoped<WithdrawalPayoutDeliveryRepository>();

@@ -76,8 +76,9 @@ public class WalletPiecesBackfillTests
       });
       await db.SaveChangesAsync();
       db.ChangeTracker.Clear();
-      var runner = new WalletPiecesBackfill(db);
+      var runner = new WalletPiecesBackfill(db, UnitTest.Admin.AdminAuditKit.Log(db, new UnitTest.Admin.TestAuditActor()));
       var dryRun = (await runner.Run(new())).SuccessOrDefault();
+      (await db.AdminAuditEvents.CountAsync()).Should().Be(0, "a dry run is not an admin money action");
       dryRun.Wallets.Single(w => w.WalletId == valid.WalletId).Status.Should().Be("would-apply");
       dryRun.Wallets.Single(w => w.WalletId == mismatch.WalletId).Status.Should().Be("mismatch");
       dryRun.Wallets.Single(w => w.WalletId == mismatch.WalletId).NullMethodDeposits.Should().Be(1);
@@ -94,6 +95,10 @@ public class WalletPiecesBackfillTests
       (await db.Transactions.SingleAsync(t => t.Id == reversal.Id)).BookingId.Should().Be(bookingId);
       (await db.Wallets.SingleAsync(w => w.Id == valid.WalletId)).Usable.Should().Be(valid.Balance.Usable);
       (await runner.Run(new() { DryRun = false })).SuccessOrDefault().Wallets.Single(w => w.WalletId == valid.WalletId).Status.Should().Be("already-has-lots");
+      // the activation is audited once per applied wallet (in its transaction); nothing for a mismatch or a re-run
+      var audit = await db.AdminAuditEvents.AsNoTracking().ToListAsync();
+      audit.Should().ContainSingle().Which.Should().Match<App.Modules.Admin.Data.AdminAuditEventData>(a =>
+        a.Type == Domain.Audit.AdminAuditTypes.WalletPiecesBackfill && a.WalletId == valid.WalletId && a.Amount == valid.Balance.Usable);
       (await db.LotMovements.CountAsync()).Should().Be(movements);
       (await db.WalletLots.CountAsync(l => l.WalletId == mismatch.WalletId)).Should().Be(0);
       // Explicit empty selection never expands into all wallets.

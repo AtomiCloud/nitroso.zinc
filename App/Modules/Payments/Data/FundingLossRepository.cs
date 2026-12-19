@@ -5,7 +5,8 @@ using Microsoft.EntityFrameworkCore;
 
 namespace App.Modules.Payments.Data;
 
-public class FundingLossRepository(MainDbContext db, ILogger<FundingLossRepository> logger) : IFundingLossRepository
+public class FundingLossRepository(MainDbContext db, ILogger<FundingLossRepository> logger,
+  Domain.Audit.IAdminAuditLog? audit = null) : IFundingLossRepository
 {
   private const string Gateway = "Airwallex";
 
@@ -111,6 +112,19 @@ public class FundingLossRepository(MainDbContext db, ILogger<FundingLossReposito
       row.ResolvedBy = resolverId;
       row.ResolutionNote = note;
       await db.SaveChangesAsync(ct);
+      // the admin's resolution unfreezes the wallet's withdrawals: audited in the same transaction
+      var recorded = await Domain.Audit.AdminAuditExtensions.RecordOrSkip(audit, new Domain.Audit.AdminAuditEntry
+      {
+        Type = Domain.Audit.AdminAuditTypes.FundingLossResolve, Outcome = "resolved", SubjectId = row.Id, SubjectKind = "FundingLoss",
+        WalletId = row.WalletId, Amount = row.Amount, Reason = note,
+        Details = new Dictionary<string, string?>
+        {
+          ["kind"] = ((Domain.Payment.FundingLossKind)row.Kind).ToString(), ["paymentId"] = row.PaymentId?.ToString(),
+          ["currency"] = row.Currency, ["status"] = row.Status,
+        },
+      });
+      if (recorded.IsFailure())
+        return recorded.FailureOrDefault()!;
       if (tx != null)
         await tx.CommitAsync(ct);
       return row.ToDomain();

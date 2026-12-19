@@ -21,7 +21,7 @@ public record WalletPiecesBackfillReport(bool DryRun, IReadOnlyList<WalletPieces
 // This runner has no gateway dependency: deposit sources come from ledger-linked
 // Payment.Method, including payments whose status has regressed. It is invoked
 // explicitly by an admin; it never runs on startup.
-public class WalletPiecesBackfill(MainDbContext db)
+public class WalletPiecesBackfill(MainDbContext db, Domain.Audit.IAdminAuditLog? audit = null)
 {
   public async Task<Result<WalletPiecesBackfillReport>> Run(WalletPiecesBackfillRequest request, CancellationToken ct = default)
   {
@@ -89,6 +89,25 @@ public class WalletPiecesBackfill(MainDbContext db)
         t.ReversesTransactionId ??= link.ReversesTransactionId;
       }
       await db.SaveChangesAsync(ct);
+      // the admin activation of the wallet's pieces (lots relabel its whole balance): audited per wallet,
+      // in the wallet's own transaction
+      var recorded = await Domain.Audit.AdminAuditExtensions.RecordOrSkip(audit, new Domain.Audit.AdminAuditEntry
+      {
+        Type = Domain.Audit.AdminAuditTypes.WalletPiecesBackfill, Outcome = "applied", WalletId = id, UserId = wallet.UserId,
+        Amount = expected.Usable + expected.BookingReserve + expected.WithdrawReserve,
+        Details = new Dictionary<string, string?>
+        {
+          ["lots"] = replay.State.Lots.Length.ToString(), ["movements"] = replay.Movements.Length.ToString(),
+          ["usable"] = Domain.Audit.AdminAuditEntry.Money(expected.Usable),
+          ["bookingReserve"] = Domain.Audit.AdminAuditEntry.Money(expected.BookingReserve),
+          ["withdrawReserve"] = Domain.Audit.AdminAuditEntry.Money(expected.WithdrawReserve),
+        },
+      });
+      if (recorded.IsFailure())
+      {
+        db.ChangeTracker.Clear();
+        return recorded.FailureOrDefault()!;
+      }
       await transaction.CommitAsync(ct);
       db.ChangeTracker.Clear();
     }

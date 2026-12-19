@@ -79,7 +79,8 @@ public partial class WithdrawalLegService(
   ILogger<WithdrawalLegService>? logger = null,
   Domain.Payment.IFundingLossRepository? fundingLoss = null,
   ILateSettlementWatch? lateWatch = null,
-  Domain.Payment.GatewayCallPacer? pacer = null
+  Domain.Payment.GatewayCallPacer? pacer = null,
+  Domain.Audit.IAdminAuditLog? audit = null
 ) : IWithdrawalLegService
 {
   private DateTime Now => (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime;

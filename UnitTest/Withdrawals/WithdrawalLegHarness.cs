@@ -141,8 +141,13 @@ internal sealed class LegWorld
   public IWithdrawalPiecesService Pieces { get; }
   private readonly SemaphoreSlim gate = new(1, 1);
 
+  // the admin audit trail the service writes (in-memory; rolls back with the fake transaction)
+  public UnitTest.Admin.RecordingAuditLog Audit { get; }
+  public bool InTx { get; private set; }
+
   public LegWorld(Action<LegWorld>? seed = null)
   {
+    Audit = new UnitTest.Admin.RecordingAuditLog(() => InTx);
     seed?.Invoke(this);
     var fees = new App.Modules.Withdrawals.FeeCalculator(new FakeFees(Fees));
     var piecesRepo = new WorldPiecesRepo(this);
@@ -173,7 +178,7 @@ internal sealed class LegWorld
     var repo = new WorldLegRepo(this);
     return new WithdrawalLegService(repo, Pieces, piecesRepo, Sync, Config, new WorldWallet(this),
       new WorldTransactions(this), new TransactionGenerator(), new WorldManager(this), new WorldRefunds(this),
-      Gateway, Gateway, Gateway, new LegSettings(() => Settings), new WorldWithdrawals(this), new FixedClock(Now), effects: Effects, payoutLock: SendLock, fundingLoss: Losses, lateWatch: new WorldLateWatch(this), pacer: Pacer);
+      Gateway, Gateway, Gateway, new LegSettings(() => Settings), new WorldWithdrawals(this), new FixedClock(Now), effects: Effects, payoutLock: SendLock, fundingLoss: Losses, lateWatch: new WorldLateWatch(this), pacer: Pacer, audit: Audit);
   }
 
   // ----- funding
@@ -283,7 +288,8 @@ internal sealed class LegWorld
     private readonly List<TransactionRecord> ledger = [.. w.Ledger];
     private readonly Dictionary<Guid, WithdrawalPrincipal> store = new(w.Store);
     private readonly Dictionary<Guid, WithdrawalRefundFragment> fragments = new(w.Fragments);
-    public void Restore() { w.State = state; w.Ledger = ledger; w.Store = store; w.Fragments = fragments; }
+    private readonly List<Domain.Audit.AdminAuditEntry> audit = [.. w.Audit.Entries];
+    public void Restore() { w.State = state; w.Ledger = ledger; w.Store = store; w.Fragments = fragments; w.Audit.Entries = audit; }
   }
 
   private sealed class WorldManager(LegWorld w) : ITransactionManager
@@ -292,6 +298,7 @@ internal sealed class LegWorld
     {
       await w.gate.WaitAsync();
       var snapshot = new Snapshot(w);
+      w.InTx = true;
       try
       {
         var result = await func();
@@ -303,7 +310,7 @@ internal sealed class LegWorld
         snapshot.Restore();
         throw;
       }
-      finally { w.gate.Release(); }
+      finally { w.InTx = false; w.gate.Release(); }
     }
   }
 

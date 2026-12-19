@@ -39,6 +39,8 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
     public WithdrawalSettingsRecord? Settings { get; set; } = new() { CardRefundEnabled = true, PayNowMode = PayNowMode.Enabled, SweepEnabled = false };
     public Func<Task>? BeforeSettings { get; set; }
     public Func<MainDbContext, IWithdrawalLegEffects>? EffectsFactory { get; set; }
+    // who the admin audit trail sees as the caller (every live rig writes the real trail)
+    public UnitTest.Admin.TestAuditActor Actor { get; } = new();
 
     public async Task<LegLiveKit.Fund> Card(decimal amount)
     {
@@ -85,7 +87,8 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
         LegLiveKit.Generator, manager, new WithdrawalRefundRepository(db, NullLogger<WithdrawalRefundRepository>.Instance),
         Gateway, Gateway, Gateway, new LegSettings(Settings),
         new WithdrawalRepository(db, NullLogger<WithdrawalRepository>.Instance), effects: EffectsFactory?.Invoke(db), payoutLock: new WithdrawalPayoutDeliveryRepository(db),
-        lateWatch: new LateSettlementWatchRepository(db, NullLogger<LateSettlementWatchRepository>.Instance), fundingLoss: losses);
+        lateWatch: new LateSettlementWatchRepository(db, NullLogger<LateSettlementWatchRepository>.Instance), fundingLoss: losses,
+        audit: UnitTest.Admin.AdminAuditKit.Log(db, Actor));
       return (svc, pieces, db);
     }
     public bool Verified { get; set; } = true;

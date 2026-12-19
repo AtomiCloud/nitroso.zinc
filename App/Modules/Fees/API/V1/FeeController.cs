@@ -7,6 +7,7 @@ using App.Utility;
 using Asp.Versioning;
 using CSharp_Result;
 using Domain;
+using Domain.Audit;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
@@ -25,9 +26,25 @@ public class FeeController(
   IFeeCalculator feeCalculator,
   IFeeRepository feeRepository,
   AddFeeReqValidator addFeeReqValidator,
+  ITransactionManager transactionManager,
+  IAdminAuditLog audit,
   IAuthHelper h
 ) : AtomiControllerBase(h)
 {
+  // fee changes move every later fee: the queue row and its admin audit row commit together
+  private static AdminAuditEntry FeeEntry(string type, string outcome, FeeChange c) => new()
+  {
+    Type = type, Outcome = outcome, SubjectId = c.Id, SubjectKind = "Fee",
+    Details = new Dictionary<string, string?>
+    {
+      ["feeType"] = c.Type.ToString(),
+      ["percentage"] = AdminAuditEntry.Money(c.Percentage),
+      ["flatAmount"] = AdminAuditEntry.Money(c.FlatAmount),
+      ["cap"] = c.Cap is { } cap ? AdminAuditEntry.Money(cap) : null,
+      ["effectiveAt"] = c.EffectiveAt.ToUniversalTime().ToString("O"),
+    },
+  };
+
   // enum route binding happily accepts any numeric ("/Fee/7") — reject
   // anything that is not a defined fee type before it reaches storage
   private static Result<FeeType> ValidType(FeeType type) =>
@@ -67,7 +84,9 @@ public class FeeController(
   {
     var x = await Task.FromResult(ValidType(type))
       .ThenAwait(_ => addFeeReqValidator.ValidateAsyncResult(req, "Invalid AddFeeReq"))
-      .ThenAwait(r => feeRepository.Add(type, r.Percentage, r.FlatAmount, r.Cap, r.EffectiveAt))
+      .ThenAwait(r => transactionManager.Start(() =>
+        feeRepository.Add(type, r.Percentage, r.FlatAmount, r.Cap, r.EffectiveAt)
+          .ThenAwait(c => audit.Pass(c, FeeEntry(AdminAuditTypes.FeeAdd, "queued", c)))))
       .Then(c => c.ToRes(), Errors.MapNone);
     return this.ReturnResult(x);
   }
@@ -77,9 +96,10 @@ public class FeeController(
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpDelete("{id:guid}")]
   public async Task<ActionResult<FeeEventRes>> Cancel(Guid id)
   {
-    var x = await feeRepository
-      .CancelUpcoming(id)
-      .NullToError(id.ToString())
+    var x = await transactionManager.Start(() => feeRepository
+        .CancelUpcoming(id)
+        .NullToError(id.ToString())
+        .ThenAwait(c => audit.Pass(c, FeeEntry(AdminAuditTypes.FeeCancel, "cancelled", c))))
       .Then(c => c.ToRes(), Errors.MapNone);
     return this.ReturnResult(x);
   }

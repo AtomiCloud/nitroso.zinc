@@ -115,6 +115,20 @@ public class FundingLossTests
   }
 
   [Fact]
+  public async Task F3_a_frozen_wallet_is_refused_before_any_gateway_fact_read_at_approve()
+  {
+    var w = new LegWorld(x => x.Card(1, 40m));
+    var p = await w.Create(LegWorld.Picks((1, 40m)));
+    w.Frozen = true;
+    var readsBefore = w.Sync.Calls.Count;
+
+    Code(await w.Approve(p.Id)).Should().Be(PieceReason.FundingFrozen);
+    w.Sync.Calls.Count.Should().Be(readsBefore, "a frozen wallet is refused before the fresh gateway read");
+    w.Gateway.RefundCalls.Should().BeEmpty();
+    w.Gateway.PayoutCalls.Should().BeEmpty();
+  }
+
+  [Fact]
   public async Task Our_own_refund_events_never_record_a_loss()
   {
     var w = new LegWorld(x => x.Card(1, 10m));

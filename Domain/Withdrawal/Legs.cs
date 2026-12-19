@@ -64,6 +64,19 @@ public record WithdrawalLeg
   // Fair-share fee (single-source card): money of a RETURNED leg that stays in WithdrawReserve as
   // fee because a fee-carrying leg failed (see WithdrawalLegService.ReturnLegs). 0 on every other leg.
   public decimal FeeRetained { get; init; }
+  // #13 manual-resolution claim (single-source card): an admin durably takes over a FAILED card leg BEFORE paying
+  // it by hand. While held, the automatic return to the wallet refuses the leg and MarkPaid becomes possible.
+  public string? ManualClaimedBy { get; init; }
+  public DateTime? ManualClaimedAt { get; init; }
+  public string? ManualClaimNote { get; init; }
+  public bool ManualClaimed => ManualClaimedBy != null;
+  // #14 a refund observed SETTLED after this leg was returned to the wallet (or cancelled with its withdrawal):
+  // money left the card AND went back to the wallet. A finance incident until an admin resolves it.
+  public DateTime? LateSettledAt { get; init; }
+  public DateTime? LateResolvedAt { get; init; }
+  public string? LateResolvedBy { get; init; }
+  public string? LateResolutionNote { get; init; }
+  public bool LateSettlementOpen => LateSettledAt != null && LateResolvedAt == null;
   public bool DefinitivelyFailed => Status == WithdrawalLegStatus.Failed && !PostSettlementFailure && (Rail == WithdrawalLegRail.Card
     ? Refund?.Status == RefundFragmentStatus.Failed
     : Payout is { PostSettlementFailure: false } p && p.GatewayStatus?.ToUpperInvariant() is "FAILED" or "CANCELLED" or "REJECTED" or "RETURNED");
@@ -101,6 +114,9 @@ public interface IWithdrawalLegRepository
   // Requires the caller's money transaction and an already-held wallet lock.
   // Returns the original stored aggregate, including all leg/refund evidence.
   Task<Result<Withdrawal?>> FindByClientRequestId(Guid walletId, Guid key);
+  // true while any withdrawal of this wallet holds an unresolved late settlement (#14): money-out is frozen.
+  // Requires the caller's money transaction and an already-held wallet lock.
+  Task<Result<bool>> HasOpenLateSettlement(Guid walletId);
   Task<Result<WithdrawalPrincipal>> Create(Guid walletId, WithdrawalPrincipal principal);
   Task<Result<WithdrawalPrincipal>> Save(WithdrawalPrincipal principal);
 }

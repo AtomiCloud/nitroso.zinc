@@ -133,6 +133,9 @@ internal sealed class LegWorld
   public FeeSpec Fees { get; set; } = TwoAndHalf;
   public IWithdrawalLegService Svc { get; }
   public IWithdrawalPayoutLock? SendLock { get; set; }
+  // set in the seed to pace the late-settlement gateway reads like a background tick does
+  public Domain.Payment.GatewayCallPacer? Pacer { get; set; }
+  public ILateSettlementWatch LateWatch => new WorldLateWatch(this);
   public IWithdrawalLegEffects? Effects { get; set; }
   public bool ThrowReads { get; set; }
   public IWithdrawalPiecesService Pieces { get; }
@@ -158,12 +161,19 @@ internal sealed class LegWorld
     Svc = Build(fees, piecesRepo);
   }
 
+  // a second service over the SAME world with its own send lock: the test's interleaving point
+  public IWithdrawalLegService RebuildWithLock(IWithdrawalPayoutLock? sendLock)
+  {
+    SendLock = sendLock;
+    return Build(null!, new WorldPiecesRepo(this));
+  }
+
   private IWithdrawalLegService Build(IFeeCalculator _, WorldPiecesRepo piecesRepo)
   {
     var repo = new WorldLegRepo(this);
     return new WithdrawalLegService(repo, Pieces, piecesRepo, Sync, Config, new WorldWallet(this),
       new WorldTransactions(this), new TransactionGenerator(), new WorldManager(this), new WorldRefunds(this),
-      Gateway, Gateway, Gateway, new LegSettings(() => Settings), new WorldWithdrawals(this), new FixedClock(Now), effects: Effects, payoutLock: SendLock, fundingLoss: Losses);
+      Gateway, Gateway, Gateway, new LegSettings(() => Settings), new WorldWithdrawals(this), new FixedClock(Now), effects: Effects, payoutLock: SendLock, fundingLoss: Losses, lateWatch: new WorldLateWatch(this), pacer: Pacer);
   }
 
   // ----- funding
@@ -347,6 +357,8 @@ internal sealed class LegWorld
   {
     public Task<Result<DomainWithdrawal?>> FindByClientRequestId(Guid walletId, Guid key) =>
       Task.FromResult<Result<DomainWithdrawal?>>(walletId == WalletId0 && w.Store.Values.FirstOrDefault(p => p.ClientRequestId == key) is { } p ? w.Read(p) : null);
+    public Task<Result<bool>> HasOpenLateSettlement(Guid walletId) =>
+      Task.FromResult<Result<bool>>(walletId == WalletId0 && w.Store.Values.Any(p => p.Legs.Any(l => l.LateSettlementOpen)));
     public Task<Result<WalletPrincipal?>> LockWallet(string userId) =>
       Task.FromResult<Result<WalletPrincipal?>>(userId == UserId ? new WalletPrincipal { Id = WalletId0, UserId = UserId, Record = w.State.Balance } : null);
 
@@ -398,6 +410,18 @@ internal sealed class LegWorld
       WithdrawalComplete? complete, WithdrawalPayout? payout = null) => throw new NotSupportedException();
     public Task<Result<Unit?>> Delete(Guid id) => throw new NotSupportedException();
     public Task<Result<int>> ClearReconcileAttempts(Guid id, int attempt) => throw new NotSupportedException();
+  }
+
+  // the fake twin of LateSettlementWatchRepository: every attempt of the wallet whose money reached the customer
+  // another way and whose refund failed (the service applies the window)
+  private sealed class WorldLateWatch(LegWorld w) : ILateSettlementWatch
+  {
+    private IReadOnlyList<Guid> Ids() => w.Store.Keys.Where(id => w.Now_(id).Legs.Any(l => l.Attempt > 0 && l.Refund?.Status == RefundFragmentStatus.Failed
+      && l.LateSettledAt == null && (l.Status is WithdrawalLegStatus.ReturnedToWallet or WithdrawalLegStatus.Cancelled
+        || l.Status == WithdrawalLegStatus.Completed && l.Receipt != null))).ToArray();
+    public Task<Result<IReadOnlyList<Guid>>> RecentlyReturnedWithdrawalIds(DateTime since, int limit) => Task.FromResult<Result<IReadOnlyList<Guid>>>(Ids().Take(limit).ToArray());
+    public Task<Result<IReadOnlyList<Guid>>> RecentlyReturnedWithdrawalIdsOfWallet(Guid walletId, DateTime since, int limit) =>
+      Task.FromResult<Result<IReadOnlyList<Guid>>>(walletId == WalletId0 ? Ids().Take(limit).ToArray() : []);
   }
 
   private sealed class WorldRefunds(LegWorld w) : IWithdrawalRefundRepository

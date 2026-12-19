@@ -49,6 +49,15 @@ public class WithdrawalLegData
   public DateTime? ReturnedAt { get; set; }
   // single-source: part of the returned gross kept in the reserve as fair-share fee
   [Precision(16, 8)] public decimal FeeRetained { get; set; }
+  // #13 durable manual-resolution claim of a failed single-source card leg (suppresses the automatic return)
+  [MaxLength(256)] public string? ManualClaimedBy { get; set; }
+  public DateTime? ManualClaimedAt { get; set; }
+  [MaxLength(512)] public string? ManualClaimNote { get; set; }
+  // #14 a refund observed SETTLED after this leg's money went back to the wallet: finance incident until resolved
+  public DateTime? LateSettledAt { get; set; }
+  public DateTime? LateResolvedAt { get; set; }
+  [MaxLength(256)] public string? LateResolvedBy { get; set; }
+  [MaxLength(512)] public string? LateResolutionNote { get; set; }
   // at-most-once claim of the "card refund failed, withdraw by PayNow" email
   public DateTime? ReturnEmailClaimedAt { get; set; }
   public List<WithdrawalLegSliceData> Slices { get; set; } = [];

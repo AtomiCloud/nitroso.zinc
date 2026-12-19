@@ -1,3 +1,10 @@
+## [1.92.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.92.0...v1.92.1) (2026-12-19)
+
+
+### 🐛 Bug Fixes 🐛
+
+* prove a legacy stuck-Pending PayNow payout dead before it can be released ([#116](https://github.com/AtomiCloud/nitroso.zinc/issues/116)) ([4c58fc2](https://github.com/AtomiCloud/nitroso.zinc/commit/4c58fc28169cb7bde0983245c5ad96948962bf7c)), closes [#113](https://github.com/AtomiCloud/nitroso.zinc/issues/113)
+
 ## [1.92.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.91.0...v1.92.0) (2026-12-19)
 
 

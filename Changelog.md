@@ -1,3 +1,10 @@
+## [1.89.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.88.0...v1.89.0) (2026-12-19)
+
+
+### ✨ Features ✨
+
+* append-only admin money audit trail with owner-only read API ([#112](https://github.com/AtomiCloud/nitroso.zinc/issues/112)) ([06530a4](https://github.com/AtomiCloud/nitroso.zinc/commit/06530a4bcd0a020bfb077d9b541e655dec45f96d))
+
 ## [1.88.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.87.5...v1.88.0) (2026-12-19)
 
 

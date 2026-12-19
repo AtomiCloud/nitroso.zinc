@@ -20,6 +20,11 @@ public record WithdrawalSourceRow
   // card sources: the earliest instant a part of it turns PayNow (too_old)
   public DateTime? AvailableUntil { get; init; }
 
+  // card sources: the earliest / latest deposit (top-up) time among the card pieces that still
+  // hold card money in this source (a fully spent piece is not counted); display only
+  public DateTime? FirstTopUpAt { get; init; }
+  public DateTime? LastTopUpAt { get; init; }
+
   // PayNow source: which kinds of money are in it (contract order)
   public IReadOnlyList<string> Reasons { get; init; } = [];
 }
@@ -75,6 +80,8 @@ public static class WithdrawalSources
       Available = g.Sum(p => p.CardAmount),
       Verified = g.All(p => p.Verified),
       AvailableUntil = g.Where(p => p.CardRailUntil != null).Select(p => p.CardRailUntil).Min(),
+      FirstTopUpAt = g.Min(p => p.CreatedAt),
+      LastTopUpAt = g.Max(p => p.CreatedAt),
     }).ToList();
     var payNow = pieces.Where(p => p.PayNowAmount > 0m).ToArray();
     rows.Add(new WithdrawalSourceRow

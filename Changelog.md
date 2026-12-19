@@ -1,3 +1,10 @@
+## [1.90.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.89.0...v1.90.0) (2026-12-19)
+
+
+### ✨ Features ✨
+
+* audit booking money and pricing changes; manual card refund email; claim-holder mark-paid; Retry-After and min withdrawal in the API ([#115](https://github.com/AtomiCloud/nitroso.zinc/issues/115)) ([8f4612c](https://github.com/AtomiCloud/nitroso.zinc/commit/8f4612c239ac7469ce5631b8ab2d48fc995b8975))
+
 ## [1.89.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.88.0...v1.89.0) (2026-12-19)
 
 

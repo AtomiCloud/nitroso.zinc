@@ -1931,6 +1931,16 @@ public class WithdrawalService(
   public Task<Result<IReadOnlyList<Guid>>> OpenPayoutIds(int limit) =>
     repo.OpenPayoutIds(limit);
 
+  // The automatic reconcile worker's entry (see IWithdrawalService.AutoReconcile): this
+  // reconcile with the webhook poke's rules (never counts, never parks); pieces also
+  // re-check card legs.
+  public async Task<Result<WithdrawalPrincipal>> AutoReconcile(Guid id)
+  {
+    var routed = await RouteLegs(id, s => s.Reconcile(id, countInconclusive: false, allRails: true));
+    if (routed != null) return routed.Value;
+    return await this.Reconcile(id, countInconclusive: false, openPayoutSweep: true);
+  }
+
   // Reconciliation: asks the gateway what actually happened to a Processing
   // withdrawal's payout — the PayNow transfer, or each still-pending refund
   // fragment of a card withdrawal. Settled/failed outcomes are delegated to

@@ -213,6 +213,10 @@ public static class DomainServices
     s.AddScoped<ILateSettlementWatch, LateSettlementWatchRepository>();
     s.AddHostedService<LateSettlementWatchWorker>();
 
+    // automatic reconcile of in-flight payouts every ~minute (App:AutoReconcile): the webhook's safety net
+    s.AddScoped<IAutoReconcileStore, AutoReconcileRepository>();
+    s.AddHostedService<ReconcileWorker>();
+
     // Admin-triggered historic-refund reconciliation. Deliberately NOT a
     // hosted service: the matching is inferential, so a human reads the
     // ambiguous bucket before the apply phase writes anything.

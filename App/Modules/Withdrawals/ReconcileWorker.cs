@@ -1,0 +1,194 @@
+using App.Modules.Common;
+using App.StartUp.Options;
+using CSharp_Result;
+using Domain.Withdrawal;
+using Microsoft.Extensions.Options;
+
+namespace App.Modules.Withdrawals;
+
+// Automatic reconcile of in-flight payouts (App:AutoReconcile, on by default): the safety net under the
+// Airwallex webhooks. Staging gets no webhooks at all (the shared Airwallex account delivers them to
+// production only) and production depended on them alone between tin's 6-hourly sweeps, so a missed
+// webhook left a paid withdrawal "Processing" for hours.
+//
+// Every ~IntervalSeconds, on ONE pod (SingleRunnerJob: advisory lock + shared last-run time), it lists
+// the in-flight withdrawals whose payout was sent at least MinAgeSeconds ago and whose backoff is due
+// (IAutoReconcileStore.Due) and asks the gateway about each through IWithdrawalService.AutoReconcile —
+// the SAME reconcile the webhook poke and tin's sweep run, with the poke's rules:
+//   - a settled answer completes the payout (reserve collected once, receipt / #111 email once), a failed
+//     or refused one fails it (refused card money goes back to the wallet, #113) — every transition is the
+//     existing guarded, conditional one, under the per-withdrawal send lock where the path takes it, so a
+//     webhook, an approve or an admin Refresh at the same moment can never double-complete;
+//   - anything inconclusive (still in flight, not found, the gateway unreachable) writes nothing that
+//     matters: no strike, no parking, no money. Parking stays with tin's sweep and the admin Refresh;
+//   - its audit rows are exactly the ones that path writes for a webhook (actor "system"; no request).
+// Each withdrawal runs in its own DI scope (own DbContext), like each webhook re-check.
+//
+// Airwallex load: at most MaxPerRun withdrawals per cycle and MaxPerMinute per minute, ItemSpacingMs
+// apart, inside 80% of the interval; a withdrawal that keeps answering "still in flight" (or erroring) is
+// looked at less and less often (AutoReconcilePolicy.Delay: FreeMisses at the normal cadence, then 2, 4,
+// ... up to MaxBackoffMinutes), reset as soon as it moves. The backoff is shared by all pods (database).
+public class ReconcileWorker(
+  IServiceScopeFactory scopeFactory,
+  IOptionsMonitor<BackgroundSyncOption> options,
+  IOptionsMonitor<AppOption> app,
+  ILogger<ReconcileWorker> logger,
+  TimeProvider? time = null,
+  Func<TimeSpan, CancellationToken, Task>? delay = null
+) : SingleRunnerJob(scopeFactory, options, logger)
+{
+  public const string LockKey = "auto-reconcile";
+
+  private readonly TimeProvider time = time ?? TimeProvider.System;
+  private readonly Func<TimeSpan, CancellationToken, Task> delay = delay ?? Task.Delay;
+
+  protected override string JobKey => LockKey;
+
+  protected override TimeSpan Interval => TimeSpan.FromSeconds(Settings(app.CurrentValue.AutoReconcile).IntervalSeconds);
+
+  private DateTime Now => this.time.GetUtcNow().UtcDateTime;
+
+  // nested options are not annotation-validated at startup: clamp here
+  public static AutoReconcileOption Settings(AutoReconcileOption? o)
+  {
+    o ??= new AutoReconcileOption();
+    return new AutoReconcileOption
+    {
+      Enabled = o.Enabled,
+      IntervalSeconds = Math.Clamp(o.IntervalSeconds, 10, 3600),
+      MinAgeSeconds = Math.Clamp(o.MinAgeSeconds, 0, 86400),
+      MaxPerRun = Math.Clamp(o.MaxPerRun, 1, 500),
+      MaxPerMinute = Math.Clamp(o.MaxPerMinute, 1, 600),
+      ItemSpacingMs = Math.Clamp(o.ItemSpacingMs, 0, 10000),
+      FreeMisses = Math.Clamp(o.FreeMisses, 0, 100),
+      MaxBackoffMinutes = Math.Clamp(o.MaxBackoffMinutes, 1, 1440),
+    };
+  }
+
+  // how many withdrawals one cycle may look at: MaxPerRun, and never more than MaxPerMinute per minute
+  public static int CycleCap(AutoReconcileOption o) =>
+    Math.Max(1, Math.Min(o.MaxPerRun, (int)Math.Floor(o.MaxPerMinute * o.IntervalSeconds / 60d)));
+
+  protected override async Task Run(IServiceProvider services, CancellationToken ct)
+  {
+    var o = Settings(app.CurrentValue.AutoReconcile);
+    if (!o.Enabled)
+    {
+      logger.LogDebug("Automatic reconcile skipped: App:AutoReconcile:Enabled is off");
+      return;
+    }
+    var store = services.GetRequiredService<IAutoReconcileStore>();
+    var pruned = await store.Prune(ct);
+    if (pruned.IsFailure())
+      logger.LogWarning("Automatic reconcile could not prune settled backoffs ({Failure}); continuing", pruned.FailureOrDefault().GetType().Name);
+
+    var interval = TimeSpan.FromSeconds(o.IntervalSeconds);
+    var now = this.Now;
+    var due = await store.Due(now - TimeSpan.FromSeconds(o.MinAgeSeconds), now, CycleCap(o), ct);
+    if (due.IsFailure())
+    {
+      logger.LogError("Automatic reconcile could not list in-flight withdrawals ({Failure}); retrying next cycle", due.FailureOrDefault().GetType().Name);
+      return;
+    }
+    var ids = due.Get();
+    if (ids.Count == 0) return;
+
+    var budget = interval * 0.8;
+    var clock = global::System.Diagnostics.Stopwatch.StartNew();
+    var tally = new Dictionary<string, int>();
+    var looked = 0;
+    foreach (var id in ids)
+    {
+      ct.ThrowIfCancellationRequested();
+      if (looked > 0)
+      {
+        if (clock.Elapsed >= budget)
+        {
+          logger.LogWarning("Automatic reconcile stopped after {Done} of {Total}: cycle budget spent; the rest waits for the next cycle", looked, ids.Count);
+          break;
+        }
+        if (o.ItemSpacingMs > 0)
+          await this.delay(TimeSpan.FromMilliseconds(o.ItemSpacingMs), ct);
+      }
+      looked++;
+      var outcome = await this.One(id, store, o, ct);
+      tally[outcome] = tally.GetValueOrDefault(outcome) + 1;
+    }
+    logger.LogInformation("Automatic reconcile looked at {Looked} of {Due} in-flight withdrawal(s): {Tally}",
+      looked, ids.Count, string.Join(", ", tally.OrderBy(t => t.Key).Select(t => $"{t.Key}={t.Value}")));
+  }
+
+  // One withdrawal, in its own scopes. Returns what happened: settled (left flight), moved, in_flight,
+  // error, or gone (no longer in flight before we looked).
+  private async Task<string> One(Guid id, IAutoReconcileStore store, AutoReconcileOption o, CancellationToken ct)
+  {
+    var before = await this.Read(id);
+    if (before is { } b && !AutoReconcilePolicy.InFlight(b))
+    {
+      await store.Clear(id, ct);
+      return "gone";
+    }
+
+    Result<WithdrawalPrincipal> result;
+    try
+    {
+      await using var scope = scopeFactory.CreateAsyncScope();
+      result = await scope.ServiceProvider.GetRequiredService<IWithdrawalService>().AutoReconcile(id);
+    }
+    catch (Exception e) when (e is not OperationCanceledException)
+    {
+      result = e;
+    }
+
+    var after = await this.Read(id);
+    if (after is { } a && !AutoReconcilePolicy.InFlight(a))
+    {
+      logger.LogInformation("Automatic reconcile: Withdrawal {WithdrawalId} left flight, now {Status}", id, a.Status.Status);
+      await store.Clear(id, ct);
+      return "settled";
+    }
+    if (result.IsSuccess() && before != null && after != null
+        && AutoReconcilePolicy.Fingerprint(before) != AutoReconcilePolicy.Fingerprint(after))
+    {
+      // it moved (e.g. one leg of several settled): back to the normal cadence
+      await store.Clear(id, ct);
+      return "moved";
+    }
+
+    var kind = result.IsFailure() || before == null || after == null ? AutoReconcileOutcomes.Error : AutoReconcileOutcomes.InFlight;
+    if (result.IsFailure())
+      // by TYPE only: messages can carry gateway bodies or row data
+      logger.LogWarning("Automatic reconcile of Withdrawal {WithdrawalId} failed ({Failure}); backing off", id, result.FailureOrDefault().GetType().Name);
+    await this.Miss(id, kind, store, o, ct);
+    return kind;
+  }
+
+  private async Task Miss(Guid id, string kind, IAutoReconcileStore store, AutoReconcileOption o, CancellationToken ct)
+  {
+    var prior = await store.Get(id, ct);
+    var misses = (prior.IsSuccess() ? prior.Get()?.Misses ?? 0 : 0) + 1;
+    var interval = TimeSpan.FromSeconds(o.IntervalSeconds);
+    var wait = AutoReconcilePolicy.Delay(misses, interval, o.FreeMisses, TimeSpan.FromMinutes(o.MaxBackoffMinutes));
+    // a little earlier than the wait, so the cycle that comes round after it (jittered) still finds it due
+    var now = this.Now;
+    var saved = await store.Save(new AutoReconcileBackoff(id, misses, now + wait - interval * 0.2, kind, now), ct);
+    if (saved.IsFailure())
+      logger.LogWarning("Automatic reconcile could not save the backoff of Withdrawal {WithdrawalId} ({Failure})", id, saved.FailureOrDefault().GetType().Name);
+  }
+
+  // a fresh scope per read: never a DbContext the reconcile just used
+  private async Task<WithdrawalPrincipal?> Read(Guid id)
+  {
+    try
+    {
+      await using var scope = scopeFactory.CreateAsyncScope();
+      var read = await scope.ServiceProvider.GetRequiredService<IWithdrawalService>().Get(id, null);
+      return read.IsSuccess() ? read.Get()?.Principal : null;
+    }
+    catch (Exception e) when (e is not OperationCanceledException)
+    {
+      logger.LogWarning("Automatic reconcile could not read Withdrawal {WithdrawalId} ({Failure})", id, e.GetType().Name);
+      return null;
+    }
+  }
+}

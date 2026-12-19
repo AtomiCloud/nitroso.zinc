@@ -148,6 +148,12 @@ public interface IWithdrawalService
   // withdrawal is still ignored).
   Task<Result<WithdrawalPrincipal>> Reconcile(Guid id, bool countInconclusive = true, bool openPayoutSweep = false);
 
+  // The automatic reconcile worker (ReconcileWorker): the SAME reconcile as above, with the webhook
+  // poke's rules — settles / fails from the gateway GET only, never counts a strike, never parks, never
+  // writes on a failed lookup. Legacy: the open-payout sweep (PayNow transfers and card refunds). Pieces:
+  // every sent, unconfirmed leg on both rails (a poke only re-checks PayNow legs).
+  Task<Result<WithdrawalPrincipal>> AutoReconcile(Guid id);
+
   // Webhook poke helpers (see AirwallexWebhookService)
   Task<Result<Guid?>> FindIdByTransferId(string transferId);
 

@@ -1453,6 +1453,31 @@ namespace App.Migrations
                     b.ToTable("Wallets");
                 });
 
+            modelBuilder.Entity("App.Modules.Withdrawals.Data.AutoReconcileBackoffData", b =>
+                {
+                    b.Property<Guid>("WithdrawalId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("LastOutcome")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<int>("Misses")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTime>("NextAttemptAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("WithdrawalId");
+
+                    b.ToTable("AutoReconcileBackoffs");
+                });
+
             modelBuilder.Entity("App.Modules.Withdrawals.Data.CardRefundRefusalData", b =>
                 {
                     b.Property<Guid>("Id")

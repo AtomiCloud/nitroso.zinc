@@ -43,6 +43,9 @@ public class MainDbContext(
   // last-run timestamps of the background jobs (one row per job key)
   public DbSet<BackgroundJobRunData> BackgroundJobRuns { get; set; }
 
+  // the automatic reconcile worker's per-withdrawal backoff (see ReconcileWorker)
+  public DbSet<App.Modules.Withdrawals.Data.AutoReconcileBackoffData> AutoReconcileBackoffs { get; set; }
+
   // Airwallex's own per-movement fees (financial transactions), captured
   // after the fact by the gateway-fee sync
   public DbSet<GatewayFeeData> GatewayFees { get; set; }

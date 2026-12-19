@@ -28,7 +28,7 @@ namespace UnitTest.Withdrawals;
 // PayNowMode.FallbackOnly as on production. Real repositories, transactions,
 // advisory lock, refusal table and email claim; only the gateways, renderer and
 // SMTP are fakes. Synthetic rows only.
-public class RefundRejectedByCardLiveTests(WalletPiecesLivePostgres postgres) : IClassFixture<WalletPiecesLivePostgres>
+public partial class RefundRejectedByCardLiveTests(WalletPiecesLivePostgres postgres) : IClassFixture<WalletPiecesLivePostgres>
 {
   private static readonly TransactionGenerator Generator = new();
 

@@ -190,13 +190,16 @@ public class PiecesManualLateLiveTests(WalletPiecesLivePostgres postgres)
   private async Task<(Rig Rig, WithdrawalPrincipal P, WithdrawalLeg Leg)> Returned()
   {
     var rig = await NewRig();
+    // PayNow money that is not the returned card money: once the gateway shows that card refund settled, the
+    // card money itself is quarantined (funding_reversed, review #3), so a refused create below can only be the freeze
+    await rig.PayNow(20);
     await rig.Card(30);
     var p = await rig.CreateSource(Visa, 30m);
     await rig.ApproveOk(p.Id);
     await rig.FailCard(p.Id, 1);
     var read = await rig.Read(p.Id);
     (read.Status.Status, read.Legs.Single().Status).Should().Be((WithdrawStatus.Rejected, WithdrawalLegStatus.ReturnedToWallet));
-    (await Wallet(rig.Wallet)).Should().Be((30m, 0m));
+    (await Wallet(rig.Wallet)).Should().Be((50m, 0m));
     return (rig, p, read.Legs.Single());
   }
 
@@ -209,11 +212,11 @@ public class PiecesManualLateLiveTests(WalletPiecesLivePostgres postgres)
     flagged.Payout!.GatewayStatus.Should().Be("SETTLED");
     flagged.Payout.LastError.Should().Contain("LATE SETTLEMENT");
     // the ledger and the pieces are untouched: finance decides what to debit
-    (await Wallet(rig.Wallet)).Should().Be((30m, 0m));
+    (await Wallet(rig.Wallet)).Should().Be((50m, 0m));
     (await Count(rig.Wallet, TransactionType.WithdrawReturned)).Should().Be(1);
     await kit.AssertInvariant(rig.Wallet);
     Code(await rig.TryCreateSource("paynow", 10m)).Should().Be("withdrawals_frozen");
-    (await Wallet(rig.Wallet)).Should().Be((30m, 0m), "a refused create reserves nothing");
+    (await Wallet(rig.Wallet)).Should().Be((50m, 0m), "a refused create reserves nothing");
   }
 
   [LocalPostgresFact]
@@ -379,12 +382,15 @@ public class PiecesManualLateLiveTests(WalletPiecesLivePostgres postgres)
   public async Task A_withdrawal_created_just_before_the_late_settlement_is_still_frozen_at_approve()
   {
     var rig = await NewRig();
+    // PayNow money that is not the returned card money: once the gateway shows that card refund settled, the
+    // card money itself is quarantined (funding_reversed, review #3), so a refused create below can only be the freeze
+    await rig.PayNow(30);
     await rig.Card(30);
     var first = await rig.CreateSource(Visa, 30m);
     await rig.ApproveOk(first.Id);
     await rig.FailCard(first.Id, 1);
     var leg = (await rig.Read(first.Id)).Legs.Single();
-    (await Wallet(rig.Wallet)).Should().Be((30m, 0m));
+    (await Wallet(rig.Wallet)).Should().Be((60m, 0m));
 
     // a new PayNow withdrawal's create takes the wallet lock and is held right there
     var inside = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

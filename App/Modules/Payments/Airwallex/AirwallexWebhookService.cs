@@ -21,7 +21,8 @@ public partial class AirwallexWebhookService(
   IPaymentMethodLookup? methodLookup = null,
   IWebhookEventStore? eventStore = null,
   IWithdrawalRefundRepository? refundRepo = null,
-  IRefundGateway? refundGateway = null
+  IRefundGateway? refundGateway = null,
+  IFundingLossRepository? fundingLoss = null
 )
 {
   public Task<Result<Unit>> ProcessEvent(
@@ -60,6 +61,7 @@ public partial class AirwallexWebhookService(
       ? await this.ProcessCardLeg(evt, withdrawalId, legNo, attempt)
       : AirwallexEventAdapter.IsTransferEvent(evt) ? await this.ProcessTransfer(evt, payload)
       : AirwallexEventAdapter.IsRefundEvent(evt) ? await this.ProcessRefund(evt)
+      : IsDisputeEvent(evt) ? await this.ProcessDispute(evt)
       : await this.ProcessPayment(evt);
   }
 
@@ -405,17 +407,10 @@ public partial class AirwallexWebhookService(
     );
 
     // a refund we did not mint (e.g. issued by hand on the Airwallex
-    // dashboard): acknowledge and ignore
+    // dashboard): the deposit lost that money outside zinc's books. Record it
+    // and freeze the wallet behind it (review #3); never ignore it.
     if (withdrawalId == null)
-    {
-      logger.LogWarning(
-        "Ignoring Airwallex refund event '{Name}' with foreign request id '{RequestId}' (refund '{RefundId}')",
-        evt.Name,
-        requestId,
-        refundId
-      );
-      return new Unit();
-    }
+      return await this.RecordFundingLoss(evt, FundingLossKind.Refund, refundId);
 
     var result = await (
       outcome switch
@@ -449,6 +444,92 @@ public partial class AirwallexWebhookService(
       return new Unit();
     }
     return result;
+  }
+
+  // Airwallex dispute / chargeback lifecycle events (payment_dispute.requires_response, .accepted,
+  // .challenged, .won, .lost, .reversed, .expired, .pending_closure, ...). Before review #3 they fell
+  // through to the deposit handler; now every one is recorded against the deposit's intent.
+  // (older accounts may be subscribed to the legacy "dispute.*" names: both are routed here)
+  private static bool IsDisputeEvent(AirwallexEvent evt) =>
+    evt.Name.StartsWith("payment_dispute.", StringComparison.OrdinalIgnoreCase)
+    || evt.Name.StartsWith("dispute.", StringComparison.OrdinalIgnoreCase);
+
+  private Task<Result<Unit>> ProcessDispute(AirwallexEvent evt) =>
+    this.RecordFundingLoss(evt, FundingLossKind.Dispute, evt.Data.Payload.Id);
+
+  // Review #3: a refund zinc did not make, or a dispute, on a deposit's card payment. Recorded once per
+  // gateway object (redeliveries merge into the same row); an unresolved one freezes every withdrawal of
+  // the wallet behind the intent until an admin resolves it. No balance is debited here. A DB failure is
+  // returned so the controller answers 5xx and the gateway redelivers.
+  // intent / amount / currency default to the event's; a caller that verified them on the gateway passes those
+  // with gatewayChecked: true (the refund was already read there, so it is never read twice).
+  private async Task<Result<Unit>> RecordFundingLoss(AirwallexEvent evt, FundingLossKind kind, string? objectId,
+    string? intentOverride = null, decimal? amountOverride = null, string? currencyOverride = null, bool gatewayChecked = false)
+  {
+    var payload = evt.Data.Payload;
+    var intent = string.IsNullOrWhiteSpace(intentOverride) ? payload.PaymentIntentId : intentOverride;
+    decimal? amount = amountOverride ?? (payload.Amount > 0m ? payload.Amount : null);
+    var currency = string.IsNullOrWhiteSpace(currencyOverride) ? NullIfBlank(payload.Currency) : currencyOverride;
+    // a refund notification may be sparse: complete it from the gateway (the canonical record) before it is
+    // recorded or acknowledged, so the loss lands on the right intent with the amount the reconciled-fragment
+    // exemption compares. A lookup that cannot be made or fails is retried; a refund the gateway does not
+    // know moved no money. Only a missing intent or amount needs the gateway: an event that names both is
+    // recorded as it is (a missing currency is cosmetic), so a lagging or 404 GET never drops a signed loss.
+    var incomplete = string.IsNullOrWhiteSpace(intent) || amount == null;
+    if (kind == FundingLossKind.Refund && incomplete && gatewayChecked)
+      return new PayoutPokeInfraException("refund evidence is incomplete on the gateway (intent or amount missing)");
+    if (kind == FundingLossKind.Refund && !string.IsNullOrWhiteSpace(objectId) && incomplete)
+    {
+      if (refundGateway == null)
+        return new InvalidOperationException("Refund evidence cannot be completed: no gateway lookup; retry this event.");
+      var lookup = await refundGateway.GetRefundStatus(objectId);
+      if (lookup.IsFailure())
+        return new PayoutPokeInfraException("refund evidence lookup failed: " + lookup.FailureOrDefault().GetType().Name);
+      var got = lookup.Get();
+      if (got.Outcome == PayoutOutcome.NotFound || !string.Equals(got.ConfirmationNumber, objectId, StringComparison.Ordinal))
+      {
+        logger.LogError(
+          "Ignoring Airwallex refund event '{Name}' (event '{EventId}'): the gateway does not know refund '{RefundId}'",
+          evt.Name, evt.Id, objectId);
+        return new Unit();
+      }
+      intent = string.IsNullOrWhiteSpace(got.PaymentIntentId) ? intent : got.PaymentIntentId;
+      amount = got.Amount ?? amount;
+      currency = NullIfBlank(got.Currency) ?? currency;
+      // the canonical record must name the intent and the amount: a partial answer is retried, never
+      // recorded blind (no owner) or at zero (the reconciled-fragment exemption could not match it)
+      if (string.IsNullOrWhiteSpace(intent) || amount == null)
+        return new PayoutPokeInfraException("refund evidence is incomplete on the gateway (intent or amount missing)");
+    }
+    if (string.IsNullOrWhiteSpace(objectId) || string.IsNullOrWhiteSpace(intent))
+    {
+      logger.LogError(
+        "Airwallex {Kind} event '{Name}' (event '{EventId}', object '{ObjectId}') names no payment intent: it cannot be bound to a deposit; review it on the gateway dashboard",
+        kind, evt.Name, evt.Id, objectId);
+      return new Unit();
+    }
+    if (fundingLoss == null)
+      return new InvalidOperationException("Funding-loss recording is unavailable; retry this event.");
+    var recorded = await fundingLoss.Record(new FundingLossObservation
+    {
+      Kind = kind,
+      GatewayObjectId = objectId,
+      PaymentIntentId = intent,
+      Amount = amount ?? 0m,
+      Currency = currency ?? string.Empty,
+      Status = RefundEventStatus(evt),
+      EventName = evt.Name,
+      EventId = string.IsNullOrWhiteSpace(evt.Id) ? null : evt.Id,
+      ObservedAt = DateTime.UtcNow,
+    });
+    if (recorded.IsFailure())
+      return recorded.FailureOrDefault();
+    var loss = recorded.Get();
+    // ids and status only: never amounts tied to a person in a warning that may be shipped elsewhere
+    logger.LogError(
+      "Funding loss recorded: Airwallex {Kind} '{ObjectId}' ({Status}) on intent '{IntentId}' wallet '{WalletId}'; withdrawals frozen: {Frozen}",
+      kind, objectId, loss.Status, intent, loss.WalletId, loss.Active);
+    return new Unit();
   }
 
   // Display-only bookkeeping for an in-flight refund event. A failure here is

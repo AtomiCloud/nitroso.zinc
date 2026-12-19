@@ -146,7 +146,10 @@ public partial class AirwallexWebhookService
   // prove it is about that fragment: request id, payment intent, amount and
   // currency must all equal what we created. An event that lacks any of them
   // is checked against a GET of the refund. A refund id that does not match is
-  // acknowledged and ignored (a redelivery cannot fix it) and never bound.
+  // acknowledged and never bound (a redelivery cannot fix it). Review #3b: a
+  // genuine refund that no zinc fragment owns, or whose identity contradicts
+  // ours, is recorded as a funding loss (wallet frozen for review) before it is
+  // acknowledged; a lookup or recording failure is retried.
   // Returns null = proceed to the normal handler.
   private async Task<Result<Unit>?> VerifyRefundBinding(AirwallexEvent evt)
   {
@@ -163,7 +166,9 @@ public partial class AirwallexWebhookService
       return read.FailureOrDefault();
     var fragment = read.SuccessOrDefault();
     if (fragment == null)
-      return null; // not a fragment of ours: the handlers decide (foreign / stale)
+      // not a fragment of ours: whatever its request id looks like, zinc never sent it
+      // (every fragment is committed before its refund is created at the gateway)
+      return await this.RecordFundingLoss(evt, Domain.Payment.FundingLossKind.Refund, refundId);
 
     if (fragment.AirwallexRefundId != null)
     {
@@ -173,13 +178,14 @@ public partial class AirwallexWebhookService
         "Ignoring Airwallex refund event '{Event}' ('{EventId}'): request '{RequestId}' is already bound to refund '{Bound}', the event names refund '{Other}'",
         evt.Name, evt.Id, requestId, fragment.AirwallexRefundId, refundId
       );
-      return new Unit();
+      return await this.RecordFundingLoss(evt, Domain.Payment.FundingLossKind.Refund, refundId);
     }
 
     // first binding: gather the evidence
     string? intent = NullIfBlank(p.PaymentIntentId);
     decimal? amount = p.Amount > 0 ? p.Amount : null;
     string? currency = NullIfBlank(p.Currency);
+    var gatewayChecked = false; // the refund was read on the gateway here: a loss is recorded without a second GET
     if (intent == null || amount == null || currency == null)
     {
       if (refundGateway == null)
@@ -188,6 +194,7 @@ public partial class AirwallexWebhookService
       if (lookup.IsFailure())
         return new PayoutPokeInfraException("refund evidence lookup failed: " + lookup.FailureOrDefault().GetType().Name);
       var got = lookup.SuccessOrDefault()!;
+      gatewayChecked = true;
       if (got.Outcome == PayoutOutcome.NotFound || !string.Equals(got.ConfirmationNumber, refundId, StringComparison.Ordinal))
       {
         logger.LogError(
@@ -201,12 +208,12 @@ public partial class AirwallexWebhookService
           || (amount != null && got.Amount != null && amount != got.Amount)
           || !Agrees(currency, got.Currency, StringComparison.OrdinalIgnoreCase)
           || !Agrees(requestId, got.RequestId, StringComparison.Ordinal))
-        return RefundEvidenceMismatch(evt, "event and gateway disagree");
+        return await this.RefundEvidenceMismatch(evt, "event and gateway disagree", got.PaymentIntentId ?? intent, got.Amount ?? amount, got.Currency ?? currency, gatewayChecked: true);
       intent ??= got.PaymentIntentId;
       amount ??= got.Amount;
       currency ??= got.Currency;
       if (!string.IsNullOrEmpty(got.RequestId) && !string.Equals(got.RequestId, requestId, StringComparison.Ordinal))
-        return RefundEvidenceMismatch(evt, "gateway request id differs");
+        return await this.RefundEvidenceMismatch(evt, "gateway request id differs", intent, amount, currency, gatewayChecked: true);
     }
 
     var payment = await paymentService.GetById(fragment.PaymentId);
@@ -218,17 +225,19 @@ public partial class AirwallexWebhookService
         || amount != fragment.Amount
         || string.IsNullOrWhiteSpace(expectedCurrency)
         || !string.Equals(currency, expectedCurrency, StringComparison.OrdinalIgnoreCase))
-      return RefundEvidenceMismatch(evt, "request, intent, amount or currency differ from the fragment");
+      return await this.RefundEvidenceMismatch(evt, "request, intent, amount or currency differ from the fragment", intent, amount, currency, gatewayChecked);
     return null;
   }
 
-  private Result<Unit> RefundEvidenceMismatch(AirwallexEvent evt, string why)
+  private async Task<Result<Unit>> RefundEvidenceMismatch(AirwallexEvent evt, string why, string? intent, decimal? amount, string? currency, bool gatewayChecked = false)
   {
     logger.LogError(
       "Ignoring Airwallex refund event '{Event}' ('{EventId}') for request '{RequestId}': refund '{RefundId}' failed the first-binding evidence check ({Why}); nothing was bound",
       evt.Name, evt.Id, evt.Data.Payload.RequestId, evt.Data.Payload.Id, why
     );
-    return new Unit();
+    // the refund is real (signed event; the GET, when made, found it): its money left the
+    // deposit without a matching fragment, so record it against the intent it names
+    return await this.RecordFundingLoss(evt, Domain.Payment.FundingLossKind.Refund, evt.Data.Payload.Id, intent, amount, currency, gatewayChecked);
   }
 
   private static string? NullIfBlank(string? v) => string.IsNullOrWhiteSpace(v) ? null : v;

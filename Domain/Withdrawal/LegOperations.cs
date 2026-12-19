@@ -121,8 +121,8 @@ public partial class WithdrawalLegService
       if (p.Flow != WithdrawalFlow.Pieces || p.ReserveCollectedAt != null || leg == null
         || leg.Rail != WithdrawalLegRail.Card || leg.PostSettlementFailure
         || !(leg.DefinitivelyFailed && before != null && SameFailedAttempt(before, leg)
-          || leg.RailChanged && leg.Status == WithdrawalLegStatus.Pending && leg.Attempt == 0))
-        return Problem("leg_not_failed", 409, "Only a definitively failed card leg or an unsubmitted leg whose rail changed may switch to PayNow.");
+          || leg.RailChanged && leg.Status == WithdrawalLegStatus.Pending && leg.Attempt == 0 && PayNowEligibleRailChange(leg.RailChangedReason)))
+        return Problem("leg_not_failed", 409, "Only a definitively failed card leg or an unsubmitted leg whose card rail closed by policy, age or a failed refund may switch to PayNow.");
       var settings = await settingsRepo.GetCurrent();
       if (settings.IsFailure()) return settings.FailureOrDefault();
       if ((settings.Get()?.Record ?? WithdrawalSettingsRecord.Default).PayNowMode == PayNowMode.Disabled)
@@ -192,6 +192,11 @@ public partial class WithdrawalLegService
     }));
   }
 
+  // Review #3: a card leg whose card rail closed only because its intent no longer backs it (no_refund_room:
+  // refunded, reversed or not captured outside zinc) must never become PayNow cash. Only policy, age or a
+  // failed card refund open the PayNow rail for card money.
+  private static bool PayNowEligibleRailChange(string? reason) =>
+    reason is PieceReason.CardRefundDisabled or PieceReason.TooOld or PieceReason.CardRefundFailed;
   // ---------------------------------------------------------------- #13 manual-resolution claim
 
   // An admin durably takes a FAILED card leg of a single-source card withdrawal over, BEFORE paying it by hand.
@@ -209,6 +214,10 @@ public partial class WithdrawalLegService
     var before = peek.Get().Principal.Legs.SingleOrDefault(l => l.Id == legId);
     var early = ClaimRefusal(peek.Get().Principal, before, claimedBy);
     if (early != null) return early.Value.Held ? peek.Get().Principal : early.Value.Problem;
+    // review #3: no money leaves a wallet with an unresolved refund / dispute zinc did not make, by hand either
+    // (checked before the gateway proof, again under the lock)
+    var lossFrozen = await LossFrozen(peek.Get().Wallet.Id);
+    if (lossFrozen != null) return lossFrozen;
     var proof = await ProveFailure(before!);
     if (proof.IsFailure()) return proof.FailureOrDefault();
     return await AfterCommit(await Money<WithdrawalPrincipal>(async () =>
@@ -220,8 +229,18 @@ public partial class WithdrawalLegService
       var refusal = ClaimRefusal(p, leg, claimedBy);
       if (refusal != null) return refusal.Value.Held ? p : refusal.Value.Problem;
       if (!SameFailedAttempt(before!, leg)) return Problem("leg_not_failed", 409, "The failed attempt changed. Reload and try again.");
+      if (await LossFrozen(w.Wallet.Id) is { } frozenNow) return frozenNow;
       return await SaveAndRollup(w, Replace(p.Legs, leg! with { ManualClaimedBy = claimedBy, ManualClaimedAt = Now, ManualClaimNote = reason }));
     }));
+  }
+
+  // null = the wallet has no unresolved funding loss (review #3); a read error fails closed.
+  private async Task<Exception?> LossFrozen(Guid walletId)
+  {
+    if (fundingLoss == null) return null;
+    var frozen = await fundingLoss.IsWalletFrozen(walletId);
+    if (frozen.IsFailure()) return frozen.FailureOrDefault();
+    return frozen.Get() ? FundingFrozen() : null;
   }
 
   // null = claimable. Held = already claimed by this admin (idempotent success).

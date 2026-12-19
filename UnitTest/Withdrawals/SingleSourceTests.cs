@@ -152,18 +152,14 @@ public class SingleSourceTests
   }
 
   [Fact]
-  public async Task A_PayNow_withdrawal_takes_only_the_PayNow_part_of_a_card_piece_without_refund_room()
+  public async Task Card_money_refunded_by_hand_is_neither_a_PayNow_source_nor_a_card_source()
   {
-    // 50 paid by card, 20 of it already refunded by hand on the dashboard: 30 card, 20 no_refund_room
+    // 50 paid by card, 20 of it already refunded by hand on the dashboard: the whole piece is quarantined
+    // (review #3: it was once offered as PayNow cash, which paid the customer twice)
     var w = new LegWorld(x => { x.Card(1, 50m, ageDays: 3, fingerprint: "fp_A"); x.ExternalRefunded = 20m; x.ExternalRefundIntent = "int_1"; });
-    (await w.Sources()).Sources.Select(s => (s.Key, s.Available)).Should().Equal((Fp, 30m), ("paynow", 20m));
-    var quote = (await w.TryQuoteSource("paynow", 20m)).Get();
-    quote.CardLegs.Should().BeEmpty("a PayNow pick never spills into the card part");
-    quote.PayNowLeg!.Parts.Should().ContainSingle().Which.Should().Be(new QuotePayNowPart(Id(1), 20m, "no_refund_room"));
-    await w.CreateSource("paynow", 20m);
-    (await w.Sources()).Sources.Select(s => (s.Key, s.Available)).Should().Equal((Fp, 30m), ("paynow", 0m));
-    var card = (await w.TryQuoteSource(Fp, 30m)).Get();
-    card.CardLegs.Should().ContainSingle().Which.Gross.Should().Be(30m);
+    (await w.Sources()).Sources.Should().OnlyContain(s => s.Available == 0m);
+    (await w.TryQuoteSource("paynow", 20m)).IsFailure().Should().BeTrue();
+    (await w.TryQuoteSource(Fp, 30m)).IsFailure().Should().BeTrue("the card would pay the 20 back a second time");
   }
 
   // ------------------------------------------------------- card refund failed

@@ -29,14 +29,24 @@ public static class WithdrawalQuoter
   //  Promo            -> blocked (promo)
   //  PayNow           -> PayNow  (paynow_deposit)
   //  AdminCredit      -> PayNow  (admin_credit)
-  //  Unknown          -> PayNow  (unknown_source)
-  //  Card             -> card for min(available, refundRoom); the rest PayNow
-  //                      (no_refund_room). The WHOLE piece goes PayNow when, in
-  //                      this order of precedence, card refunds are disabled
-  //                      (card_refund_disabled), it is at least
+  //  Unknown          -> blocked (unknown_source): unclassified funding is never
+  //                      cash until its payment method is known
+  //  Card             -> card for min(available, refundRoom). The card rail is
+  //                      closed, and that covered part goes PayNow instead,
+  //                      when, in this order of precedence, card refunds are
+  //                      disabled (card_refund_disabled), it is at least
   //                      CardRefundMaxAgeDays - CardRefundSafetyDays old
   //                      (too_old), or a card refund on its intent failed
   //                      before (card_refund_failed).
+  //                      Card money its intent does NOT back is never PayNow:
+  //                      with a fresh verified fact it is blocked
+  //                      (funding_reversed: refunded / reversed / not captured
+  //                      outside zinc's books); without one (never read,
+  //                      last-known, unverified) only the gateway-enforced card
+  //                      rail may use what is known and the rest is blocked
+  //                      (funding_unverified). Unknown room is not zero room.
+  //  input.Block      -> the whole piece blocked with that reason, any source
+  //                      (funding_frozen wallet, a card lot no gateway payment backs)
   //
   // Then PayNowMode = Disabled turns every PayNow part into a blocked part
   // (paynow_disabled). Lots with nothing usable are returned too (available 0);
@@ -80,8 +90,14 @@ public static class WithdrawalQuoter
       blockedReason = null;
     DateTime? cardRailUntil = null;
 
-    switch (lot.Source)
+    switch (input.Block != null ? (LotSource?)null : lot.Source)
     {
+      case null:
+        if (lot.Source == LotSource.Card)
+          cardRailUntil = lot.CreatedAt + settings.CardRailWindow;
+        blocked = available;
+        blockedReason = available > 0 ? input.Block : null;
+        break;
       case LotSource.Promo:
         blocked = available;
         blockedReason = PieceReason.Promo;
@@ -97,21 +113,33 @@ public static class WithdrawalQuoter
       case LotSource.Card:
         cardRailUntil = lot.CreatedAt + settings.CardRailWindow;
         var wholeReason = WholePieceReason(settings, lot, input.PriorCardLegFailed, now);
-        if (wholeReason != null)
+        // the part of this piece its card intent still backs
+        var covered = Math.Min(available, room);
+        if (!input.Verified)
         {
-          payNow = available;
-          payNowReason = wholeReason;
+          // the funding is not proven: the card rail (where the gateway itself
+          // enforces the room) may use what is known, nothing becomes PayNow
+          card = wholeReason == null ? covered : 0m;
+          blocked = available - card;
+          blockedReason = blocked > 0 ? PieceReason.FundingUnverified : null;
+        }
+        else if (wholeReason != null)
+        {
+          payNow = covered;
+          payNowReason = payNow > 0 ? wholeReason : null;
+          blocked = available - covered;
+          blockedReason = blocked > 0 ? PieceReason.FundingReversed : null;
         }
         else
         {
-          card = Math.Min(available, room);
-          payNow = available - card;
-          payNowReason = payNow > 0 ? PieceReason.NoRefundRoom : null;
+          card = covered;
+          blocked = available - covered;
+          blockedReason = blocked > 0 ? PieceReason.FundingReversed : null;
         }
         break;
-      default: // Unknown, and anything a future source adds: PayNow only
-        payNow = available;
-        payNowReason = PieceReason.UnknownSource;
+      default: // Unknown, and anything a future source adds: not cash until classified
+        blocked = available;
+        blockedReason = available > 0 ? PieceReason.UnknownSource : null;
         break;
     }
 

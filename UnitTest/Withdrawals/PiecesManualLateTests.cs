@@ -2,6 +2,7 @@ using CSharp_Result;
 using Domain;
 using Domain.Exceptions;
 using Domain.Transaction;
+using Domain.Wallet.Lots;
 using Domain.Withdrawal;
 using Domain.Withdrawal.Pieces;
 using static UnitTest.Withdrawals.Pieces.PieceFixtures;
@@ -37,7 +38,9 @@ public class PiecesManualLateTests
 
   private static async Task<(LegWorld World, WithdrawalPrincipal P, WithdrawalLeg Leg)> Returned()
   {
-    var (w, p, leg) = await FailedUnproven();
+    // PayNow money that is not the returned card money: once the gateway shows that card refund settled, the
+    // card money itself is quarantined (funding_reversed, review #3), so a refused create below can only be the freeze
+    var (w, p, leg) = await FailedUnproven(payNowFunds: true);
     w.Gateway.ConfirmFailedRefund(RefundOf(leg));
     await w.Ok(w.Svc.Sync(p.Id));
     var read = w.Now_(p.Id);
@@ -99,7 +102,7 @@ public class PiecesManualLateTests
     var (w, p, leg) = await Returned();
     Code(await w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "why")).Should().Be("leg_already_returned");
     Code(await w.Svc.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([1]))).Should().Be("leg_not_failed");
-    w.State.Balance.Usable.Should().Be(30m);
+    w.State.Balance.Usable.Should().Be(50m, "the returned 30 plus the separate PayNow 20");
     w.State.Balance.WithdrawReserve.Should().Be(0m);
   }
 
@@ -148,6 +151,10 @@ public class PiecesManualLateTests
     await w.Ok(w.Svc.Reconcile(p.Id));
     w.Now_(p.Id).Legs.Single().LateSettledAt.Should().Be(flagged.LateSettledAt);
 
+    // review #3 on top: the gateway shows that card money refunded, so the returned card money itself is quarantined
+    (await w.Pieces.Pieces(LegWorld.UserId, true)).Get().Pieces.Single(x => x.Source == LotSource.Card)
+      .Should().Match<WithdrawablePiece>(x => x.BlockedReason == PieceReason.FundingReversed && x.PayNowAmount == 0m && x.BlockedAmount > 0m,
+        "only the card room left after the settled refund stays on the card rail; the rest is never cash");
     // the wallet is frozen: no new withdrawal, whatever the source
     var key = Guid.NewGuid();
     Code(await w.TryCreateSource("paynow", 10m, key: key)).Should().Be("withdrawals_frozen");
@@ -227,7 +234,7 @@ public class PiecesManualLateTests
   [Fact]
   public async Task A_cancelled_attempt_of_a_rejected_withdrawal_is_watched_too_and_resolving_restores_Rejected()
   {
-    var (w, p, leg) = await FailedUnproven();
+    var (w, p, leg) = await FailedUnproven(payNowFunds: true);
     w.Gateway.ConfirmFailedRefund(RefundOf(leg));
     // the admin rejects while the return is still pending: the proven failed leg is cancelled with the withdrawal
     var rejected = await w.Ok(w.Svc.Reject(p.Id, "admin-1", "card refund failed"));
@@ -503,6 +510,10 @@ public class PiecesManualLateTests
     var read = w.Now_(p.Id);
     (read.Status.Status, read.Legs.Single().LateSettledAt).Should().Be((WithdrawStatus.Rejected, (DateTime?)null));
     (await w.TryCreateSource("paynow", 10m)).IsSuccess().Should().BeTrue("outside the window nothing is looked at");
+    // ...but the gateway facts still show that card money refunded: it is quarantined, never PayNow cash (review #3)
+    (await w.Pieces.Pieces(LegWorld.UserId, true)).Get().Pieces.Single(x => x.Source == LotSource.Card)
+      .Should().Match<WithdrawablePiece>(x => x.BlockedReason == PieceReason.FundingReversed && x.PayNowAmount == 0m && x.BlockedAmount > 0m,
+        "only the card room left after the settled refund stays on the card rail; the rest is never cash");
   }
 
   [Fact]

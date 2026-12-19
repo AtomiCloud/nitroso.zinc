@@ -71,6 +71,9 @@ public class MainDbContext(
 
   public DbSet<WithdrawalRefundData> WithdrawalRefunds { get; set; }
 
+  // refunds / disputes on deposits that zinc did not make (review #3): freeze withdrawals until resolved
+  public DbSet<FundingLossData> FundingLosses { get; set; }
+
   public DbSet<WithdrawalSettingsData> WithdrawalSettings { get; set; }
 
   public DbSet<FeeData> Fees { get; set; }
@@ -154,6 +157,10 @@ public class MainDbContext(
 
   protected override void OnModelCreating(ModelBuilder modelBuilder)
   {
+    var fundingLoss = modelBuilder.Entity<FundingLossData>();
+    fundingLoss.HasIndex(x => new { x.Kind, x.GatewayObjectId }).IsUnique();
+    fundingLoss.HasIndex(x => x.WalletId);
+
     var lot = modelBuilder.Entity<WalletLotData>();
     lot.HasIndex(x => x.WalletId);
     lot.HasOne(x => x.Wallet).WithMany().HasForeignKey(x => x.WalletId).OnDelete(DeleteBehavior.Cascade);
@@ -335,6 +342,8 @@ public class MainDbContext(
     // the gateway idempotency key is unique by construction; the index makes
     // webhook routing by request id an O(1) lookup and enforces the invariant
     withdrawalRefund.HasIndex(x => x.RequestId).IsUnique();
+    // review #3: the funding-loss freeze check correlates hand-made refunds to fragments by refund id
+    withdrawalRefund.HasIndex(x => x.AirwallexRefundId);
 
     // price breakdown captured at purchase: owned JSON, same convention as
     // PaymentData.Statuses; NULL column = booking predates persistence

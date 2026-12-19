@@ -69,7 +69,7 @@ public class WithdrawalQuoterTests
     pieces.Select(p => (p.PayNowAmount, p.PayNowReason, p.BlockedAmount, p.BlockedReason)).Should().Equal(
       (10m, "paynow_deposit", 0m, null),
       (10m, "admin_credit", 0m, null),
-      (10m, "unknown_source", 0m, null),
+      (0m, null, 10m, "unknown_source"), // review #6: unclassified funding is not cash
       (0m, null, 10m, "promo"));
     pieces.Should().OnlyContain(p => p.Card == null && p.CardRailUntil == null);
   }
@@ -78,8 +78,9 @@ public class WithdrawalQuoterTests
   public void Refund_room_smaller_than_available_splits_the_piece()
   {
     var p = Build(null, Card(1, 30m, room: 12.5m)).Single();
-    (p.CardAmount, p.PayNowAmount, p.BlockedAmount).Should().Be((12.5m, 17.5m, 0m));
-    p.PayNowReason.Should().Be("no_refund_room");
+    // review #3: the card intent backs only 12.5; the rest is quarantined, never PayNow
+    (p.CardAmount, p.PayNowAmount, p.BlockedAmount).Should().Be((12.5m, 0m, 17.5m));
+    (p.PayNowReason, p.BlockedReason).Should().Be(((string?)null, "funding_reversed"));
     p.Card.Should().Be(new PieceCard("visa", "4242"));
   }
 
@@ -88,7 +89,7 @@ public class WithdrawalQuoterTests
   {
     Build(null, Card(1, 30m, room: 99m)).Single().CardAmount.Should().Be(30m);
     var p = Build(null, Card(1, 30m, room: -5m)).Single();
-    (p.CardAmount, p.PayNowAmount, p.PayNowReason).Should().Be((0m, 30m, "no_refund_room"));
+    (p.CardAmount, p.PayNowAmount, p.BlockedAmount, p.BlockedReason).Should().Be((0m, 0m, 30m, "funding_reversed"));
   }
 
   [Fact]
@@ -130,7 +131,7 @@ public class WithdrawalQuoterTests
     var s = new PieceSettings { PayNowMode = PayNowMode.Disabled };
     var pieces = Build(s, Plain(1, LotSource.PayNow, 10m), Card(2, 30m, room: 20m), Card(3, 5m, 5m, failed: true));
     pieces[0].Should().Match<WithdrawablePiece>(p => p.PayNowAmount == 0 && p.BlockedAmount == 10m && p.BlockedReason == "paynow_disabled" && p.PayNowReason == null);
-    pieces[1].Should().Match<WithdrawablePiece>(p => p.CardAmount == 20m && p.PayNowAmount == 0 && p.BlockedAmount == 10m && p.BlockedReason == "paynow_disabled");
+    pieces[1].Should().Match<WithdrawablePiece>(p => p.CardAmount == 20m && p.PayNowAmount == 0 && p.BlockedAmount == 10m && p.BlockedReason == "funding_reversed");
     pieces[2].Should().Match<WithdrawablePiece>(p => p.CardAmount == 0 && p.BlockedAmount == 5m);
 
     // the card part is still withdrawable, the blocked rest is not
@@ -162,14 +163,14 @@ public class WithdrawalQuoterTests
   // ------------------------------------------------------------- the quote
 
   [Fact]
-  public void Partial_pick_inside_a_piece_uses_the_card_part_first_then_paynow()
+  public void Partial_pick_inside_a_piece_uses_the_card_part_and_never_spills_into_quarantine()
   {
     var pieces = Build(null, Card(1, 50m, room: 25m));
-    var q = WithdrawalQuoter.Quote(Input(pieces, 0m, new QuotePick(Id(1), 40m))).Get();
+    // review #3: the 25 the intent no longer backs is blocked, not PayNow
+    Problem(WithdrawalQuoter.Quote(Input(pieces, 0m, new QuotePick(Id(1), 40m)))).Code.Should().Be("piece_not_withdrawable");
+    var q = WithdrawalQuoter.Quote(Input(pieces, 0m, new QuotePick(Id(1), 25m))).Get();
     q.CardLegs.Should().ContainSingle().Which.Gross.Should().Be(25m);
-    q.PayNowLeg!.Gross.Should().Be(15m);
-    q.PayNowLeg.Parts.Should().Equal(new QuotePayNowPart(Id(1), 15m, "no_refund_room"));
-    q.NeedsPayNowDetails.Should().BeTrue();
+    q.PayNowLeg.Should().BeNull();
 
     // a pick inside the card part never touches PayNow
     var small = WithdrawalQuoter.Quote(Input(pieces, 0m, new QuotePick(Id(1), 10m))).Get();
@@ -368,7 +369,7 @@ public class WithdrawalQuoterTests
       H(pieces, 1.15m, picks: [new(Id(1), 20m), new(Id(2), 25.99m)]), // the paynow leg
       H(pieces, 1.15m, user: "user-2", picks: picks),
       H(pieces, 1.15m, spec: new FeeSpec { Percentage = 2.5m, FlatAmount = 0m, Cap = 5m }, picks: picks),
-      H(Build(null, Card(1, 20m, 19m), Plain(2, LotSource.PayNow, 26m)), 1.15m, picks: picks), // rails of a picked piece
+      H(Build(null, Card(1, 20m, 20m, failed: true), Plain(2, LotSource.PayNow, 26m)), 1.15m, picks: picks), // rails of a picked piece
       H(Build(null, Card(1, 21m, 21m), Plain(2, LotSource.PayNow, 26m)), 1.15m, picks: picks), // available of a picked piece
       H(Build(null, Card(1, 20m, 20m, verified: false), Plain(2, LotSource.PayNow, 26m)), 1.15m, picks: picks), // verified flag
     };
@@ -402,7 +403,7 @@ public class WithdrawalQuoterTests
   public void Card_room_is_floored_too()
   {
     var p = Build(null, Card(1, 10m, room: 4.999m)).Single();
-    (p.CardAmount, p.PayNowAmount).Should().Be((4.99m, 5.01m));
+    (p.CardAmount, p.PayNowAmount, p.BlockedAmount).Should().Be((4.99m, 0m, 5.01m));
   }
 
   [Fact]
@@ -471,7 +472,7 @@ public class WithdrawalQuoterTests
     WithdrawalQuoter.Check(token, input, later, out var replacement).Should().Be(QuoteTokenCheck.Expired);
     replacement!.IssuedAt.Should().Be(later);
     replacement.ExpiresAt.Should().Be(later.AddMinutes(10));
-    var changedInput = Input(Build(null, Card(1, 20m, 10m)), 0.5m, new QuotePick(Id(1), 20m));
+    var changedInput = Input(Build(null, Card(1, 20m, 20m, failed: true)), 0.5m, new QuotePick(Id(1), 20m));
     WithdrawalQuoter.Check(token, changedInput, Now.AddMinutes(1), out var changedQuote).Should().Be(QuoteTokenCheck.Changed);
     changedQuote!.IssuedAt.Should().Be(Now.AddMinutes(1));
     WithdrawalQuoter.Check("junk", input, Now, out var none).Should().Be(QuoteTokenCheck.Malformed);
@@ -484,7 +485,7 @@ public class WithdrawalQuoterTests
     WithdrawalQuoter.Check(null, input, Now, out _).Should().Be(QuoteTokenCheck.Malformed);
 
     // money changed since the quote
-    var changed = Build(null, Card(1, 20m, 10m));
+    var changed = Build(null, Card(1, 20m, 20m, failed: true));
     WithdrawalQuoter.Check(token, Input(changed, 0.5m, new QuotePick(Id(1), 20m)), Now, out _).Should().Be(QuoteTokenCheck.Changed);
     WithdrawalQuoter.Check(token, input with { Fee = 0.6m }, Now, out _).Should().Be(QuoteTokenCheck.Changed);
   }

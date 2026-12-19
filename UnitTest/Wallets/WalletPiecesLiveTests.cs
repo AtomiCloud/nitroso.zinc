@@ -1194,11 +1194,13 @@ public class WalletPiecesLiveTests(WalletPiecesLivePostgres postgres)
     var view = (await service.Pieces(user)).Get();
     view.Verified.Should().BeTrue();
     view.Pieces.Select(p => (p.Source, p.CardAmount, p.PayNowAmount, p.BlockedAmount)).Should().Equal(
-      (LotSource.PayNow, 0m, 7m, 0m), (LotSource.Card, 20m, 30m, 0m), (LotSource.Promo, 0m, 0m, 3m));
-    var pick = new QuotePick(snapshot.Lots.Single(l => l.Source == LotSource.Card).Id, 25m);
-    var quote = (await service.Quote(user, [pick])).Get();
-    quote.CardLegs.Single().Gross.Should().Be(20m);
-    quote.PayNowLeg!.Parts.Single().Amount.Should().Be(5m);
+      // review #3: 30 left the intent outside zinc: the whole card piece is quarantined, on every rail
+      (LotSource.PayNow, 0m, 7m, 0m), (LotSource.Card, 0m, 0m, 50m), (LotSource.Promo, 0m, 0m, 3m));
+    var cardLot = snapshot.Lots.Single(l => l.Source == LotSource.Card).Id;
+    foreach (var amount in new[] { 25m, 20m })
+      (await service.Quote(user, [new QuotePick(cardLot, amount)])).FailureOrDefault().Should().BeOfType<Domain.Exceptions.WithdrawalPiecesException>()
+        .Which.Code.Should().Be(PiecesProblem.PieceNotWithdrawable);
+    (await service.Quote(user, [new QuotePick(snapshot.Lots.Single(l => l.Source == LotSource.PayNow).Id, 7m)])).IsSuccess().Should().BeTrue();
     (await repo.Load("nobody-" + wallet)).Get().Should().BeNull();
 
     // a same-wallet sibling payment row on the same intent WITHOUT a lot is still read

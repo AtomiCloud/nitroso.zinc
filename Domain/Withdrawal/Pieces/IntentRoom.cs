@@ -15,6 +15,14 @@ public record IntentRoomResult
   // fragment, or the gateway shows a FAILED refund that is one of ours (even if
   // zinc has not recorded it yet)
   public required bool CardRefundFailed { get; init; }
+
+  // Review #3: money that left this intent OUTSIDE zinc's books, measured directly (never inferred
+  // from room vs remaining money, which spending or earlier payouts would hide): the gateway's
+  // non-failed refunds that match no zinc fragment (by request id or refund id; reconciled
+  // hand-made refunds are fragments too), plus a capture the gateway states smaller than
+  // zinc's. Any of it means the wallet balance overstates what this card funded: none of the
+  // intent's money may leave on any rail until it is resolved.
+  public decimal ForeignLoss { get; init; }
 }
 
 // The ONE pure rule for the refund room of an intent, shared by the pieces /
@@ -69,6 +77,16 @@ public static class IntentRoom
     var paid = fact.Attempts.Where(a => PaymentSync.AttemptTookMoney(a.Status) && a.CapturedAmount > 0m).Sum(a => a.CapturedAmount);
     var stated = new[] { authoritative ?? 0m, fact.CapturedAmount, paid }.Where(v => v > 0m).ToArray();
     var captured = stated.Length == 0 ? 0m : Math.Min(stored, stated.Min());
+    // a live gateway refund is zinc's only on CONSISTENT evidence: a fragment that is not Failed, names
+    // it (request id or refund id) and claims the same amount. A Failed fragment against a live refund,
+    // or a mismatched amount, is contradictory and counts as money gone outside zinc (fail closed).
+    var claims = fragments.Where(f => f.Status != RefundFragmentStatus.Failed).ToArray();
+    var foreign = fact
+      .Refunds.Where(r => !IsFailed(r) && !claims.Any(f => f.Amount == r.Amount
+        && ((r.RequestId != null && string.Equals(f.RequestId, r.RequestId, StringComparison.Ordinal))
+          || (r.Id != null && string.Equals(f.AirwallexRefundId, r.Id, StringComparison.Ordinal)))))
+      .Sum(r => r.Amount);
+    var shortCapture = stated.Length == 0 ? 0m : Math.Max(0m, stored - stated.Min());
     var live = fact
       .Refunds.Where(r => !IsFailed(r))
       .Select(r => new LiveRefund(r.Id, r.RequestId, r.Amount))
@@ -78,6 +96,7 @@ public static class IntentRoom
       Room = Math.Max(0m, RefundPool.Room(captured, fragments, live)),
       Verified = fact.Verified && authoritative != null,
       CardRefundFailed = failed,
+      ForeignLoss = foreign + shortCapture,
     };
   }
 

@@ -77,6 +77,7 @@ public partial class WithdrawalLegService(
   IWithdrawalLegEffects? effects = null,
   IWithdrawalPayoutLock? payoutLock = null,
   ILogger<WithdrawalLegService>? logger = null,
+  Domain.Payment.IFundingLossRepository? fundingLoss = null,
   ILateSettlementWatch? lateWatch = null,
   Domain.Payment.GatewayCallPacer? pacer = null
 ) : IWithdrawalLegService

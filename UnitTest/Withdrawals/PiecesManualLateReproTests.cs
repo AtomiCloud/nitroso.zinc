@@ -29,7 +29,9 @@ public class PiecesManualLateReproTests
 
   private static async Task<(LegWorld World, WithdrawalPrincipal P)> ReturnedWithdrawal()
   {
-    var w = new LegWorld(x => x.Card(1, 30m, ageDays: 3, fingerprint: "fp_A"));
+    // PayNow money that is not the returned card money: once the gateway shows that card refund settled, the
+    // card money itself is quarantined (funding_reversed, review #3), so a refused create below can only be the freeze
+    var w = new LegWorld(x => { x.Card(1, 30m, ageDays: 3, fingerprint: "fp_A"); x.PayNow(2, 20m, ageDays: 2); });
     var p = await w.CreateSource(Fp, 30m);
     await w.Ok(w.Approve(p.Id));
     var leg = w.Now_(p.Id).Legs.Single();

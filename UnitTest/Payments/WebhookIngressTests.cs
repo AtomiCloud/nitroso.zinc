@@ -360,12 +360,14 @@ public class WebhookIngressTests
     public required AirwallexWebhookService Web;
     public required SpyWithdrawalProxy Spy;
     public required RefundGatewayStub Gateway;
+    public required FakeFundingLosses Losses;
   }
 
   private static Evidence NewEvidence(WithdrawalRefundFragment? fragment, RefundStatus? lookup = null, bool lookupFails = false)
   {
     var spy = DispatchProxy.Create<IWithdrawalService, SpyWithdrawalProxy>();
     var gw = new RefundGatewayStub { Lookup = lookup, Fails = lookupFails };
+    var losses = new FakeFundingLosses();
     var web = new AirwallexWebhookService(
       new PaymentLookup(),
       spy,
@@ -373,9 +375,10 @@ public class WebhookIngressTests
       Calc,
       NullLogger<AirwallexWebhookService>.Instance,
       refundRepo: new FragmentRepo(fragment),
-      refundGateway: gw
+      refundGateway: gw,
+      fundingLoss: losses
     );
-    return new Evidence { Web = web, Spy = (SpyWithdrawalProxy)(object)spy, Gateway = gw };
+    return new Evidence { Web = web, Spy = (SpyWithdrawalProxy)(object)spy, Gateway = gw, Losses = losses };
   }
 
   private static Task<Result<Unit>> Deliver(Evidence e, string json) =>
@@ -401,6 +404,8 @@ public class WebhookIngressTests
     var r = await Deliver(e, RefundEvent(LegacyRequest, intent, (decimal)amount, currency));
     r.IsSuccess().Should().BeTrue("acknowledged: a redelivery cannot fix it");
     e.Spy.Calls.Should().BeEmpty("nothing is settled or bound from a mismatching refund");
+    e.Losses.Recorded.Should().ContainSingle("a real refund that contradicts our fragment is a funding loss to review (#3b)")
+      .Which.PaymentIntentId.Should().Be(intent);
   }
 
   [Fact]
@@ -428,6 +433,7 @@ public class WebhookIngressTests
       var e = NewEvidence(Fragment(), bad);
       (await Deliver(e, RefundEvent(LegacyRequest, intent: null, amount: null, currency: null))).IsSuccess().Should().BeTrue();
       e.Spy.Calls.Should().BeEmpty();
+      e.Losses.Recorded.Should().ContainSingle().Which.PaymentIntentId.Should().Be(bad.PaymentIntentId, "the gateway's own intent is frozen");
     }
   }
 
@@ -437,6 +443,7 @@ public class WebhookIngressTests
     var e = NewEvidence(Fragment(), new RefundStatus { Outcome = PayoutOutcome.NotFound, ConfirmationNumber = null, AcquirerReferenceNumber = null });
     (await Deliver(e, RefundEvent(LegacyRequest, amount: null))).IsSuccess().Should().BeTrue();
     e.Spy.Calls.Should().BeEmpty();
+    e.Losses.Recorded.Should().BeEmpty("the gateway says no such refund: no money moved");
   }
 
   [Fact]
@@ -446,6 +453,7 @@ public class WebhookIngressTests
     var r = await Deliver(e, RefundEvent(LegacyRequest, amount: null));
     r.IsFailure().Should().BeTrue();
     e.Spy.Calls.Should().BeEmpty();
+    e.Losses.Recorded.Should().BeEmpty();
   }
 
   [Fact]
@@ -454,6 +462,7 @@ public class WebhookIngressTests
     var e = NewEvidence(Fragment(boundRefundId: "rf_original"));
     (await Deliver(e, RefundEvent(LegacyRequest, id: "rf_attacker"))).IsSuccess().Should().BeTrue();
     e.Spy.Calls.Should().BeEmpty();
+    e.Losses.Recorded.Should().ContainSingle(o => o.GatewayObjectId == "rf_attacker");
   }
 
   [Fact]
@@ -473,14 +482,67 @@ public class WebhookIngressTests
     // legService is null in this rig: reaching the leg handler would fail the result
     var r = await Deliver(e, RefundEvent(legKey, amount: 77m));
     r.IsSuccess().Should().BeTrue("a mismatching leg refund is acknowledged before any handler");
+    e.Losses.Recorded.Should().ContainSingle();
   }
 
   [Fact]
-  public async Task A_refund_we_did_not_mint_is_still_acknowledged_and_ignored()
+  public async Task A_refund_we_did_not_mint_is_recorded_as_a_funding_loss_and_never_bound()
   {
+    // review #3b: a refund made outside zinc (dashboard, support) is a loss of the deposit's funding:
+    // it is recorded (freezing the wallet) and never bound to or settled on a withdrawal
     var e = NewEvidence(null);
     (await Deliver(e, RefundEvent("hand-made-in-dashboard"))).IsSuccess().Should().BeTrue();
     e.Spy.Calls.Should().BeEmpty();
+    e.Losses.Recorded.Should().ContainSingle(o => o.Kind == FundingLossKind.Refund && o.GatewayObjectId == "rf_1" && o.PaymentIntentId == Intent);
+  }
+
+  [Theory]
+  [InlineData("leg")]
+  [InlineData("legacy")]
+  public async Task A_refund_whose_request_id_only_looks_like_ours_is_a_funding_loss_not_routed_to_a_withdrawal(string form)
+  {
+    // review #3b: ownership is the committed fragment, never the shape of the request id
+    var requestId = form == "leg" ? $"{Guid.NewGuid()}-L1-1" : $"{Guid.NewGuid()}-1-0";
+    var e = NewEvidence(null);
+    // legService is null in this rig: reaching the leg handler would fail the result
+    (await Deliver(e, RefundEvent(requestId))).IsSuccess().Should().BeTrue();
+    e.Spy.Calls.Should().BeEmpty();
+    e.Losses.Recorded.Should().ContainSingle(o => o.GatewayObjectId == "rf_1" && o.PaymentIntentId == Intent);
+  }
+
+  [Fact]
+  public async Task A_sparse_unowned_refund_is_recorded_with_the_gateways_intent_and_amount()
+  {
+    // e.g. a hand-made refund later reconciled under a synthetic request id: the loss row must carry the
+    // gateway's amount and intent so the reconciled-fragment exemption can match it
+    var e = NewEvidence(null, Good());
+    (await Deliver(e, RefundEvent("original-gateway-request", intent: null, amount: null, currency: null))).IsSuccess().Should().BeTrue();
+    e.Gateway.Lookups.Should().Be(1);
+    e.Spy.Calls.Should().BeEmpty();
+    e.Losses.Recorded.Should().ContainSingle(o => o.GatewayObjectId == "rf_1" && o.PaymentIntentId == Intent && o.Amount == 12.34m && o.Currency == "SGD");
+  }
+
+  [Fact]
+  public async Task An_unowned_refund_event_naming_its_intent_and_amount_is_recorded_without_a_GET_even_without_currency()
+  {
+    // review R5: a signed event that names intent + amount is recorded as it is; a lagging / 404 GET must never drop it
+    var e = NewEvidence(null, new RefundStatus { Outcome = PayoutOutcome.NotFound, ConfirmationNumber = null, AcquirerReferenceNumber = null });
+    (await Deliver(e, RefundEvent("dashboard-refund", intent: Intent, amount: 12.34m, currency: null))).IsSuccess().Should().BeTrue();
+    e.Gateway.Lookups.Should().Be(0);
+    e.Spy.Calls.Should().BeEmpty();
+    e.Losses.Recorded.Should().ContainSingle(o => o.GatewayObjectId == "rf_1" && o.PaymentIntentId == Intent && o.Amount == 12.34m);
+  }
+
+  [Fact]
+  public async Task A_mismatching_sparse_refund_whose_gateway_record_lacks_the_amount_is_retried_after_one_GET()
+  {
+    // review R5: the evidence check already read the refund; recording the loss must not read it a second time
+    var partial = Good() with { PaymentIntentId = "int_other", Amount = null };
+    var e = NewEvidence(Fragment(), partial);
+    (await Deliver(e, RefundEvent(LegacyRequest, intent: null, amount: null, currency: null))).IsFailure().Should().BeTrue("never recorded blind or at zero");
+    e.Gateway.Lookups.Should().Be(1);
+    e.Spy.Calls.Should().BeEmpty();
+    e.Losses.Recorded.Should().BeEmpty();
   }
 
   private static RefundStatus Good() =>

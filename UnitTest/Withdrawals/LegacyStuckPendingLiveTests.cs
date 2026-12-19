@@ -263,6 +263,15 @@ public partial class LegacyWithdrawalLiveTests
     Rig.Ok(await rig.Run(s => s.Reconcile(id))).Payout!.GatewayStatus.Should().Be("FAILED");
     rig.Gateway.LookedUpTransferIds.Should().Equal("trf_stored");
 
+    // positive control: a stored transfer Airwallex returns by id but NOT in its own listing
+    // means the listing is incomplete, so nothing is proven
+    var hidden = await rig.Seed(10, WithdrawalMethod.PayNow);
+    await Stick(rig, hidden, attempt: 1, transferId: "trf_hidden");
+    rig.Gateway.Transfers[$"stash-{hidden}"] = [Transfer($"{hidden}-1", "FAILED", "trf_hidden")];
+    var unproven = Rig.Ok(await rig.Run(s => s.Reconcile(hidden)));
+    Unchanged(unproven);
+    unproven.Payout!.LastError.Should().Contain("cannot be trusted");
+
     // a stored id Airwallex does not find (404) proves nothing
     var other = await rig.Seed(10, WithdrawalMethod.PayNow);
     await Stick(rig, other, attempt: 1, transferId: "trf_vanished");

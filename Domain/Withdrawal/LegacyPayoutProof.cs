@@ -132,6 +132,11 @@ public static class LegacyPayoutProof
         return new Evidence(Verdict.Unknown, [], $"Airwallex did not find stored transfer {storedTransferId}.");
       if (!candidates.Contains(t.RequestId, StringComparer.Ordinal) || t.Id != storedTransferId)
         return new Evidence(Verdict.Unknown, [], $"Stored transfer {storedTransferId} does not carry one of this withdrawal's request ids.");
+      // A free positive control: a transfer that exists must also come back from
+      // the listing of its own request id. If it does not, the listing is silently
+      // incomplete (window, filter, paging) and its empty answers prove nothing.
+      if (listings[t.RequestId]!.All(l => l.Id != t.Id))
+        return new Evidence(Verdict.Unknown, [], $"Stored transfer {storedTransferId} exists but the listing of {t.RequestId} did not return it; the listing cannot be trusted.");
       if (found.All(f => f.Id != t.Id)) found.Add(t);
     }
     if (found.Any(t => t.Outcome == PayoutOutcome.Settled))

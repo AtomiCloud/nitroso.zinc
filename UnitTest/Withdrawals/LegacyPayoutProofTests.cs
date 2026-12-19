@@ -137,7 +137,12 @@ public class LegacyPayoutProofTests
     LegacyPayoutProof.Decide(Id, ids, listings, "trf_s", (true, true, null)).Verdict.Should().Be(LegacyPayoutProof.Verdict.Unknown);
     LegacyPayoutProof.Decide(Id, ids, listings, "trf_s", (true, false, null)).Verdict.Should().Be(LegacyPayoutProof.Verdict.Unknown, "a 404 for an id zinc was given is no proof");
     LegacyPayoutProof.Decide(Id, ids, listings, "trf_s", (true, false, ours with { RequestId = "foreign" })).Verdict.Should().Be(LegacyPayoutProof.Verdict.Unknown);
+    // positive control: found by id but missing from its own listing = the listing is incomplete
+    LegacyPayoutProof.Decide(Id, ids, listings, "trf_s", (true, false, ours)).Verdict.Should().Be(LegacyPayoutProof.Verdict.Unknown);
+    LegacyPayoutProof.Decide(Id, ids, listings, "trf_s", (true, false, ours with { Outcome = PayoutOutcome.Settled })).Verdict.Should().Be(LegacyPayoutProof.Verdict.Unknown);
+    listings[$"{Id}-1"] = [ours];
     LegacyPayoutProof.Decide(Id, ids, listings, "trf_s", (true, false, ours)).Verdict.Should().Be(LegacyPayoutProof.Verdict.Retired);
+    listings[$"{Id}-1"] = [ours with { Outcome = PayoutOutcome.Settled }];
     LegacyPayoutProof.Decide(Id, ids, listings, "trf_s", (true, false, ours with { Outcome = PayoutOutcome.Settled })).Verdict.Should().Be(LegacyPayoutProof.Verdict.Paid);
   }
 

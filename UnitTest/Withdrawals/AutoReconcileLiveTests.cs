@@ -155,7 +155,7 @@ public partial class LegacyWithdrawalLiveTests
     {
       var backoff = (await AutoReconcileKit.Backoff(db, w.Id))!;
       backoff.Misses.Should().Be(1);
-      backoff.NextAttemptAt.Should().BeAfter(DateTime.UtcNow.AddMinutes(1), "first miss past the free ones: about 2 minutes");
+      backoff.NextAttemptAt.Should().BeCloseTo(DateTime.UtcNow.AddMinutes(5), TimeSpan.FromMinutes(1), "first miss: 5 minutes");
     }
 
     // the next cycle comes round inside the backoff: the gateway is not asked again
@@ -178,14 +178,99 @@ public partial class LegacyWithdrawalLiveTests
   }
 
   [LocalPostgresFact]
+  public async Task Three_days_after_its_first_miss_the_worker_gives_up_flags_it_and_moves_nothing()
+  {
+    var (rig, w, _) = await SentPayNow();
+    var auto = AutoWorker(rig, w.Id);
+    (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
+    var before = await rig.Read(w.Id);
+    var books = await rig.Books();
+    // the payout has answered "still in flight" for three days
+    await rig.Execute($"UPDATE \"AutoReconcileBackoffs\" SET \"FirstMissAt\" = {DateTime.UtcNow.AddHours(-72.5)}, \"NextAttemptAt\" = {DateTime.UtcNow.AddMinutes(-1)} WHERE \"SubjectId\" = {w.Id}");
+    var lookups = CountLookups(rig);
+    auto.NextCycle();
+    (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
+    lookups().Should().Be(1, "one last look");
+
+    (await rig.Read(w.Id)).Should().BeEquivalentTo(before, o => o.Excluding(x => x.Payout!.GatewayCheckedAt), "giving up moves nothing");
+    (await rig.Books()).Should().Be(books);
+    await using (var db = postgres.Context())
+    {
+      (await AutoReconcileKit.Backoff(db, w.Id))!.GaveUpAt.Should().NotBeNull();
+      var row = (await UnitTest.Admin.AdminAuditKit.Rows(db, q => q.Where(x => x.WithdrawalId == w.Id && x.Type == Domain.Audit.AdminAuditTypes.ReconcileGaveUp)))
+        .Should().ContainSingle().Subject;
+      (row.Outcome, row.ActorKind).Should().Be(("gave_up", Domain.Audit.AdminAuditActorKinds.System));
+    }
+
+    // never looked at again, even once "due"
+    await rig.Execute($"UPDATE \"AutoReconcileBackoffs\" SET \"NextAttemptAt\" = {DateTime.UtcNow.AddMinutes(-1)} WHERE \"SubjectId\" = {w.Id}");
+    lookups = CountLookups(rig);
+    auto.NextCycle();
+    (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
+    lookups().Should().Be(0);
+  }
+
+  [LocalPostgresFact]
+  public async Task A_given_up_payout_still_settles_by_admin_Refresh_and_any_movement_puts_it_back_on_the_schedule()
+  {
+    var (rig, w, transfer) = await SentPayNow();
+    var auto = AutoWorker(rig, w.Id);
+    (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
+    await rig.Execute($"UPDATE \"AutoReconcileBackoffs\" SET \"FirstMissAt\" = {DateTime.UtcNow.AddHours(-73)}, \"NextAttemptAt\" = {DateTime.UtcNow.AddMinutes(-1)} WHERE \"SubjectId\" = {w.Id}");
+    auto.NextCycle();
+    (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
+    await using (var db = postgres.Context())
+      (await AutoReconcileKit.Backoff(db, w.Id))!.GaveUpAt.Should().NotBeNull();
+    (await rig.Read(w.Id)).Status.Status.Should().Be(WithdrawStatus.Processing, "given up, the withdrawal itself is untouched");
+
+    // movement by another route (simulated: the payout no longer matches what the worker last saw) puts it back
+    await rig.Execute($"UPDATE \"AutoReconcileBackoffs\" SET \"Fingerprint\" = 'something it was before' WHERE \"SubjectId\" = {w.Id}");
+    var lookups = CountLookups(rig);
+    auto.NextCycle();
+    (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
+    lookups().Should().Be(1, "back on the schedule: looked at again in the same cycle");
+    await using (var db = postgres.Context())
+    {
+      var b = (await AutoReconcileKit.Backoff(db, w.Id))!;
+      (b.GaveUpAt, b.Misses).Should().Be((null, 1), "a fresh start: the give-up clock restarts");
+    }
+
+    // given up again, then the admin's manual Refresh settles it exactly as always; the flag goes with it
+    await rig.Execute($"UPDATE \"AutoReconcileBackoffs\" SET \"GaveUpAt\" = {DateTime.UtcNow} WHERE \"SubjectId\" = {w.Id}");
+    Paid(rig, w.Id, transfer);
+    var (svc, db2) = rig.Build();
+    await using (db2)
+      (await svc.Reconcile(w.Id)).IsSuccess().Should().BeTrue();
+    (await rig.Read(w.Id)).Status.Status.Should().Be(WithdrawStatus.Completed);
+    auto.NextCycle();
+    (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
+    await using (var db = postgres.Context())
+      (await AutoReconcileKit.Backoff(db, w.Id)).Should().BeNull("settled: the flag is gone");
+  }
+
+  [LocalPostgresFact]
+  public async Task A_backoff_row_from_before_the_give_up_clock_never_gives_up_at_once()
+  {
+    var (rig, w, _) = await SentPayNow();
+    var auto = AutoWorker(rig, w.Id);
+    (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
+    await rig.Execute($"UPDATE \"AutoReconcileBackoffs\" SET \"FirstMissAt\" = {new DateTime(1, 1, 1, 0, 0, 0, DateTimeKind.Utc)}, \"NextAttemptAt\" = {DateTime.UtcNow.AddMinutes(-1)} WHERE \"SubjectId\" = {w.Id}");
+    auto.NextCycle();
+    (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
+    await using var db = postgres.Context();
+    var b = (await AutoReconcileKit.Backoff(db, w.Id))!;
+    (b.GaveUpAt, b.Misses).Should().Be((null, 2));
+    b.FirstMissAt.Should().BeAfter(DateTime.UtcNow.AddMinutes(-5), "its clock starts now");
+  }
+
+  [LocalPostgresFact]
   public async Task A_payout_still_in_flight_is_looked_at_less_and_less_often()
   {
     var (rig, w, _) = await SentPayNow();
     var auto = AutoWorker(rig, w.Id, AutoReconcileKit.Fast());
-    auto.App.CurrentValue.AutoReconcile.FreeMisses = 2;
 
     var waits = new List<TimeSpan>();
-    for (var i = 0; i < 4; i++)
+    for (var i = 0; i < 6; i++)
     {
       await rig.Execute($"UPDATE \"AutoReconcileBackoffs\" SET \"NextAttemptAt\" = {DateTime.UtcNow.AddMinutes(-1)} WHERE \"SubjectId\" = {w.Id}");
       auto.NextCycle();
@@ -197,8 +282,8 @@ public partial class LegacyWithdrawalLiveTests
       b.LastOutcome.Should().Be(AutoReconcileOutcomes.InFlight);
       waits.Add(b.NextAttemptAt - at);
     }
-    // 1, 1 (free), then 2, 4 minutes (each a little early so the next jittered cycle finds it due)
-    waits.Select(x => Math.Round(x.TotalMinutes + 0.2)).Should().Equal(1, 1, 2, 4);
+    // a safety net, not a poller: 5 min, 15 min, 1 h, then every 6 h
+    waits.Select(x => Math.Round(x.TotalMinutes)).Should().Equal(5, 15, 60, 360, 360, 360);
     (await rig.Read(w.Id)).Status.Status.Should().Be(WithdrawStatus.Processing);
     (await rig.Read(w.Id)).Payout!.ReconcileAttempts.Should().Be(0, "the worker never counts strikes");
   }

@@ -774,7 +774,18 @@ public class PaymentMethodCaptureTests
 
     public Task<Result<IEnumerable<PaymentPrincipal>>> Search(PaymentSearch s) => throw new NotSupportedException();
     public Task<Result<IEnumerable<CapturedPayment>>> ListCaptured(CapturedPaymentsQuery q) => throw new NotSupportedException();
-    public Task<Result<Payment?>> GetById(Guid id) => throw new NotSupportedException();
+    // the webhook checks the payment is ours first: it is
+    public Task<Result<Payment?>> GetById(Guid id)
+    {
+      var kept = this.Completed;
+      var r = this.UpdateById(id, kept ?? new PaymentRecord
+      {
+        Amount = 40m, CapturedAmount = 0m, Currency = "SGD", Status = "REQUIRES_PAYMENT_METHOD", LastUpdated = DateTime.UtcNow,
+        AdditionalData = global::System.Text.Json.JsonDocument.Parse("{}"),
+      });
+      this.Completed = kept;
+      return r;
+    }
     public Task<Result<Payment?>> GetByRef(string id) => throw new NotSupportedException();
     public Task<Result<PaymentPrincipal>> Create(Guid w, PaymentReference r, PaymentRecord rec) => throw new NotSupportedException();
     public Task<Result<Payment?>> UpdateByRef(string r, PaymentRecord rec) => throw new NotSupportedException();

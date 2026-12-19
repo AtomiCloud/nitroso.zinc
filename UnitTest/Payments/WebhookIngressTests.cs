@@ -363,11 +363,12 @@ public class WebhookIngressTests
     public required FakeFundingLosses Losses;
   }
 
-  private static Evidence NewEvidence(WithdrawalRefundFragment? fragment, RefundStatus? lookup = null, bool lookupFails = false)
+  private static Evidence NewEvidence(WithdrawalRefundFragment? fragment, RefundStatus? lookup = null, bool lookupFails = false,
+    HashSet<string>? ourIntents = null)
   {
     var spy = DispatchProxy.Create<IWithdrawalService, SpyWithdrawalProxy>();
     var gw = new RefundGatewayStub { Lookup = lookup, Fails = lookupFails };
-    var losses = new FakeFundingLosses();
+    var losses = new FakeFundingLosses { OurIntents = ourIntents };
     var web = new AirwallexWebhookService(
       new PaymentLookup(),
       spy,
@@ -658,5 +659,66 @@ public class WebhookIngressTests
     public Task<Result<Payment>> CompleteByRef(string reference, PaymentRecord record) => throw new NotSupportedException();
     public Task<Result<Unit?>> DeleteById(Guid id) => throw new NotSupportedException();
     public Task<Result<Unit?>> DeleteByRef(string reference) => throw new NotSupportedException();
+  }
+
+  // ---- staging and production share ONE Airwallex account: each receives the other's events. An event whose
+  // intent / refund / transfer is not ours is acknowledged (2xx, debug log), so Airwallex stops retrying it.
+
+  [Fact]
+  public async Task A_refund_on_an_intent_that_is_not_ours_is_acknowledged_and_records_nothing()
+  {
+    var e = NewEvidence(null, ourIntents: ["int_ours"]);
+    (await Deliver(e, RefundEvent("other-side-request", intent: "int_theirs"))).IsSuccess().Should().BeTrue();
+    e.Losses.Recorded.Should().BeEmpty("the other environment's deposit: no loss of ours");
+    e.Spy.Calls.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task A_refund_on_our_intent_without_a_fragment_is_still_a_funding_loss()
+  {
+    var e = NewEvidence(null, ourIntents: [Intent]);
+    (await Deliver(e, RefundEvent("dashboard-refund", intent: Intent))).IsSuccess().Should().BeTrue();
+    e.Losses.Recorded.Should().ContainSingle().Which.PaymentIntentId.Should().Be(Intent);
+  }
+
+  [Fact]
+  public async Task A_dispute_on_an_intent_that_is_not_ours_is_acknowledged_and_records_nothing()
+  {
+    var e = NewEvidence(null, ourIntents: ["int_ours"]);
+    var json = RefundEvent("x", intent: "int_theirs", name: "payment_dispute.requires_response", status: "REQUIRES_RESPONSE", id: "dsp_1");
+    (await Deliver(e, json)).IsSuccess().Should().BeTrue();
+    e.Losses.Recorded.Should().BeEmpty();
+  }
+
+  public class NoPaymentsProxy : DispatchProxy
+  {
+    public List<string> Calls { get; } = [];
+
+    protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+    {
+      this.Calls.Add(targetMethod!.Name);
+      return targetMethod.Name == nameof(IPaymentService.GetById)
+        ? Task.FromResult<Result<Payment?>>((Payment?)null)
+        : throw new InvalidOperationException("Unexpected call " + targetMethod.Name);
+    }
+  }
+
+  private static string PaymentEvent(string requestId) =>
+    "{\"id\":\"evt-p-" + Guid.NewGuid().ToString("N") + "\",\"name\":\"payment_intent.succeeded\",\"data\":{\"object\":{\"id\":\"int_theirs\",\"request_id\":\""
+    + requestId + "\",\"amount\":5,\"captured_amount\":5,\"currency\":\"SGD\",\"status\":\"SUCCEEDED\"}}}";
+
+  [Theory]
+  [InlineData("not-a-guid")]
+  [InlineData("")]
+  [InlineData("8d4c1b44-0f1e-4c38-9a59-3f8f2f0d9a11")]
+  public async Task A_payment_event_for_a_payment_that_is_not_ours_is_acknowledged_and_credits_nothing(string requestId)
+  {
+    var payments = DispatchProxy.Create<IPaymentService, NoPaymentsProxy>();
+    var web = new AirwallexWebhookService(payments, DispatchProxy.Create<IWithdrawalService, SpyWithdrawalProxy>(), new AirwallexEventAdapter(),
+      Calc, NullLogger<AirwallexWebhookService>.Instance);
+    var json = PaymentEvent(requestId);
+    (await web.ProcessEvent(AirwallexEventAdapter.ParseWebhookEvent(json)!, "1", json, Sign("1", Encoding.UTF8.GetBytes(json))))
+      .IsSuccess().Should().BeTrue("2xx: Airwallex must stop redelivering the other environment's event");
+    ((NoPaymentsProxy)(object)payments).Calls.Should().BeSubsetOf([nameof(IPaymentService.GetById)], "never a completion or an update");
   }
 }

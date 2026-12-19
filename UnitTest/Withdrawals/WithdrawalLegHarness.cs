@@ -517,6 +517,11 @@ internal sealed class FakeFundingLosses : IFundingLossRepository
   public bool Frozen { get; set; }
   public List<FundingLossObservation> Recorded { get; } = [];
   public int FrozenReads { get; private set; }
+  // null = every intent is ours
+  public HashSet<string>? OurIntents { get; set; }
+
+  public Task<Result<bool>> KnowsIntent(string paymentIntentId, CancellationToken ct = default) =>
+    Task.FromResult<Result<bool>>(this.OurIntents == null || this.OurIntents.Contains(paymentIntentId));
 
   public Task<Result<FundingLoss>> Record(FundingLossObservation o, CancellationToken ct = default)
   {

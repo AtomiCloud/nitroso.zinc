@@ -39,12 +39,15 @@ public class AppOption
   public string Mode { get; set; } = string.Empty;
 }
 
-// App:AutoReconcile — the ReconcileWorker. One pod runs a cycle every IntervalSeconds (fleet-wide), looking
-// first at open deposits (created MinAgeSeconds .. DepositMaxAgeHours ago, never credited), then at in-flight
-// payouts sent at least MinAgeSeconds ago (the webhook and the approve get the first go), at
-// most MaxPerRun per cycle and MaxPerMinute per minute, ItemSpacingMs apart. A payout that keeps answering
-// "still in flight" is looked at less often: FreeMisses looks at the normal cadence, then doubling up to
-// MaxBackoffMinutes. Out-of-range values are clamped by the worker (nested options are not annotation-validated).
+// App:AutoReconcile — the ReconcileWorker: a gentle SAFETY NET under the Airwallex webhooks, not a poller.
+// One pod runs a cycle every IntervalSeconds (fleet-wide). It looks only at items still open MinAgeSeconds
+// after they started (deposits first: never credited, created at most DepositMaxAgeHours ago; then payouts),
+// at most MaxPerRun per cycle, ItemSpacingMs apart, and spends at most MaxGatewayCallsPerMinute Airwallex calls
+// a minute across ALL pods (a shared token bucket, paused on 429 + Retry-After up to MaxPauseSeconds). An item
+// that does not move is looked at again after 5 min, 15 min, 1 h, then every 6 h, and given up (flagged for a
+// human: audit reconcile.gave_up) GiveUpAfterHours after its first miss (an abandoned unpaid checkout: dropped
+// quietly after UnpaidGiveUpAfterHours). When webhooks work it makes ~0 calls.
+// Out-of-range values are clamped by the worker (nested options are not annotation-validated).
 public class AutoReconcileOption
 {
   public bool Enabled { get; set; } = true;
@@ -53,24 +56,30 @@ public class AutoReconcileOption
   public int IntervalSeconds { get; set; } = 60;
 
   [Range(0, 86400)]
-  public int MinAgeSeconds { get; set; } = 30;
+  public int MinAgeSeconds { get; set; } = 300;
 
   [Range(1, 500)]
-  public int MaxPerRun { get; set; } = 50;
+  public int MaxPerRun { get; set; } = 20;
 
   [Range(1, 600)]
-  public int MaxPerMinute { get; set; } = 60;
+  public int MaxGatewayCallsPerMinute { get; set; } = 20;
 
   [Range(0, 10000)]
   public int ItemSpacingMs { get; set; } = 250;
 
-  [Range(0, 100)]
-  public int FreeMisses { get; set; } = 3;
+  [Range(1, 720)]
+  public int GiveUpAfterHours { get; set; } = 72;
 
-  [Range(1, 1440)]
-  public int MaxBackoffMinutes { get; set; } = 30;
+  // a deposit whose intent only ever answers REQUIRES_PAYMENT_METHOD (an abandoned checkout) is dropped quietly
+  // this long after its first look (no audit row)
+  [Range(1, 720)]
+  public int UnpaidGiveUpAfterHours { get; set; } = 24;
 
-  // deposits: payment intents older than this are never looked at again (Airwallex intents expire)
+  // deposits: payment intents created longer ago than this are never picked up (Airwallex intents expire)
   [Range(1, 720)]
   public int DepositMaxAgeHours { get; set; } = 72;
+
+  // the longest a 429 Retry-After pauses the worker for
+  [Range(1, 86400)]
+  public int MaxPauseSeconds { get; set; } = 900;
 }

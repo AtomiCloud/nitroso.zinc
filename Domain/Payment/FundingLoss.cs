@@ -116,6 +116,11 @@ public interface IFundingLossRepository
   // the existing row under a row lock.
   Task<Result<FundingLoss>> Record(FundingLossObservation observation, CancellationToken ct = default);
 
+  // some Payment of ours was made on this intent. Staging and production share ONE Airwallex account, so each
+  // receives the other's refund / dispute events: an intent no Payment of ours names is the other side's.
+  // (default: assume ours, the pre-shared-account behaviour)
+  Task<Result<bool>> KnowsIntent(string paymentIntentId, CancellationToken ct = default) => Task.FromResult<Result<bool>>(true);
+
   // An unresolved, freezing loss exists on this wallet's funding
   Task<Result<bool>> IsWalletFrozen(Guid walletId, CancellationToken ct = default);
 

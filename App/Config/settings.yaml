@@ -36,22 +36,27 @@ App:
   Version: 1.0.0
   EnableSwagger: true
   GenerateConfig: false
-  # automatic reconcile of open deposits (never credited, created
-  # MinAgeSeconds..DepositMaxAgeHours ago; checked first) and in-flight payouts
-  # (ReconcileWorker): one pod per cycle, payouts sent >= MinAgeSeconds ago, <= MaxPerRun per cycle and
-  # MaxPerMinute per minute, ItemSpacingMs apart; a payout still in flight is
-  # looked at FreeMisses times at the normal cadence, then 2, 4, ... minutes up
-  # to MaxBackoffMinutes. Never counts strikes or parks (tin's sweep does).
+  # automatic reconcile (ReconcileWorker): a gentle safety net under the
+  # Airwallex webhooks, not a poller. One pod per cycle looks at open deposits
+  # (never credited, created <= DepositMaxAgeHours ago; first) and in-flight
+  # payouts still open MinAgeSeconds after they started, <= MaxPerRun per
+  # cycle, ItemSpacingMs apart, spending <= MaxGatewayCallsPerMinute Airwallex
+  # calls a minute across ALL pods (a 429 pauses it, <= MaxPauseSeconds). An
+  # item that does not move is looked at after 5 min, 15 min, 1 h, then every
+  # 6 h, and given up (audit reconcile.gave_up) GiveUpAfterHours after its
+  # first miss; an abandoned unpaid checkout is dropped quietly after
+  # UnpaidGiveUpAfterHours. Never counts strikes or parks (tin's sweep does).
   AutoReconcile:
     Enabled: true
     IntervalSeconds: 60
-    MinAgeSeconds: 30
+    MinAgeSeconds: 300
     MaxPerRun: 20
-    MaxPerMinute: 20
+    MaxGatewayCallsPerMinute: 20
     ItemSpacingMs: 250
-    FreeMisses: 3
-    MaxBackoffMinutes: 30
+    GiveUpAfterHours: 72
+    UnpaidGiveUpAfterHours: 24
     DepositMaxAgeHours: 72
+    MaxPauseSeconds: 900
 Swagger:
   Title: Lapras Nitroso Zinc API
   Description: 'Nitroso-Zinc: API for BunnyBooker'

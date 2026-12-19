@@ -46,6 +46,9 @@ public class MainDbContext(
   // the automatic reconcile worker's per-withdrawal backoff (see ReconcileWorker)
   public DbSet<App.Modules.Withdrawals.Data.AutoReconcileBackoffData> AutoReconcileBackoffs { get; set; }
 
+  // the automatic reconcile worker's shared Airwallex call budget (token bucket + 429 pause)
+  public DbSet<App.Modules.Withdrawals.Data.AutoReconcileBudgetData> AutoReconcileBudgets { get; set; }
+
   // Airwallex's own per-movement fees (financial transactions), captured
   // after the fact by the gateway-fee sync
   public DbSet<GatewayFeeData> GatewayFees { get; set; }
@@ -172,6 +175,8 @@ public class MainDbContext(
 
   protected override void OnModelCreating(ModelBuilder modelBuilder)
   {
+    // rows already watched when the give-up clock was added start it at the migration, never at year 1
+    modelBuilder.Entity<App.Modules.Withdrawals.Data.AutoReconcileBackoffData>().Property(x => x.FirstMissAt).HasDefaultValueSql("now()");
     var audit = modelBuilder.Entity<App.Modules.Admin.Data.AdminAuditEventData>();
     audit.HasIndex(x => x.Seq).IsUnique();
     audit.HasIndex(x => new { x.WalletId, x.Seq });

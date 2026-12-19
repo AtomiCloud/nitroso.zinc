@@ -14,7 +14,12 @@ namespace Domain.Withdrawal;
 // minutes); the path's evidence- and time-based rules (a proven failure, a stuck return) apply as for a webhook.
 
 // A withdrawal (or deposit) the worker has looked at without seeing it move, and when it may look again.
-public record AutoReconcileBackoff(string Kind, Guid SubjectId, int Misses, DateTime NextAttemptAt, string LastOutcome, DateTime UpdatedAt);
+// FirstMissAt: when the worker first looked without seeing it move; GaveUpAt: when it stopped looking
+// (GiveUpAfterHours later) and flagged it for a human (audit reconcile.gave_up). A given-up row is never listed
+// again; it goes away as soon as the item settles or moves by any route (webhook, admin Refresh, tin), which
+// the worker sees by comparing Fingerprint (AutoReconcilePolicy.Fingerprint at the last look) — no gateway call.
+public record AutoReconcileBackoff(string Kind, Guid SubjectId, int Misses, DateTime NextAttemptAt, string LastOutcome, DateTime UpdatedAt,
+  DateTime FirstMissAt, DateTime? GaveUpAt = null, string? Fingerprint = null);
 
 // what a backoff row is about
 public static class AutoReconcileKinds
@@ -30,6 +35,26 @@ public static class AutoReconcileOutcomes
   public const string InFlight = "in_flight";
   // our own call failed (DB trouble, a lock we could not take, an exception)
   public const string Error = "error";
+  // a deposit whose intent is still waiting for the customer to pay (REQUIRES_PAYMENT_METHOD): most likely an
+  // abandoned checkout, so giving up on it is not worth a human's attention (no audit row)
+  public const string Unpaid = "unpaid";
+  // one look needed more Airwallex calls than the per-minute budget holds (e.g. a card withdrawal with very
+  // many refund fragments): counted as a miss so it backs off and is given up like any other
+  public const string Budget = "budget";
+}
+
+// The worker's share of Airwallex, shared by every pod: a token bucket of perMinute calls a minute, and a
+// pause after Airwallex answers 429. Every HTTP call the worker (or the admin payment sync) makes takes a
+// token first (AirwallexCallMeterHandler); none left / paused = the call is not made (it fails like a
+// transport error: inconclusive, nothing changes).
+public interface IGatewayCallBudget
+{
+  Task<bool> TryTake(int perMinute, CancellationToken ct = default);
+
+  Task Pause(TimeSpan duration, CancellationToken ct = default);
+
+  // null = not paused
+  Task<DateTime?> PausedUntil(CancellationToken ct = default);
 }
 
 // Shared state of the worker (all pods): which withdrawals / deposits are due, and each one's backoff.
@@ -53,22 +78,25 @@ public interface IAutoReconcileStore
   // drops the backoff of every withdrawal no longer in flight and of every payment no longer open (or
   // created before paymentsCreatedAfter: past the deposit window, never looked at again)
   Task<Result<int>> Prune(DateTime paymentsCreatedAfter, CancellationToken ct = default);
+
+  // mark the backoff row given up (it must exist): never listed again
+  Task<Result<Unit>> GiveUp(string kind, Guid subjectId, DateTime at, CancellationToken ct = default);
+
+  // given-up rows of this kind (oldest check first), for the no-call "did it move?" check
+  Task<Result<IReadOnlyList<AutoReconcileBackoff>>> GivenUp(string kind, int limit, CancellationToken ct = default);
 }
 
 public static class AutoReconcilePolicy
 {
-  // Wait before the next look after `misses` consecutive looks that saw no movement: the first
-  // `freeMisses` looks keep the normal cadence (`baseDelay`), then it doubles each time up to `max`.
-  // e.g. base 1 min, 3 free, max 30 min: 1, 1, 1, 2, 4, 8, 16, 30, 30, ...
-  public static TimeSpan Delay(int misses, TimeSpan baseDelay, int freeMisses, TimeSpan max)
-  {
-    if (baseDelay <= TimeSpan.Zero) baseDelay = TimeSpan.FromSeconds(1);
-    if (max < baseDelay) max = baseDelay;
-    var exponent = Math.Max(0, misses - Math.Max(0, freeMisses));
-    if (exponent >= 30) return max;
-    var ticks = baseDelay.Ticks * (1L << exponent);
-    return ticks <= 0 || ticks >= max.Ticks ? max : TimeSpan.FromTicks(ticks);
-  }
+  // A safety net, not a poller: after the n-th look that saw no movement, wait 5 min, 15 min, 1 h, then
+  // every 6 h (until GiveUpAfterHours since the first miss).
+  public static readonly TimeSpan[] Schedule =
+    [TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(15), TimeSpan.FromHours(1), TimeSpan.FromHours(6)];
+
+  public static TimeSpan Delay(int misses) => Schedule[Math.Clamp(misses, 1, Schedule.Length) - 1];
+
+  // stop looking (and flag it) once the first miss is this old
+  public static bool GiveUp(DateTime firstMissAt, DateTime now, TimeSpan after) => now - firstMissAt >= after;
 
   // A payout the worker should keep watching: a Processing legacy withdrawal with payout bookkeeping
   // (PayNow transfer or card-refund fragments), or a pieces withdrawal with a sent, unconfirmed leg.

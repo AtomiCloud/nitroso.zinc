@@ -10,6 +10,23 @@ public class FundingLossRepository(MainDbContext db, ILogger<FundingLossReposito
 {
   private const string Gateway = "Airwallex";
 
+  public async Task<Result<bool>> KnowsIntent(string paymentIntentId, CancellationToken ct = default)
+  {
+    try
+    {
+      // a Payment on it, or anything of ours that ever named it (a refund fragment / leg slice, an earlier loss): a
+      // deleted Payment row never turns our own intent into "not ours"
+      return await db.Payments.AsNoTracking().AnyAsync(p => p.ExternalReference == paymentIntentId && p.Gateway == Gateway, ct)
+        || await db.WithdrawalRefunds.AsNoTracking().AnyAsync(r => r.PaymentIntentId == paymentIntentId, ct)
+        || await db.WithdrawalLegSlices.AsNoTracking().AnyAsync(l => l.PaymentIntentId == paymentIntentId, ct)
+        || await db.FundingLosses.AsNoTracking().AnyAsync(f => f.PaymentIntentId == paymentIntentId, ct);
+    }
+    catch (Exception e) when (e is not OperationCanceledException)
+    {
+      return e;
+    }
+  }
+
   public async Task<Result<FundingLoss>> Record(FundingLossObservation o, CancellationToken ct = default)
   {
     try

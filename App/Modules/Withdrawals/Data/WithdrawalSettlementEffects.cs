@@ -80,7 +80,7 @@ public class WithdrawalSettlementEffects(
     var paid = settled.Sum(x => x.Amount);
     var net = p.Record.Amount - p.Payout.Fee;
     // never send a receipt whose lines do not add up to what was withdrawn
-    if (settled.Count == 0 || Math.Abs(paid - net) > 0.01m)
+    if (settled.Count == 0 || Math.Round(paid, 2) != Math.Round(net, 2))
       return new InvalidOperationException(
         $"Settled card refunds (SGD {paid:0.00}) do not match the net withdrawal (SGD {net:0.00}); the completion email was not sent.");
     var legs = settled.Select((x, i) => new WithdrawalEmailLeg

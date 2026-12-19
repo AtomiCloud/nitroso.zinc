@@ -46,8 +46,8 @@ App:
     Enabled: true
     IntervalSeconds: 60
     MinAgeSeconds: 30
-    MaxPerRun: 50
-    MaxPerMinute: 60
+    MaxPerRun: 20
+    MaxPerMinute: 20
     ItemSpacingMs: 250
     FreeMisses: 3
     MaxBackoffMinutes: 30

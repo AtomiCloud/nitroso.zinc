@@ -88,6 +88,27 @@ internal sealed class LegGateway : IRefundGateway, IPayoutGateway, IWithdrawalSt
     PayoutStatusAnswer?.Invoke(requestId, confirmationNumber) ?? Task.FromResult<Result<PayoutStatus>>(PayoutStatuses.TryGetValue(requestId, out var s) ? s
       : new PayoutStatus { Outcome = PayoutOutcome.InFlight, ConfirmationNumber = confirmationNumber });
 
+  // Legacy absence proof: the transfers the gateway holds, by request id (an id
+  // not present lists empty), and every request id / transfer id it was asked for.
+  public Dictionary<string, List<GatewayPayout>> Transfers { get; } = [];
+  public Func<string, Task<Result<IReadOnlyList<GatewayPayout>>>>? ListPayoutsAnswer { get; set; }
+  public List<string> ListedRequestIds { get; } = [];
+  public List<string> LookedUpTransferIds { get; } = [];
+
+  public Task<Result<IReadOnlyList<GatewayPayout>>> ListPayoutsByRequestId(string requestId)
+  {
+    lock (ListedRequestIds) ListedRequestIds.Add(requestId);
+    if (ListPayoutsAnswer != null) return ListPayoutsAnswer(requestId);
+    return Task.FromResult<Result<IReadOnlyList<GatewayPayout>>>(
+      Transfers.TryGetValue(requestId, out var held) ? held.ToArray() : Array.Empty<GatewayPayout>());
+  }
+
+  public Task<Result<GatewayPayout?>> GetPayoutByTransferId(string transferId)
+  {
+    lock (LookedUpTransferIds) LookedUpTransferIds.Add(transferId);
+    return Task.FromResult<Result<GatewayPayout?>>(Transfers.Values.SelectMany(x => x).FirstOrDefault(t => t.Id == transferId));
+  }
+
   public Task<Result<string>> Save(Stream stream) { Saved++; return Task.FromResult<Result<string>>($"receipt-{Saved}"); }
   public Task<Result<string>> Get(string key) => Task.FromResult<Result<string>>($"https://synthetic.invalid/{key}");
   public Task<Result<string>> Get(string key, TimeSpan expiry) => Get(key);

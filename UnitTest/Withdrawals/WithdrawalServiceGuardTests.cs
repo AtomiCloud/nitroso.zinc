@@ -447,9 +447,10 @@ public class WithdrawalServiceGuardTests
   [Fact]
   public async Task Approve_retry_after_definitive_rejection_uses_a_fresh_request_id()
   {
+    // a definitive rejection records REJECTED (Approve -> RecordPayoutProgress) before returning to Pending
     var w = WithdrawalWith(
       WithdrawStatus.Pending,
-      new WithdrawalPayout { ConfirmationNumber = null, Fee = Fee, Attempt = 1 }
+      new WithdrawalPayout { ConfirmationNumber = null, Fee = Fee, Attempt = 1, GatewayStatus = "REJECTED" }
     );
     var (service, _, _, _, gateway) = Make(w);
 
@@ -891,10 +892,8 @@ public class WithdrawalServiceGuardTests
   [InlineData(WithdrawStatus.Pending)]
   public async Task Reconcile_from_disallowed_status_is_rejected(WithdrawStatus status)
   {
-    var w = WithdrawalWith(
-      status,
-      new WithdrawalPayout { ConfirmationNumber = "transfer-9", Fee = Fee, Attempt = 1 }
-    );
+    // no payout bookkeeping: nothing was ever sent, nothing to reconcile
+    var w = WithdrawalWith(status);
     var (service, _, _, _, gateway) = Make(w);
 
     var result = await service.Reconcile(w.Principal.Id);
@@ -902,6 +901,29 @@ public class WithdrawalServiceGuardTests
     result.IsSuccess().Should().BeFalse();
     result.FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>();
     gateway.LastLookup.Should().BeNull("no gateway call for a non-Processing withdrawal");
+  }
+
+  // Legacy stuck-Pending: a Pending PayNow row WITH payout bookkeeping is the
+  // legacy absence proof's job. A gateway that cannot answer strictly (this fake
+  // does not implement the strict listing) proves nothing: no status lookup, no
+  // retirement, no money, the row stays Pending and not definitively failed.
+  [Fact]
+  public async Task Reconcile_of_a_stuck_pending_row_with_a_gateway_that_cannot_list_changes_nothing()
+  {
+    var w = WithdrawalWith(
+      WithdrawStatus.Pending,
+      new WithdrawalPayout { ConfirmationNumber = "transfer-9", Fee = Fee, Attempt = 1 }
+    );
+    var (service, repo, wallet, _, gateway) = Make(w);
+
+    var result = await service.Reconcile(w.Principal.Id);
+
+    result.IsSuccess().Should().BeTrue();
+    result.Get().Status.Status.Should().Be(WithdrawStatus.Pending);
+    result.Get().Payout!.GatewayStatus.Should().BeNull();
+    gateway.LastLookup.Should().BeNull();
+    repo.StatusWrites.Should().BeEmpty();
+    wallet.WithdrawCalls.Should().Be(0);
   }
 
   [Theory]

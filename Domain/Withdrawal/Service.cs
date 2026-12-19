@@ -395,6 +395,8 @@ public class WithdrawalService(
         repo.Get(id, userId)
           .NullToError(id.ToString())
           .DoAwait(DoType.MapErrors, w => GuardStatus(w, WithdrawalOperations.Cancel))
+          // never release the reserve while an earlier PayNow transfer may still exist
+          .DoAwait(DoType.MapErrors, w => GuardEarlierAttempts(w, WithdrawalOperations.Cancel))
           // a Pending card withdrawal owns no live refund; refuse if one exists
           .DoAwait(DoType.MapErrors, w => this.GuardNoOpenFragments(w, WithdrawalOperations.Cancel))
           // Restore only this withdrawal's reserved slices.
@@ -470,6 +472,8 @@ public class WithdrawalService(
                 WithdrawStatus.RequireManualIntervention
               )
           )
+          // a Pending PayNow row whose earlier transfer may still exist is never released (legacy stuck-Pending)
+          .DoAwait(DoType.MapErrors, w => GuardEarlierAttempts(w, WithdrawalOperations.Reject))
           .DoAwait(DoType.MapErrors, w => Task.FromResult<Result<int>>(
             w.Principal.Payout?.Attempt == current.Principal.Payout?.Attempt ? 0
               : new InvalidWithdrawalOperationException("The payout changed; reload and retry.", w.Principal.Status.Status, WithdrawalOperations.Reject)))
@@ -719,6 +723,10 @@ public class WithdrawalService(
                 );
                 return Task.FromResult((Result<(Withdrawal, WithdrawalPayout, bool)>)r);
               }
+              // a fresh attempt mints a NEW request id, so it would never collapse into an earlier
+              // transfer that may still exist: refused until that payout is definitively failed
+              if (!redrive && EarlierAttemptRefusal(w, WithdrawalOperations.Approve) is { } earlier)
+                return Task.FromResult((Result<(Withdrawal, WithdrawalPayout, bool)>)earlier);
               // never send a stored amount that is not whole positive cents (a historic row from
               // before the strict create guard); the admin rejects it, releasing the exact reserve.
               // The minimum is NOT re-applied: it gates new requests, not money already reserved
@@ -1945,6 +1953,10 @@ public class WithdrawalService(
         && w.Principal.Record.Method == WithdrawalMethod.CardRefund
         && w.Principal.Status.Status == WithdrawStatus.RequireManualIntervention)
       return await this.TryReturnRefused(id, wait: true) ?? w.Principal;
+    // Legacy stuck-Pending (admin / tin refresh only; a webhook poke never proves
+    // anything): prove, GET-only, that no earlier transfer is alive or paid.
+    if (countInconclusive && LegacyPayoutProof.Applies(w.Principal))
+      return await this.ProveLegacyPayout(id);
     if ((w.Principal.Status.Status != WithdrawStatus.Processing
           && !(w.Principal.Status.Status is WithdrawStatus.Completed or WithdrawStatus.RequireManualIntervention && w.Principal.Record.Method == WithdrawalMethod.PayNow))
         || payout == null)
@@ -2126,6 +2138,171 @@ public class WithdrawalService(
           })
     );
   }
+
+  // Legacy stuck-Pending proof (see LegacyPayoutProof). Runs entirely under the
+  // per-withdrawal send lock, so no approve can claim or send between the
+  // gateway lookups and the write; the write re-reads the row in its own
+  // transaction and changes nothing unless it is still exactly the row that
+  // was proven. Never moves money: a Retired verdict only records the proof
+  // (GatewayStatus becomes a terminal failure word, which is what makes the
+  // payout "definitively failed" for argon and for the Approve / Reject /
+  // Cancel guards); the reserve is then released, or re-sent, only through
+  // those existing paths, which re-check under the same lock.
+  private async Task<Result<WithdrawalPrincipal>> ProveLegacyPayout(Guid id)
+  {
+    GatewayPayout? paid = null;
+    WithdrawalPayout proven;
+    await using (var held = await this.SendLock(id))
+    {
+      var read = await repo.Get(id, null).NullToError(id.ToString());
+      if (read.IsFailure()) return read.FailureOrDefault();
+      var w = read.SuccessOrDefault();
+      // changed while waiting for the lock (an approve claimed it, a reject decided it): nothing to prove
+      if (!LegacyPayoutProof.Applies(w.Principal) || LegacyPayoutProof.IsRetired(w.Principal.Payout!))
+        return w.Principal;
+      proven = w.Principal.Payout!;
+      var now = DateTime.UtcNow;
+      if (LegacyPayoutProof.Refusal(w.Principal, now) is { } refusal)
+        return new InvalidWithdrawalOperationException(refusal, WithdrawStatus.Pending, WithdrawalOperations.Reconcile);
+
+      var candidates = LegacyPayoutProof.CandidateRequestIds(id, proven.Attempt);
+      var listings = new Dictionary<string, IReadOnlyList<GatewayPayout>?>();
+      var allDefinite = true;
+      foreach (var candidate in candidates)
+      {
+        Result<IReadOnlyList<GatewayPayout>> listed;
+        try { listed = await payoutGateway.ListPayoutsByRequestId(candidate); }
+        catch (Exception e) { listed = e; }
+        listings[candidate] = listed.IsSuccess() ? listed.SuccessOrDefault() : null;
+        // one unknown id already makes the proof impossible: stop asking
+        if (listed.IsFailure()) { allDefinite = false; break; }
+      }
+      (bool Asked, bool Failed, GatewayPayout? Found) byTransferId = (false, false, null);
+      if (allDefinite && proven.ConfirmationNumber is { } stored)
+      {
+        try
+        {
+          var looked = await payoutGateway.GetPayoutByTransferId(stored);
+          byTransferId = (true, looked.IsFailure(), looked.IsSuccess() ? looked.SuccessOrDefault() : null);
+        }
+        catch (Exception) { byTransferId = (true, true, null); }
+      }
+      var evidence = LegacyPayoutProof.Decide(id, candidates, listings, proven.ConfirmationNumber, byTransferId);
+      var checkedIds = string.Join(", ", candidates);
+      var storedNote = proven.ConfirmationNumber == null ? "" : $" and stored transfer {proven.ConfirmationNumber}";
+      var current = $"{id:D}-{proven.Attempt}";
+      switch (evidence.Verdict)
+      {
+        case LegacyPayoutProof.Verdict.Retired:
+        {
+          var word = (evidence.Found.FirstOrDefault(t => t.RequestId == current)?.GatewayStatus
+            ?? evidence.Found.FirstOrDefault()?.GatewayStatus ?? "FAILED").ToUpperInvariant();
+          var proof = $"Proven safe at {now:yyyy-MM-ddTHH:mm:ssZ}: Airwallex has no live or paid transfer for this withdrawal. "
+            + $"Checked request ids {checkedIds}{storedNote}; transfers found: {LegacyPayoutProof.Describe(evidence.Found)}. "
+            + "Reject, cancel or approve again is safe.";
+          return await this.RecordLegacyProof(id, proven, now, payout => payout with
+          {
+            GatewayStatus = word, GatewayCheckedAt = now, LastError = proof,
+          }, (w2, p2) => audit.Pass(p2, AdminAuditPass.ForWithdrawal(w2, AdminAuditTypes.WithdrawalPayoutProvenRetired,
+            evidence.Found.Count == 0 ? "no_transfer" : "all_failed", new Dictionary<string, string?>
+            {
+              ["checkedRequestIds"] = checkedIds,
+              ["storedTransferId"] = proven.ConfirmationNumber,
+              ["foundTransfers"] = LegacyPayoutProof.Describe(evidence.Found),
+              ["checkedAt"] = now.ToString("O"),
+              ["gatewayStatus"] = word,
+            })));
+        }
+        case LegacyPayoutProof.Verdict.Paid:
+        {
+          var settled = evidence.Found.Where(t => t.Outcome == PayoutOutcome.Settled).ToArray();
+          // the normal completion path, only when it is unambiguous: exactly one
+          // paid transfer, it is the CURRENT attempt, and nothing else is alive
+          if (settled.Length == 1 && settled[0].RequestId == current
+              && evidence.Found.All(t => t.Id == settled[0].Id || t.Outcome == PayoutOutcome.Failed)
+              && (proven.ConfirmationNumber == null || proven.ConfirmationNumber == settled[0].Id))
+          {
+            var found = settled[0];
+            var claimed = await this.RecordLegacyProof(id, proven, now, payout => payout with
+            {
+              ConfirmationNumber = found.Id, GatewayStatus = found.GatewayStatus?.ToUpperInvariant(), GatewayCheckedAt = now,
+              LastError = null, ReconcileAttempts = 0,
+            }, (w2, p2) => audit.Pass(p2, AdminAuditPass.ForWithdrawal(w2, AdminAuditTypes.WithdrawalPayoutProvenRetired,
+              "found_paid", new Dictionary<string, string?>
+              {
+                ["checkedRequestIds"] = checkedIds,
+                ["storedTransferId"] = proven.ConfirmationNumber,
+                ["foundTransfers"] = LegacyPayoutProof.Describe(evidence.Found),
+                ["checkedAt"] = now.ToString("O"),
+              })), WithdrawStatus.Processing);
+            if (claimed.IsFailure() || claimed.SuccessOrDefault().Status.Status != WithdrawStatus.Processing
+                || claimed.SuccessOrDefault().Payout?.ConfirmationNumber != found.Id)
+              return claimed;
+            paid = found;
+            break;
+          }
+          return await this.NoteLegacyProof(id, proven, now,
+            $"NOT safe: Airwallex shows a PAID transfer for this withdrawal ({LegacyPayoutProof.Describe(settled)}). The user was already paid: do not reject, cancel or approve; resolve manually.");
+        }
+        case LegacyPayoutProof.Verdict.Live:
+          return await this.NoteLegacyProof(id, proven, now,
+            $"NOT safe: Airwallex still has a transfer in flight for this withdrawal ({LegacyPayoutProof.Describe(evidence.Found.Where(t => t.Outcome == PayoutOutcome.InFlight).ToArray())}). Wait for it to settle or fail, then refresh again.");
+        default:
+          return await this.NoteLegacyProof(id, proven, now,
+            $"Could not prove this withdrawal safe: {evidence.Problem} Nothing was changed; refresh again later.");
+      }
+    }
+    // outside the send lock (CompletePayout and its settlement effects are the webhook's own path)
+    return await this.CompletePayout(id, paid!.Id, proven.Attempt);
+  }
+
+  // The conditional write of a proof: in one transaction, only if the row is
+  // still exactly the stuck-Pending row that was looked up (same attempt, same
+  // stored transfer id, same gateway word, still not retired). Otherwise the
+  // current row is returned unchanged.
+  private Task<Result<WithdrawalPrincipal>> RecordLegacyProof(Guid id, WithdrawalPayout proven, DateTime now,
+    Func<WithdrawalPayout, WithdrawalPayout> change,
+    Func<Withdrawal, WithdrawalPrincipal, Task<Result<WithdrawalPrincipal>>>? audited = null,
+    WithdrawStatus? status = null) =>
+    transactionManager.Start(() => repo.Get(id, null).NullToError(id.ToString()).ThenAwait(w =>
+    {
+      var p = w.Principal.Payout;
+      if (!LegacyPayoutProof.Applies(w.Principal) || p == null
+          || p.Attempt != proven.Attempt || p.ConfirmationNumber != proven.ConfirmationNumber
+          || p.GatewayStatus != proven.GatewayStatus || LegacyPayoutProof.IsRetired(p)
+          || LegacyPayoutProof.Refusal(w.Principal, now) != null)
+        return Task.FromResult((Result<WithdrawalPrincipal>)w.Principal);
+      var written = repo.Update(null, id, null, status == null ? null : new WithdrawalStatus { Status = status.Value }, null, change(p))
+        .NullToError(id.ToString());
+      return audited == null ? written : written.ThenAwait(p2 => audited(w, p2));
+    }));
+
+  // An inconclusive or unsafe answer: only the diagnostic (what was seen, when)
+  // is written, so the admin page explains why nothing changed.
+  private Task<Result<WithdrawalPrincipal>> NoteLegacyProof(Guid id, WithdrawalPayout proven, DateTime now, string message) =>
+    this.RecordLegacyProof(id, proven, now, p => p with
+    {
+      GatewayCheckedAt = now, LastError = message.Length > 4096 ? message[..4096] : message,
+    });
+
+  // Approve, Reject and Cancel of a Pending legacy PayNow withdrawal that
+  // carries payout bookkeeping: an earlier attempt's transfer may still exist
+  // (older zinc returned the row to Pending on ANY create failure), so the
+  // reserve may not be released or a new attempt sent until that payout is
+  // definitively failed — by the gateway, or by the legacy proof above.
+  private static Exception? EarlierAttemptRefusal(Withdrawal w, string operation)
+  {
+    var p = w.Principal;
+    if (!LegacyPayoutProof.Applies(p) || p.Payout is not { } payout) return null;
+    if (payout.Attempt <= 0 && payout.ConfirmationNumber == null) return null;
+    if (LegacyPayoutProof.IsRetired(payout)) return null;
+    return new InvalidWithdrawalOperationException(
+      $"An earlier PayNow transfer of this withdrawal may still exist at Airwallex. Refresh its status first: zinc must prove no transfer is alive or paid before it can {operation.ToLowerInvariant()} it.",
+      p.Status.Status, operation);
+  }
+
+  private static Task<Result<int>> GuardEarlierAttempts(Withdrawal w, string operation) =>
+    Task.FromResult<Result<int>>(EarlierAttemptRefusal(w, operation) is { } refused ? (Result<int>)refused : 0);
 
   // A lookup failure that is PERMANENT (every retry fails the same way) is not
   // worth a redelivery: a deterministic 4xx (other than 401/408/429) or a

@@ -1,3 +1,10 @@
+## [1.94.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.93.0...v1.94.0) (2026-12-19)
+
+
+### ✨ Features ✨
+
+* types filter on the admin audit read API ([#118](https://github.com/AtomiCloud/nitroso.zinc/issues/118)) ([ef092f5](https://github.com/AtomiCloud/nitroso.zinc/commit/ef092f5b750edee213ee4abb5691c6e93780f72a))
+
 ## [1.93.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.92.1...v1.93.0) (2026-12-19)
 
 

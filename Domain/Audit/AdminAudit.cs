@@ -22,6 +22,8 @@ public static class AdminAuditTypes
   public const string WithdrawalManualComplete = "withdrawal.manual_complete";
   public const string WithdrawalForceCompletePayout = "withdrawal.force_complete_payout";
   public const string WithdrawalRequeue = "withdrawal.requeue";
+  // the legacy stuck-Pending proof: GET-only evidence that no earlier PayNow transfer is alive or paid
+  public const string WithdrawalPayoutProvenRetired = "withdrawal.payout_proven_retired";
   public const string WithdrawalPayNowDetails = "withdrawal.paynow_details";
   public const string WithdrawalLegMarkPaid = "withdrawal.leg.mark_paid";
   public const string WithdrawalLegSwitchToPayNow = "withdrawal.leg.switch_to_paynow";

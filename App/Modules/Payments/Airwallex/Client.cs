@@ -772,6 +772,102 @@ public class AirWallexClient(
     );
   }
 
+  public const int StrictListingPageSize = 100;
+
+  // STRICT listing for the legacy absence proof. Only a definite answer is a
+  // success — see ParseStrictTransferListing. Unlike LookupTransfer a 404 here
+  // is NOT "absent": it is an unexpected answer from a list endpoint and fails.
+  // The created-at window is EXPLICIT: without from_created_at the listing only
+  // covers the last 30 days, and legacy rows are older than that; page=0 is kept
+  // exactly as the production lookup sends it.
+  // https://www.airwallex.com/docs/api/payouts/transfers/list
+  public static string StrictListingPath(string requestId, DateTime fromUtc, DateTime toUtc) =>
+    "api/v1/transfers?request_id=" + Uri.EscapeDataString(requestId)
+    + "&from_created_at=" + Uri.EscapeDataString(fromUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'+0000'", global::System.Globalization.CultureInfo.InvariantCulture))
+    + "&to_created_at=" + Uri.EscapeDataString(toUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'+0000'", global::System.Globalization.CultureInfo.InvariantCulture))
+    + $"&page=0&page_size={StrictListingPageSize}";
+
+  public Task<Result<AirwallexTransferRes[]>> ListTransfersByRequestIdStrict(string requestId, string ownerPrefix, DateTime fromUtc)
+  {
+    return authenticator
+      .GetToken()
+      .ThenAwait(async token =>
+      {
+        var request = new HttpRequestMessage
+        {
+          Method = HttpMethod.Get,
+          RequestUri = new Uri(StrictListingPath(requestId, fromUtc, DateTime.UtcNow.AddHours(1)), UriKind.Relative),
+          Headers = { Authorization = new AuthenticationHeaderValue("Bearer", token) },
+        };
+        request.Headers.Add(ApiVersionHeader, TransferApiVersion);
+        try
+        {
+          using var response = await this.HttpClient.SendAsync(request);
+          var body = await response.Content.ReadAsStringAsync();
+          var parsed = ParseStrictTransferListing((int)response.StatusCode, body, requestId, ownerPrefix);
+          if (parsed.IsFailure())
+            // status only: the body can describe the beneficiary / account
+            logger.LogError("Strict Airwallex transfer listing was not definite, Status: {Status}", (int)response.StatusCode);
+          return parsed;
+        }
+        catch (Exception e)
+        {
+          logger.LogError(e, "Failed to list Airwallex transfers by request id (transport error)");
+          return (Result<AirwallexTransferRes[]>)e;
+        }
+      });
+  }
+
+  // A listing is definite only when ALL of these hold; anything else fails:
+  //   - HTTP 200 exactly;
+  //   - the body is a JSON object with an `items` ARRAY (a missing / null
+  //     `items` is not "empty", it is an answer we do not understand);
+  //   - there is no further page: `has_more` is not true, and a FULL page
+  //     carries no `page_after` cursor — otherwise a transfer could sit on a
+  //     page we never read (a cursor on a partial page has nothing after it);
+  //   - every item has an id and a request_id that is the requested one or at
+  //     least this withdrawal's (`ownerPrefix`: the filter may match by prefix;
+  //     the caller judges such items under their own id) — an item of anyone
+  //     else means the filter was not applied, so an empty answer could not be
+  //     trusted either.
+  public static Result<AirwallexTransferRes[]> ParseStrictTransferListing(int status, string body, string requestId,
+    string? ownerPrefix = null, int pageSize = StrictListingPageSize)
+  {
+    if (status != 200)
+      return new HttpRequestException($"Airwallex transfer listing answered {status}, not a definite 200.", null,
+        (global::System.Net.HttpStatusCode)status);
+    try
+    {
+      using var doc = JsonDocument.Parse(body);
+      var root = doc.RootElement;
+      if (root.ValueKind != JsonValueKind.Object
+          || !root.TryGetProperty("items", out var items) || items.ValueKind != JsonValueKind.Array)
+        return new InvalidOperationException("Airwallex transfer listing has no items array; not a definite answer.");
+      if (root.TryGetProperty("has_more", out var more) && more.ValueKind != JsonValueKind.False
+          && more.ValueKind != JsonValueKind.Null)
+        return new InvalidOperationException("Airwallex transfer listing has more pages; not a definite answer.");
+      if (root.TryGetProperty("page_after", out var after) && after.ValueKind != JsonValueKind.Null
+          && !(after.ValueKind == JsonValueKind.String && string.IsNullOrWhiteSpace(after.GetString()))
+          && (after.ValueKind != JsonValueKind.String || items.GetArrayLength() >= pageSize))
+        return new InvalidOperationException("Airwallex transfer listing has a next page; not a definite answer.");
+      var list = new List<AirwallexTransferRes>();
+      foreach (var item in items.EnumerateArray())
+      {
+        var t = item.ValueKind == JsonValueKind.Object ? item.Deserialize<AirwallexTransferRes>() : null;
+        if (t == null || string.IsNullOrWhiteSpace(t.Id) || t.RequestId == null
+            || !(string.Equals(t.RequestId, requestId, StringComparison.Ordinal)
+              || (!string.IsNullOrEmpty(ownerPrefix) && t.RequestId.StartsWith(ownerPrefix, StringComparison.Ordinal))))
+          return new InvalidOperationException("Airwallex transfer listing returned a transfer under another request id; not a definite answer.");
+        list.Add(t);
+      }
+      return list.ToArray();
+    }
+    catch (Exception e) when (e is JsonException or InvalidOperationException or NotSupportedException)
+    {
+      return new InvalidOperationException("Airwallex transfer listing body could not be read; not a definite answer.", e);
+    }
+  }
+
   private Task<Result<AirwallexTransferRes?>> LookupTransfer(string path, bool isList)
   {
     return authenticator

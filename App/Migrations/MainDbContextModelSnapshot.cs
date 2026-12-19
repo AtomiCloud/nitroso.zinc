@@ -1655,6 +1655,9 @@ namespace App.Migrations
                         .HasMaxLength(4096)
                         .HasColumnType("character varying(4096)");
 
+                    b.Property<int?>("PayoutProvenAttempt")
+                        .HasColumnType("integer");
+
                     b.Property<string>("PayoutReceipt")
                         .HasMaxLength(256)
                         .HasColumnType("character varying(256)");

@@ -70,6 +70,39 @@ public class AirwallexPayoutGateway(AirWallexClient client) : IPayoutGateway
     return MapStatus(lookup.SuccessOrDefault(), requestId, confirmationNumber);
   }
 
+  public async Task<Result<IReadOnlyList<GatewayPayout>>> ListPayoutsByRequestId(string requestId, string ownerPrefix, DateTime createdFromUtc)
+  {
+    var listed = await client.ListTransfersByRequestIdStrict(requestId, ownerPrefix, createdFromUtc);
+    if (listed.IsFailure()) return listed.FailureOrDefault();
+    return listed.SuccessOrDefault().Select(ToGatewayPayout).ToArray();
+  }
+
+  public async Task<Result<GatewayPayout?>> GetPayoutByTransferId(string transferId)
+  {
+    var found = await client.GetTransfer(transferId);
+    if (found.IsFailure()) return found.FailureOrDefault();
+    var t = found.SuccessOrDefault();
+    if (t == null) return (GatewayPayout?)null;
+    // a body for some other transfer is not an answer about this one
+    if (!string.Equals(t.Id, transferId, StringComparison.Ordinal))
+      return new Domain.Exceptions.PayoutIdentityMismatchException("Airwallex returned a different transfer than the one asked for.");
+    return ToGatewayPayout(t);
+  }
+
+  public static GatewayPayout ToGatewayPayout(AirwallexTransferRes t)
+  {
+    var status = (t.Status ?? "").ToUpperInvariant();
+    return new GatewayPayout
+    {
+      Id = t.Id,
+      RequestId = t.RequestId ?? "",
+      GatewayStatus = string.IsNullOrWhiteSpace(t.Status) ? null : t.Status,
+      LastError = t.FailureDescription,
+      Outcome = AirwallexTransferStatuses.Settled.Contains(status) ? PayoutOutcome.Settled
+        : AirwallexTransferStatuses.Failed.Contains(status) ? PayoutOutcome.Failed : PayoutOutcome.InFlight,
+    };
+  }
+
   public static Result<PayoutStatus> MapStatus(AirwallexTransferRes? transfer, string requestId, string? confirmationNumber)
   {
     if (transfer == null) return new PayoutStatus { Outcome = PayoutOutcome.NotFound, ConfirmationNumber = null };

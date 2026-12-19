@@ -53,6 +53,7 @@ public static class WithdrawalMapper
       Reference = data.PayoutReference,
       Remarks = data.PayoutRemarks,
       RequestedAt = data.PayoutRequestedAt,
+      ProvenAttempt = data.PayoutProvenAttempt,
     };
   }
 
@@ -139,6 +140,7 @@ public static class WithdrawalMapper
     data.PayoutReference = principal.Payout?.Reference;
     data.PayoutRemarks = principal.Payout?.Remarks;
     data.PayoutRequestedAt = principal.Payout?.RequestedAt;
+    data.PayoutProvenAttempt = principal.Payout?.ProvenAttempt;
     return data;
   }
 
@@ -289,6 +291,7 @@ public static class WithdrawalMapper
     data.PayoutReference = record.Reference;
     data.PayoutRemarks = record.Remarks;
     data.PayoutRequestedAt = record.RequestedAt;
+    data.PayoutProvenAttempt = record.ProvenAttempt;
     return data;
   }
 }

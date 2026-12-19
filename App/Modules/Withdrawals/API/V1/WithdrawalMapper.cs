@@ -76,7 +76,8 @@ public static class WithdrawalMapper
       w.Status.ToRes(),
       w.Record.ToRes(),
       w.Complete?.ToRes(),
-      w.Payout?.ToRes(includePayoutDiagnostics),
+      // a stuck-Pending legacy row is definitively failed only once retired for EVERY attempt
+      w.Payout is { } payout ? payout.ToRes(includePayoutDiagnostics) with { DefinitivelyFailed = LegacyPayoutProof.DefinitivelyFailed(w, payout) } : null,
       w.Record.PayeeName,
       w.Flow == WithdrawalFlow.Pieces || w.PayoutReceipt == null || w.Payout?.PostSettlementFailure == true
         || w.Payout?.GatewayStatus is "FAILED" or "CANCELLED" or "REJECTED" or "RETURNED"

@@ -217,7 +217,7 @@ public class BookingAuditLiveTests(WalletPiecesLivePostgres postgres) : IClassFi
       ended.SuccessOrDefault().Select(b => b.Id).Should().Contain([booking, fresh]);
     }
     var row = await OneRow(wallet, AdminAuditTypes.BookingRecoveryExpire);
-    (row.Direction, row.Amount, row.SubjectId).Should().Be((AdminAuditDirections.Credit, Cost, booking));
+    (row.Direction, row.Amount, row.SubjectId, row.Outcome).Should().Be((AdminAuditDirections.Credit, Cost, booking, "expired"));
     await LedgerRowIsOurs(row);
     (await Rows(freshWallet)).Should().ContainSingle(r => r.Type == AdminAuditTypes.BookingRecoveryExpire);
     (await Books(wallet, booking)).Should().Be((100m, 0m, 3, BookStatus.Duplicate));

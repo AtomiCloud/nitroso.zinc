@@ -47,7 +47,7 @@ public partial class LegacyWithdrawalLiveTests
     mail.To.Should().Be($"{rig.User}@example.com");
     var vars = rig.Mail.Rendered.Should().ContainSingle().Subject;
     vars.Should().Contain("Visa •••• 4242").And.Contain("\"60.00\"")           // the settled fragment, with its card
-      .And.Contain("\"37.50\"")                                                // what the admin paid by hand
+      .And.Contain("\"37.50\"").And.Contain("Refund processed by our team")    // what the admin paid by hand: no card
       .And.Contain("\"fee\":\"2.50\"").And.Contain("\"total\":\"97.50\"").And.Contain("\"gross\":\"100.00\"");
     var row = await rig.Read(w.Id);
     row.CardRefundEmailDueAt.Should().NotBeNull();
@@ -88,7 +88,8 @@ public partial class LegacyWithdrawalLiveTests
     Rig.Ok(await CompleteByHand(rig, w.Id)).Status.Status.Should().Be(WithdrawStatus.Completed);
 
     var vars = rig.Mail.Rendered.Should().ContainSingle().Subject;
-    vars.Should().Contain("\"97.50\"").And.Contain("\"total\":\"97.50\"").And.NotContain("Visa");
+    vars.Should().Contain("\"97.50\"").And.Contain("\"total\":\"97.50\"").And.Contain("Refund processed by our team")
+      .And.NotContain("Visa").And.NotContain("AIRWALLEX", "a hand payment is not an Airwallex card refund");
     rig.Mail.Messages.Should().ContainSingle();
   }
 

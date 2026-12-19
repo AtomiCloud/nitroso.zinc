@@ -237,8 +237,9 @@ public class BookingService(
               null,
               null
             )
+            .NullToError(id.ToString())
             // an admin or tin putting a stuck booking back into the queue: status only, no money moves
-            .ThenAwait(p => audit.Pass(p, BookingAudit(b, AdminAuditTypes.BookingRevert, "reverted", AdminAuditDirections.None,
+            .ThenAwait(p => audit.Pass<BookingPrincipal?>(p, BookingAudit(b, AdminAuditTypes.BookingRevert, "reverted", AdminAuditDirections.None,
               extra: new Dictionary<string, string?> { ["force"] = force ? "true" : "false" })))
           )
     );
@@ -559,6 +560,7 @@ public class BookingService(
                     TicketNumber = ticketNo,
                   }
                 )
+                .NullToError(id.ToString())
                 // no money moves, but the admin knowingly leaves the held reserve to be settled by hand
                 .ThenAwait(p => audit.Pass(p, BookingAudit(b, AdminAuditTypes.BookingCompleteNoCollect, "completed_no_collect",
                   AdminAuditDirections.None, extra: new Dictionary<string, string?> { ["reserveHeld"] = "true" })))
@@ -1020,7 +1022,7 @@ public class BookingService(
                 b,
                 transactionGenerator.DuplicateBooking(b.Transaction.Record, b.Principal.Record),
                 collect: false,
-                auditType, "duplicate", AdminAuditDirections.Credit
+                auditType, auditType == AdminAuditTypes.BookingRecoveryExpire ? "expired" : "duplicate", AdminAuditDirections.Credit
               )
             )
             // return the priority fee: no ticket was delivered by us, so the
@@ -1626,7 +1628,7 @@ public class BookingService(
               }
               // an admin boosting someone else's booking spends that user's money (or grants a free boost):
               // audited in this transaction; the owner prioritizing their own booking is self-service
-              return await audit.Pass(t, BookingAudit(t.b, AdminAuditTypes.BookingPrioritize, t.e.Free ? "granted_free" : "charged",
+              return await audit.Pass(t, BookingAudit(t.b, AdminAuditTypes.BookingPrioritize, t.e.Fee > 0 ? "charged" : "granted_free",
                 t.e.Fee > 0 ? AdminAuditDirections.Debit : AdminAuditDirections.None, ledgerId: ledgerId,
                 amount: t.e.Fee ?? 0m, selfService: true,
                 extra: new Dictionary<string, string?> { ["policy"] = t.e.PolicyName }));

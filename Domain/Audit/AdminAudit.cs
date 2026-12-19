@@ -64,6 +64,9 @@ public static class AdminAuditTypes
   public const string PricingPriorityAccessRemove = "pricing.priority_access.remove";
   public const string PricingKtmbCost = "pricing.ktmb_cost.set";
   public const string PricingKtmbFx = "pricing.ktmb_fx.set";
+  // admin-granted roles feed discount and priority targeting
+  public const string PricingExtraRoleGrant = "pricing.extra_role.grant";
+  public const string PricingExtraRoleRemove = "pricing.extra_role.remove";
 }
 
 public static class AdminAuditDirections

@@ -71,6 +71,7 @@ immutable row in `AdminAuditEvents`. Read access is owner-only (!A174).
 | `POST Booking/priority/access/{userId}`, `DELETE Booking/priority/access/{userId}`     | `pricing.priority_access.add / remove`                 |
 | `POST Booking/ktmb-cost`                                                               | `pricing.ktmb_cost.set`                                |
 | `POST Booking/ktmb-fx`                                                                 | `pricing.ktmb_fx.set`                                  |
+| `POST User/{id}/roles/{role}`, `DELETE User/{id}/roles/{role}` (admin-granted roles)   | `pricing.extra_role.grant / remove`                    |
 
 Booking rows carry `walletId`, `userId`, `subjectKind = Booking` + `subjectId` (the booking), the booking amount, and
 `ledgerTransactionId` of the ledger row the action wrote. `details` has the booking slot (direction, date, time), the
@@ -81,7 +82,7 @@ Tin completes and reverts bookings automatically, so those rows are written with
 
 Pricing rows carry the record the admin saved (`details`) and, for update / delete / priority settings, the values it
 replaced (`before.*`), so a change reads without the row before it. `subjectKind` is `Cost`, `CostPolicy`, `Discount`,
-`PrioritySettings`, `PriorityAccess`, `KtmbCost` or `KtmbFxRate`. Policy and discount names are admin labels; discount
+`PrioritySettings`, `PriorityAccess`, `KtmbCost`, `KtmbFxRate` or `UserExtraRole` (admin-granted roles feed discount and priority targeting). Policy and discount names are admin labels; discount
 targets are user ids and role names. A change that did nothing (unknown id, user already allowlisted) writes no row.
 
 Not audited, on purpose:
@@ -134,7 +135,7 @@ Response (`AdminAuditPageRes`):
       "legId": "uuid?",
       "ledgerTransactionId": "uuid?",
       "subjectId": "uuid?",
-      "subjectKind": "Fee | WithdrawalSettings | FundingLoss | Payment | WithdrawalRefund | null",
+      "subjectKind": "Fee | WithdrawalSettings | FundingLoss | Payment | WithdrawalRefund | Booking | Cost | CostPolicy | Discount | PrioritySettings | PriorityAccess | KtmbCost | KtmbFxRate | UserExtraRole | null",
       "amount": 40.0,
       "fee": 1.0,
       "direction": "credit | debit | none",
@@ -153,7 +154,7 @@ Response (`AdminAuditPageRes`):
   `CardRefund` withdrawal (parked or pending) stamps `CardRefundEmailDueAt` in the completing transaction, exactly like
   the automatic completion. After the commit the once-only claim runs and the email goes out; a failed email is
   logged and never touches the money. The receipt lists one line per settled refund fragment (with its card), plus
-  ONE `Card` line for whatever the admin paid by hand (the net minus the settled fragments). The lines always add up
+  ONE line, "Refund processed by our team" (no card, no Airwallex statement note), for whatever the admin paid by hand (the net minus the settled fragments). The lines always add up
   to the net, to the cent; if they cannot, nothing is sent. A card withdrawal completed before this release has no
   marker and is never emailed by any path.
 - **`mark-paid` belongs to the claim holder.** A leg claimed with `claim-manual` can only be marked paid by the admin

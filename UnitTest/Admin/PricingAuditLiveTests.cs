@@ -198,7 +198,7 @@ public class PricingAuditLiveTests(WalletPiecesLivePostgres pg) : IClassFixture<
     var row = (await Rows(saved.Id)).Should().ContainSingle().Subject;
     (row.Type, row.SubjectKind).Should().Be((AdminAuditTypes.PricingPrioritySettings, "PrioritySettings"));
     Det(row)["policyCount"].Should().Be("2");
-    Det(row)["policies"].Should().Contain("\"Name\":\"all\"").And.Contain("\"FeeValue\":10").And.Contain("\"SlotCap\":2");
+    Det(row)["policies"].Should().Contain("\"FeeKind\":\"Percent\"").And.Contain("\"Name\":\"all\"").And.Contain("\"FeeValue\":10").And.Contain("\"SlotCap\":2");
     Det(row)["before.policies"].Should().Contain("\"Name\":\"vip\"").And.Contain("\"FeeValue\":3");
   }
 
@@ -214,6 +214,36 @@ public class PricingAuditLiveTests(WalletPiecesLivePostgres pg) : IClassFixture<
 
     (await Rows(user: user)).Select(r => r.Type).Should().Equal(
       AdminAuditTypes.PricingPriorityAccessAdd, AdminAuditTypes.PricingPriorityAccessRemove);
+  }
+
+  [LocalPostgresFact]
+  public async Task Granting_and_removing_an_extra_role_write_one_row_each_and_no_ops_write_none()
+  {
+    var user = $"role-{Guid.NewGuid():N}";
+    await using (var db = pg.Context())
+    {
+      db.Users.Add(new App.Modules.Users.Data.UserData { Id = user, Username = user });
+      db.Wallets.Add(new App.Modules.Wallets.Data.WalletData { Id = Guid.NewGuid(), UserId = user });
+      await db.SaveChangesAsync();
+    }
+    Domain.User.UserService Users(MainDbContext db, IAdminAuditLog audit) =>
+      new(new App.Modules.Users.Data.UserRepository(db, NullLogger<App.Modules.Users.Data.UserRepository>.Instance), Manager(db), audit);
+
+    var failing = new FailingAuditLog();
+    await using (var db = pg.Context()) (await Users(db, failing).AddExtraRole(user, "student")).IsFailure().Should().BeTrue();
+    await using (var db = pg.Context()) (await Ok(new App.Modules.Users.Data.UserRepository(db, NullLogger<App.Modules.Users.Data.UserRepository>.Instance).GetById(user)))!
+      .Principal.Record.ExtraRoles.Should().BeEmpty("the grant rolled back with its failed audit row");
+
+    await using (var db = pg.Context()) (await Ok(Users(db, Log(db)).AddExtraRole(user, "student"))).Should().NotBeNull();
+    await using (var db = pg.Context()) (await Ok(Users(db, Log(db)).AddExtraRole(user, "student"))).Should().NotBeNull(); // already has it
+    await using (var db = pg.Context()) (await Ok(Users(db, Log(db)).AddExtraRole("nobody-" + user, "student"))).Should().BeNull();
+    await using (var db = pg.Context()) (await Ok(Users(db, Log(db)).RemoveExtraRole(user, "student"))).Should().NotBeNull();
+    await using (var db = pg.Context()) (await Ok(Users(db, Log(db)).RemoveExtraRole(user, "student"))).Should().BeNull(); // not there
+
+    var rows = await Rows(user: user);
+    rows.Select(r => (r.Type, r.SubjectKind)).Should().Equal(
+      (AdminAuditTypes.PricingExtraRoleGrant, "UserExtraRole"), (AdminAuditTypes.PricingExtraRoleRemove, "UserExtraRole"));
+    Det(rows[0]).Should().Contain(KV("role", "student"));
   }
 
   [LocalPostgresFact]

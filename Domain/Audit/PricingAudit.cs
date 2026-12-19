@@ -80,7 +80,11 @@ public static class PricingAudit
       new Dictionary<string, string?>(), before == null ? null : DiscountFields(before));
 
   // ---- priority queue configuration
-  private static readonly JsonSerializerOptions Compact = new() { WriteIndented = false };
+  private static readonly JsonSerializerOptions Compact = new()
+  {
+    WriteIndented = false,
+    Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() },
+  };
 
   public static IReadOnlyDictionary<string, string?> PriorityFields(PrioritySettingsRecord r) => new Dictionary<string, string?>
   {
@@ -100,6 +104,15 @@ public static class PricingAudit
   public static AdminAuditEntry PriorityAccessRemoved(string userId) =>
     Entry(AdminAuditTypes.PricingPriorityAccessRemove, "removed", null, "PriorityAccess",
       new Dictionary<string, string?>(), userId: userId);
+
+  // ---- admin-granted roles (discount / priority targeting)
+  public static AdminAuditEntry ExtraRoleGranted(string userId, string role) =>
+    Entry(AdminAuditTypes.PricingExtraRoleGrant, "granted", null, "UserExtraRole",
+      new Dictionary<string, string?> { ["role"] = role }, userId: userId);
+
+  public static AdminAuditEntry ExtraRoleRemoved(string userId, string role) =>
+    Entry(AdminAuditTypes.PricingExtraRoleRemove, "removed", null, "UserExtraRole",
+      new Dictionary<string, string?> { ["role"] = role }, userId: userId);
 
   // ---- KTMB cost and FX
   public static AdminAuditEntry KtmbCostQueued(KtmbCostChange c) =>

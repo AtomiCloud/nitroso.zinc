@@ -94,7 +94,7 @@ public class WithdrawalSettlementEffects(
       legs.Add(new WithdrawalEmailLeg
       {
         Id = legs.Count.ToString(), Rail = WithdrawalEmailLegRail.Card, Status = WithdrawalEmailLegStatus.Completed,
-        Gross = remainder, Fee = 0, Net = remainder,
+        Gross = remainder, Fee = 0, Net = remainder, ManualRemainder = true,
       });
     var listed = legs.Sum(x => x.Net);
     if (legs.Count == 0 || Math.Round(listed, 2) != Math.Round(net, 2))

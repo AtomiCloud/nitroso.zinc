@@ -113,6 +113,16 @@ public class SingleSourceTests
   }
 
   [Fact]
+  public async Task A_partly_spent_card_piece_still_counts_towards_the_top_up_dates()
+  {
+    var w = new LegWorld(x => x.Card(1, 20m, ageDays: 10, fingerprint: "fp_A").Card(2, 30m, ageDays: 2, fingerprint: "fp_A"));
+    await w.CreateSource(Fp, 5m); // takes 5 of the 20 in the oldest piece
+    var card = (await w.Sources()).Sources.Single(s => s.Key == Fp);
+    card.Available.Should().Be(45m);
+    (card.FirstTopUpAt, card.LastTopUpAt).Should().Be((Now.AddDays(-10), Now.AddDays(-2)), "15 still remains in the oldest piece");
+  }
+
+  [Fact]
   public async Task PayNow_source_has_no_top_up_dates()
   {
     var w = new LegWorld(x => x.Card(1, 20m, ageDays: 10, fingerprint: "fp_A").PayNow(2, 16m, ageDays: 9));

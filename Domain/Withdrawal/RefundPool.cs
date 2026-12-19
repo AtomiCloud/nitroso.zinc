@@ -50,16 +50,28 @@ public static class RefundPool
     return captured - liveGatewayRefunds.Sum(r => r.Amount) - notYetAtGateway;
   }
 
+  // refusedByIntent (legacy only): money the CARD refused on an intent
+  // (CardRefundRefusal). A failed refund releases its claim on the intent, so
+  // without this the same money would be offered to the same card again — and
+  // under PayNowMode.FallbackOnly PayNow would stay closed for it. It is taken
+  // off that intent's room (oldest payment of the intent first), never off any
+  // other intent: no other card money is unlocked.
   public static List<RefundablePayment> Compute(
     IEnumerable<FundingPayment> payments,
     IEnumerable<WithdrawalRefundFragment> activeFragments,
-    IReadOnlyDictionary<string, List<GatewayRefund>> gatewayRefundsByIntent
+    IReadOnlyDictionary<string, List<GatewayRefund>> gatewayRefundsByIntent,
+    IReadOnlyDictionary<string, decimal>? refusedByIntent = null
   )
   {
+    var refusedLeft = new Dictionary<string, decimal>(
+      refusedByIntent ?? new Dictionary<string, decimal>(),
+      StringComparer.Ordinal
+    );
     var fragmentsByPayment = activeFragments
       .Where(f => f.Status != RefundFragmentStatus.Failed)
       .ToLookup(f => f.PaymentId);
     return payments
+      .OrderBy(p => p.CreatedAt)
       .Select(p =>
       {
         var live = gatewayRefundsByIntent
@@ -67,12 +79,19 @@ public static class RefundPool
           .Where(r => r.Outcome != PayoutOutcome.Failed)
           .Select(r => new LiveRefund(r.Id, r.RequestId, r.Amount))
           .ToList();
+        var room = Room(p.CapturedAmount, fragmentsByPayment[p.PaymentId], live);
+        if (room > 0 && refusedLeft.TryGetValue(p.PaymentIntentId, out var refused) && refused > 0)
+        {
+          var taken = Math.Min(room, refused);
+          room -= taken;
+          refusedLeft[p.PaymentIntentId] = refused - taken;
+        }
         return new RefundablePayment
         {
           PaymentId = p.PaymentId,
           PaymentIntentId = p.PaymentIntentId,
           CreatedAt = p.CreatedAt,
-          Refundable = Room(p.CapturedAmount, fragmentsByPayment[p.PaymentId], live),
+          Refundable = room,
         };
       })
       .Where(p => p.Refundable > 0)

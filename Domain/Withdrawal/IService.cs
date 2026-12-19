@@ -28,6 +28,15 @@ public interface IWithdrawalService
     int refundWindowDays = DefaultRefundWindowDays
   );
 
+  // "refundRejectedByCard": refused card-refund money back in the wallet and
+  // not yet carried by a PayNow withdrawal (see CardRefundRefusalRules)
+  Task<Result<decimal>> RefundRejectedByCard(string userId) => Task.FromResult<Result<decimal>>(0m);
+
+  // Owner only: record the proven card refusals of an already rejected /
+  // cancelled legacy card withdrawal (no money moves)
+  Task<Result<CardRefundRefusalOutcome>> RecordCardRefundRefusals(Guid id, string actorId, bool notifyCustomer) =>
+    throw new NotImplementedException();
+
   // User initiated
   Task<Result<WithdrawalPrincipal>> Cancel(Guid id, string userId, string note);
 

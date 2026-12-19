@@ -94,6 +94,12 @@ public interface IWithdrawalEmailService
   // Single-source (contract v2.0): this card leg's refund failed, its money is back in
   // the wallet, withdraw it by PayNow. Idempotent per leg; respects the opt-out.
   Task<CSharp_Result.Result<EmailSendOutcome>> SendCardRefundReturned(Withdrawal withdrawal, WithdrawalLeg leg);
+
+  // Legacy flow: every refund of this card withdrawal failed at Airwallex;
+  // `returned` is back in the wallet and can be withdrawn by
+  // PayNow. Once per withdrawal; respects the opt-out.
+  Task<CSharp_Result.Result<EmailSendOutcome>> SendCardRefundRejected(Withdrawal withdrawal, decimal returned, string cardLabel) =>
+    Task.FromResult<CSharp_Result.Result<EmailSendOutcome>>(EmailSendOutcome.SkippedNothingToSend);
 }
 
 // Is this withdrawal a legacy-flow (single-method) one? The pieces flow (Z6)

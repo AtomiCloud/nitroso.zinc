@@ -176,6 +176,37 @@ public class WithdrawalEmailService(
     catch (Exception ex) { return ex; }
   }
 
+  public const string CardRefundDeclinedTemplate = "withdrawal-card-refund-declined";
+
+  public async Task<Result<EmailSendOutcome>> SendCardRefundRejected(Withdrawal withdrawal, decimal returned, string cardLabel)
+  {
+    try
+    {
+      var gate = Gate(withdrawal, WithdrawalEmailKind.CardRefundRejected);
+      if (gate != null) return gate.Value;
+      if (withdrawal.Principal.Record.Method != WithdrawalMethod.CardRefund || returned <= 0m
+          || withdrawal.Principal.Status.Status is not (WithdrawStatus.Rejected or WithdrawStatus.Cancel))
+        return EmailSendOutcome.SkippedNothingToSend;
+      var vars = new Dictionary<string, object?>(this.Common(withdrawal))
+      {
+        ["returnedAmount"] = WithdrawalCompletedEmailModel.Money(returned),
+        ["cardLabel"] = cardLabel,
+      };
+      var html = await renderer.RenderEmail(CardRefundDeclinedTemplate, vars);
+      if (html.IsFailure()) return html.FailureOrDefault()!;
+      var message = new SmtpEmailMessage
+      {
+        To = withdrawal.User.Record.Email!,
+        Subject = "BunnyBooker - Your card refund could not be completed",
+        Body = html.SuccessOrDefault(),
+        IsHtml = true,
+        MessageId = $"<withdrawal-declined-{withdrawal.Principal.Id}@bunnybooker.com>",
+      };
+      return await this.ClaimAndSend(withdrawal, WithdrawalEmailKind.CardRefundRejected, message);
+    }
+    catch (Exception ex) { return ex; }
+  }
+
   private static EmailSendOutcome? Gate(Withdrawal w, WithdrawalEmailKind kind)
   {
     if (!WithdrawalEmailPolicy.HasAddress(w.User.Record)) return EmailSendOutcome.SkippedNoEmail;

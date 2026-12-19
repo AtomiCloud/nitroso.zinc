@@ -38,6 +38,12 @@ public interface ITransactionGenerator
 
   public TransactionRecord RejectWithdrawalRequest(WithdrawalRecord record);
 
+  // legacy card withdrawal whose refunds the card refused: the whole reserve
+  // goes back to Usable. Same type as an admin reject (WithdrawRejected), so
+  // the ledger replay, the lot engine and the hydrator treat it exactly alike;
+  // only the name and the customer-facing text differ.
+  public TransactionRecord RefundRejectedByCard(WithdrawalRecord record);
+
   // single-source withdrawal: `amount` of the request went back to Usable
   // (a card refund definitively failed)
   public TransactionRecord ReturnWithdrawalPart(WithdrawalRecord record, decimal amount, string destination);
@@ -323,6 +329,24 @@ public class TransactionGenerator : ITransactionGenerator
         + $"{Destination(record)} has been rejected. "
         + $"SGD {amount:0.00} has been moved to your "
         + $"Usable Account from your Withdraw Reserve Account.",
+      Amount = amount,
+      Type = TransactionType.WithdrawRejected,
+      From = Accounts.WithdrawReserve.DisplayName,
+      To = Accounts.Usable.DisplayName,
+    };
+  }
+
+  public TransactionRecord RefundRejectedByCard(WithdrawalRecord record)
+  {
+    var amount = record.Amount;
+    return new TransactionRecord
+    {
+      Name = "Refund rejected by card",
+      Description =
+        $"The Withdrawal Request of SGD {amount:0.00} to the "
+        + $"{Destination(record)} could not be refunded: the refund to your card failed. "
+        + $"SGD {amount:0.00} has been moved to your "
+        + $"Usable Account from your Withdraw Reserve Account; you can withdraw it by PayNow.",
       Amount = amount,
       Type = TransactionType.WithdrawRejected,
       From = Accounts.WithdrawReserve.DisplayName,

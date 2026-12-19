@@ -115,3 +115,125 @@ public class AutoReconcilePolicyTests
     leg.Payout!.ReconcileAttempts.Should().Be(0, "no strike is counted");
   }
 }
+
+// The all-rails, non-counting reconcile on the pieces harness, against the gateway answers a webhook poke
+// never had to face on card legs: none of them may bind, settle, strike or park on ambiguous evidence.
+public class AutoReconcileAllRailsTests
+{
+  private static string RefundOf(WithdrawalLeg leg) => LegGateway.RefundId(leg.GetRequestId());
+
+  private static Task<Result<WithdrawalPrincipal>> Auto(LegWorld w, Guid id) => w.Svc.Reconcile(id, countInconclusive: false, allRails: true);
+
+  private static async Task<(LegWorld W, WithdrawalPrincipal P, WithdrawalLeg Leg)> SentCard()
+  {
+    var w = new LegWorld().Card(1, 10);
+    var p = await w.Create(LegWorld.Picks((1, 10)));
+    await w.Ok(w.Approve(p.Id));
+    return (w, p, w.Now_(p.Id).Legs.Single());
+  }
+
+  private static void Untouched(LegWorld w, Guid id, WithdrawalLeg before)
+  {
+    var after = w.Now_(id);
+    after.Status.Status.Should().Be(WithdrawStatus.Processing);
+    after.ManualReason.Should().BeNull("never parked");
+    var leg = after.Legs.Single();
+    (leg.Status, leg.Attempt, leg.Payout!.ReconcileAttempts, leg.Payout.ConfirmationNumber)
+      .Should().Be((WithdrawalLegStatus.Processing, before.Attempt, 0, before.Payout!.ConfirmationNumber));
+  }
+
+  [Fact]
+  public async Task An_answer_about_a_different_refund_is_never_applied()
+  {
+    var (w, p, leg) = await SentCard();
+    w.Gateway.RefundStatusAnswer = _ => Task.FromResult<Result<RefundStatus>>(new RefundStatus
+    {
+      Outcome = PayoutOutcome.Settled, ConfirmationNumber = "rfd_foreign", GatewayStatus = "SETTLED", AcquirerReferenceNumber = null,
+    });
+    for (var i = 0; i < 10; i++) await w.Ok(Auto(w, p.Id));
+    Untouched(w, p.Id, leg);
+    w.Count(Domain.Transaction.TransactionType.WithdrawComplete).Should().Be(0);
+  }
+
+  [Fact]
+  public async Task Not_found_is_never_a_failure_nor_a_strike()
+  {
+    var (w, p, leg) = await SentCard();
+    w.Gateway.RefundStatuses[RefundOf(leg)] = new RefundStatus { Outcome = PayoutOutcome.NotFound, ConfirmationNumber = null, AcquirerReferenceNumber = null };
+    for (var i = 0; i < 10; i++) await w.Ok(Auto(w, p.Id));
+    Untouched(w, p.Id, leg);
+    w.Count(Domain.Transaction.TransactionType.WithdrawReturned).Should().Be(0);
+  }
+
+  private static async Task<(LegWorld W, WithdrawalPrincipal P, RefundRequest Sent)> LostRefund()
+  {
+    var w = new LegWorld().Card(1, 10);
+    var p = await w.Create(LegWorld.Picks((1, 10)));
+    RefundRequest? sent = null;
+    w.Gateway.RefundBehavior = r => { sent = r; return new TimeoutException("Synthetic lost refund response"); };
+    (await w.Approve(p.Id)).IsFailure().Should().BeTrue();
+    w.Gateway.RefundBehavior = null;
+    return (w, p, sent!);
+  }
+
+  private static GatewayRefund Listed(RefundRequest sent, string id, PayoutOutcome outcome) => new()
+  {
+    Id = id, PaymentIntentId = sent.PaymentIntentId, Amount = sent.Amount, Outcome = outcome, AcquirerReferenceNumber = null,
+    CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow, RequestId = sent.RequestId,
+  };
+
+  [Fact]
+  public async Task A_lost_refund_id_with_one_exact_match_is_bound_once_without_resending()
+  {
+    var (w, p, sent) = await LostRefund();
+    w.Gateway.Refunds[LegGateway.RefundId(sent.RequestId)] = sent;
+    await w.Ok(Auto(w, p.Id));
+    var leg = w.Now_(p.Id).Legs.Single();
+    leg.Status.Should().Be(WithdrawalLegStatus.Processing);
+    leg.Refund!.AirwallexRefundId.Should().Be(LegGateway.RefundId(sent.RequestId));
+    w.Gateway.RefundCalls.Should().ContainSingle("recovery never re-sends");
+  }
+
+  [Fact]
+  public async Task A_lost_refund_id_with_several_matches_binds_nothing_and_never_parks()
+  {
+    var (w, p, sent) = await LostRefund();
+    w.Gateway.ListRefundsAnswer = _ => Task.FromResult<Result<List<GatewayRefund>>>(
+      new List<GatewayRefund> { Listed(sent, "rfd_a", PayoutOutcome.Settled), Listed(sent, "rfd_b", PayoutOutcome.Settled) });
+    for (var i = 0; i < 10; i++) await w.Ok(Auto(w, p.Id));
+    var after = w.Now_(p.Id);
+    (after.Status.Status, after.ManualReason).Should().Be((WithdrawStatus.Processing, (string?)null));
+    var leg = after.Legs.Single();
+    leg.Refund!.AirwallexRefundId.Should().BeNull();
+    leg.Payout!.ReconcileAttempts.Should().Be(0, "ambiguous evidence parks only in the counting sweep (tin / admin)");
+    w.Count(Domain.Transaction.TransactionType.WithdrawComplete).Should().Be(0);
+  }
+
+  [Fact]
+  public async Task A_failed_card_leg_an_admin_claimed_is_never_revived_by_a_live_refund()
+  {
+    // claims exist on single-source card withdrawals only
+    var w = new LegWorld(x => x.Card(1, 30m, ageDays: 3, fingerprint: "fp_A"));
+    var p = await w.CreateSource("card:fp_A", 30m);
+    await w.Ok(w.Approve(p.Id));
+    var leg = w.Now_(p.Id).Legs.Single();
+    // a failure the gateway cannot prove yet: the leg is Failed but not returned
+    await w.Ok(w.Svc.ObserveRefund(p.Id, 1, leg.Attempt, RefundOf(leg), PayoutOutcome.Failed, "FAILED"));
+    // the admin checks the gateway (it now proves the failure) and claims the leg to pay it by hand
+    w.Gateway.ConfirmFailedRefund(RefundOf(leg));
+    await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by hand"));
+    // ...and then the same refund shows up alive again at the gateway
+    w.Gateway.RefundStatuses[RefundOf(leg)] = new RefundStatus
+    {
+      Outcome = PayoutOutcome.InFlight, ConfirmationNumber = RefundOf(leg), GatewayStatus = "ACCEPTED", AcquirerReferenceNumber = null,
+    };
+
+    for (var i = 0; i < 3; i++) await w.Ok(Auto(w, p.Id));
+
+    var after = w.Now_(p.Id).Legs.Single();
+    after.Status.Should().Be(WithdrawalLegStatus.Failed, "a claimed leg is never reopened");
+    after.ManualClaimedBy.Should().Be("admin-1");
+    w.Count(Domain.Transaction.TransactionType.WithdrawReturned).Should().Be(0);
+    w.Count(Domain.Transaction.TransactionType.WithdrawComplete).Should().Be(0);
+  }
+}

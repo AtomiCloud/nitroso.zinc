@@ -98,6 +98,16 @@ public partial class LegacyWithdrawalLiveTests
       Paid(rig, w.Id, transfer);
       var auto = AutoWorker(rig, w.Id);
       var go = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+      // the worker and the admin refresh both read PAID before either writes, and the webhook fires at that
+      // same instant: three writers race for the one completion
+      var bothRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+      var reads = 0;
+      rig.Gateway.PayoutStatusAnswer = async (request, _) =>
+      {
+        if (Interlocked.Increment(ref reads) >= 2) bothRead.TrySetResult();
+        await bothRead.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        return rig.Gateway.PayoutStatuses[request];
+      };
 
       async Task Quietly(Func<Task> call)
       {
@@ -109,11 +119,13 @@ public partial class LegacyWithdrawalLiveTests
       var racers = new[]
       {
         Task.Run(() => Quietly(() => auto.Worker.TickOnce(CancellationToken.None))),
-        Task.Run(() => Quietly(() => rig.Run(s => s.CompletePayout(w.Id, transfer, 1)))),
+        Task.Run(async () => { await bothRead.Task.WaitAsync(TimeSpan.FromSeconds(20)); await Quietly(() => rig.Run(s => s.CompletePayout(w.Id, transfer, 1))); }),
         Task.Run(() => Quietly(() => rig.Run(s => s.Reconcile(w.Id)))),
       };
       go.SetResult();
       await Task.WhenAll(racers).WaitAsync(TimeSpan.FromSeconds(60));
+      bothRead.Task.IsCompletedSuccessfully.Should().BeTrue($"round {round}: the worker and the refresh both held a PAID answer at once");
+      rig.Gateway.PayoutStatusAnswer = null;
 
       // whoever lost, one more look settles anything left; nothing is collected twice
       auto.NextCycle();

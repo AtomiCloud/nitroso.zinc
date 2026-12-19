@@ -149,8 +149,8 @@ public interface IWithdrawalService
   Task<Result<WithdrawalPrincipal>> Reconcile(Guid id, bool countInconclusive = true, bool openPayoutSweep = false);
 
   // The automatic reconcile worker (ReconcileWorker): the SAME reconcile as above, with the webhook
-  // poke's rules — settles / fails from the gateway GET only, never counts a strike, never parks, never
-  // writes on a failed lookup. Legacy: the open-payout sweep (PayNow transfers and card refunds). Pieces:
+  // poke's rules — settles / fails from the gateway GET only, never counts a strike (so never strike-parks),
+  // never moves money on a failed or inconclusive lookup. Legacy: the open-payout sweep (PayNow transfers and card refunds). Pieces:
   // every sent, unconfirmed leg on both rails (a poke only re-checks PayNow legs).
   Task<Result<WithdrawalPrincipal>> AutoReconcile(Guid id);
 

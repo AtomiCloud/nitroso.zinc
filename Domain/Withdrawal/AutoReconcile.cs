@@ -9,8 +9,9 @@ namespace Domain.Withdrawal;
 // missed webhook left a paid payout "Processing" for hours. The worker asks the gateway about every
 // in-flight payout through the SAME reconcile code the webhook poke uses (IWithdrawalService.AutoReconcile):
 // a settled answer completes it, a failed / refused one fails it (and returns refused card money), and
-// anything else changes nothing. It never counts strikes and never parks: that stays with tin's 6-hourly
-// sweep and the admin refresh, whose cap is tuned for a 6 h cadence (8 strikes = 2 days, not 8 minutes).
+// anything inconclusive never moves money and never adds a strike. Strike-based parking stays with tin's
+// 6-hourly sweep and the admin refresh, whose cap is tuned for a 6 h cadence (8 strikes = 2 days, not 8
+// minutes); the path's evidence- and time-based rules (a proven failure, a stuck return) apply as for a webhook.
 
 // A withdrawal the worker has looked at without seeing it move, and when it may look again.
 public record AutoReconcileBackoff(Guid WithdrawalId, int Misses, DateTime NextAttemptAt, string LastOutcome, DateTime UpdatedAt);

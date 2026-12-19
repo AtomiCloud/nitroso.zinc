@@ -19,13 +19,19 @@ namespace App.Modules.Withdrawals;
 //     or refused one fails it (refused card money goes back to the wallet, #113) — every transition is the
 //     existing guarded, conditional one, under the per-withdrawal send lock where the path takes it, so a
 //     webhook, an approve or an admin Refresh at the same moment can never double-complete;
-//   - anything inconclusive (still in flight, not found, the gateway unreachable) writes nothing that
-//     matters: no strike, no parking, no money. Parking stays with tin's sweep and the admin Refresh;
+//   - anything inconclusive (still in flight, not found, the gateway unreachable) never moves money and
+//     never adds a strike: at most a "last checked" stamp. Strike-based parking stays with tin's sweep and
+//     the admin Refresh. The evidence- or time-based rules of that same path still apply exactly as they do
+//     for a webhook / tin (e.g. a proven-failed card refund parks, a card return stuck 3 days parks, a late
+//     settlement after a return raises its incident, a healthy card answer clears earlier strikes);
 //   - its audit rows are exactly the ones that path writes for a webhook (actor "system"; no request).
 // Each withdrawal runs in its own DI scope (own DbContext), like each webhook re-check.
 //
-// Airwallex load: at most MaxPerRun withdrawals per cycle and MaxPerMinute per minute, ItemSpacingMs
-// apart, inside 80% of the interval; a withdrawal that keeps answering "still in flight" (or erroring) is
+// Airwallex load: at most MaxPerRun WITHDRAWALS per cycle and MaxPerMinute withdrawals per minute,
+// ItemSpacingMs apart, inside 80% of the interval (checked between withdrawals). The caps count
+// withdrawals, not gateway calls: one look costs one GET per open PayNow transfer / refund fragment / sent
+// leg (plus a refund listing for a lost refund id, or a failure proof before a return), and a pieces look is
+// itself time-boxed (8 s between legs). A 429 is just an inconclusive answer: it fails closed. A withdrawal that keeps answering "still in flight" (or erroring) is
 // looked at less and less often (AutoReconcilePolicy.Delay: FreeMisses at the normal cadence, then 2, 4,
 // ... up to MaxBackoffMinutes), reset as soon as it moves. The backoff is shared by all pods (database).
 public class ReconcileWorker(
@@ -111,7 +117,7 @@ public class ReconcileWorker(
           await this.delay(TimeSpan.FromMilliseconds(o.ItemSpacingMs), ct);
       }
       looked++;
-      var outcome = await this.One(id, store, o, ct);
+      var outcome = await this.One(id, store, o, now, ct);
       tally[outcome] = tally.GetValueOrDefault(outcome) + 1;
     }
     logger.LogInformation("Automatic reconcile looked at {Looked} of {Due} in-flight withdrawal(s): {Tally}",
@@ -120,7 +126,7 @@ public class ReconcileWorker(
 
   // One withdrawal, in its own scopes. Returns what happened: settled (left flight), moved, in_flight,
   // error, or gone (no longer in flight before we looked).
-  private async Task<string> One(Guid id, IAutoReconcileStore store, AutoReconcileOption o, CancellationToken ct)
+  private async Task<string> One(Guid id, IAutoReconcileStore store, AutoReconcileOption o, DateTime cycleStart, CancellationToken ct)
   {
     var before = await this.Read(id);
     if (before is { } b && !AutoReconcilePolicy.InFlight(b))
@@ -159,19 +165,19 @@ public class ReconcileWorker(
     if (result.IsFailure())
       // by TYPE only: messages can carry gateway bodies or row data
       logger.LogWarning("Automatic reconcile of Withdrawal {WithdrawalId} failed ({Failure}); backing off", id, result.FailureOrDefault().GetType().Name);
-    await this.Miss(id, kind, store, o, ct);
+    await this.Miss(id, kind, store, o, cycleStart, ct);
     return kind;
   }
 
-  private async Task Miss(Guid id, string kind, IAutoReconcileStore store, AutoReconcileOption o, CancellationToken ct)
+  private async Task Miss(Guid id, string kind, IAutoReconcileStore store, AutoReconcileOption o, DateTime cycleStart, CancellationToken ct)
   {
     var prior = await store.Get(id, ct);
     var misses = (prior.IsSuccess() ? prior.Get()?.Misses ?? 0 : 0) + 1;
     var interval = TimeSpan.FromSeconds(o.IntervalSeconds);
     var wait = AutoReconcilePolicy.Delay(misses, interval, o.FreeMisses, TimeSpan.FromMinutes(o.MaxBackoffMinutes));
-    // a little earlier than the wait, so the cycle that comes round after it (jittered) still finds it due
-    var now = this.Now;
-    var saved = await store.Save(new AutoReconcileBackoff(id, misses, now + wait - interval * 0.2, kind, now), ct);
+    // anchored to the CYCLE start (not this item's time) and a little earlier than the wait, so the cycle
+    // that comes round after it — as soon as the shared min gap, interval x (1 - jitter) — still finds it due
+    var saved = await store.Save(new AutoReconcileBackoff(id, misses, cycleStart + wait - interval * 0.2, kind, this.Now), ct);
     if (saved.IsFailure())
       logger.LogWarning("Automatic reconcile could not save the backoff of Withdrawal {WithdrawalId} ({Failure})", id, saved.FailureOrDefault().GetType().Name);
   }

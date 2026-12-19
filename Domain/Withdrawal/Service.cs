@@ -1932,7 +1932,7 @@ public class WithdrawalService(
     repo.OpenPayoutIds(limit);
 
   // The automatic reconcile worker's entry (see IWithdrawalService.AutoReconcile): this
-  // reconcile with the webhook poke's rules (never counts, never parks); pieces also
+  // reconcile with the webhook poke's rules (never counts strikes); pieces also
   // re-check card legs.
   public async Task<Result<WithdrawalPrincipal>> AutoReconcile(Guid id)
   {

@@ -26,8 +26,7 @@ public class WithdrawalService(
   Domain.Payment.IFundingLossRepository? fundingLoss = null,
   Domain.Audit.IAdminAuditLog? audit = null,
   ICardRefundRefusalRepository? refusals = null,
-  IWithdrawalCardRefusalNotifier? refusalNotifier = null,
-  ICardRefusalAudit? refusalAudit = null
+  IWithdrawalCardRefusalNotifier? refusalNotifier = null
 ) : IWithdrawalService
 {
   // Review #3: a wallet with an unresolved refund / dispute zinc did not make on its deposits is frozen: no
@@ -1381,17 +1380,12 @@ public class WithdrawalService(
         return null;
     }
     Result<WithdrawalPrincipal> result;
-    List<CardRefundRefusal> recorded = [];
     await using (held)
     {
-      (result, recorded) = await this.ReturnRefusedLocked(id);
+      (result, _) = await this.ReturnRefusedLocked(id);
     }
-    if (result.IsSuccess())
-    {
-      await this.AuditReturn(id, recorded);
-      if (refusalNotifier != null)
-        await refusalNotifier.TryNotify(id);
-    }
+    if (result.IsSuccess() && refusalNotifier != null)
+      await refusalNotifier.TryNotify(id);
     return result;
   }
 
@@ -1447,6 +1441,7 @@ public class WithdrawalService(
     var returned = p.Record.Amount;
 
     List<CardRefundRefusal> recorded = [];
+    Guid? ledgerId = null;
     var done = await transactionManager.Start(
       () =>
         repo.Get(id, null)
@@ -1458,7 +1453,13 @@ public class WithdrawalService(
           // exactly the fragments proven dead above, none settled since; they
           // stop claiming the pool in this same transaction
           .DoAwait(DoType.MapErrors, w => this.ReleaseProvenFragments(w, guard.SuccessOrDefault(), op))
-          .DoAwait(DoType.MapErrors, w => this.RestoreReserve(w, generator.RefundRejectedByCard(w.Principal.Record)))
+          .DoAwait(DoType.MapErrors, async w =>
+          {
+            var ledger = await this.RestoreReserve(w, generator.RefundRejectedByCard(w.Principal.Record));
+            if (ledger.IsSuccess())
+              ledgerId = ledger.SuccessOrDefault().Id;
+            return ledger;
+          })
           .DoAwait(DoType.MapErrors, async _ =>
           {
             var inserted = await refusals!.Record(facts);
@@ -1466,6 +1467,15 @@ public class WithdrawalService(
               recorded = inserted.SuccessOrDefault();
             return inserted;
           })
+          // audit rows in the same transaction (#112): the return, then each refusal
+          .DoAwait(DoType.MapErrors, w => audit.Pass(0, AdminAuditPass.ForWithdrawal(w,
+              AdminAuditTypes.WithdrawalRefundRejectedByCard, "returned") with
+            {
+              Direction = AdminAuditDirections.Credit,
+              LedgerTransactionId = ledgerId,
+              Reason = CardRefundRefusalRules.CustomerNote(returned),
+            }))
+          .DoAwait(DoType.MapErrors, _ => this.AuditRefusals(recorded))
           .ThenAwait(_ =>
             repo.Update(
                 null,
@@ -1545,23 +1555,32 @@ public class WithdrawalService(
     return facts;
   }
 
-  private async Task AuditReturn(Guid id, List<CardRefundRefusal> recorded)
+  private async Task<Result<int>> AuditRefusals(IEnumerable<CardRefundRefusal> recorded)
   {
-    // TODO(audit-trail): see ICardRefusalAudit — no-op until the audit trail lands
-    if (refusalAudit == null)
-      return;
-    try
+    foreach (var r in recorded)
     {
-      var read = await repo.Get(id, null);
-      if (read.IsSuccess() && read.SuccessOrDefault() is { } w)
-        await refusalAudit.RefundRejectedByCard(w, w.Principal.Record.Amount, recorded);
-      foreach (var r in recorded)
-        await refusalAudit.RefusalRecorded(r, "system");
+      var written = await audit.RecordOrSkip(new AdminAuditEntry
+      {
+        Type = AdminAuditTypes.WithdrawalCardRefundRefusal,
+        Outcome = "recorded",
+        WithdrawalId = r.WithdrawalId,
+        WalletId = r.WalletId,
+        SubjectId = r.Id,
+        SubjectKind = "CardRefundRefusal",
+        Amount = r.ReturnedAmount,
+        Details = new Dictionary<string, string?>
+        {
+          ["source"] = r.Source,
+          ["paymentIntentId"] = r.PaymentIntentId,
+          ["gatewayRefundId"] = r.GatewayRefundId,
+          ["fragmentId"] = r.FragmentId.ToString(),
+          ["refused"] = AdminAuditEntry.Money(r.Amount),
+        },
+      });
+      if (written.IsFailure())
+        return written.FailureOrDefault()!;
     }
-    catch (Exception)
-    {
-      // best effort: the money decision is committed
-    }
+    return 0;
   }
 
   // Owner only (POST admin/card-refund-refusals): for a legacy card withdrawal
@@ -1612,17 +1631,13 @@ public class WithdrawalService(
       var proven = await this.ProveRefused(current, failed, CardRefundRefusalSource.Admin);
       if (proven.IsFailure())
         return proven.FailureOrDefault();
-      var inserted = await transactionManager.Start(() => refusals.Record(proven.SuccessOrDefault()));
+      // the refusal rows and their audit rows commit together (#112)
+      var inserted = await transactionManager.Start(() => refusals.Record(proven.SuccessOrDefault())
+        .ThenAwait(rows => this.AuditRefusals(rows).Then(_ => rows, Errors.MapNone)));
       if (inserted.IsFailure())
         return inserted.FailureOrDefault();
       recorded = inserted.SuccessOrDefault();
     }
-    if (refusalAudit != null)
-      foreach (var r in recorded)
-      {
-        try { await refusalAudit.RefusalRecorded(r, actorId); }
-        catch (Exception) { /* best effort */ }
-      }
     if (notifyCustomer && refusalNotifier != null)
       await refusalNotifier.TryNotify(id);
     var all = await refusals.ListByWithdrawal(id);

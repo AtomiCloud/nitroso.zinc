@@ -81,21 +81,6 @@ public interface IWithdrawalCardRefusalNotifier
   Task TryNotify(Guid withdrawalId);
 }
 
-// TODO(audit-trail): the admin money audit trail (AdminAuditEvents, branch
-// feat/admin-money-audit-trail) was not on main when this was written. Once it
-// is, implement this port with it (actor "system" for the auto-return, the
-// owner's id for the admin endpoint) and register it; until then the default
-// (null) writes nothing.
-public interface ICardRefusalAudit
-{
-  // the withdrawal's reserve went back to the wallet because every refund of
-  // its current attempt was refused by the card (auto-return)
-  Task RefundRejectedByCard(Withdrawal withdrawal, decimal returned, IReadOnlyList<CardRefundRefusal> refusals);
-
-  // one refusal fact recorded (auto-return or admin endpoint)
-  Task RefusalRecorded(CardRefundRefusal refusal, string actor);
-}
-
 public static class CardRefundRefusalRules
 {
   // The customer-facing note on an auto-returned withdrawal. Neutral on WHY:

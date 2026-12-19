@@ -16,6 +16,8 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Npgsql;
+using Domain.Audit;
+using UnitTest.Admin;
 using UnitTest.Wallets;
 using UnitTest.Withdrawals.Pieces;
 
@@ -44,6 +46,9 @@ public class RefundRejectedByCardLiveTests(WalletPiecesLivePostgres postgres) : 
     public Smtp Mail { get; } = new();
     // false = an older zinc without this feature (no refusals, no auto-return)
     public bool Feature { get; set; } = true;
+    // who the audit trail believes is acting (a webhook: the service itself)
+    public TestAuditActor Actor { get; } = new() { Id = "system", Kind = AdminAuditActorKinds.System };
+    public IAdminAuditLog? AuditOverride { get; set; }
 
     private static IOptions<AppOption> Off => Options.Create(new AppOption { WalletPiecesEnabled = false });
     public static WalletRepository Wallets(MainDbContext db) => new(db, NullLogger<WalletRepository>.Instance, Off);
@@ -63,7 +68,8 @@ public class RefundRejectedByCardLiveTests(WalletPiecesLivePostgres postgres) : 
         new WithdrawalRefundRepository(db, NullLogger<WithdrawalRefundRepository>.Instance), Gateway, new LegSettings(() => Settings),
         payoutLock: new WithdrawalPayoutDeliveryRepository(db),
         refusals: Feature ? refusals : null,
-        refusalNotifier: Feature ? notifier : null);
+        refusalNotifier: Feature ? notifier : null,
+        audit: AuditOverride ?? AdminAuditKit.Log(db, Actor));
     }
 
     public async Task<Result<T>> Run<T>(Func<WithdrawalService, Task<Result<T>>> call)
@@ -188,6 +194,12 @@ public class RefundRejectedByCardLiveTests(WalletPiecesLivePostgres postgres) : 
       return await db.WithdrawalRefunds.AsNoTracking().Where(f => f.WithdrawalId == id).OrderBy(f => f.RequestId).ToListAsync();
     }
 
+    public async Task<List<App.Modules.Admin.Data.AdminAuditEventData>> Audit(Guid withdrawalId)
+    {
+      await using var db = pg.Context();
+      return await AdminAuditKit.Rows(db, q => q.Where(x => x.WithdrawalId == withdrawalId));
+    }
+
     public async Task<decimal> Pool() => (await Run(s => s.RefundablePool(User))).Get();
     public async Task<decimal> PayNowable() => (await Run(s => s.RefundRejectedByCard(User))).Get();
 
@@ -265,6 +277,11 @@ public class RefundRejectedByCardLiveTests(WalletPiecesLivePostgres postgres) : 
     rejected.WithdrawalId.Should().Be(w.Id);
     var fragment = (await rig.Fragments(w.Id)).Single();
     fragment.Status.Should().Be((byte)RefundFragmentStatus.Failed);
+    var audit = await rig.Audit(w.Id);
+    var returnedRow = audit.Should().ContainSingle(a => a.Type == AdminAuditTypes.WithdrawalRefundRejectedByCard).Subject;
+    (returnedRow.ActorKind, returnedRow.Direction, returnedRow.Amount, returnedRow.LedgerTransactionId)
+      .Should().Be((AdminAuditActorKinds.System, AdminAuditDirections.Credit, 4m, rejected.Id));
+    audit.Should().ContainSingle(a => a.Type == AdminAuditTypes.WithdrawalCardRefundRefusal);
     var refusal = (await rig.Refusals()).Should().ContainSingle().Subject;
     (refusal.PaymentIntentId, refusal.GatewayRefundId, refusal.Amount, refusal.ReturnedAmount, refusal.Source, refusal.WithdrawalId, refusal.FragmentId)
       .Should().Be((a, RefundId(w.Id, 1, 0), fragment.Amount, 4m, CardRefundRefusalSource.Auto, w.Id, fragment.Id));
@@ -344,6 +361,25 @@ public class RefundRejectedByCardLiveTests(WalletPiecesLivePostgres postgres) : 
 
     // the gateway answers FAILED: the admin / sweep reconcile returns it
     rig.GetOverride = null;
+    Rig.Ok(await rig.Run(s => s.Reconcile(w.Id))).Status.Status.Should().Be(WithdrawStatus.Rejected);
+    (await rig.Books()).Should().Be((10m, 0m));
+  }
+
+  [LocalPostgresFact]
+  public async Task An_audit_trail_that_cannot_be_written_rolls_the_auto_return_back()
+  {
+    var rig = await NewRig();
+    await rig.Card(10);
+    var w = await Sent(rig, 4);
+    rig.Outcomes[RefundId(w.Id, 1, 0)] = PayoutOutcome.Failed;
+    rig.AuditOverride = new FailingAuditLog();
+
+    Rig.Ok(await rig.Fail(w.Id, 0)).Status.Status.Should().Be(WithdrawStatus.RequireManualIntervention);
+    (await rig.Books()).Should().Be((6m, 4m));
+    (await rig.Refusals()).Should().BeEmpty();
+    (await rig.Ledger(TransactionType.WithdrawRejected)).Should().BeEmpty();
+
+    rig.AuditOverride = null;
     Rig.Ok(await rig.Run(s => s.Reconcile(w.Id))).Status.Status.Should().Be(WithdrawStatus.Rejected);
     (await rig.Books()).Should().Be((10m, 0m));
   }
@@ -587,6 +623,8 @@ public class RefundRejectedByCardLiveTests(WalletPiecesLivePostgres postgres) : 
     (await rig.Pool()).Should().Be(20m, "before the refusal is recorded the card is offered again");
     (await rig.PayNowable()).Should().Be(0m);
 
+    rig.Actor.Id = rig.Admin;
+    rig.Actor.Kind = AdminAuditActorKinds.Admin;
     // the gateway does not say FAILED: refused, nothing written
     rig.GetOverride = id => new RefundStatus { Outcome = PayoutOutcome.Settled, ConfirmationNumber = id, AcquirerReferenceNumber = null, GatewayStatus = "SETTLED" };
     (await rig.Run(s => s.RecordCardRefundRefusals(w.Id, rig.Admin, true))).IsFailure().Should().BeTrue();
@@ -600,7 +638,10 @@ public class RefundRejectedByCardLiveTests(WalletPiecesLivePostgres postgres) : 
     first.Recorded.Should().Be(1);
     first.Refusals.Should().ContainSingle().Which.Source.Should().Be(CardRefundRefusalSource.Admin);
     first.Refusals.Single().ReturnedAmount.Should().Be(4m);
+    (await rig.Audit(w.Id)).Where(a => a.Type == AdminAuditTypes.WithdrawalCardRefundRefusal)
+      .Should().ContainSingle().Which.ActorKind.Should().Be(AdminAuditActorKinds.Admin);
     var again = Rig.Ok(await rig.Run(s => s.RecordCardRefundRefusals(w.Id, rig.Admin, true)));
+    (await rig.Audit(w.Id)).Count(a => a.Type == AdminAuditTypes.WithdrawalCardRefundRefusal).Should().Be(1, "a repeat records nothing new");
     again.Recorded.Should().Be(0);
     again.Refusals.Should().ContainSingle();
 

@@ -177,7 +177,6 @@ public static class DomainServices
     s.AddScoped<ICardRefundRefusalRepository, CardRefundRefusalRepository>()
       .AutoTrace<ICardRefundRefusalRepository>();
     s.AddScoped<IWithdrawalCardRefusalNotifier, CardRefusalNotifier>();
-    // TODO(audit-trail): register an ICardRefusalAudit backed by AdminAuditEvents once it is on main
     s.AddScoped<IWithdrawalService, WithdrawalService>().AutoTrace<IWithdrawalService>();
 
     s.AddScoped<WithdrawalRepository>();

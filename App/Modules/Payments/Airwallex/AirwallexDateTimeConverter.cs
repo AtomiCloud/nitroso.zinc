@@ -73,3 +73,51 @@ public sealed class AirwallexNullableDateTimeConverter : JsonConverter<DateTime?
       );
   }
 }
+
+// For timestamps that only date something (never decide whether money moved):
+// an unreadable value is null instead of failing the whole response, so a
+// drifted date format can never block crediting a payment.
+public sealed class AirwallexLenientDateTimeConverter : JsonConverter<DateTime?>
+{
+  public override bool HandleNull => true;
+
+  public static DateTime? TryParse(string? raw)
+  {
+    try
+    {
+      return AirwallexDateTime.Parse(raw);
+    }
+    catch (JsonException)
+    {
+      return null;
+    }
+  }
+
+  public override DateTime? Read(
+    ref Utf8JsonReader reader,
+    Type typeToConvert,
+    JsonSerializerOptions options
+  )
+  {
+    if (reader.TokenType != JsonTokenType.String)
+    {
+      reader.Skip();
+      return null;
+    }
+    return TryParse(reader.GetString());
+  }
+
+  public override void Write(
+    Utf8JsonWriter writer,
+    DateTime? value,
+    JsonSerializerOptions options
+  )
+  {
+    if (value is null)
+      writer.WriteNullValue();
+    else
+      writer.WriteStringValue(
+        value.Value.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture)
+      );
+  }
+}

@@ -31,6 +31,7 @@ public class AirwallexPaymentIntentReader(AirWallexClient client) : IPaymentInte
         Amount = intent.Amount,
         Currency = intent.Currency,
         Method = AirwallexMethodExtractor.FromAttempt(intent.LatestPaymentAttempt),
+        PaidAt = AirwallexPaidAt.FromIntent(intent),
       };
     }
     catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)

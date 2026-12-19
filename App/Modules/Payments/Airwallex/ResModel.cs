@@ -185,6 +185,12 @@ public record AirwallexPaymentAttemptRes
 
   [JsonPropertyName("payment_method")]
   public AirwallexPaymentMethodRes? PaymentMethod { get; set; }
+
+  // last change of the attempt (for a paying attempt: the capture, or a later
+  // settlement); only dates a credit, so an unreadable value is null
+  [JsonPropertyName("updated_at")]
+  [JsonConverter(typeof(AirwallexLenientDateTimeConverter))]
+  public DateTime? UpdatedAt { get; set; }
 }
 
 public record AirwallexPaymentAttemptListRes
@@ -215,6 +221,12 @@ public record AirwallexPaymentIntentRes
 
   [JsonPropertyName("latest_payment_attempt")]
   public AirwallexPaymentAttemptRes? LatestPaymentAttempt { get; set; }
+
+  // last change of the intent (for a SUCCEEDED one: when it succeeded, unless
+  // something touched it since); only dates a credit, so an unreadable value is null
+  [JsonPropertyName("updated_at")]
+  [JsonConverter(typeof(AirwallexLenientDateTimeConverter))]
+  public DateTime? UpdatedAt { get; set; }
 }
 
 // One Airwallex "financial transaction" — the gateway's own money-movement

@@ -184,7 +184,8 @@ internal sealed class WalletPiecesWriter(MainDbContext db, ILogger logger)
       nameof(WalletRepository.Deposit) when row.Type == TransactionType.BookingTerminated => LotEngine.Terminate(state, row.Id, booking, amount),
       nameof(WalletRepository.Deposit) when row.Type == TransactionType.PriorityFee => row.ReversesTransactionId is Guid charge ? LotEngine.RefundPriorityFee(state, row.Id, charge)
                 : new InvalidOperationException("Priority fee charge could not be identified exactly"),
-      nameof(WalletRepository.Deposit) => LotEngine.Deposit(state, row.Id, DateTime.UtcNow, amount, mutation.Source, mutation.PaymentId),
+      // the piece is dated like its ledger row (a late-credited deposit: the payment's paid time)
+      nameof(WalletRepository.Deposit) => LotEngine.Deposit(state, row.Id, row.OccurredAt ?? DateTime.UtcNow, amount, mutation.Source, mutation.PaymentId),
       nameof(WalletRepository.Collect) when row.Type == TransactionType.PriorityFee => LotEngine.ChargePriorityFee(state, row.Id, row.Id, amount),
       nameof(WalletRepository.Collect) => LotEngine.Collect(state, row.Id, amount),
       nameof(WalletRepository.BookStart) => LotEngine.BookStart(state, row.Id, booking, amount),

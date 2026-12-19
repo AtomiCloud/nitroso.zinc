@@ -119,7 +119,8 @@ public class TransactionRepository(MainDbContext db, ILogger<TransactionReposito
         }
         record = record with { ReversesTransactionId = request };
       }
-      var data = new TransactionData { Id = record.Id, CreatedAt = DateTime.UtcNow, WalletId = walletId };
+      // a late-credited deposit carries its paid time (TransactionRecord.OccurredAt)
+      var data = new TransactionData { Id = record.Id, CreatedAt = record.OccurredAt ?? DateTime.UtcNow, WalletId = walletId };
 
       if (paymentId != null)
         data.PaymentId = paymentId;

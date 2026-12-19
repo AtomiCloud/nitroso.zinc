@@ -17,7 +17,20 @@ internal static class WalletPiecesReplay
 
   public static async Task<LoadedPiecesReplay> Load(MainDbContext db, Guid id, CancellationToken ct = default)
   {
-    var ledger = await db.Transactions.AsNoTracking().Where(t => t.WalletId == id).OrderBy(t => t.CreatedAt).ThenBy(t => t.Id).ToArrayAsync(ct);
+    var dated = await db.Transactions.AsNoTracking().Where(t => t.WalletId == id).OrderBy(t => t.CreatedAt).ThenBy(t => t.Id).ToArrayAsync(ct);
+    // Replay in the order money REALLY moved: a late-credited deposit's row is dated at its paid time
+    // (PaymentService.CreditOnce) but only existed from its credit, the immutable credit marker's time
+    // (PaymentCredits). Each payment-linked row is replayed at GREATEST(its date, its credit time), so it
+    // never funds a spend made before it was credited; its piece is still dated at the row's own date.
+    // A stable sort: rows that do not move keep the database order (historical markers carry their row's
+    // own time, so nothing historical moves).
+    var paymentIds = dated.Where(t => t.PaymentId != null).Select(t => t.PaymentId!.Value).ToArray();
+    var credits = paymentIds.Length == 0 ? new Dictionary<Guid, DateTime>()
+      : await db.PaymentCredits.AsNoTracking().Where(c => paymentIds.Contains(c.PaymentId))
+        .ToDictionaryAsync(c => c.PaymentId, c => c.CreatedAt, ct);
+    DateTime ReplayAt(TransactionData t) =>
+      t.PaymentId is Guid p && credits.TryGetValue(p, out var credited) && credited > t.CreatedAt ? credited : t.CreatedAt;
+    var ledger = dated.OrderBy(ReplayAt).ToArray();
     var bookingIds = await db.Bookings.AsNoTracking().Where(b => b.Transaction.WalletId == id)
       .Select(b => new { b.TransactionId, b.Id }).ToArrayAsync(ct);
     var bookings = bookingIds.ToDictionary(b => b.TransactionId, b => b.Id);

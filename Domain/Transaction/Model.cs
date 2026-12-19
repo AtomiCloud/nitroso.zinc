@@ -134,4 +134,10 @@ public record TransactionRecord
 
   public required string From { get; init; }
   public required string To { get; init; }
+
+  // When the money movement really happened, when that is earlier than the
+  // moment it is written: a late-credited deposit is dated at the payment's
+  // paid time (PaymentService.CreditOnce). Dates both the ledger row and the
+  // piece (lot) it creates. Null = now (every other write).
+  public DateTime? OccurredAt { get; init; }
 }

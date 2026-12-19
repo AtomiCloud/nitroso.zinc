@@ -211,6 +211,44 @@ public partial class LegacyWithdrawalLiveTests
   }
 
   [LocalPostgresFact]
+  public async Task A_given_up_payout_still_settles_by_admin_Refresh_and_any_movement_puts_it_back_on_the_schedule()
+  {
+    var (rig, w, transfer) = await SentPayNow();
+    var auto = AutoWorker(rig, w.Id);
+    (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
+    await rig.Execute($"UPDATE \"AutoReconcileBackoffs\" SET \"FirstMissAt\" = {DateTime.UtcNow.AddHours(-73)}, \"NextAttemptAt\" = {DateTime.UtcNow.AddMinutes(-1)} WHERE \"SubjectId\" = {w.Id}");
+    auto.NextCycle();
+    (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
+    await using (var db = postgres.Context())
+      (await AutoReconcileKit.Backoff(db, w.Id))!.GaveUpAt.Should().NotBeNull();
+    (await rig.Read(w.Id)).Status.Status.Should().Be(WithdrawStatus.Processing, "given up, the withdrawal itself is untouched");
+
+    // movement by another route (simulated: the payout no longer matches what the worker last saw) puts it back
+    await rig.Execute($"UPDATE \"AutoReconcileBackoffs\" SET \"Fingerprint\" = 'something it was before' WHERE \"SubjectId\" = {w.Id}");
+    var lookups = CountLookups(rig);
+    auto.NextCycle();
+    (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
+    lookups().Should().Be(1, "back on the schedule: looked at again in the same cycle");
+    await using (var db = postgres.Context())
+    {
+      var b = (await AutoReconcileKit.Backoff(db, w.Id))!;
+      (b.GaveUpAt, b.Misses).Should().Be((null, 1), "a fresh start: the give-up clock restarts");
+    }
+
+    // given up again, then the admin's manual Refresh settles it exactly as always; the flag goes with it
+    await rig.Execute($"UPDATE \"AutoReconcileBackoffs\" SET \"GaveUpAt\" = {DateTime.UtcNow} WHERE \"SubjectId\" = {w.Id}");
+    Paid(rig, w.Id, transfer);
+    var (svc, db2) = rig.Build();
+    await using (db2)
+      (await svc.Reconcile(w.Id)).IsSuccess().Should().BeTrue();
+    (await rig.Read(w.Id)).Status.Status.Should().Be(WithdrawStatus.Completed);
+    auto.NextCycle();
+    (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
+    await using (var db = postgres.Context())
+      (await AutoReconcileKit.Backoff(db, w.Id)).Should().BeNull("settled: the flag is gone");
+  }
+
+  [LocalPostgresFact]
   public async Task A_backoff_row_from_before_the_give_up_clock_never_gives_up_at_once()
   {
     var (rig, w, _) = await SentPayNow();

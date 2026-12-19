@@ -11,12 +11,19 @@ namespace App.Migrations
         /// <inheritdoc />
         protected override void Up(MigrationBuilder migrationBuilder)
         {
+            migrationBuilder.AddColumn<string>(
+                name: "Fingerprint",
+                table: "AutoReconcileBackoffs",
+                type: "character varying(4096)",
+                maxLength: 4096,
+                nullable: true);
+
             migrationBuilder.AddColumn<DateTime>(
                 name: "FirstMissAt",
                 table: "AutoReconcileBackoffs",
                 type: "timestamp with time zone",
                 nullable: false,
-                defaultValueSql: "now()"); // rows already watched start their give-up clock now, never at year 1
+                defaultValueSql: "now()");
 
             migrationBuilder.AddColumn<DateTime>(
                 name: "GaveUpAt",
@@ -44,6 +51,10 @@ namespace App.Migrations
         {
             migrationBuilder.DropTable(
                 name: "AutoReconcileBudgets");
+
+            migrationBuilder.DropColumn(
+                name: "Fingerprint",
+                table: "AutoReconcileBackoffs");
 
             migrationBuilder.DropColumn(
                 name: "FirstMissAt",

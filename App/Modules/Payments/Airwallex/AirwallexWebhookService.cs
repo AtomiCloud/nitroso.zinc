@@ -95,9 +95,18 @@ public partial class AirwallexWebhookService(
   {
     // not ours (the other environment shares the Airwallex account; any intent zinc creates carries its
     // Payment id as request_id): acknowledge, or Airwallex redelivers it for days
-    if (!Guid.TryParse(evt.Data.Payload.RequestId, out _))
+    if (!Guid.TryParse(evt.Data.Payload.RequestId, out var requestGuid))
     {
       logger.LogDebug("Acknowledging Airwallex payment event '{Name}' (event '{EventId}'): request id is not one of ours", evt.Name, evt.Id);
+      return new Unit();
+    }
+    // checked first (before any method lookup or credit transaction): no Payment with that id = not ours
+    var known = await paymentService.GetById(requestGuid);
+    if (known.IsFailure())
+      return known.FailureOrDefault();
+    if (known.Get() == null)
+    {
+      logger.LogDebug("Acknowledging Airwallex payment event '{Name}' (event '{EventId}'): no Payment '{PaymentId}' here", evt.Name, evt.Id, requestGuid);
       return new Unit();
     }
     var (guid, record, complete) = adapter.ProcessEvent(evt);
@@ -105,17 +114,9 @@ public partial class AirwallexWebhookService(
     // piece's lot source
     if (complete && record.Method is null)
       record = await this.WithLookedUpMethod(evt, guid, record);
-    // UpdateById of an unknown id is a no-op (null); CompleteById of one is a NotFoundException (its
-    // transaction wrote nothing): no Payment with that id here, so acknowledge it
-    var done = await (complete
+    return await (complete
       ? paymentService.CompleteById(guid, record).Then(_ => new Unit(), Errors.MapNone)
       : paymentService.UpdateById(guid, record).Then(_ => new Unit(), Errors.MapNone));
-    if (done.IsFailure() && done.FailureOrDefault() is NotFoundException)
-    {
-      logger.LogDebug("Acknowledging Airwallex payment event '{Name}' (event '{EventId}'): no Payment '{PaymentId}' here", evt.Name, evt.Id, guid);
-      return new Unit();
-    }
-    return done;
   }
 
   // The event carried no usable latest_payment_attempt: ONE extra GET of the

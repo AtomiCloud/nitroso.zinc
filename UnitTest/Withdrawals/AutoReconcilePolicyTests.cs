@@ -34,6 +34,7 @@ public class AutoReconcilePolicyTests
     var d = ReconcileWorker.Settings(null);
     (d.Enabled, d.IntervalSeconds, d.MinAgeSeconds, d.MaxPerRun, d.MaxGatewayCallsPerMinute, d.ItemSpacingMs, d.GiveUpAfterHours, d.DepositMaxAgeHours, d.MaxPauseSeconds)
       .Should().Be((true, 60, 300, 20, 20, 250, 72, 72, 900));
+    d.UnpaidGiveUpAfterHours.Should().Be(24);
     var c = ReconcileWorker.Settings(new AutoReconcileOption { IntervalSeconds = 0, MaxPerRun = 0, MaxGatewayCallsPerMinute = 100000, MinAgeSeconds = -5, GiveUpAfterHours = 0, MaxPauseSeconds = 0 });
     (c.IntervalSeconds, c.MaxPerRun, c.MaxGatewayCallsPerMinute, c.MinAgeSeconds, c.GiveUpAfterHours, c.MaxPauseSeconds).Should().Be((10, 1, 600, 0, 1, 1));
   }

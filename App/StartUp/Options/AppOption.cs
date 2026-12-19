@@ -45,7 +45,8 @@ public class AppOption
 // at most MaxPerRun per cycle, ItemSpacingMs apart, and spends at most MaxGatewayCallsPerMinute Airwallex calls
 // a minute across ALL pods (a shared token bucket, paused on 429 + Retry-After up to MaxPauseSeconds). An item
 // that does not move is looked at again after 5 min, 15 min, 1 h, then every 6 h, and given up (flagged for a
-// human: audit reconcile.gave_up) GiveUpAfterHours after its first miss. When webhooks work it makes ~0 calls.
+// human: audit reconcile.gave_up) GiveUpAfterHours after its first miss (an abandoned unpaid checkout: dropped
+// quietly after UnpaidGiveUpAfterHours). When webhooks work it makes ~0 calls.
 // Out-of-range values are clamped by the worker (nested options are not annotation-validated).
 public class AutoReconcileOption
 {
@@ -68,6 +69,11 @@ public class AutoReconcileOption
 
   [Range(1, 720)]
   public int GiveUpAfterHours { get; set; } = 72;
+
+  // a deposit whose intent only ever answers REQUIRES_PAYMENT_METHOD (an abandoned checkout) is dropped quietly
+  // this long after its first look (no audit row)
+  [Range(1, 720)]
+  public int UnpaidGiveUpAfterHours { get; set; } = 24;
 
   // deposits: payment intents created longer ago than this are never picked up (Airwallex intents expire)
   [Range(1, 720)]

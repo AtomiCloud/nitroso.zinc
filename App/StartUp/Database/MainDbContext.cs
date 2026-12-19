@@ -175,6 +175,8 @@ public class MainDbContext(
 
   protected override void OnModelCreating(ModelBuilder modelBuilder)
   {
+    // rows already watched when the give-up clock was added start it at the migration, never at year 1
+    modelBuilder.Entity<App.Modules.Withdrawals.Data.AutoReconcileBackoffData>().Property(x => x.FirstMissAt).HasDefaultValueSql("now()");
     var audit = modelBuilder.Entity<App.Modules.Admin.Data.AdminAuditEventData>();
     audit.HasIndex(x => x.Seq).IsUnique();
     audit.HasIndex(x => new { x.WalletId, x.Seq });

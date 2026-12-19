@@ -15,10 +15,11 @@ namespace Domain.Withdrawal;
 
 // A withdrawal (or deposit) the worker has looked at without seeing it move, and when it may look again.
 // FirstMissAt: when the worker first looked without seeing it move; GaveUpAt: when it stopped looking
-// (GiveUpAfterHours later) and flagged it for a human (audit reconcile.gave_up). A row with GaveUpAt is
-// never listed again; it goes away once the item settles some other way.
+// (GiveUpAfterHours later) and flagged it for a human (audit reconcile.gave_up). A given-up row is never listed
+// again; it goes away as soon as the item settles or moves by any route (webhook, admin Refresh, tin), which
+// the worker sees by comparing Fingerprint (AutoReconcilePolicy.Fingerprint at the last look) — no gateway call.
 public record AutoReconcileBackoff(string Kind, Guid SubjectId, int Misses, DateTime NextAttemptAt, string LastOutcome, DateTime UpdatedAt,
-  DateTime FirstMissAt, DateTime? GaveUpAt = null);
+  DateTime FirstMissAt, DateTime? GaveUpAt = null, string? Fingerprint = null);
 
 // what a backoff row is about
 public static class AutoReconcileKinds
@@ -37,6 +38,9 @@ public static class AutoReconcileOutcomes
   // a deposit whose intent is still waiting for the customer to pay (REQUIRES_PAYMENT_METHOD): most likely an
   // abandoned checkout, so giving up on it is not worth a human's attention (no audit row)
   public const string Unpaid = "unpaid";
+  // one look needed more Airwallex calls than the per-minute budget holds (e.g. a card withdrawal with very
+  // many refund fragments): counted as a miss so it backs off and is given up like any other
+  public const string Budget = "budget";
 }
 
 // The worker's share of Airwallex, shared by every pod: a token bucket of perMinute calls a minute, and a
@@ -77,6 +81,9 @@ public interface IAutoReconcileStore
 
   // mark the backoff row given up (it must exist): never listed again
   Task<Result<Unit>> GiveUp(string kind, Guid subjectId, DateTime at, CancellationToken ct = default);
+
+  // given-up rows of this kind (oldest check first), for the no-call "did it move?" check
+  Task<Result<IReadOnlyList<AutoReconcileBackoff>>> GivenUp(string kind, int limit, CancellationToken ct = default);
 }
 
 public static class AutoReconcilePolicy

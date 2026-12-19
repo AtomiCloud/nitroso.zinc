@@ -34,6 +34,9 @@ namespace App.Modules.Withdrawals;
 // (at most MaxPauseSeconds). An item that does not move is looked at again after 5 min, 15 min, 1 h, then every
 // 6 h (AutoReconcilePolicy.Schedule), and GiveUpAfterHours after its first miss the worker stops and flags it
 // for a human: the backoff row's GaveUpAt + an audit reconcile.gave_up row (+ a warning log). No money moves.
+// (An abandoned unpaid checkout is dropped quietly after UnpaidGiveUpAfterHours.) A look that needs more calls
+// than the bucket holds counts as a miss ("budget"), so it can never eat every cycle. A given-up withdrawal that
+// moves by any route — webhook, admin Refresh, tin — is put back on the schedule (fingerprint check, no call).
 public class ReconcileWorker(
   IServiceScopeFactory scopeFactory,
   IOptionsMonitor<BackgroundSyncOption> options,
@@ -67,6 +70,7 @@ public class ReconcileWorker(
       MaxGatewayCallsPerMinute = Math.Clamp(o.MaxGatewayCallsPerMinute, 1, 600),
       ItemSpacingMs = Math.Clamp(o.ItemSpacingMs, 0, 10000),
       GiveUpAfterHours = Math.Clamp(o.GiveUpAfterHours, 1, 720),
+      UnpaidGiveUpAfterHours = Math.Clamp(o.UnpaidGiveUpAfterHours, 1, 720),
       DepositMaxAgeHours = Math.Clamp(o.DepositMaxAgeHours, 1, 720),
       MaxPauseSeconds = Math.Clamp(o.MaxPauseSeconds, 1, 86400),
     };
@@ -96,6 +100,8 @@ public class ReconcileWorker(
     var pruned = await store.Prune(depositsFrom, ct);
     if (pruned.IsFailure())
       logger.LogWarning("Automatic reconcile could not prune settled backoffs ({Failure}); continuing", pruned.FailureOrDefault().GetType().Name);
+
+    await this.ResumeMoved(store, ct);
 
     // deposits first (a customer is waiting for the credit), then payouts, inside ONE cycle cap
     var cap = o.MaxPerRun;
@@ -154,8 +160,31 @@ public class ReconcileWorker(
       looked, ids.Count, calls, string.Join(", ", tally.OrderBy(t => t.Key).Select(t => $"{t.Key}={t.Value}")));
   }
 
-  // the budget refused or a 429 cut the look short: it says nothing about the item, never counted as a miss
-  private static bool CutShort(GatewayCallMeter meter) => meter.Refused || meter.RateLimited;
+  // A look cut short says nothing about the item and is not a miss — unless the item itself is too expensive:
+  // the budget refused it AFTER it had already made calls (it needs more than the bucket holds), which is
+  // counted (outcome "budget") so it backs off and is given up instead of eating every cycle's budget.
+  private static bool CutShort(GatewayCallMeter meter) => meter.RateLimited || (meter.Refused && meter.Calls == 0);
+
+  private static bool TooExpensive(GatewayCallMeter meter) => !meter.RateLimited && meter.Refused && meter.Calls > 0;
+
+  // A given-up withdrawal that moved by any route (webhook, admin Refresh, tin) since its last look goes back
+  // on the normal schedule: its row is cleared. Database reads only, never a gateway call. (Settled ones are
+  // removed by Prune; a given-up deposit can only settle, so Prune covers it.)
+  private async Task ResumeMoved(IAutoReconcileStore store, CancellationToken ct)
+  {
+    var given = await store.GivenUp(AutoReconcileKinds.Withdrawal, 200, ct);
+    if (given.IsFailure()) return;
+    foreach (var row in given.Get())
+    {
+      var now = await this.Read(row.SubjectId);
+      if (now == null || row.Fingerprint == null) continue;
+      if (!AutoReconcilePolicy.InFlight(now) || AutoReconcilePolicy.Fingerprint(now) != row.Fingerprint)
+      {
+        logger.LogInformation("Automatic reconcile resumes Withdrawal {WithdrawalId}: it moved after the worker gave up", row.SubjectId);
+        await store.Clear(AutoReconcileKinds.Withdrawal, row.SubjectId, ct);
+      }
+    }
+  }
 
   // One withdrawal, in its own scopes. Returns what happened: settled (left flight), moved, in_flight,
   // error, gone (no longer in flight before we looked) or skipped (the call budget cut it short).
@@ -196,11 +225,16 @@ public class ReconcileWorker(
     }
     if (CutShort(meter)) return "skipped";
 
-    var kind = result.IsFailure() || before == null || after == null ? AutoReconcileOutcomes.Error : AutoReconcileOutcomes.InFlight;
-    if (result.IsFailure())
+    var kind = TooExpensive(meter) ? AutoReconcileOutcomes.Budget
+      : result.IsFailure() || before == null || after == null ? AutoReconcileOutcomes.Error : AutoReconcileOutcomes.InFlight;
+    if (kind == AutoReconcileOutcomes.Budget)
+      logger.LogWarning("Automatic reconcile of Withdrawal {WithdrawalId} needs more than {Calls} Airwallex calls (the per-minute budget); backing off", id, meter.Calls);
+    else if (result.IsFailure())
       // by TYPE only: messages can carry gateway bodies or row data
       logger.LogWarning("Automatic reconcile of Withdrawal {WithdrawalId} failed ({Failure}); backing off", id, result.FailureOrDefault().GetType().Name);
-    await this.Miss(AutoReconcileKinds.Withdrawal, id, kind, store, services, o, cycleStart, ct);
+    var print = after ?? before;
+    await this.Miss(AutoReconcileKinds.Withdrawal, id, kind, store, services, o, cycleStart, ct,
+      print == null ? null : AutoReconcilePolicy.Fingerprint(print));
     return kind;
   }
 
@@ -230,7 +264,8 @@ public class ReconcileWorker(
     if (CutShort(meter)) return "skipped";
     if (result.IsFailure())
       logger.LogWarning("Automatic reconcile of Payment {PaymentId} failed ({Failure}); backing off", id, result.FailureOrDefault().GetType().Name);
-    var kind = result.IsFailure() ? AutoReconcileOutcomes.Error
+    var kind = TooExpensive(meter) ? AutoReconcileOutcomes.Budget
+      : result.IsFailure() ? AutoReconcileOutcomes.Error
       : string.Equals(result.Get().GatewayStatus, "REQUIRES_PAYMENT_METHOD", StringComparison.OrdinalIgnoreCase) ? AutoReconcileOutcomes.Unpaid
       : AutoReconcileOutcomes.InFlight;
     await this.Miss(AutoReconcileKinds.Payment, id, kind, store, services, o, cycleStart, ct);
@@ -238,7 +273,7 @@ public class ReconcileWorker(
   }
 
   private async Task Miss(string subjectKind, Guid id, string outcome, IAutoReconcileStore store, IServiceProvider services,
-    AutoReconcileOption o, DateTime cycleStart, CancellationToken ct)
+    AutoReconcileOption o, DateTime cycleStart, CancellationToken ct, string? fingerprint = null)
   {
     var prior = await store.Get(subjectKind, id, ct);
     var previous = prior.IsSuccess() ? prior.Get() : null;
@@ -248,13 +283,14 @@ public class ReconcileWorker(
     var now = this.Now;
     // anchored to the CYCLE start, so the cycle that comes round when it is due finds it due
     var saved = await store.Save(new AutoReconcileBackoff(subjectKind, id, misses, cycleStart + AutoReconcilePolicy.Delay(misses),
-      outcome, now, firstMiss), ct);
+      outcome, now, firstMiss, null, fingerprint), ct);
     if (saved.IsFailure())
     {
       logger.LogWarning("Automatic reconcile could not save the backoff of {Kind} {SubjectId} ({Failure})", subjectKind, id, saved.FailureOrDefault().GetType().Name);
       return;
     }
-    if (AutoReconcilePolicy.GiveUp(firstMiss, now, TimeSpan.FromHours(o.GiveUpAfterHours)))
+    var unpaid = subjectKind == AutoReconcileKinds.Payment && outcome == AutoReconcileOutcomes.Unpaid;
+    if (AutoReconcilePolicy.GiveUp(firstMiss, now, TimeSpan.FromHours(unpaid ? o.UnpaidGiveUpAfterHours : o.GiveUpAfterHours)))
       await this.GiveUp(subjectKind, id, outcome, misses, firstMiss, store, services, now, ct);
   }
 

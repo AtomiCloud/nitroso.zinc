@@ -14,7 +14,7 @@ using Npgsql.EntityFrameworkCore.PostgreSQL.Metadata;
 namespace App.Migrations
 {
     [DbContext(typeof(MainDbContext))]
-    [Migration("20261219071948_AddAutoReconcileSafetyNet")]
+    [Migration("20261219075220_AddAutoReconcileSafetyNet")]
     partial class AddAutoReconcileSafetyNet
     {
         /// <inheritdoc />
@@ -1465,8 +1465,14 @@ namespace App.Migrations
                     b.Property<Guid>("SubjectId")
                         .HasColumnType("uuid");
 
+                    b.Property<string>("Fingerprint")
+                        .HasMaxLength(4096)
+                        .HasColumnType("character varying(4096)");
+
                     b.Property<DateTime>("FirstMissAt")
-                        .HasColumnType("timestamp with time zone");
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("timestamp with time zone")
+                        .HasDefaultValueSql("now()");
 
                     b.Property<DateTime?>("GaveUpAt")
                         .HasColumnType("timestamp with time zone");

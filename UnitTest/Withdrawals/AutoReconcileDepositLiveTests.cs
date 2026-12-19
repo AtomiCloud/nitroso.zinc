@@ -34,11 +34,14 @@ public class AutoReconcileDepositLiveTests(WalletPiecesLivePostgres postgres) : 
     public int Calls;
 
     public TimeSpan? Answer429 { get; set; }
+    // Airwallex HTTP calls one read makes (e.g. a token fetch + the GET)
+    public int CallsPerRead { get; set; } = 1;
 
     public async Task<Result<GatewayIntentState?>> Read(string intentId, CancellationToken ct = default)
     {
       // what the Airwallex HttpClient handler does around every call
-      if (!await AutoReconcileKit.Metered()) return new App.Modules.Common.GatewayBudgetExhaustedException("budget");
+      for (var i = 0; i < this.CallsPerRead; i++)
+        if (!await AutoReconcileKit.Metered()) return new App.Modules.Common.GatewayBudgetExhaustedException("budget");
       Interlocked.Increment(ref this.Calls);
       if (this.Answer429 is { } wait)
       {
@@ -307,7 +310,7 @@ public class AutoReconcileDepositLiveTests(WalletPiecesLivePostgres postgres) : 
   }
 
   [LocalPostgresFact]
-  public async Task An_abandoned_checkout_is_dropped_quietly_after_three_days()
+  public async Task An_abandoned_checkout_is_dropped_quietly_after_a_day()
   {
     var rig = await NewRig();
     var auto = this.Worker(rig);
@@ -316,11 +319,19 @@ public class AutoReconcileDepositLiveTests(WalletPiecesLivePostgres postgres) : 
     {
       (await AutoReconcileKit.Backoff(db, rig.Payment, AutoReconcileKinds.Payment))!.LastOutcome.Should().Be(AutoReconcileOutcomes.Unpaid);
       await db.Database.ExecuteSqlInterpolatedAsync(
-        $"UPDATE \"AutoReconcileBackoffs\" SET \"FirstMissAt\" = {DateTime.UtcNow.AddHours(-73)}, \"NextAttemptAt\" = {DateTime.UtcNow.AddMinutes(-1)} WHERE \"SubjectId\" = {rig.Payment}");
+        $"UPDATE \"AutoReconcileBackoffs\" SET \"FirstMissAt\" = {DateTime.UtcNow.AddHours(-23)}, \"NextAttemptAt\" = {DateTime.UtcNow.AddMinutes(-1)} WHERE \"SubjectId\" = {rig.Payment}");
     }
     auto.NextCycle();
     (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
-    rig.Gateway.Calls.Should().Be(2);
+    await using (var db = postgres.Context())
+    {
+      (await AutoReconcileKit.Backoff(db, rig.Payment, AutoReconcileKinds.Payment))!.GaveUpAt.Should().BeNull("not a day yet");
+      await db.Database.ExecuteSqlInterpolatedAsync(
+        $"UPDATE \"AutoReconcileBackoffs\" SET \"FirstMissAt\" = {DateTime.UtcNow.AddHours(-25)}, \"NextAttemptAt\" = {DateTime.UtcNow.AddMinutes(-1)} WHERE \"SubjectId\" = {rig.Payment}");
+    }
+    auto.NextCycle();
+    (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
+    rig.Gateway.Calls.Should().Be(3);
     await using (var db = postgres.Context())
     {
       (await AutoReconcileKit.Backoff(db, rig.Payment, AutoReconcileKinds.Payment))!.GaveUpAt.Should().NotBeNull();
@@ -470,5 +481,66 @@ public class AutoReconcileDepositLiveTests(WalletPiecesLivePostgres postgres) : 
     var repo = new FundingLossRepository(db, NullLogger<FundingLossRepository>.Instance);
     (await repo.KnowsIntent(rig.Intent)).Get().Should().BeTrue();
     (await repo.KnowsIntent("int_the_other_environment")).Get().Should().BeFalse();
+  }
+
+  [LocalPostgresFact]
+  public async Task A_look_that_needs_more_calls_than_the_budget_holds_counts_as_a_miss_and_backs_off()
+  {
+    var rig = await NewRig();
+    Paid(rig);
+    rig.Gateway.CallsPerRead = 3;
+    var budget = new AutoReconcileKit.Budget { Left = 2 };
+    var auto = this.Worker(rig, budget: budget);
+
+    (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
+
+    (await Books(rig)).Item1.Should().Be(0);
+    await using (var db = postgres.Context())
+    {
+      var b = (await AutoReconcileKit.Backoff(db, rig.Payment, AutoReconcileKinds.Payment))!;
+      (b.Misses, b.LastOutcome).Should().Be((1, AutoReconcileOutcomes.Budget), "too expensive: it backs off instead of eating every cycle");
+      b.NextAttemptAt.Should().BeAfter(DateTime.UtcNow.AddMinutes(4));
+    }
+    // the next cycle does not spend on it again
+    budget.Left = 100;
+    var takes = budget.Takes;
+    auto.NextCycle();
+    (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
+    budget.Takes.Should().Be(takes);
+  }
+
+  [LocalPostgresFact]
+  public async Task A_pause_drains_the_bucket_so_no_burst_follows_a_429()
+  {
+    await using var db = postgres.Context();
+    await db.Database.ExecuteSqlRawAsync("DELETE FROM \"AutoReconcileBudgets\"");
+    var budget = new PostgresGatewayCallBudget(db);
+    (await budget.TryTake(20)).Should().BeTrue();
+    await budget.Pause(TimeSpan.FromSeconds(30));
+    // the pause ends: the bucket refills from that moment, not from before the 429
+    await db.Database.ExecuteSqlRawAsync("UPDATE \"AutoReconcileBudgets\" SET \"PausedUntil\" = now() - interval '1 second', \"UpdatedAt\" = now() - interval '1 second'");
+    (await budget.TryTake(20)).Should().BeFalse("about a third of a token, not a full bucket");
+    await db.Database.ExecuteSqlRawAsync("UPDATE \"AutoReconcileBudgets\" SET \"UpdatedAt\" = now() - interval '6 seconds'");
+    (await budget.TryTake(20)).Should().BeTrue("20 a minute = one every 3 s");
+  }
+
+  private sealed class SpendingSync : IPaymentReconcileService
+  {
+    public async Task<Result<PaymentSyncResult>> SyncOne(Guid paymentId, bool audited, CancellationToken ct = default) =>
+      await AutoReconcileKit.Metered() ? new PaymentSyncResult(PaymentSyncOutcome.Unchanged, "REQUIRES_PAYMENT_METHOD", "REQUIRES_PAYMENT_METHOD")
+        : new App.Modules.Common.GatewayBudgetExhaustedException("budget");
+  }
+
+  [Fact]
+  public async Task The_admin_payment_sync_answers_429_when_the_shared_budget_is_spent()
+  {
+    var app = new AutoReconcileKit.Monitor<AppOption>(new AppOption { AutoReconcile = AutoReconcileKit.Fast() });
+    var spent = new App.Modules.Payments.API.V1.PaymentSyncController(new SpendingSync(), new AutoReconcileKit.Budget { Left = 0 }, app, null!);
+    var refused = await spent.Sync(Guid.NewGuid(), CancellationToken.None);
+    (refused.Result as Microsoft.AspNetCore.Mvc.ObjectResult)!.StatusCode.Should().Be(429);
+
+    var open = new App.Modules.Payments.API.V1.PaymentSyncController(new SpendingSync(), new AutoReconcileKit.Budget { Left = 1 }, app, null!);
+    var ok = await open.Sync(Guid.NewGuid(), CancellationToken.None);
+    (ok.Result as Microsoft.AspNetCore.Mvc.ObjectResult)?.StatusCode.Should().NotBe(429);
   }
 }

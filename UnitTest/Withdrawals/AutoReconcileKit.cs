@@ -54,6 +54,12 @@ internal static class AutoReconcileKit
     public Task<Result<Unit>> Clear(string kind, Guid subjectId, CancellationToken ct = default) => inner.Clear(kind, subjectId, ct);
     public Task<Result<int>> Prune(DateTime paymentsCreatedAfter, CancellationToken ct = default) => inner.Prune(paymentsCreatedAfter, ct);
     public Task<Result<Unit>> GiveUp(string kind, Guid subjectId, DateTime at, CancellationToken ct = default) => inner.GiveUp(kind, subjectId, at, ct);
+    public async Task<Result<IReadOnlyList<AutoReconcileBackoff>>> GivenUp(string kind, int limit, CancellationToken ct = default)
+    {
+      var all = await inner.GivenUp(kind, 10_000, ct);
+      if (all.IsFailure()) return all;
+      return all.Get().Where(b => ids.Contains(b.SubjectId)).Take(limit).ToList();
+    }
   }
 
   // an in-memory call budget: unlimited unless told otherwise; counts takes, records pauses

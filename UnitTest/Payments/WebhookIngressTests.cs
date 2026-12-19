@@ -697,13 +697,9 @@ public class WebhookIngressTests
     protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
     {
       this.Calls.Add(targetMethod!.Name);
-      // what PaymentService does for an id it does not hold
-      return targetMethod.Name switch
-      {
-        nameof(IPaymentService.UpdateById) => Task.FromResult<Result<Payment?>>((Payment?)null),
-        nameof(IPaymentService.CompleteById) => Task.FromResult<Result<Payment>>(new NotFoundException(typeof(Payment), args![0]!.ToString()!)),
-        _ => throw new InvalidOperationException("Unexpected call " + targetMethod.Name),
-      };
+      return targetMethod.Name == nameof(IPaymentService.GetById)
+        ? Task.FromResult<Result<Payment?>>((Payment?)null)
+        : throw new InvalidOperationException("Unexpected call " + targetMethod.Name);
     }
   }
 
@@ -723,6 +719,6 @@ public class WebhookIngressTests
     var json = PaymentEvent(requestId);
     (await web.ProcessEvent(AirwallexEventAdapter.ParseWebhookEvent(json)!, "1", json, Sign("1", Encoding.UTF8.GetBytes(json))))
       .IsSuccess().Should().BeTrue("2xx: Airwallex must stop redelivering the other environment's event");
-    ((NoPaymentsProxy)(object)payments).Calls.Should().BeSubsetOf([nameof(IPaymentService.CompleteById)], "nothing but the (no-op) completion is tried");
+    ((NoPaymentsProxy)(object)payments).Calls.Should().BeSubsetOf([nameof(IPaymentService.GetById)], "never a completion or an update");
   }
 }

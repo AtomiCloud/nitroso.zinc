@@ -78,6 +78,7 @@ public static class WithdrawalMapper
       Legs = data.Legs.OrderBy(x => x.LegNo).Select(x => x.ToDomain()).ToArray(),
       PayoutReceipt = data.Flow == (byte)WithdrawalFlow.Pieces ? null : data.PayoutReceipt,
       PayoutEmailClaimedAt = data.PayoutEmailClaimedAt,
+      CardRefundEmailDueAt = data.CardRefundEmailDueAt,
       Record = data.ToRecord(),
       Complete = data.ToComplete(),
       Status = data.ToStatus(),
@@ -122,6 +123,7 @@ public static class WithdrawalMapper
     data.FinalFee = principal.FinalFee;
     data.PayoutReceipt = principal.Flow == WithdrawalFlow.Pieces ? null : principal.PayoutReceipt;
     data.PayoutEmailClaimedAt = principal.PayoutEmailClaimedAt;
+    data.CardRefundEmailDueAt = principal.CardRefundEmailDueAt;
     data.CompletedAt = principal.Complete?.CompletedAt;
     data.CompleterId = principal.Complete?.CompleterId;
     data.Note = principal.Complete?.Note;

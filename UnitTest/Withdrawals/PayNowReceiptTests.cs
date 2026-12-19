@@ -188,6 +188,7 @@ public class PayNowReceiptTests
     public Task<bool> SaveReceipt(Guid id, string transferId, string key) {
       if (Withdrawal.Principal.Status.Status != WithdrawStatus.Completed || Withdrawal.Principal.Payout!.PostSettlementFailure) return Task.FromResult(false);
       Withdrawal = Withdrawal with { Principal = Withdrawal.Principal with { PayoutReceipt = key } }; return Task.FromResult(true); }
+    public Task<IReadOnlyList<SettledCardRefund>> SettledCardRefunds(Guid id, int attempt) => Task.FromResult<IReadOnlyList<SettledCardRefund>>([]);
     public Task<bool> ClaimEmail(Guid id, string transferId)
     {
       if (Withdrawal.Principal.Status.Status != WithdrawStatus.Completed || Withdrawal.Principal.Payout!.PostSettlementFailure || Withdrawal.Principal.Payout.ConfirmationNumber != transferId || Withdrawal.Principal.PayoutEmailClaimedAt != null) return Task.FromResult(false);

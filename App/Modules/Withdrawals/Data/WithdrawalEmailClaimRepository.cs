@@ -25,7 +25,10 @@ public class WithdrawalEmailClaimRepository(MainDbContext db) : IWithdrawalEmail
     {
       // reuses the #87 column: one completed email per withdrawal, ever
       WithdrawalEmailKind.Completed => await db.Withdrawals
-        .Where(x => x.Id == id && x.PayoutEmailClaimedAt == null && x.Status == (byte)WithdrawStatus.Completed)
+        .Where(x => x.Id == id && x.PayoutEmailClaimedAt == null && x.Status == (byte)WithdrawStatus.Completed
+          // a legacy card refund row is only ever emailed when ITS completion transition stamped the marker:
+          // rows completed before the email existed have none and can never be claimed, by any caller
+          && (x.Method != (byte)WithdrawalMethod.CardRefund || x.CardRefundEmailDueAt != null))
         .ExecuteUpdateAsync(s => s.SetProperty(x => x.PayoutEmailClaimedAt, now)),
       WithdrawalEmailKind.PayNowDetailsRequired => await db.Withdrawals
         .Where(x => x.Id == id && x.PayNowDetailsEmailClaimedAt == null

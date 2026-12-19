@@ -10,6 +10,8 @@ using CSharp_Result;
 using Domain.Transaction;
 using Domain.Wallet;
 using Domain.Withdrawal;
+using App.StartUp.Email;
+using App.StartUp.Smtp;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -39,6 +41,10 @@ public class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres) : ICla
     // gateway-side outcome of a refund id; absent = in flight
     public Dictionary<string, PayoutOutcome> Outcomes { get; } = [];
 
+    // Completion emails: off unless a test asks, so the PayNow tests keep their old, email-free shape
+    public bool Emails { get; set; }
+    public MailBox Mail { get; } = new();
+
     public WithdrawalSettingsRecord Settings { get; } = new() { CardRefundEnabled = true, PayNowMode = PayNowMode.Enabled, SweepEnabled = false };
 
     private static IOptions<AppOption> Off => Options.Create(new AppOption { WalletPiecesEnabled = false });
@@ -54,6 +60,10 @@ public class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres) : ICla
         new WithdrawalRepository(db, NullLogger<WithdrawalRepository>.Instance), Wallets(db), Txs(db), Generator, Gateway,
         Manager(db), new App.Modules.Withdrawals.FeeCalculator(new FakeFees(PieceFixtures.TwoAndHalf)), Gateway,
         new WithdrawalRefundRepository(db, NullLogger<WithdrawalRefundRepository>.Instance), Gateway, new LegSettings(Settings),
+        settlementEffects: Emails ? new WithdrawalSettlementEffects(new WithdrawalPayoutDeliveryRepository(db), Gateway,
+          new PayNowPayoutReceipt(), new WithdrawalCompletedEmail(Mail, Mail, new MailMonitor<DomainOptions>(new())),
+          new MailMonitor<WithdrawalOption>(new()), NullLogger<WithdrawalSettlementEffects>.Instance,
+          new WithdrawalEmailService(Mail, Mail, new MailMonitor<DomainOptions>(new()), new WithdrawalEmailClaimRepository(db))) : null,
         payoutLock: new WithdrawalPayoutDeliveryRepository(db));
       return (svc, db);
     }
@@ -212,12 +222,41 @@ public class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres) : ICla
     }
   }
 
-  private async Task<Rig> NewRig()
+  // one mailbox standing in for the renderer and the SMTP client of every scope of a rig
+  private sealed class MailBox : IEmailRenderer, ISmtpClientFactory, ISmtpClient
+  {
+    public bool FailRender, FailSend;
+    public List<string> Rendered { get; } = [];
+    public List<SmtpEmailMessage> Messages { get; } = [];
+    public string Mailbox => "transactional";
+    public ISmtpClient Get(string mailbox) => this;
+    public Task<Result<string>> RenderEmail(string id, object variables)
+    {
+      if (FailRender) return Task.FromResult<Result<string>>(new IOException("template render failed"));
+      lock (Rendered) Rendered.Add(JsonSerializer.Serialize(variables, new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }));
+      return Task.FromResult<Result<string>>("<p>Refunded</p>");
+    }
+    public Task<Result<Unit>> SendAsync(SmtpEmailMessage email, CancellationToken cancellationToken = default)
+    {
+      if (FailSend) return Task.FromResult<Result<Unit>>(new IOException("smtp down"));
+      lock (Messages) Messages.Add(email);
+      return Task.FromResult<Result<Unit>>(new Unit());
+    }
+  }
+
+  private sealed class MailMonitor<T>(T value) : IOptionsMonitor<T>
+  {
+    public T CurrentValue => value;
+    public T Get(string? name) => value;
+    public IDisposable? OnChange(Action<T, string?> listener) => null;
+  }
+
+  private async Task<Rig> NewRig(bool optIn = true, bool hasEmail = true)
   {
     await using var db = postgres.Context();
     var wallet = Guid.NewGuid();
     var user = $"legacy-{wallet:N}";
-    db.Users.Add(new UserData { Id = user, Username = user });
+    db.Users.Add(new UserData { Id = user, Username = user, Email = hasEmail ? $"{user}@example.com" : null, EmailNotifications = optIn });
     db.Users.Add(new UserData { Id = $"admin-{wallet:N}", Username = $"admin-{wallet:N}" });
     db.Wallets.Add(new WalletData { Id = wallet, UserId = user });
     await db.SaveChangesAsync();
@@ -571,6 +610,183 @@ public class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres) : ICla
     Rig.Ok(await rig.Run(s => s.Reconcile(w.Id))).Status.Status.Should().Be(WithdrawStatus.Completed);
     (await rig.Books()).Should().Be((10m, 0m));
     rig.Gateway.RefundCalls.Should().ContainSingle();
+  }
+
+  // ------------------------------------------------------------ completion email (card refund)
+
+  private const string AirwallexNote = "shows on your statement as AIRWALLEX";
+
+  // a two-card withdrawal, approved, with every refund settled at the gateway; nothing delivered yet
+  private async Task<(Rig Rig, WithdrawalPrincipal W)> ApprovedTwoCard(bool optIn = true, bool hasEmail = true)
+  {
+    var rig = await NewRig(optIn, hasEmail);
+    rig.Emails = true;
+    await rig.Card(60);
+    await rig.Card(40);
+    var w = await rig.CreateCard(100); // net 97.50 -> 60 + 37.50
+    rig.UseListing();
+    Rig.Ok(await rig.Run(s => s.Approve(w.Id)));
+    foreach (var i in new[] { 0, 1 })
+    {
+      rig.Outcomes[RefundId(w.Id, 1, i)] = PayoutOutcome.Settled;
+      rig.Gateway.RefundStatuses[RefundId(w.Id, 1, i)] = new RefundStatus
+      {
+        Outcome = PayoutOutcome.Settled, ConfirmationNumber = RefundId(w.Id, 1, i), AcquirerReferenceNumber = null, GatewayStatus = "SETTLED",
+      };
+    }
+    return (rig, w);
+  }
+
+  [LocalPostgresFact]
+  public async Task Webhook_settle_of_the_last_card_refund_emails_the_customer_once()
+  {
+    var (rig, w) = await ApprovedTwoCard();
+
+    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-0", RefundId(w.Id, 1, 0), 1)));
+    rig.Mail.Messages.Should().BeEmpty("a partial settlement completes nothing");
+    var done = Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-1", RefundId(w.Id, 1, 1), 1)));
+    done.Status.Status.Should().Be(WithdrawStatus.Completed);
+
+    var mail = rig.Mail.Messages.Should().ContainSingle().Subject;
+    mail.To.Should().Be($"{rig.User}@example.com");
+    var vars = rig.Mail.Rendered.Should().ContainSingle().Subject;
+    vars.Should().Contain("Visa •••• 4242").And.Contain("\"60.00\"").And.Contain("\"37.50\"").And.Contain(AirwallexNote)
+      .And.Contain("\"fee\":\"2.50\"").And.Contain("\"total\":\"97.50\"").And.Contain("\"gross\":\"100.00\"");
+    var row = await rig.Read(w.Id);
+    row.PayoutEmailClaimedAt.Should().NotBeNull();
+    row.CardRefundEmailDueAt.Should().NotBeNull();
+    (await rig.Books()).Should().Be((0m, 0m));
+
+    // duplicate deliveries of either settled event, and a second reconcile, send nothing more
+    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-1", RefundId(w.Id, 1, 1), 1)));
+    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-0", RefundId(w.Id, 1, 0), 1)));
+    (await rig.Run(s => s.Reconcile(w.Id))).IsFailure().Should().BeTrue("a Completed card withdrawal is not reconciled");
+    rig.Mail.Messages.Should().ContainSingle();
+  }
+
+  [LocalPostgresFact]
+  public async Task Reconcile_that_settles_the_card_refunds_emails_the_customer_once()
+  {
+    var (rig, w) = await ApprovedTwoCard();
+
+    Rig.Ok(await rig.Run(s => s.Reconcile(w.Id))).Status.Status.Should().Be(WithdrawStatus.Completed);
+
+    rig.Mail.Messages.Should().ContainSingle();
+    rig.Mail.Rendered.Single().Should().Contain(AirwallexNote).And.Contain("\"total\":\"97.50\"");
+    // the webhooks that arrive after the sweep are duplicates
+    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-0", RefundId(w.Id, 1, 0), 1)));
+    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-1", RefundId(w.Id, 1, 1), 1)));
+    rig.Mail.Messages.Should().ContainSingle();
+  }
+
+  [LocalPostgresFact]
+  public async Task Concurrent_duplicate_settles_send_one_email()
+  {
+    var (rig, w) = await ApprovedTwoCard();
+    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-0", RefundId(w.Id, 1, 0), 1)));
+
+    // racing deliveries: the RepeatableRead write aborts the losers (the gateway redelivers them)
+    await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Task.Run(async () =>
+    {
+      try { await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-1", RefundId(w.Id, 1, 1), 1)); }
+      catch (InvalidOperationException) { /* serialization failure: this delivery lost the race */ }
+    })));
+    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-1", RefundId(w.Id, 1, 1), 1)));
+
+    (await rig.Read(w.Id)).Status.Status.Should().Be(WithdrawStatus.Completed);
+    rig.Mail.Messages.Should().ContainSingle();
+    (await rig.Books()).Should().Be((0m, 0m));
+  }
+
+  [LocalPostgresFact]
+  public async Task An_opted_out_or_addressless_customer_completes_without_an_email()
+  {
+    foreach (var (optIn, hasEmail) in new[] { (false, true), (true, false) })
+    {
+      var (rig, w) = await ApprovedTwoCard(optIn, hasEmail);
+      Rig.Ok(await rig.Run(s => s.Reconcile(w.Id))).Status.Status.Should().Be(WithdrawStatus.Completed);
+      rig.Mail.Messages.Should().BeEmpty();
+      (await rig.Read(w.Id)).PayoutEmailClaimedAt.Should().BeNull();
+      (await rig.Books()).Should().Be((0m, 0m));
+    }
+  }
+
+  [LocalPostgresFact]
+  public async Task An_email_failure_never_rolls_back_the_completion()
+  {
+    var (rig, w) = await ApprovedTwoCard();
+    rig.Mail.FailSend = true;
+
+    var done = Rig.Ok(await rig.Run(s => s.Reconcile(w.Id)));
+
+    done.Status.Status.Should().Be(WithdrawStatus.Completed);
+    (await rig.Read(w.Id)).Status.Status.Should().Be(WithdrawStatus.Completed);
+    (await rig.Books()).Should().Be((0m, 0m), "the reserve is collected whatever the mail server does");
+    (await rig.Fragments(w.Id)).Should().OnlyContain(f => f.Status == (byte)RefundFragmentStatus.Settled);
+    rig.Mail.Messages.Should().BeEmpty();
+  }
+
+  [LocalPostgresFact]
+  public async Task A_template_failure_leaves_the_claim_free_and_a_redelivered_settle_retries_once()
+  {
+    var (rig, w) = await ApprovedTwoCard();
+    rig.Mail.FailRender = true;
+    Rig.Ok(await rig.Run(s => s.Reconcile(w.Id))).Status.Status.Should().Be(WithdrawStatus.Completed);
+    rig.Mail.Messages.Should().BeEmpty();
+    (await rig.Read(w.Id)).PayoutEmailClaimedAt.Should().BeNull();
+
+    rig.Mail.FailRender = false;
+    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-1", RefundId(w.Id, 1, 1), 1)));
+    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-1", RefundId(w.Id, 1, 1), 1)));
+
+    rig.Mail.Messages.Should().ContainSingle();
+    (await rig.Books()).Should().Be((0m, 0m));
+  }
+
+  [LocalPostgresFact]
+  public async Task A_card_withdrawal_completed_before_the_deploy_is_never_emailed_by_anything()
+  {
+    var (rig, w) = await ApprovedTwoCard();
+    rig.Emails = false; // complete it as the previous release did: no email, no marker owed
+    Rig.Ok(await rig.Run(s => s.Reconcile(w.Id))).Status.Status.Should().Be(WithdrawStatus.Completed);
+    await rig.Execute($"UPDATE \"Withdrawals\" SET \"CardRefundEmailDueAt\" = NULL WHERE \"Id\" = {w.Id}");
+    rig.Emails = true;
+    rig.Mail.Messages.Clear();
+
+    // duplicate settled webhooks, a reconcile, the admin regenerate endpoint, a direct delivery and a raw claim
+    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-1", RefundId(w.Id, 1, 1), 1)));
+    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-0", RefundId(w.Id, 1, 0), 1)));
+    (await rig.Run(s => s.Reconcile(w.Id))).IsFailure().Should().BeTrue();
+    var (svc, db) = rig.Build();
+    await using (db)
+    {
+      var effects = new WithdrawalSettlementEffects(new WithdrawalPayoutDeliveryRepository(db), rig.Gateway, new PayNowPayoutReceipt(),
+        new WithdrawalCompletedEmail(rig.Mail, rig.Mail, new MailMonitor<DomainOptions>(new())), new MailMonitor<WithdrawalOption>(new()),
+        NullLogger<WithdrawalSettlementEffects>.Instance,
+        new WithdrawalEmailService(rig.Mail, rig.Mail, new MailMonitor<DomainOptions>(new()), new WithdrawalEmailClaimRepository(db)));
+      (await effects.Regenerate(w.Id)).IsFailure().Should().BeTrue();
+      await effects.TryDeliver(w.Id);
+      (await new WithdrawalEmailClaimRepository(db).Claim(w.Id, WithdrawalEmailKind.Completed)).Should().BeFalse();
+    }
+
+    rig.Mail.Messages.Should().BeEmpty();
+    rig.Mail.Rendered.Should().BeEmpty();
+    var row = await rig.Read(w.Id);
+    row.PayoutEmailClaimedAt.Should().BeNull();
+    row.CardRefundEmailDueAt.Should().BeNull();
+    (await rig.Books()).Should().Be((0m, 0m), "and none of it moved money again");
+  }
+
+  [LocalPostgresFact]
+  public async Task PayNow_completion_never_stamps_the_card_marker()
+  {
+    var rig = await NewRig();
+    await rig.PayNowDeposit(50);
+    var w = Rig.Ok(await rig.CreatePayNow(50));
+    Rig.Ok(await rig.Run(s => s.Approve(w.Id)));
+    Rig.Ok(await rig.Run(s => s.CompletePayout(w.Id, LegGateway.TransferId($"{w.Id}-1"), 1)));
+
+    (await rig.Read(w.Id)).CardRefundEmailDueAt.Should().BeNull();
   }
 
   [LocalPostgresFact]

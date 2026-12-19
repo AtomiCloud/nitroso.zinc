@@ -1,6 +1,7 @@
 using App.Modules.Common;
 using App.StartUp.Options;
 using CSharp_Result;
+using Domain.Payment;
 using Domain.Withdrawal;
 using Microsoft.Extensions.Options;
 
@@ -68,6 +69,7 @@ public class ReconcileWorker(
       ItemSpacingMs = Math.Clamp(o.ItemSpacingMs, 0, 10000),
       FreeMisses = Math.Clamp(o.FreeMisses, 0, 100),
       MaxBackoffMinutes = Math.Clamp(o.MaxBackoffMinutes, 1, 1440),
+      DepositMaxAgeHours = Math.Clamp(o.DepositMaxAgeHours, 1, 720),
     };
   }
 
@@ -91,26 +93,37 @@ public class ReconcileWorker(
       return;
     }
     var store = services.GetRequiredService<IAutoReconcileStore>();
-    var pruned = await store.Prune(ct);
+    var interval = TimeSpan.FromSeconds(EffectiveIntervalSeconds(o));
+    var now = this.Now;
+    var depositsFrom = now - TimeSpan.FromHours(o.DepositMaxAgeHours);
+    var pruned = await store.Prune(depositsFrom, ct);
     if (pruned.IsFailure())
       logger.LogWarning("Automatic reconcile could not prune settled backoffs ({Failure}); continuing", pruned.FailureOrDefault().GetType().Name);
 
-    var interval = TimeSpan.FromSeconds(EffectiveIntervalSeconds(o));
-    var now = this.Now;
-    var due = await store.Due(now - TimeSpan.FromSeconds(o.MinAgeSeconds), now, CycleCap(o), ct);
-    if (due.IsFailure())
+    // deposits first (a customer is waiting for the credit), then payouts, inside ONE cycle cap
+    var cap = CycleCap(o);
+    var sentBefore = now - TimeSpan.FromSeconds(o.MinAgeSeconds);
+    var ids = new List<(string Kind, Guid Id)>();
+    var deposits = await store.DuePayments(depositsFrom, sentBefore, now, cap, ct);
+    if (deposits.IsFailure())
+      logger.LogError("Automatic reconcile could not list open deposits ({Failure}); payouts still run", deposits.FailureOrDefault().GetType().Name);
+    else
+      ids.AddRange(deposits.Get().Select(id => (AutoReconcileKinds.Payment, id)));
+    if (ids.Count < cap)
     {
-      logger.LogError("Automatic reconcile could not list in-flight withdrawals ({Failure}); retrying next cycle", due.FailureOrDefault().GetType().Name);
-      return;
+      var due = await store.Due(sentBefore, now, cap - ids.Count, ct);
+      if (due.IsFailure())
+        logger.LogError("Automatic reconcile could not list in-flight withdrawals ({Failure}); retrying next cycle", due.FailureOrDefault().GetType().Name);
+      else
+        ids.AddRange(due.Get().Select(id => (AutoReconcileKinds.Withdrawal, id)));
     }
-    var ids = due.Get();
     if (ids.Count == 0) return;
 
     var budget = interval * 0.8;
     var clock = global::System.Diagnostics.Stopwatch.StartNew();
     var tally = new Dictionary<string, int>();
     var looked = 0;
-    foreach (var id in ids)
+    foreach (var (kind, id) in ids)
     {
       ct.ThrowIfCancellationRequested();
       if (looked > 0)
@@ -124,10 +137,12 @@ public class ReconcileWorker(
           await this.delay(TimeSpan.FromMilliseconds(o.ItemSpacingMs), ct);
       }
       looked++;
-      var outcome = await this.One(id, store, o, now, ct);
+      var outcome = kind == AutoReconcileKinds.Payment
+        ? "deposit_" + await this.OnePayment(id, store, o, now, ct)
+        : await this.One(id, store, o, now, ct);
       tally[outcome] = tally.GetValueOrDefault(outcome) + 1;
     }
-    logger.LogInformation("Automatic reconcile looked at {Looked} of {Due} in-flight withdrawal(s): {Tally}",
+    logger.LogInformation("Automatic reconcile looked at {Looked} of {Due} open deposit(s) / in-flight withdrawal(s): {Tally}",
       looked, ids.Count, string.Join(", ", tally.OrderBy(t => t.Key).Select(t => $"{t.Key}={t.Value}")));
   }
 
@@ -138,7 +153,7 @@ public class ReconcileWorker(
     var before = await this.Read(id);
     if (before is { } b && !AutoReconcilePolicy.InFlight(b))
     {
-      await store.Clear(id, ct);
+      await store.Clear(AutoReconcileKinds.Withdrawal, id, ct);
       return "gone";
     }
 
@@ -157,14 +172,14 @@ public class ReconcileWorker(
     if (after is { } a && !AutoReconcilePolicy.InFlight(a))
     {
       logger.LogInformation("Automatic reconcile: Withdrawal {WithdrawalId} left flight, now {Status}", id, a.Status.Status);
-      await store.Clear(id, ct);
+      await store.Clear(AutoReconcileKinds.Withdrawal, id, ct);
       return "settled";
     }
     if (result.IsSuccess() && before != null && after != null
         && AutoReconcilePolicy.Fingerprint(before) != AutoReconcilePolicy.Fingerprint(after))
     {
       // it moved (e.g. one leg of several settled): back to the normal cadence
-      await store.Clear(id, ct);
+      await store.Clear(AutoReconcileKinds.Withdrawal, id, ct);
       return "moved";
     }
 
@@ -172,21 +187,50 @@ public class ReconcileWorker(
     if (result.IsFailure())
       // by TYPE only: messages can carry gateway bodies or row data
       logger.LogWarning("Automatic reconcile of Withdrawal {WithdrawalId} failed ({Failure}); backing off", id, result.FailureOrDefault().GetType().Name);
-    await this.Miss(id, kind, store, o, cycleStart, ct);
+    await this.Miss(AutoReconcileKinds.Withdrawal, id, kind, store, o, cycleStart, ct);
     return kind;
   }
 
-  private async Task Miss(Guid id, string kind, IAutoReconcileStore store, AutoReconcileOption o, DateTime cycleStart, CancellationToken ct)
+  // One open deposit, in its own scope: one intent GET, then the payment_intent webhook's own path
+  // (IPaymentReconcileService, not audited, like the webhook). credited / updated / not open any more clear
+  // the backoff; anything else (still unpaid at the gateway, not found, a failed read) backs off.
+  private async Task<string> OnePayment(Guid id, IAutoReconcileStore store, AutoReconcileOption o, DateTime cycleStart, CancellationToken ct)
   {
-    var prior = await store.Get(id, ct);
+    Result<PaymentSyncResult> result;
+    try
+    {
+      await using var scope = scopeFactory.CreateAsyncScope();
+      result = await scope.ServiceProvider.GetRequiredService<IPaymentReconcileService>().SyncOne(id, audited: false, ct);
+    }
+    catch (Exception e) when (e is not OperationCanceledException)
+    {
+      result = e;
+    }
+    if (result.IsSuccess() && result.Get().Outcome is PaymentSyncOutcome.Credited or PaymentSyncOutcome.AlreadyCredited or PaymentSyncOutcome.Updated)
+    {
+      var r = result.Get();
+      logger.LogInformation("Automatic reconcile: Payment {PaymentId} is {Status} at the gateway ({Outcome})", id, r.GatewayStatus, r.Outcome);
+      await store.Clear(AutoReconcileKinds.Payment, id, ct);
+      return r.Outcome == PaymentSyncOutcome.Credited ? "credited" : "updated";
+    }
+    if (result.IsFailure())
+      logger.LogWarning("Automatic reconcile of Payment {PaymentId} failed ({Failure}); backing off", id, result.FailureOrDefault().GetType().Name);
+    var kind = result.IsFailure() ? AutoReconcileOutcomes.Error : AutoReconcileOutcomes.InFlight;
+    await this.Miss(AutoReconcileKinds.Payment, id, kind, store, o, cycleStart, ct);
+    return kind;
+  }
+
+  private async Task Miss(string subjectKind, Guid id, string kind, IAutoReconcileStore store, AutoReconcileOption o, DateTime cycleStart, CancellationToken ct)
+  {
+    var prior = await store.Get(subjectKind, id, ct);
     var misses = (prior.IsSuccess() ? prior.Get()?.Misses ?? 0 : 0) + 1;
     var interval = TimeSpan.FromSeconds(EffectiveIntervalSeconds(o));
     var wait = AutoReconcilePolicy.Delay(misses, interval, o.FreeMisses, TimeSpan.FromMinutes(o.MaxBackoffMinutes));
     // anchored to the CYCLE start (not this item's time) and a little earlier than the wait, so the cycle
     // that comes round after it — as soon as the shared min gap, interval x (1 - jitter) — still finds it due
-    var saved = await store.Save(new AutoReconcileBackoff(id, misses, cycleStart + wait - interval * 0.2, kind, this.Now), ct);
+    var saved = await store.Save(new AutoReconcileBackoff(subjectKind, id, misses, cycleStart + wait - interval * 0.2, kind, this.Now), ct);
     if (saved.IsFailure())
-      logger.LogWarning("Automatic reconcile could not save the backoff of Withdrawal {WithdrawalId} ({Failure})", id, saved.FailureOrDefault().GetType().Name);
+      logger.LogWarning("Automatic reconcile could not save the backoff of {Kind} {SubjectId} ({Failure})", subjectKind, id, saved.FailureOrDefault().GetType().Name);
   }
 
   // a fresh scope per read: never a DbContext the reconcile just used

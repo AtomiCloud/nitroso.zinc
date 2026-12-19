@@ -207,6 +207,12 @@ public record AirwallexPaymentIntentRes
   [JsonPropertyName("captured_amount")]
   public decimal CapturedAmount { get; set; }
 
+  [JsonPropertyName("amount")]
+  public decimal? Amount { get; set; }
+
+  [JsonPropertyName("currency")]
+  public string? Currency { get; set; }
+
   [JsonPropertyName("latest_payment_attempt")]
   public AirwallexPaymentAttemptRes? LatestPaymentAttempt { get; set; }
 }

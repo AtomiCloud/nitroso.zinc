@@ -181,6 +181,12 @@
           "format": "int32",
           "maximum": 1440.0,
           "minimum": 1.0
+        },
+        "DepositMaxAgeHours": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 720.0,
+          "minimum": 1.0
         }
       }
     },

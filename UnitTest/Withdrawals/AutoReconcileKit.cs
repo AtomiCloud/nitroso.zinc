@@ -40,10 +40,24 @@ internal static class AutoReconcileKit
       return all.Get().Where(ids.Contains).Take(limit).ToList();
     }
 
-    public Task<Result<AutoReconcileBackoff?>> Get(Guid withdrawalId, CancellationToken ct = default) => inner.Get(withdrawalId, ct);
+    public async Task<Result<IReadOnlyList<Guid>>> DuePayments(DateTime createdAfter, DateTime createdBefore, DateTime now, int limit, CancellationToken ct = default)
+    {
+      Interlocked.Increment(ref tally.Lists);
+      var all = await inner.DuePayments(createdAfter, createdBefore, now, 10_000, ct);
+      if (all.IsFailure()) return all;
+      return all.Get().Where(ids.Contains).Take(limit).ToList();
+    }
+
+    public Task<Result<AutoReconcileBackoff?>> Get(string kind, Guid subjectId, CancellationToken ct = default) => inner.Get(kind, subjectId, ct);
     public Task<Result<Unit>> Save(AutoReconcileBackoff backoff, CancellationToken ct = default) => inner.Save(backoff, ct);
-    public Task<Result<Unit>> Clear(Guid withdrawalId, CancellationToken ct = default) => inner.Clear(withdrawalId, ct);
-    public Task<Result<int>> Prune(CancellationToken ct = default) => inner.Prune(ct);
+    public Task<Result<Unit>> Clear(string kind, Guid subjectId, CancellationToken ct = default) => inner.Clear(kind, subjectId, ct);
+    public Task<Result<int>> Prune(DateTime paymentsCreatedAfter, CancellationToken ct = default) => inner.Prune(paymentsCreatedAfter, ct);
+  }
+
+  private sealed class OwnedPayments(Domain.Payment.IPaymentReconcileService svc, IAsyncDisposable db) : IAsyncDisposable
+  {
+    public Domain.Payment.IPaymentReconcileService Svc { get; } = svc;
+    public ValueTask DisposeAsync() => db.DisposeAsync();
   }
 
   private sealed class Owned(IWithdrawalService svc, IAsyncDisposable db) : IAsyncDisposable
@@ -62,7 +76,8 @@ internal static class AutoReconcileKit
 
   // build(): one scope's WithdrawalService and the DbContext it owns
   public static Built Worker(Func<MainDbContext> context, Func<(IWithdrawalService Svc, IAsyncDisposable Db)> build,
-    IReadOnlyCollection<Guid> only, AutoReconcileOption? options = null, bool realLock = false)
+    IReadOnlyCollection<Guid> only, AutoReconcileOption? options = null, bool realLock = false,
+    Func<(Domain.Payment.IPaymentReconcileService Svc, IAsyncDisposable Db)>? payments = null)
   {
     var tally = new Tally();
     var fake = realLock ? null : new BackgroundJobTests.FakeLock();
@@ -70,6 +85,8 @@ internal static class AutoReconcileKit
       .AddScoped(_ => context())
       .AddScoped(_ => { var (svc, db) = build(); return new Owned(svc, db); })
       .AddScoped(sp => sp.GetRequiredService<Owned>().Svc)
+      .AddScoped(_ => { var (svc, db) = payments!(); return new OwnedPayments(svc, db); })
+      .AddScoped(sp => sp.GetRequiredService<OwnedPayments>().Svc)
       .AddScoped<IAutoReconcileStore>(sp =>
       {
         var real = new AutoReconcileRepository(sp.GetRequiredService<MainDbContext>(), NullLogger<AutoReconcileRepository>.Instance);
@@ -93,9 +110,9 @@ internal static class AutoReconcileKit
     if (b.Lock != null) b.Lock.DbNow = b.Lock.DbNow.Add(by ?? TimeSpan.FromMinutes(2));
   }
 
-  public static async Task<AutoReconcileBackoff?> Backoff(MainDbContext db, Guid id)
+  public static async Task<AutoReconcileBackoff?> Backoff(MainDbContext db, Guid id, string kind = AutoReconcileKinds.Withdrawal)
   {
-    var r = await new AutoReconcileRepository(db, NullLogger<AutoReconcileRepository>.Instance).Get(id);
+    var r = await new AutoReconcileRepository(db, NullLogger<AutoReconcileRepository>.Instance).Get(kind, id);
     r.IsSuccess().Should().BeTrue();
     return r.Get();
   }

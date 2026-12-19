@@ -14,7 +14,7 @@ using Npgsql.EntityFrameworkCore.PostgreSQL.Metadata;
 namespace App.Migrations
 {
     [DbContext(typeof(MainDbContext))]
-    [Migration("20261219060804_AddAutoReconcileBackoffs")]
+    [Migration("20261219070245_AddAutoReconcileBackoffs")]
     partial class AddAutoReconcileBackoffs
     {
         /// <inheritdoc />
@@ -1458,8 +1458,11 @@ namespace App.Migrations
 
             modelBuilder.Entity("App.Modules.Withdrawals.Data.AutoReconcileBackoffData", b =>
                 {
-                    b.Property<Guid>("WithdrawalId")
-                        .ValueGeneratedOnAdd()
+                    b.Property<string>("Kind")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<Guid>("SubjectId")
                         .HasColumnType("uuid");
 
                     b.Property<string>("LastOutcome")
@@ -1476,7 +1479,7 @@ namespace App.Migrations
                     b.Property<DateTime>("UpdatedAt")
                         .HasColumnType("timestamp with time zone");
 
-                    b.HasKey("WithdrawalId");
+                    b.HasKey("Kind", "SubjectId");
 
                     b.ToTable("AutoReconcileBackoffs");
                 });

@@ -164,7 +164,7 @@ public partial class LegacyWithdrawalLiveTests
     lookups().Should().Be(1);
 
     // once due again and the gateway answers PAID, it settles and the backoff is gone
-    await rig.Execute($"UPDATE \"AutoReconcileBackoffs\" SET \"NextAttemptAt\" = {DateTime.UtcNow.AddMinutes(-1)} WHERE \"WithdrawalId\" = {w.Id}");
+    await rig.Execute($"UPDATE \"AutoReconcileBackoffs\" SET \"NextAttemptAt\" = {DateTime.UtcNow.AddMinutes(-1)} WHERE \"SubjectId\" = {w.Id}");
     Paid(rig, w.Id, transfer);
     rig.Gateway.PayoutStatusAnswer = null;
     lookups = CountLookups(rig);
@@ -187,7 +187,7 @@ public partial class LegacyWithdrawalLiveTests
     var waits = new List<TimeSpan>();
     for (var i = 0; i < 4; i++)
     {
-      await rig.Execute($"UPDATE \"AutoReconcileBackoffs\" SET \"NextAttemptAt\" = {DateTime.UtcNow.AddMinutes(-1)} WHERE \"WithdrawalId\" = {w.Id}");
+      await rig.Execute($"UPDATE \"AutoReconcileBackoffs\" SET \"NextAttemptAt\" = {DateTime.UtcNow.AddMinutes(-1)} WHERE \"SubjectId\" = {w.Id}");
       auto.NextCycle();
       var at = DateTime.UtcNow;
       (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
@@ -307,7 +307,7 @@ public partial class LegacyWithdrawalLiveTests
       (await rig.Read(w.Id)).Status.Status.Should().Be(WithdrawStatus.Processing, "the card path only TRIES the send lock");
     }
 
-    await rig.Execute($"UPDATE \"AutoReconcileBackoffs\" SET \"NextAttemptAt\" = {DateTime.UtcNow.AddMinutes(-1)} WHERE \"WithdrawalId\" = {w.Id}");
+    await rig.Execute($"UPDATE \"AutoReconcileBackoffs\" SET \"NextAttemptAt\" = {DateTime.UtcNow.AddMinutes(-1)} WHERE \"SubjectId\" = {w.Id}");
     auto.NextCycle();
     (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
     (await rig.Read(w.Id)).Status.Status.Should().Be(WithdrawStatus.Completed);

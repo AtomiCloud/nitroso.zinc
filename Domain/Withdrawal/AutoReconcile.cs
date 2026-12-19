@@ -13,8 +13,16 @@ namespace Domain.Withdrawal;
 // 6-hourly sweep and the admin refresh, whose cap is tuned for a 6 h cadence (8 strikes = 2 days, not 8
 // minutes); the path's evidence- and time-based rules (a proven failure, a stuck return) apply as for a webhook.
 
-// A withdrawal the worker has looked at without seeing it move, and when it may look again.
-public record AutoReconcileBackoff(Guid WithdrawalId, int Misses, DateTime NextAttemptAt, string LastOutcome, DateTime UpdatedAt);
+// A withdrawal (or deposit) the worker has looked at without seeing it move, and when it may look again.
+public record AutoReconcileBackoff(string Kind, Guid SubjectId, int Misses, DateTime NextAttemptAt, string LastOutcome, DateTime UpdatedAt);
+
+// what a backoff row is about
+public static class AutoReconcileKinds
+{
+  public const string Withdrawal = "withdrawal";
+  // a deposit: a Payment whose intent may have succeeded without its webhook reaching us
+  public const string Payment = "payment";
+}
 
 public static class AutoReconcileOutcomes
 {
@@ -24,21 +32,27 @@ public static class AutoReconcileOutcomes
   public const string Error = "error";
 }
 
-// Shared state of the worker (all pods): which withdrawals are due, and each one's backoff.
+// Shared state of the worker (all pods): which withdrawals / deposits are due, and each one's backoff.
 public interface IAutoReconcileStore
 {
   // In-flight withdrawals whose payout was sent at or before `sentBefore` and whose backoff (if any)
   // is due at `now`: never-looked-at first, then the least recently looked at. At most `limit`.
   Task<Result<IReadOnlyList<Guid>>> Due(DateTime sentBefore, DateTime now, int limit, CancellationToken ct = default);
 
-  Task<Result<AutoReconcileBackoff?>> Get(Guid withdrawalId, CancellationToken ct = default);
+  // Open deposits: payments not SUCCEEDED / CANCELLED, never credited (no Deposit ledger row, no credit
+  // marker), created inside [createdAfter, createdBefore], whose backoff (if any) is due. Same order.
+  Task<Result<IReadOnlyList<Guid>>> DuePayments(DateTime createdAfter, DateTime createdBefore, DateTime now, int limit,
+    CancellationToken ct = default);
+
+  Task<Result<AutoReconcileBackoff?>> Get(string kind, Guid subjectId, CancellationToken ct = default);
 
   Task<Result<Unit>> Save(AutoReconcileBackoff backoff, CancellationToken ct = default);
 
-  Task<Result<Unit>> Clear(Guid withdrawalId, CancellationToken ct = default);
+  Task<Result<Unit>> Clear(string kind, Guid subjectId, CancellationToken ct = default);
 
-  // drops the backoff of every withdrawal that is no longer in flight (settled by a webhook, an admin, ...)
-  Task<Result<int>> Prune(CancellationToken ct = default);
+  // drops the backoff of every withdrawal no longer in flight and of every payment no longer open (or
+  // created before paymentsCreatedAfter: past the deposit window, never looked at again)
+  Task<Result<int>> Prune(DateTime paymentsCreatedAfter, CancellationToken ct = default);
 }
 
 public static class AutoReconcilePolicy

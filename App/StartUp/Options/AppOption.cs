@@ -40,7 +40,8 @@ public class AppOption
 }
 
 // App:AutoReconcile — the ReconcileWorker. One pod runs a cycle every IntervalSeconds (fleet-wide), looking
-// at in-flight payouts sent at least MinAgeSeconds ago (the webhook and the approve get the first go), at
+// first at open deposits (created MinAgeSeconds .. DepositMaxAgeHours ago, never credited), then at in-flight
+// payouts sent at least MinAgeSeconds ago (the webhook and the approve get the first go), at
 // most MaxPerRun per cycle and MaxPerMinute per minute, ItemSpacingMs apart. A payout that keeps answering
 // "still in flight" is looked at less often: FreeMisses looks at the normal cadence, then doubling up to
 // MaxBackoffMinutes. Out-of-range values are clamped by the worker (nested options are not annotation-validated).
@@ -68,4 +69,8 @@ public class AutoReconcileOption
 
   [Range(1, 1440)]
   public int MaxBackoffMinutes { get; set; } = 30;
+
+  // deposits: payment intents older than this are never looked at again (Airwallex intents expire)
+  [Range(1, 720)]
+  public int DepositMaxAgeHours { get; set; } = 72;
 }

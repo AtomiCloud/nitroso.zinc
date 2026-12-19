@@ -213,8 +213,11 @@ public static class DomainServices
     s.AddScoped<ILateSettlementWatch, LateSettlementWatchRepository>();
     s.AddHostedService<LateSettlementWatchWorker>();
 
-    // automatic reconcile of in-flight payouts every ~minute (App:AutoReconcile): the webhook's safety net
+    // automatic reconcile of in-flight payouts and open deposits every ~minute (App:AutoReconcile): the
+    // webhooks' safety net. Deposits: one intent GET, then the payment_intent webhook's own credit path.
     s.AddScoped<IAutoReconcileStore, AutoReconcileRepository>();
+    s.AddScoped<IPaymentIntentReader, App.Modules.Payments.Airwallex.AirwallexPaymentIntentReader>();
+    s.AddScoped<IPaymentReconcileService, PaymentReconcileService>().AutoTrace<IPaymentReconcileService>();
     s.AddHostedService<ReconcileWorker>();
 
     // Admin-triggered historic-refund reconciliation. Deliberately NOT a

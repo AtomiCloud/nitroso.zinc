@@ -36,8 +36,9 @@ App:
   Version: 1.0.0
   EnableSwagger: true
   GenerateConfig: false
-  # automatic reconcile of in-flight payouts (ReconcileWorker): one pod per
-  # cycle, payouts sent >= MinAgeSeconds ago, <= MaxPerRun per cycle and
+  # automatic reconcile of open deposits (never credited, created
+  # MinAgeSeconds..DepositMaxAgeHours ago; checked first) and in-flight payouts
+  # (ReconcileWorker): one pod per cycle, payouts sent >= MinAgeSeconds ago, <= MaxPerRun per cycle and
   # MaxPerMinute per minute, ItemSpacingMs apart; a payout still in flight is
   # looked at FreeMisses times at the normal cadence, then 2, 4, ... minutes up
   # to MaxBackoffMinutes. Never counts strikes or parks (tin's sweep does).
@@ -50,6 +51,7 @@ App:
     ItemSpacingMs: 250
     FreeMisses: 3
     MaxBackoffMinutes: 30
+    DepositMaxAgeHours: 72
 Swagger:
   Title: Lapras Nitroso Zinc API
   Description: 'Nitroso-Zinc: API for BunnyBooker'

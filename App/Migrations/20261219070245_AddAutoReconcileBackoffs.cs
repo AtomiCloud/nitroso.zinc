@@ -15,7 +15,8 @@ namespace App.Migrations
                 name: "AutoReconcileBackoffs",
                 columns: table => new
                 {
-                    WithdrawalId = table.Column<Guid>(type: "uuid", nullable: false),
+                    Kind = table.Column<string>(type: "character varying(16)", maxLength: 16, nullable: false),
+                    SubjectId = table.Column<Guid>(type: "uuid", nullable: false),
                     Misses = table.Column<int>(type: "integer", nullable: false),
                     NextAttemptAt = table.Column<DateTime>(type: "timestamp with time zone", nullable: false),
                     LastOutcome = table.Column<string>(type: "character varying(32)", maxLength: 32, nullable: false),
@@ -23,7 +24,7 @@ namespace App.Migrations
                 },
                 constraints: table =>
                 {
-                    table.PrimaryKey("PK_AutoReconcileBackoffs", x => x.WithdrawalId);
+                    table.PrimaryKey("PK_AutoReconcileBackoffs", x => new { x.Kind, x.SubjectId });
                 });
         }
 

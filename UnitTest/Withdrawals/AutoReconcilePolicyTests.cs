@@ -40,8 +40,8 @@ public class AutoReconcilePolicyTests
   public void Out_of_range_settings_are_clamped_and_the_defaults_are_the_documented_ones()
   {
     var d = ReconcileWorker.Settings(null);
-    (d.Enabled, d.IntervalSeconds, d.MinAgeSeconds, d.MaxPerRun, d.MaxPerMinute, d.ItemSpacingMs, d.FreeMisses, d.MaxBackoffMinutes)
-      .Should().Be((true, 60, 30, 50, 60, 250, 3, 30));
+    (d.Enabled, d.IntervalSeconds, d.MinAgeSeconds, d.MaxPerRun, d.MaxPerMinute, d.ItemSpacingMs, d.FreeMisses, d.MaxBackoffMinutes, d.DepositMaxAgeHours)
+      .Should().Be((true, 60, 30, 50, 60, 250, 3, 30, 72));
     var c = ReconcileWorker.Settings(new AutoReconcileOption { IntervalSeconds = 0, MaxPerRun = 0, MaxPerMinute = 100000, MinAgeSeconds = -5, MaxBackoffMinutes = 0 });
     (c.IntervalSeconds, c.MaxPerRun, c.MaxPerMinute, c.MinAgeSeconds, c.MaxBackoffMinutes).Should().Be((10, 1, 600, 0, 1));
   }

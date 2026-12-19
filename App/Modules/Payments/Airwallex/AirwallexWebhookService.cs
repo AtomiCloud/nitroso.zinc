@@ -461,9 +461,10 @@ public partial class AirwallexWebhookService(
   // gateway object (redeliveries merge into the same row); an unresolved one freezes every withdrawal of
   // the wallet behind the intent until an admin resolves it. No balance is debited here. A DB failure is
   // returned so the controller answers 5xx and the gateway redelivers.
-  // intent / amount / currency default to the event's; a caller that verified them on the gateway passes those.
+  // intent / amount / currency default to the event's; a caller that verified them on the gateway passes those
+  // with gatewayChecked: true (the refund was already read there, so it is never read twice).
   private async Task<Result<Unit>> RecordFundingLoss(AirwallexEvent evt, FundingLossKind kind, string? objectId,
-    string? intentOverride = null, decimal? amountOverride = null, string? currencyOverride = null)
+    string? intentOverride = null, decimal? amountOverride = null, string? currencyOverride = null, bool gatewayChecked = false)
   {
     var payload = evt.Data.Payload;
     var intent = string.IsNullOrWhiteSpace(intentOverride) ? payload.PaymentIntentId : intentOverride;
@@ -472,9 +473,12 @@ public partial class AirwallexWebhookService(
     // a refund notification may be sparse: complete it from the gateway (the canonical record) before it is
     // recorded or acknowledged, so the loss lands on the right intent with the amount the reconciled-fragment
     // exemption compares. A lookup that cannot be made or fails is retried; a refund the gateway does not
-    // know moved no money.
-    if (kind == FundingLossKind.Refund && !string.IsNullOrWhiteSpace(objectId)
-      && (string.IsNullOrWhiteSpace(intent) || amount == null || currency == null))
+    // know moved no money. Only a missing intent or amount needs the gateway: an event that names both is
+    // recorded as it is (a missing currency is cosmetic), so a lagging or 404 GET never drops a signed loss.
+    var incomplete = string.IsNullOrWhiteSpace(intent) || amount == null;
+    if (kind == FundingLossKind.Refund && incomplete && gatewayChecked)
+      return new PayoutPokeInfraException("refund evidence is incomplete on the gateway (intent or amount missing)");
+    if (kind == FundingLossKind.Refund && !string.IsNullOrWhiteSpace(objectId) && incomplete)
     {
       if (refundGateway == null)
         return new InvalidOperationException("Refund evidence cannot be completed: no gateway lookup; retry this event.");

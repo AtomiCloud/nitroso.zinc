@@ -522,6 +522,29 @@ public class WebhookIngressTests
     e.Losses.Recorded.Should().ContainSingle(o => o.GatewayObjectId == "rf_1" && o.PaymentIntentId == Intent && o.Amount == 12.34m && o.Currency == "SGD");
   }
 
+  [Fact]
+  public async Task An_unowned_refund_event_naming_its_intent_and_amount_is_recorded_without_a_GET_even_without_currency()
+  {
+    // review R5: a signed event that names intent + amount is recorded as it is; a lagging / 404 GET must never drop it
+    var e = NewEvidence(null, new RefundStatus { Outcome = PayoutOutcome.NotFound, ConfirmationNumber = null, AcquirerReferenceNumber = null });
+    (await Deliver(e, RefundEvent("dashboard-refund", intent: Intent, amount: 12.34m, currency: null))).IsSuccess().Should().BeTrue();
+    e.Gateway.Lookups.Should().Be(0);
+    e.Spy.Calls.Should().BeEmpty();
+    e.Losses.Recorded.Should().ContainSingle(o => o.GatewayObjectId == "rf_1" && o.PaymentIntentId == Intent && o.Amount == 12.34m);
+  }
+
+  [Fact]
+  public async Task A_mismatching_sparse_refund_whose_gateway_record_lacks_the_amount_is_retried_after_one_GET()
+  {
+    // review R5: the evidence check already read the refund; recording the loss must not read it a second time
+    var partial = Good() with { PaymentIntentId = "int_other", Amount = null };
+    var e = NewEvidence(Fragment(), partial);
+    (await Deliver(e, RefundEvent(LegacyRequest, intent: null, amount: null, currency: null))).IsFailure().Should().BeTrue("never recorded blind or at zero");
+    e.Gateway.Lookups.Should().Be(1);
+    e.Spy.Calls.Should().BeEmpty();
+    e.Losses.Recorded.Should().BeEmpty();
+  }
+
   private static RefundStatus Good() =>
     new()
     {

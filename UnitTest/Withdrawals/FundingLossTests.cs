@@ -129,6 +129,26 @@ public class FundingLossTests
   }
 
   [Fact]
+  public async Task F3_a_frozen_wallet_cannot_claim_a_failed_card_leg_for_payment_by_hand()
+  {
+    var w = new LegWorld(x => x.Card(1, 30m, ageDays: 3, fingerprint: "fp_A"));
+    var p = await w.CreateSource("card:fp_A", 30m);
+    (await w.Approve(p.Id)).IsSuccess().Should().BeTrue();
+    var leg = w.Now_(p.Id).Legs.Single();
+    var refundId = LegGateway.RefundId(leg.GetRequestId());
+    (await w.Svc.ObserveRefund(p.Id, 1, leg.Attempt, refundId, PayoutOutcome.Failed, "FAILED")).IsSuccess().Should().BeTrue();
+    w.Gateway.ConfirmFailedRefund(refundId);
+    w.Frozen = true;
+
+    Code(await w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "bank transfer")).Should().Be(PieceReason.FundingFrozen);
+    w.Now_(p.Id).Legs.Single().ManualClaimed.Should().BeFalse();
+
+    w.Frozen = false; // an admin resolved the loss
+    (await w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "bank transfer")).IsSuccess().Should().BeTrue();
+    w.Now_(p.Id).Legs.Single().ManualClaimed.Should().BeTrue();
+  }
+
+  [Fact]
   public async Task Our_own_refund_events_never_record_a_loss()
   {
     var w = new LegWorld(x => x.Card(1, 10m));

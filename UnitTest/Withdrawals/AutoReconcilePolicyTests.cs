@@ -28,7 +28,12 @@ public class AutoReconcilePolicyTests
     ReconcileWorker.CycleCap(new AutoReconcileOption { MaxPerRun = 50, MaxPerMinute = 60, IntervalSeconds = 60 }).Should().Be(50);
     ReconcileWorker.CycleCap(new AutoReconcileOption { MaxPerRun = 50, MaxPerMinute = 20, IntervalSeconds = 60 }).Should().Be(20);
     ReconcileWorker.CycleCap(new AutoReconcileOption { MaxPerRun = 50, MaxPerMinute = 60, IntervalSeconds = 15 }).Should().Be(15);
-    ReconcileWorker.CycleCap(new AutoReconcileOption { MaxPerRun = 50, MaxPerMinute = 1, IntervalSeconds = 10 }).Should().Be(1, "always at least one");
+    // too short an interval for the per-minute limit: the cycle is stretched instead of rounding the cap up
+    var slow = new AutoReconcileOption { MaxPerRun = 50, MaxPerMinute = 1, IntervalSeconds = 10 };
+    ReconcileWorker.EffectiveIntervalSeconds(slow).Should().Be(60);
+    ReconcileWorker.CycleCap(slow).Should().Be(1, "one per 60 s cycle = 1 per minute, not 6");
+    ReconcileWorker.EffectiveIntervalSeconds(new AutoReconcileOption { MaxPerMinute = 4, IntervalSeconds = 10 }).Should().Be(15);
+    ReconcileWorker.EffectiveIntervalSeconds(new AutoReconcileOption { MaxPerMinute = 60, IntervalSeconds = 60 }).Should().Be(60);
   }
 
   [Fact]
@@ -140,6 +145,27 @@ public class AutoReconcileAllRailsTests
     var leg = after.Legs.Single();
     (leg.Status, leg.Attempt, leg.Payout!.ReconcileAttempts, leg.Payout.ConfirmationNumber)
       .Should().Be((WithdrawalLegStatus.Processing, before.Attempt, 0, before.Payout!.ConfirmationNumber));
+  }
+
+  [Fact]
+  public async Task Legs_still_in_flight_are_looked_at_before_settled_ones()
+  {
+    var w = new LegWorld().Card(1, 10).Card(2, 10);
+    var p = await w.Create(LegWorld.Picks((1, 10), (2, 10)));
+    await w.Ok(w.Approve(p.Id));
+    var legs = w.Now_(p.Id).Legs.OrderBy(l => l.LegNo).ToArray();
+    await w.Ok(w.Svc.ObserveRefund(p.Id, 1, legs[0].Attempt, RefundOf(legs[0]), PayoutOutcome.Settled, "SETTLED", "ARN-1"));
+    w.Now_(p.Id).Legs.Single(l => l.LegNo == 1).Status.Should().Be(WithdrawalLegStatus.Completed);
+    var asked = new List<string>();
+    w.Gateway.RefundStatusAnswer = id =>
+    {
+      asked.Add(id);
+      return Task.FromResult<Result<RefundStatus>>(new RefundStatus { Outcome = PayoutOutcome.InFlight, ConfirmationNumber = id, GatewayStatus = "ACCEPTED", AcquirerReferenceNumber = null });
+    };
+
+    await w.Ok(Auto(w, p.Id));
+
+    asked.First().Should().Be(RefundOf(legs[1]), "the Processing leg first, the settled one after it");
   }
 
   [Fact]

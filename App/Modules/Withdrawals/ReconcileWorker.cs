@@ -50,7 +50,7 @@ public class ReconcileWorker(
 
   protected override string JobKey => LockKey;
 
-  protected override TimeSpan Interval => TimeSpan.FromSeconds(Settings(app.CurrentValue.AutoReconcile).IntervalSeconds);
+  protected override TimeSpan Interval => TimeSpan.FromSeconds(EffectiveIntervalSeconds(Settings(app.CurrentValue.AutoReconcile)));
 
   private DateTime Now => this.time.GetUtcNow().UtcDateTime;
 
@@ -71,9 +71,16 @@ public class ReconcileWorker(
     };
   }
 
+  // The interval actually used: never so short that one withdrawal per cycle would exceed MaxPerMinute
+  // (e.g. 10 s cycles with MaxPerMinute 1 run every 60 s instead), so the per-cycle cap below never has to
+  // round a fraction up. Cycles are fleet-wide (shared min gap = interval x (1 - jitter)).
+  public static int EffectiveIntervalSeconds(AutoReconcileOption o) =>
+    Math.Max(o.IntervalSeconds, (int)Math.Ceiling(60d / Math.Max(1, o.MaxPerMinute)));
+
   // how many withdrawals one cycle may look at: MaxPerRun, and never more than MaxPerMinute per minute
+  // of the effective interval (always >= 1 by construction of the effective interval)
   public static int CycleCap(AutoReconcileOption o) =>
-    Math.Max(1, Math.Min(o.MaxPerRun, (int)Math.Floor(o.MaxPerMinute * o.IntervalSeconds / 60d)));
+    Math.Max(1, Math.Min(o.MaxPerRun, (int)Math.Floor(o.MaxPerMinute * EffectiveIntervalSeconds(o) / 60d)));
 
   protected override async Task Run(IServiceProvider services, CancellationToken ct)
   {
@@ -88,7 +95,7 @@ public class ReconcileWorker(
     if (pruned.IsFailure())
       logger.LogWarning("Automatic reconcile could not prune settled backoffs ({Failure}); continuing", pruned.FailureOrDefault().GetType().Name);
 
-    var interval = TimeSpan.FromSeconds(o.IntervalSeconds);
+    var interval = TimeSpan.FromSeconds(EffectiveIntervalSeconds(o));
     var now = this.Now;
     var due = await store.Due(now - TimeSpan.FromSeconds(o.MinAgeSeconds), now, CycleCap(o), ct);
     if (due.IsFailure())
@@ -173,7 +180,7 @@ public class ReconcileWorker(
   {
     var prior = await store.Get(id, ct);
     var misses = (prior.IsSuccess() ? prior.Get()?.Misses ?? 0 : 0) + 1;
-    var interval = TimeSpan.FromSeconds(o.IntervalSeconds);
+    var interval = TimeSpan.FromSeconds(EffectiveIntervalSeconds(o));
     var wait = AutoReconcilePolicy.Delay(misses, interval, o.FreeMisses, TimeSpan.FromMinutes(o.MaxBackoffMinutes));
     // anchored to the CYCLE start (not this item's time) and a little earlier than the wait, so the cycle
     // that comes round after it — as soon as the shared min gap, interval x (1 - jitter) — still finds it due

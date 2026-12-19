@@ -873,6 +873,10 @@ public partial class WithdrawalLegService
     var candidates = w0.Principal.Legs.Where(l => !ended && l.Attempt > 0 && l.Receipt == null && !l.PostSettlementFailure
       && (countInconclusive || allRails || l.Rail == WithdrawalLegRail.PayNow));
     var ordered = countInconclusive ? candidates.OrderBy(l => l.LegNo)
+      // the automatic reconcile is there for legs still in flight: those first, so a slow look at a settled
+      // leg can never use up the time box before them
+      : allRails ? candidates.OrderBy(l => l.Status != WithdrawalLegStatus.Processing).ThenBy(l => l.Payout?.GatewayCheckedAt != null)
+        .ThenBy(l => l.Payout?.GatewayCheckedAt).ThenBy(l => l.LegNo)
       : candidates.OrderBy(l => l.Payout?.GatewayCheckedAt != null).ThenBy(l => l.Payout?.GatewayCheckedAt).ThenBy(l => l.LegNo);
     var budget = global::System.Diagnostics.Stopwatch.StartNew(); var checkedLegs = 0;
     foreach (var leg in ordered)

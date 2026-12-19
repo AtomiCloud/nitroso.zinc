@@ -266,6 +266,32 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
     }
   }
 
+  public async Task<Result<int>> MarkCardRefundEmailDue(Guid id)
+  {
+    try
+    {
+      var now = DateTime.UtcNow;
+      var changed = await db
+        .Withdrawals.Where(x =>
+          x.Id == id
+          && x.Status == (byte)WithdrawStatus.Completed
+          && x.Method == (byte)WithdrawalMethod.CardRefund
+          && x.Flow == (byte)WithdrawalFlow.Legacy
+          && x.CardRefundEmailDueAt == null
+          && x.PayoutEmailClaimedAt == null)
+        .ExecuteUpdateAsync(s => s.SetProperty(x => x.CardRefundEmailDueAt, now));
+      var tracked = db.ChangeTracker.Entries<WithdrawalData>().FirstOrDefault(e => e.Entity.Id == id);
+      if (tracked != null)
+        await tracked.ReloadAsync();
+      return changed;
+    }
+    catch (Exception e)
+    {
+      logger.LogError(e, "Failed marking the card refund completion email due for Withdrawal '{Id}'", id);
+      return e;
+    }
+  }
+
   public async Task<Result<int>> TouchGatewayCheckedAt(Guid id, int attempt)
   {
     try

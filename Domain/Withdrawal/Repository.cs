@@ -36,6 +36,12 @@ public interface IWithdrawalRepository
 
   Task<Result<Unit?>> Delete(Guid id);
 
+  // Legacy card refund completion email. Stamps `CardRefundEmailDueAt` with ONE conditional UPDATE,
+  // only for a Completed, not-yet-emailed, not-yet-due legacy CardRefund row, and returns the rows
+  // changed. Called inside the very transaction that completes the withdrawal, so "email due" and
+  // "completed" commit together; nothing else ever sets it, so a row completed earlier never owes one.
+  Task<Result<int>> MarkCardRefundEmailDue(Guid id);
+
   // Atomically clear the reconcile strike counter, only while the withdrawal
   // is still Processing on payout attempt `attempt` with strikes to clear.
   // One conditional UPDATE of that single column — never a whole-row write —

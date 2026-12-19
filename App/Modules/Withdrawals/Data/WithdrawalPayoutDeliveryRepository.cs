@@ -10,7 +10,12 @@ public interface IWithdrawalPayoutDeliveryRepository
   Task<Withdrawal?> Get(Guid id);
   Task<bool> SaveReceipt(Guid id, string transferId, string key);
   Task<bool> ClaimEmail(Guid id, string transferId);
+  // The Settled refund fragments of a legacy card withdrawal's payout attempt, oldest request first,
+  // each with the card (brand/last4) of the funding payment when zinc knows it.
+  Task<IReadOnlyList<SettledCardRefund>> SettledCardRefunds(Guid id, int attempt);
 }
+
+public record SettledCardRefund(decimal Amount, string? Brand, string? Last4);
 
 public class WithdrawalPayoutDeliveryRepository(MainDbContext db) : IWithdrawalPayoutDeliveryRepository, IWithdrawalPayoutLock
 {
@@ -65,6 +70,16 @@ public class WithdrawalPayoutDeliveryRepository(MainDbContext db) : IWithdrawalP
     var tracked = db.ChangeTracker.Entries<WithdrawalData>().FirstOrDefault(x => x.Entity.Id == id);
     if (tracked != null) await tracked.ReloadAsync();
     return changed == 1;
+  }
+  public async Task<IReadOnlyList<SettledCardRefund>> SettledCardRefunds(Guid id, int attempt)
+  {
+    var prefix = $"{id}-{attempt}-";
+    var rows = await db.WithdrawalRefunds.AsNoTracking()
+      .Where(x => x.WithdrawalId == id && x.Status == (byte)RefundFragmentStatus.Settled && x.RequestId.StartsWith(prefix))
+      .Select(x => new { x.RequestId, x.Amount, x.Payment.CardBrand, x.Payment.CardLast4 })
+      .ToListAsync();
+    return rows.OrderBy(x => x.RequestId, StringComparer.Ordinal)
+      .Select(x => new SettledCardRefund(x.Amount, x.CardBrand, x.CardLast4)).ToArray();
   }
   // Commit the at-most-once SMTP claim BEFORE sending. SMTP has no idempotency
   // protocol: an uncertain delivery must never trigger an automatic duplicate.

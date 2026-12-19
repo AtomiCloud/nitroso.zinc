@@ -96,6 +96,10 @@ public record WithdrawalPrincipal
   public decimal? FinalFee { get; init; }
   public string? PayoutReceipt { get; init; }
   public DateTime? PayoutEmailClaimedAt { get; init; }
+  // Legacy card refund: stamped in the SAME transaction that completes the withdrawal (never on rows
+  // completed before this existed), it is what makes the completion email deliverable at all. A null
+  // value on a Completed card row means "completed before the email existed": no path ever sends it.
+  public DateTime? CardRefundEmailDueAt { get; init; }
   public required Guid Id { get; init; }
 
   public required DateTime CreatedAt { get; init; }

@@ -101,7 +101,8 @@ public class WithdrawalCardRefundTests
     public required FakePayoutGateway PayNowGateway { get; init; }
   }
 
-  private static Harness Make(Withdrawal? withdrawal, decimal? minimum = null, decimal? usable = null)
+  private static Harness Make(Withdrawal? withdrawal, decimal? minimum = null, decimal? usable = null,
+    IWithdrawalSettlementEffects? effects = null)
   {
     // usable: the wallet's whole usable balance (the legacy minimum is waived for exactly that amount)
     if (usable != null && withdrawal != null)
@@ -133,6 +134,7 @@ public class WithdrawalCardRefundTests
           SweepEnabled = false,
         }
       ),
+      settlementEffects: effects,
       piecesConfig: minimum == null
         ? null
         : new UnitTest.Withdrawals.Pieces.FakePiecesConfig { Enabled = false, MinWithdrawalAmount = minimum.Value }
@@ -718,6 +720,101 @@ public class WithdrawalCardRefundTests
     h.Repo.StatusWrites.Should().ContainSingle(s => s.Status == WithdrawStatus.Completed);
     h.Refunds.Fragments.Should().OnlyContain(f => f.Status == RefundFragmentStatus.Settled);
     h.Refunds.Fragments.Should().OnlyContain(f => f.SettledAt != null);
+  }
+
+  // ---- legacy card refund completion email (delivery is offered only by the completion transition) ----
+
+  private sealed class SpyEffects : IWithdrawalSettlementEffects
+  {
+    public int Calls;
+    public Task TryDeliver(Guid withdrawalId) { Interlocked.Increment(ref Calls); return Task.CompletedTask; }
+  }
+
+  private async Task<(Harness H, Withdrawal W, SpyEffects Spy)> ApprovedCardWithEffects()
+  {
+    var spy = new SpyEffects();
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    var h = Make(w, effects: spy);
+    h.Refunds.FundingPayments = [Payment(50m, 90, "int_A"), Payment(100m, 5, "int_B")];
+    (await h.Service.Approve(w.Principal.Id)).IsSuccess().Should().BeTrue();
+    return (h, w, spy);
+  }
+
+  [Fact]
+  public async Task Only_the_completing_settle_marks_the_email_due_and_offers_delivery_once()
+  {
+    var (h, w, spy) = await ApprovedCardWithEffects();
+    var id = w.Principal.Id;
+
+    (await h.Service.SettleRefundFragment(id, $"{id}-1-0", "rf_0", 1)).IsSuccess().Should().BeTrue();
+    spy.Calls.Should().Be(0, "a partial settlement completes nothing");
+    h.Repo.EmailDueAt.Should().BeNull();
+
+    (await h.Service.SettleRefundFragment(id, $"{id}-1-1", "rf_1", 1)).IsSuccess().Should().BeTrue();
+    spy.Calls.Should().Be(1);
+    h.Repo.EmailDueAt.Should().NotBeNull("the completion transaction owes the customer the email");
+  }
+
+  [Fact]
+  public async Task A_redelivered_settle_never_re_offers_an_email_that_was_already_claimed()
+  {
+    var (h, w, spy) = await ApprovedCardWithEffects();
+    var id = w.Principal.Id;
+    (await h.Service.SettleRefundFragment(id, $"{id}-1-0", "rf_0", 1)).IsSuccess().Should().BeTrue();
+    (await h.Service.SettleRefundFragment(id, $"{id}-1-1", "rf_1", 1)).IsSuccess().Should().BeTrue();
+    spy.Calls.Should().Be(1);
+    h.Repo.EmailClaimedAt = DateTime.UtcNow; // the email went out
+
+    (await h.Service.SettleRefundFragment(id, $"{id}-1-1", "rf_1", 1)).IsSuccess().Should().BeTrue();
+    (await h.Service.SettleRefundFragment(id, $"{id}-1-0", "rf_0", 1)).IsSuccess().Should().BeTrue();
+
+    spy.Calls.Should().Be(1, "duplicate webhook or reconcile deliveries send nothing");
+  }
+
+  [Fact]
+  public async Task A_redelivered_settle_retries_an_email_whose_claim_is_still_free()
+  {
+    var (h, w, spy) = await ApprovedCardWithEffects();
+    var id = w.Principal.Id;
+    (await h.Service.SettleRefundFragment(id, $"{id}-1-0", "rf_0", 1)).IsSuccess().Should().BeTrue();
+    (await h.Service.SettleRefundFragment(id, $"{id}-1-1", "rf_1", 1)).IsSuccess().Should().BeTrue();
+
+    (await h.Service.SettleRefundFragment(id, $"{id}-1-1", "rf_1", 1)).IsSuccess().Should().BeTrue();
+
+    spy.Calls.Should().Be(2, "the first attempt failed before claiming, so the redelivery may try again (the claim keeps it once)");
+    h.Wallet.WithdrawCalls.Should().Be(2, "and never moves money again");
+  }
+
+  [Fact]
+  public async Task A_card_withdrawal_completed_before_the_marker_existed_is_never_emailed()
+  {
+    var (h, w, spy) = await ApprovedCardWithEffects();
+    var id = w.Principal.Id;
+    (await h.Service.SettleRefundFragment(id, $"{id}-1-0", "rf_0", 1)).IsSuccess().Should().BeTrue();
+    (await h.Service.SettleRefundFragment(id, $"{id}-1-1", "rf_1", 1)).IsSuccess().Should().BeTrue();
+    spy.Calls = 0;
+    h.Repo.ForgetEmailDue(); // this row looks exactly like one completed before the deploy
+
+    (await h.Service.SettleRefundFragment(id, $"{id}-1-1", "rf_1", 1)).IsSuccess().Should().BeTrue();
+    (await h.Service.SettleRefundFragment(id, $"{id}-1-0", "rf_0", 1)).IsSuccess().Should().BeTrue();
+
+    spy.Calls.Should().Be(0);
+    h.Repo.EmailDueAt.Should().BeNull("nothing but the completion transition ever stamps the marker");
+  }
+
+  [Fact]
+  public async Task PayNow_completion_still_offers_delivery_and_never_stamps_the_card_marker()
+  {
+    var spy = new SpyEffects();
+    var w = WithdrawalWith(WithdrawStatus.Processing, WithdrawalMethod.PayNow,
+      new WithdrawalPayout { ConfirmationNumber = "tr_1", Fee = Fee, Attempt = 1, GatewayStatus = "PAID" });
+    var h = Make(w, effects: spy);
+
+    (await h.Service.CompletePayout(w.Principal.Id, "tr_1", 1)).IsSuccess().Should().BeTrue();
+
+    spy.Calls.Should().Be(1);
+    h.Repo.MarkCalls.Should().Be(0);
+    h.Repo.EmailDueAt.Should().BeNull();
   }
 
   [Fact]
@@ -1997,6 +2094,8 @@ public class WithdrawalCardRefundTests
         {
           Status = status,
           Payout = payoutTouched ? currentPayout : withdrawal.Principal.Payout,
+          CardRefundEmailDueAt = EmailDueAt ?? withdrawal.Principal.CardRefundEmailDueAt,
+          PayoutEmailClaimedAt = EmailClaimedAt ?? withdrawal.Principal.PayoutEmailClaimedAt,
         },
       };
       return Task.FromResult((Result<Withdrawal?>)w);
@@ -2057,6 +2156,19 @@ public class WithdrawalCardRefundTests
       throw new NotImplementedException();
 
     public Task<Result<int>> TouchGatewayCheckedAt(Guid id, int attempt) => Task.FromResult<Result<int>>(0);
+    // mirrors the real conditional UPDATE: only a Completed, unmarked, unclaimed legacy card row
+    public int MarkCalls { get; private set; }
+    public DateTime? EmailDueAt { get; private set; }
+    public DateTime? EmailClaimedAt { get; set; }
+    public void ForgetEmailDue() => EmailDueAt = null; // an old row: completed before the marker existed
+    public Task<Result<int>> MarkCardRefundEmailDue(Guid id)
+    {
+      MarkCalls++;
+      if (current != WithdrawStatus.Completed || withdrawal?.Principal.Record.Method != WithdrawalMethod.CardRefund || EmailDueAt != null)
+        return Task.FromResult<Result<int>>(0);
+      EmailDueAt = DateTime.UtcNow;
+      return Task.FromResult<Result<int>>(1);
+    }
     public LegacyFunding Funding { get; set; } = new(0m, 1_000_000m, 0m, null);
     public Task<Result<LegacyFunding>> LegacyFunding(Guid walletId, Guid? withdrawalId) =>
       Task.FromResult<Result<LegacyFunding>>(Funding);

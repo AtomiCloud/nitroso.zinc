@@ -1046,7 +1046,13 @@ public class WithdrawalService(
     // ledger to the PayNow rail. Concurrent last-fragment webhooks are safe:
     // both may see all-settled, but the RepeatableRead write on the
     // withdrawal row aborts one of them.
-    return await transactionManager.Start(
+    //
+    // The customer's completion email is owed ONLY by this transition: the
+    // same transaction stamps CardRefundEmailDueAt (committing with the
+    // completion, never for a row completed earlier). `deliver` is set
+    // inside the closure and read only after the commit.
+    var deliver = false;
+    var result = await transactionManager.Start(
       () =>
         repo.Get(id, null)
           .NullToError(id.ToString())
@@ -1055,9 +1061,17 @@ public class WithdrawalService(
             var status = w.Principal.Status.Status;
             var payout = w.Principal.Payout;
 
-            // idempotent redelivery: the withdrawal already completed
+            // idempotent redelivery: the withdrawal already completed. A redelivery
+            // never completes anything again; it only re-offers an email that THIS
+            // transition owed (marker set) and that no one has claimed yet (a render
+            // failure leaves the claim free). Rows completed before the marker existed
+            // have no marker, so they can never be emailed from here.
             if (status == WithdrawStatus.Completed)
+            {
+              deliver =
+                w.Principal.CardRefundEmailDueAt != null && w.Principal.PayoutEmailClaimedAt == null;
               return (Result<WithdrawalPrincipal>)w.Principal;
+            }
 
             if (status != WithdrawStatus.Processing)
               return await Stale(
@@ -1099,6 +1113,7 @@ public class WithdrawalService(
               return (Result<WithdrawalPrincipal>)w.Principal;
 
             var confirmation = payout.ConfirmationNumber ?? siblings[0].AirwallexRefundId!;
+            deliver = false;
             return await CollectReserve(w, payout.Fee)
               .ThenAwait(_ =>
                 repo.Update(
@@ -1120,9 +1135,25 @@ public class WithdrawalService(
                     }
                   )
                   .NullToError(id.ToString())
-              );
+              )
+              .ThenAwait(async completed =>
+              {
+                var marked = await repo.MarkCardRefundEmailDue(id);
+                if (marked.IsFailure())
+                  return (Result<WithdrawalPrincipal>)marked.FailureOrDefault();
+                deliver = marked.SuccessOrDefault() == 1;
+                return (Result<WithdrawalPrincipal>)completed;
+              });
           })
     );
+    // After commit, outside the money transaction: a failed email can only be logged.
+    if (result.IsSuccess() && deliver && settlementEffects != null)
+    {
+      await settlementEffects.TryDeliver(id);
+      var refreshed = await repo.Get(id, null);
+      if (refreshed.IsSuccess() && refreshed.SuccessOrDefault() is { } fresh) return fresh.Principal;
+    }
+    return result;
   }
 
   public async Task<Result<Unit>> RecordRefundProgress(

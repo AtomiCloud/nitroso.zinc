@@ -1,3 +1,10 @@
+## [1.88.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.87.5...v1.88.0) (2026-12-19)
+
+
+### ✨ Features ✨
+
+* email the customer when a legacy card refund withdrawal completes ([#111](https://github.com/AtomiCloud/nitroso.zinc/issues/111)) ([b1bde72](https://github.com/AtomiCloud/nitroso.zinc/commit/b1bde72aac39758e21acf84e024107c38b5d60c7))
+
 ## [1.87.5](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.87.4...v1.87.5) (2026-12-19)
 
 

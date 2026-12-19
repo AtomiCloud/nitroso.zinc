@@ -10,6 +10,18 @@ public class FundingLossRepository(MainDbContext db, ILogger<FundingLossReposito
 {
   private const string Gateway = "Airwallex";
 
+  public async Task<Result<bool>> KnowsIntent(string paymentIntentId, CancellationToken ct = default)
+  {
+    try
+    {
+      return await db.Payments.AsNoTracking().AnyAsync(p => p.ExternalReference == paymentIntentId && p.Gateway == Gateway, ct);
+    }
+    catch (Exception e) when (e is not OperationCanceledException)
+    {
+      return e;
+    }
+  }
+
   public async Task<Result<FundingLoss>> Record(FundingLossObservation o, CancellationToken ct = default)
   {
     try

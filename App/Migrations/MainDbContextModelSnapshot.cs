@@ -1462,6 +1462,12 @@ namespace App.Migrations
                     b.Property<Guid>("SubjectId")
                         .HasColumnType("uuid");
 
+                    b.Property<DateTime>("FirstMissAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("GaveUpAt")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<string>("LastOutcome")
                         .IsRequired()
                         .HasMaxLength(32)
@@ -1479,6 +1485,26 @@ namespace App.Migrations
                     b.HasKey("Kind", "SubjectId");
 
                     b.ToTable("AutoReconcileBackoffs");
+                });
+
+            modelBuilder.Entity("App.Modules.Withdrawals.Data.AutoReconcileBudgetData", b =>
+                {
+                    b.Property<string>("Key")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<DateTime?>("PausedUntil")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<double>("Tokens")
+                        .HasColumnType("double precision");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Key");
+
+                    b.ToTable("AutoReconcileBudgets");
                 });
 
             modelBuilder.Entity("App.Modules.Withdrawals.Data.CardRefundRefusalData", b =>

@@ -216,6 +216,11 @@ public static class DomainServices
     // automatic reconcile of in-flight payouts and open deposits every ~minute (App:AutoReconcile): the
     // webhooks' safety net. Deposits: one intent GET, then the payment_intent webhook's own credit path.
     s.AddScoped<IAutoReconcileStore, AutoReconcileRepository>();
+    s.AddScoped<IGatewayCallBudget, PostgresGatewayCallBudget>();
+    // meters the worker's / admin sync's Airwallex calls (inert outside a GatewayCallMeter)
+    s.AddTransient<App.Modules.Payments.Airwallex.AirwallexCallMeterHandler>();
+    s.AddHttpClient(App.StartUp.Registry.HttpClients.Airwallex)
+      .AddHttpMessageHandler<App.Modules.Payments.Airwallex.AirwallexCallMeterHandler>();
     s.AddScoped<IPaymentIntentReader, App.Modules.Payments.Airwallex.AirwallexPaymentIntentReader>();
     s.AddScoped<IPaymentReconcileService, PaymentReconcileService>().AutoTrace<IPaymentReconcileService>();
     s.AddHostedService<ReconcileWorker>();

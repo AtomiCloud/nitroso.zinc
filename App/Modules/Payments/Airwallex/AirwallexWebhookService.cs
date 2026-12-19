@@ -93,14 +93,29 @@ public partial class AirwallexWebhookService(
   // Deposits: payment_intent.* events resolve a Payment
   private async Task<Result<Unit>> ProcessPayment(AirwallexEvent evt)
   {
+    // not ours (the other environment shares the Airwallex account; any intent zinc creates carries its
+    // Payment id as request_id): acknowledge, or Airwallex redelivers it for days
+    if (!Guid.TryParse(evt.Data.Payload.RequestId, out _))
+    {
+      logger.LogDebug("Acknowledging Airwallex payment event '{Name}' (event '{EventId}'): request id is not one of ours", evt.Name, evt.Id);
+      return new Unit();
+    }
     var (guid, record, complete) = adapter.ProcessEvent(evt);
     // the method must be known BEFORE the credit: it decides the Deposit
     // piece's lot source
     if (complete && record.Method is null)
       record = await this.WithLookedUpMethod(evt, guid, record);
-    return await (complete
+    // UpdateById of an unknown id is a no-op (null); CompleteById of one is a NotFoundException (its
+    // transaction wrote nothing): no Payment with that id here, so acknowledge it
+    var done = await (complete
       ? paymentService.CompleteById(guid, record).Then(_ => new Unit(), Errors.MapNone)
       : paymentService.UpdateById(guid, record).Then(_ => new Unit(), Errors.MapNone));
+    if (done.IsFailure() && done.FailureOrDefault() is NotFoundException)
+    {
+      logger.LogDebug("Acknowledging Airwallex payment event '{Name}' (event '{EventId}'): no Payment '{PaymentId}' here", evt.Name, evt.Id, guid);
+      return new Unit();
+    }
+    return done;
   }
 
   // The event carried no usable latest_payment_attempt: ONE extra GET of the
@@ -238,7 +253,8 @@ public partial class AirwallexWebhookService(
     // proves nothing about ownership, so that case falls through to the sweep.
     if (body.ReliableRequestId != null)
     {
-      logger.LogWarning(
+      // usually the other environment's payout (shared Airwallex account)
+      logger.LogDebug(
         "Ignoring Airwallex payout event '{Name}' (event '{EventId}'): request id is not one of ours and the transfer id matches no payout",
         evt.Name,
         evt.Id
@@ -360,7 +376,13 @@ public partial class AirwallexWebhookService(
     }
 
     var failure = result.FailureOrDefault();
-    if (failure is StalePayoutEventException or InvalidWithdrawalOperationException or NotFoundException)
+    if (failure is NotFoundException)
+    {
+      // not ours (the other environment shares the Airwallex account)
+      logger.LogDebug("Acknowledging Airwallex payout event '{Name}' (event '{EventId}'): no Withdrawal '{WithdrawalId}' here", evt.Name, evt.Id, withdrawalId);
+      return (new Unit(), false);
+    }
+    if (failure is StalePayoutEventException or InvalidWithdrawalOperationException)
     {
       // not reconcilable (not found, not a PayNow payout in a reconcilable
       // state, superseded attempt): acknowledge or the gateway redelivers
@@ -510,6 +532,16 @@ public partial class AirwallexWebhookService(
     }
     if (fundingLoss == null)
       return new InvalidOperationException("Funding-loss recording is unavailable; retry this event.");
+    // the other environment's deposit (shared Airwallex account): not ours, acknowledge quietly
+    var ours = await fundingLoss.KnowsIntent(intent);
+    if (ours.IsFailure())
+      return new PayoutPokeInfraException("intent ownership lookup failed: " + ours.FailureOrDefault().GetType().Name);
+    if (!ours.Get())
+    {
+      logger.LogDebug("Acknowledging Airwallex {Kind} event '{Name}' (event '{EventId}'): intent '{IntentId}' is not one of ours",
+        kind, evt.Name, evt.Id, intent);
+      return new Unit();
+    }
     var recorded = await fundingLoss.Record(new FundingLossObservation
     {
       Kind = kind,

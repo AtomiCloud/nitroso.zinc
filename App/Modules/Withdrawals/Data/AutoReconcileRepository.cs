@@ -27,6 +27,76 @@ public class AutoReconcileBackoffData
   public string LastOutcome { get; set; } = string.Empty;
 
   public DateTime UpdatedAt { get; set; }
+
+  public DateTime FirstMissAt { get; set; }
+
+  public DateTime? GaveUpAt { get; set; }
+}
+
+// The worker's shared Airwallex call budget (one row per key): a token bucket and a 429 pause.
+public class AutoReconcileBudgetData
+{
+  [Key, MaxLength(32)]
+  public string Key { get; set; } = string.Empty;
+
+  public double Tokens { get; set; }
+
+  public DateTime UpdatedAt { get; set; }
+
+  public DateTime? PausedUntil { get; set; }
+}
+
+// IGatewayCallBudget on Postgres. Every statement runs on its OWN connection that never enlists in an
+// ambient transaction (a budget take must stand even if the action around it rolls back), on the
+// database clock, as one atomic upsert.
+public class PostgresGatewayCallBudget(MainDbContext db) : IGatewayCallBudget
+{
+  public const string WorkerKey = "airwallex:auto-reconcile";
+
+  private Npgsql.NpgsqlConnection Connection() =>
+    new(new Npgsql.NpgsqlConnectionStringBuilder(db.Database.GetConnectionString()) { Enlist = false }.ConnectionString);
+
+  public async Task<bool> TryTake(int perMinute, CancellationToken ct = default)
+  {
+    await using var conn = this.Connection();
+    await conn.OpenAsync(ct);
+    // refill perMinute tokens a minute up to perMinute; take one when at least one is there and not paused
+    await using var cmd = new Npgsql.NpgsqlCommand("""
+      INSERT INTO "AutoReconcileBudgets" AS b ("Key", "Tokens", "UpdatedAt", "PausedUntil") VALUES (@key, @cap - 1, now(), NULL)
+      ON CONFLICT ("Key") DO UPDATE SET
+        "Tokens" = LEAST(@cap, b."Tokens" + EXTRACT(EPOCH FROM (now() - b."UpdatedAt")) * @cap / 60.0) - 1,
+        "UpdatedAt" = now()
+      WHERE (b."PausedUntil" IS NULL OR b."PausedUntil" <= now())
+        AND LEAST(@cap, b."Tokens" + EXTRACT(EPOCH FROM (now() - b."UpdatedAt")) * @cap / 60.0) >= 1
+      RETURNING 1
+      """, conn);
+    cmd.Parameters.AddWithValue("key", WorkerKey);
+    cmd.Parameters.AddWithValue("cap", (double)Math.Max(1, perMinute));
+    return await cmd.ExecuteScalarAsync(ct) is not null;
+  }
+
+  public async Task Pause(TimeSpan duration, CancellationToken ct = default)
+  {
+    await using var conn = this.Connection();
+    await conn.OpenAsync(ct);
+    await using var cmd = new Npgsql.NpgsqlCommand("""
+      INSERT INTO "AutoReconcileBudgets" AS b ("Key", "Tokens", "UpdatedAt", "PausedUntil") VALUES (@key, 0, now(), now() + @wait)
+      ON CONFLICT ("Key") DO UPDATE SET "PausedUntil" = GREATEST(COALESCE(b."PausedUntil", now()), now() + @wait)
+      """, conn);
+    cmd.Parameters.AddWithValue("key", WorkerKey);
+    cmd.Parameters.AddWithValue("wait", duration < TimeSpan.Zero ? TimeSpan.Zero : duration);
+    await cmd.ExecuteNonQueryAsync(ct);
+  }
+
+  public async Task<DateTime?> PausedUntil(CancellationToken ct = default)
+  {
+    await using var conn = this.Connection();
+    await conn.OpenAsync(ct);
+    await using var cmd = new Npgsql.NpgsqlCommand(
+      """SELECT "PausedUntil" FROM "AutoReconcileBudgets" WHERE "Key" = @key AND "PausedUntil" > now()""", conn);
+    cmd.Parameters.AddWithValue("key", WorkerKey);
+    return await cmd.ExecuteScalarAsync(ct) is DateTime until ? DateTime.SpecifyKind(until, DateTimeKind.Utc) : null;
+  }
 }
 
 public class AutoReconcileRepository(MainDbContext db, ILogger<AutoReconcileRepository> logger) : IAutoReconcileStore
@@ -73,11 +143,13 @@ public class AutoReconcileRepository(MainDbContext db, ILogger<AutoReconcileRepo
     {
       if (limit <= 0) return Array.Empty<Guid>();
       var kind = AutoReconcileKinds.Payment;
+      // picked up only while young (created inside the window); once watched it is followed until it settles
+      // or is given up, even past the window
       var ids = await (
-          from p in db.Payments.AsNoTracking().Where(OpenPayment(createdAfter, createdBefore))
+          from p in db.Payments.AsNoTracking().Where(OpenPayment(null, createdBefore))
           join b in db.AutoReconcileBackoffs.AsNoTracking().Where(x => x.Kind == kind) on p.Id equals b.SubjectId into bs
           from b in bs.DefaultIfEmpty()
-          where b == null || b.NextAttemptAt <= now
+          where (b == null && p.CreatedAt >= createdAfter) || (b != null && b.GaveUpAt == null && b.NextAttemptAt <= now)
           orderby b == null ? 0 : 1, b!.UpdatedAt, p.CreatedAt, p.Id
           select p.Id
         )
@@ -102,7 +174,7 @@ public class AutoReconcileRepository(MainDbContext db, ILogger<AutoReconcileRepo
           from w in db.Withdrawals.AsNoTracking().Where(InFlight(sentBefore))
           join b in db.AutoReconcileBackoffs.AsNoTracking().Where(x => x.Kind == kind) on w.Id equals b.SubjectId into bs
           from b in bs.DefaultIfEmpty()
-          where b == null || b.NextAttemptAt <= now
+          where b == null || (b.GaveUpAt == null && b.NextAttemptAt <= now)
           // never looked at first, then the least recently looked at, oldest first within ties: a few
           // stuck payouts can never starve the rest of a capped cycle
           orderby b == null ? 0 : 1, b!.UpdatedAt, w.CreatedAt, w.Id
@@ -124,7 +196,8 @@ public class AutoReconcileRepository(MainDbContext db, ILogger<AutoReconcileRepo
     try
     {
       var row = await db.AutoReconcileBackoffs.AsNoTracking().SingleOrDefaultAsync(x => x.Kind == kind && x.SubjectId == subjectId, ct);
-      return row == null ? null : new AutoReconcileBackoff(row.Kind, row.SubjectId, row.Misses, row.NextAttemptAt, row.LastOutcome, row.UpdatedAt);
+      return row == null ? null : new AutoReconcileBackoff(row.Kind, row.SubjectId, row.Misses, row.NextAttemptAt, row.LastOutcome, row.UpdatedAt,
+        row.FirstMissAt, row.GaveUpAt);
     }
     catch (Exception e) when (e is not OperationCanceledException)
     {
@@ -140,10 +213,10 @@ public class AutoReconcileRepository(MainDbContext db, ILogger<AutoReconcileRepo
       var outcome = backoff.LastOutcome.Length > 32 ? backoff.LastOutcome[..32] : backoff.LastOutcome;
       // one autocommit upsert: never flushes (or is flushed by) tracked entities
       await db.Database.ExecuteSqlInterpolatedAsync($@"
-        INSERT INTO ""AutoReconcileBackoffs"" (""Kind"", ""SubjectId"", ""Misses"", ""NextAttemptAt"", ""LastOutcome"", ""UpdatedAt"")
-        VALUES ({backoff.Kind}, {backoff.SubjectId}, {backoff.Misses}, {backoff.NextAttemptAt}, {outcome}, {backoff.UpdatedAt})
+        INSERT INTO ""AutoReconcileBackoffs"" (""Kind"", ""SubjectId"", ""Misses"", ""NextAttemptAt"", ""LastOutcome"", ""UpdatedAt"", ""FirstMissAt"", ""GaveUpAt"")
+        VALUES ({backoff.Kind}, {backoff.SubjectId}, {backoff.Misses}, {backoff.NextAttemptAt}, {outcome}, {backoff.UpdatedAt}, {backoff.FirstMissAt}, {backoff.GaveUpAt})
         ON CONFLICT (""Kind"", ""SubjectId"") DO UPDATE SET ""Misses"" = EXCLUDED.""Misses"", ""NextAttemptAt"" = EXCLUDED.""NextAttemptAt"",
-          ""LastOutcome"" = EXCLUDED.""LastOutcome"", ""UpdatedAt"" = EXCLUDED.""UpdatedAt""", ct);
+          ""LastOutcome"" = EXCLUDED.""LastOutcome"", ""UpdatedAt"" = EXCLUDED.""UpdatedAt"", ""FirstMissAt"" = EXCLUDED.""FirstMissAt"", ""GaveUpAt"" = EXCLUDED.""GaveUpAt""", ct);
       return new Unit();
     }
     catch (Exception e) when (e is not OperationCanceledException)
@@ -167,6 +240,22 @@ public class AutoReconcileRepository(MainDbContext db, ILogger<AutoReconcileRepo
     }
   }
 
+  public async Task<Result<Unit>> GiveUp(string kind, Guid subjectId, DateTime at, CancellationToken ct = default)
+  {
+    try
+    {
+      // raw SQL on the scope's connection: joins the caller's transaction (the audit row commits with it)
+      await db.Database.ExecuteSqlInterpolatedAsync(
+        $@"UPDATE ""AutoReconcileBackoffs"" SET ""GaveUpAt"" = {at}, ""UpdatedAt"" = {at} WHERE ""Kind"" = {kind} AND ""SubjectId"" = {subjectId}", ct);
+      return new Unit();
+    }
+    catch (Exception e) when (e is not OperationCanceledException)
+    {
+      logger.LogError(e, "Failed giving up the automatic reconcile of {Kind} {SubjectId}", kind, subjectId);
+      return e;
+    }
+  }
+
   public async Task<Result<int>> Prune(DateTime paymentsCreatedAfter, CancellationToken ct = default)
   {
     try
@@ -174,9 +263,12 @@ public class AutoReconcileRepository(MainDbContext db, ILogger<AutoReconcileRepo
       var withdrawal = AutoReconcileKinds.Withdrawal;
       var payment = AutoReconcileKinds.Payment;
       var inFlight = db.Withdrawals.Where(InFlight(null)).Select(w => w.Id);
-      var open = db.Payments.Where(OpenPayment(paymentsCreatedAfter, null)).Select(p => p.Id);
+      var open = db.Payments.Where(OpenPayment(null, null)).Select(p => p.Id);
       var gone = await db.AutoReconcileBackoffs.Where(b => b.Kind == withdrawal && !inFlight.Contains(b.SubjectId)).ExecuteDeleteAsync(ct);
       gone += await db.AutoReconcileBackoffs.Where(b => b.Kind == payment && !open.Contains(b.SubjectId)).ExecuteDeleteAsync(ct);
+      // a given-up deposit long past the window is never listed again either way: drop its row
+      var stale = paymentsCreatedAfter.AddDays(-30);
+      gone += await db.AutoReconcileBackoffs.Where(b => b.Kind == payment && b.GaveUpAt != null && b.GaveUpAt < stale).ExecuteDeleteAsync(ct);
       return gone;
     }
     catch (Exception e) when (e is not OperationCanceledException)

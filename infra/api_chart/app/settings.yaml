@@ -45,13 +45,13 @@ App:
   AutoReconcile:
     Enabled: true
     IntervalSeconds: 60
-    MinAgeSeconds: 30
-    MaxPerRun: 50
-    MaxPerMinute: 60
+    MinAgeSeconds: 300
+    MaxPerRun: 20
+    MaxGatewayCallsPerMinute: 20
     ItemSpacingMs: 250
-    FreeMisses: 3
-    MaxBackoffMinutes: 30
+    GiveUpAfterHours: 72
     DepositMaxAgeHours: 72
+    MaxPauseSeconds: 900
 Swagger:
   Title: Lapras Nitroso Zinc API
   Description: 'Nitroso-Zinc: API for BunnyBooker'

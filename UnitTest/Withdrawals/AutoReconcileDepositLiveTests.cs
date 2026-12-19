@@ -33,9 +33,18 @@ public class AutoReconcileDepositLiveTests(WalletPiecesLivePostgres postgres) : 
     public Func<string, Task>? Before { get; set; }
     public int Calls;
 
+    public TimeSpan? Answer429 { get; set; }
+
     public async Task<Result<GatewayIntentState?>> Read(string intentId, CancellationToken ct = default)
     {
+      // what the Airwallex HttpClient handler does around every call
+      if (!await AutoReconcileKit.Metered()) return new App.Modules.Common.GatewayBudgetExhaustedException("budget");
       Interlocked.Increment(ref this.Calls);
+      if (this.Answer429 is { } wait)
+      {
+        await App.Modules.Common.GatewayCallMeter.Current!.RateLimitedFor(wait);
+        return new GatewayRateLimitedException("429", wait);
+      }
       if (this.Before != null) await this.Before(intentId);
       return this.Answers.TryGetValue(intentId, out var a) ? a
         : new GatewayIntentState { IntentId = intentId, Status = "REQUIRES_PAYMENT_METHOD", CapturedAmount = 0 };
@@ -67,9 +76,9 @@ public class AutoReconcileDepositLiveTests(WalletPiecesLivePostgres postgres) : 
     return (svc, db);
   }
 
-  private AutoReconcileKit.Built Worker(Rig rig, AutoReconcileOption? options = null) =>
+  private AutoReconcileKit.Built Worker(Rig rig, AutoReconcileOption? options = null, IGatewayCallBudget? budget = null, Guid[]? only = null) =>
     AutoReconcileKit.Worker(postgres.Context, () => throw new InvalidOperationException("no withdrawal in these tests"),
-      [rig.Payment], options ?? AutoReconcileKit.Fast(minAgeSeconds: 30), payments: () => this.Scope(rig));
+      only ?? [rig.Payment], options ?? AutoReconcileKit.Fast(minAgeSeconds: 30), payments: () => this.Scope(rig), budget: budget);
 
   // a S$5 card top-up the customer paid, still REQUIRES_PAYMENT_METHOD in zinc, created `age` ago
   private async Task<Rig> NewRig(TimeSpan? age = null)
@@ -295,5 +304,171 @@ public class AutoReconcileDepositLiveTests(WalletPiecesLivePostgres postgres) : 
       (await svc.SyncOne(rig.Payment, audited: true)).IsFailure().Should().BeTrue();
     var (deposits, markers, usable, row) = await Books(rig);
     (deposits, markers, usable, row.Status).Should().Be((0, 0, 0m, "REQUIRES_PAYMENT_METHOD"), "the credit rolls back with its audit row");
+  }
+
+  [LocalPostgresFact]
+  public async Task An_abandoned_checkout_is_dropped_quietly_after_three_days()
+  {
+    var rig = await NewRig();
+    var auto = this.Worker(rig);
+    (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
+    await using (var db = postgres.Context())
+    {
+      (await AutoReconcileKit.Backoff(db, rig.Payment, AutoReconcileKinds.Payment))!.LastOutcome.Should().Be(AutoReconcileOutcomes.Unpaid);
+      await db.Database.ExecuteSqlInterpolatedAsync(
+        $"UPDATE \"AutoReconcileBackoffs\" SET \"FirstMissAt\" = {DateTime.UtcNow.AddHours(-73)}, \"NextAttemptAt\" = {DateTime.UtcNow.AddMinutes(-1)} WHERE \"SubjectId\" = {rig.Payment}");
+    }
+    auto.NextCycle();
+    (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
+    rig.Gateway.Calls.Should().Be(2);
+    await using (var db = postgres.Context())
+    {
+      (await AutoReconcileKit.Backoff(db, rig.Payment, AutoReconcileKinds.Payment))!.GaveUpAt.Should().NotBeNull();
+      (await AdminAuditKit.Rows(db, q => q.Where(x => x.SubjectId == rig.Payment))).Should().BeEmpty("an unpaid checkout is not worth a human");
+    }
+    (await Books(rig)).Item1.Should().Be(0);
+  }
+
+  [LocalPostgresFact]
+  public async Task A_paid_deposit_the_worker_keeps_failing_to_read_is_flagged_for_a_human()
+  {
+    var rig = await NewRig();
+    rig.Gateway.Answers[rig.Intent] = new HttpRequestException("synthetic outage");
+    var auto = this.Worker(rig);
+    (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
+    await using (var db = postgres.Context())
+      await db.Database.ExecuteSqlInterpolatedAsync(
+        $"UPDATE \"AutoReconcileBackoffs\" SET \"FirstMissAt\" = {DateTime.UtcNow.AddHours(-73)}, \"NextAttemptAt\" = {DateTime.UtcNow.AddMinutes(-1)} WHERE \"SubjectId\" = {rig.Payment}");
+    auto.NextCycle();
+    (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
+    await using (var db = postgres.Context())
+    {
+      var row = (await AdminAuditKit.Rows(db, q => q.Where(x => x.SubjectId == rig.Payment))).Should().ContainSingle().Subject;
+      (row.Type, row.ActorKind, row.Amount).Should().Be((AdminAuditTypes.ReconcileGaveUp, AdminAuditActorKinds.System, (decimal?)null));
+    }
+    (await Books(rig)).Should().Match<(int, int, decimal, PaymentData)>(b => b.Item1 == 0 && b.Item4.Status == "REQUIRES_PAYMENT_METHOD");
+  }
+
+  [LocalPostgresFact]
+  public async Task The_call_budget_stops_the_cycle_and_what_it_skipped_is_not_a_miss()
+  {
+    var a = await NewRig();
+    var b = await NewRig();
+    b = b with { Gateway = a.Gateway };
+    Paid(a);
+    Paid(b);
+    var budget = new AutoReconcileKit.Budget { Left = 1 };
+    var auto = this.Worker(a, budget: budget, only: [a.Payment, b.Payment]);
+
+    (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
+
+    a.Gateway.Calls.Should().Be(1, "one token, one Airwallex call");
+    var credited = new[] { (await Books(a)).Item1, (await Books(b)).Item1 };
+    credited.Sum().Should().Be(1);
+    await using (var db = postgres.Context())
+    {
+      (await AutoReconcileKit.Backoff(db, a.Payment, AutoReconcileKinds.Payment)).Should().BeNull();
+      (await AutoReconcileKit.Backoff(db, b.Payment, AutoReconcileKinds.Payment)).Should().BeNull("skipped for budget: still due next cycle, no backoff");
+    }
+
+    budget.Left = 10;
+    auto.NextCycle();
+    (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
+    ((await Books(a)).Item1 + (await Books(b)).Item1).Should().Be(2);
+  }
+
+  [LocalPostgresFact]
+  public async Task A_429_pauses_the_whole_worker_for_retry_after_and_changes_nothing()
+  {
+    var rig = await NewRig();
+    Paid(rig);
+    rig.Gateway.Answer429 = TimeSpan.FromSeconds(120);
+    var budget = new AutoReconcileKit.Budget();
+    var auto = this.Worker(rig, budget: budget);
+
+    (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
+    budget.Pauses.Should().Equal(TimeSpan.FromSeconds(120));
+    (await Books(rig)).Item1.Should().Be(0);
+    await using (var db = postgres.Context())
+      (await AutoReconcileKit.Backoff(db, rig.Payment, AutoReconcileKinds.Payment)).Should().BeNull("a 429 says nothing about the deposit");
+
+    // paused: the next cycle lists nothing and calls nothing
+    var lists = auto.Tally.Lists;
+    auto.NextCycle();
+    (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
+    (auto.Tally.Lists, rig.Gateway.Calls).Should().Be((lists, 1));
+
+    // the pause is over: credited
+    budget.Until = null;
+    rig.Gateway.Answer429 = null;
+    auto.NextCycle();
+    (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
+    (await Books(rig)).Item1.Should().Be(1);
+  }
+
+  [LocalPostgresFact]
+  public async Task A_retry_after_longer_than_the_cap_pauses_only_for_the_cap()
+  {
+    var rig = await NewRig();
+    rig.Gateway.Answer429 = TimeSpan.FromDays(2);
+    var budget = new AutoReconcileKit.Budget();
+    var auto = this.Worker(rig, budget: budget);
+    (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
+    budget.Pauses.Should().Equal(TimeSpan.FromSeconds(900));
+  }
+
+  [LocalPostgresFact]
+  public async Task The_shared_budget_allows_the_per_minute_cap_across_all_pods_and_honours_a_pause()
+  {
+    await using (var db = postgres.Context())
+      await db.Database.ExecuteSqlRawAsync("DELETE FROM \"AutoReconcileBudgets\"");
+    // ten "pods" (own DbContexts / connections) race for a 4-a-minute bucket
+    var takes = await Task.WhenAll(Enumerable.Range(0, 10).Select(async _ =>
+    {
+      await using var db = postgres.Context();
+      return await new PostgresGatewayCallBudget(db).TryTake(4);
+    }));
+    takes.Count(t => t).Should().Be(4);
+
+    await using (var db = postgres.Context())
+    {
+      var budget = new PostgresGatewayCallBudget(db);
+      // refills at 4 a minute: 30 s later two more
+      await db.Database.ExecuteSqlRawAsync("UPDATE \"AutoReconcileBudgets\" SET \"UpdatedAt\" = \"UpdatedAt\" - interval '30 seconds'");
+      (await budget.TryTake(4)).Should().BeTrue();
+      (await budget.TryTake(4)).Should().BeTrue();
+      (await budget.TryTake(4)).Should().BeFalse();
+
+      (await budget.PausedUntil()).Should().BeNull();
+      await budget.Pause(TimeSpan.FromMinutes(2));
+      (await budget.PausedUntil()).Should().BeCloseTo(DateTime.UtcNow.AddMinutes(2), TimeSpan.FromSeconds(30));
+      await db.Database.ExecuteSqlRawAsync("UPDATE \"AutoReconcileBudgets\" SET \"UpdatedAt\" = \"UpdatedAt\" - interval '10 minutes'");
+      (await budget.TryTake(4)).Should().BeFalse("paused, even with tokens");
+      await db.Database.ExecuteSqlRawAsync("UPDATE \"AutoReconcileBudgets\" SET \"PausedUntil\" = now() - interval '1 second'");
+      (await budget.TryTake(4)).Should().BeTrue();
+    }
+  }
+
+  [LocalPostgresFact]
+  public async Task A_budget_take_stands_even_when_the_transaction_around_it_rolls_back()
+  {
+    await using var db = postgres.Context();
+    await db.Database.ExecuteSqlRawAsync("DELETE FROM \"AutoReconcileBudgets\"");
+    using (new global::System.Transactions.TransactionScope(global::System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
+    {
+      (await new PostgresGatewayCallBudget(db).TryTake(1)).Should().BeTrue();
+      // scope disposed without Complete: rolled back
+    }
+    (await new PostgresGatewayCallBudget(db).TryTake(1)).Should().BeFalse("the token was spent for real");
+  }
+
+  [LocalPostgresFact]
+  public async Task Funding_loss_ownership_knows_only_our_intents()
+  {
+    var rig = await NewRig();
+    await using var db = postgres.Context();
+    var repo = new FundingLossRepository(db, NullLogger<FundingLossRepository>.Instance);
+    (await repo.KnowsIntent(rig.Intent)).Get().Should().BeTrue();
+    (await repo.KnowsIntent("int_the_other_environment")).Get().Should().BeFalse();
   }
 }

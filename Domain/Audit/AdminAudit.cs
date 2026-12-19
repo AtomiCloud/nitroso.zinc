@@ -46,6 +46,9 @@ public static class AdminAuditTypes
   // an admin re-reading one deposit's intent at the gateway (POST admin/payments/{id}/sync): credits it
   // through the webhook's own path when the intent SUCCEEDED but its webhook never arrived
   public const string PaymentSync = "payment.sync";
+  // the automatic reconcile worker stopped watching an open deposit / in-flight payout after GiveUpAfterHours:
+  // nothing moved, a human should look (actor: system)
+  public const string ReconcileGaveUp = "reconcile.gave_up";
   public const string WalletPiecesBackfill = "wallet.pieces_backfill";
 
   // (4) booking money actions an admin or tin performs (the owner's own self-service is not recorded)

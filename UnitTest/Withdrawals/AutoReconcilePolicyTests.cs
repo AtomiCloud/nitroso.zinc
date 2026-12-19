@@ -13,37 +13,29 @@ public class AutoReconcilePolicyTests
   private static string RefundOf(WithdrawalLeg leg) => LegGateway.RefundId(leg.GetRequestId());
 
   [Fact]
-  public void Backoff_keeps_the_cadence_for_the_free_misses_then_doubles_up_to_the_cap()
+  public void Backoff_is_5_minutes_15_minutes_1_hour_then_every_6_hours()
   {
-    var m = TimeSpan.FromMinutes(1);
-    var waits = Enumerable.Range(1, 10).Select(n => AutoReconcilePolicy.Delay(n, m, 3, TimeSpan.FromMinutes(30)).TotalMinutes);
-    waits.Should().Equal(1, 1, 1, 2, 4, 8, 16, 30, 30, 30);
-    AutoReconcilePolicy.Delay(int.MaxValue, m, 0, TimeSpan.FromMinutes(30)).Should().Be(TimeSpan.FromMinutes(30), "never overflows");
-    AutoReconcilePolicy.Delay(0, m, 0, TimeSpan.FromMinutes(30)).Should().Be(m);
+    Enumerable.Range(1, 7).Select(n => AutoReconcilePolicy.Delay(n).TotalMinutes).Should().Equal(5, 15, 60, 360, 360, 360, 360);
+    AutoReconcilePolicy.Delay(int.MaxValue).Should().Be(TimeSpan.FromHours(6), "never overflows");
+    AutoReconcilePolicy.Delay(0).Should().Be(TimeSpan.FromMinutes(5));
   }
 
   [Fact]
-  public void The_cycle_cap_honours_both_the_per_run_and_the_per_minute_limit()
+  public void It_gives_up_once_the_first_miss_is_older_than_the_limit()
   {
-    ReconcileWorker.CycleCap(new AutoReconcileOption { MaxPerRun = 50, MaxPerMinute = 60, IntervalSeconds = 60 }).Should().Be(50);
-    ReconcileWorker.CycleCap(new AutoReconcileOption { MaxPerRun = 50, MaxPerMinute = 20, IntervalSeconds = 60 }).Should().Be(20);
-    ReconcileWorker.CycleCap(new AutoReconcileOption { MaxPerRun = 50, MaxPerMinute = 60, IntervalSeconds = 15 }).Should().Be(15);
-    // too short an interval for the per-minute limit: the cycle is stretched instead of rounding the cap up
-    var slow = new AutoReconcileOption { MaxPerRun = 50, MaxPerMinute = 1, IntervalSeconds = 10 };
-    ReconcileWorker.EffectiveIntervalSeconds(slow).Should().Be(60);
-    ReconcileWorker.CycleCap(slow).Should().Be(1, "one per 60 s cycle = 1 per minute, not 6");
-    ReconcileWorker.EffectiveIntervalSeconds(new AutoReconcileOption { MaxPerMinute = 4, IntervalSeconds = 10 }).Should().Be(15);
-    ReconcileWorker.EffectiveIntervalSeconds(new AutoReconcileOption { MaxPerMinute = 60, IntervalSeconds = 60 }).Should().Be(60);
+    var now = DateTime.UtcNow;
+    AutoReconcilePolicy.GiveUp(now.AddHours(-71.9), now, TimeSpan.FromHours(72)).Should().BeFalse();
+    AutoReconcilePolicy.GiveUp(now.AddHours(-72), now, TimeSpan.FromHours(72)).Should().BeTrue();
   }
 
   [Fact]
   public void Out_of_range_settings_are_clamped_and_the_defaults_are_the_documented_ones()
   {
     var d = ReconcileWorker.Settings(null);
-    (d.Enabled, d.IntervalSeconds, d.MinAgeSeconds, d.MaxPerRun, d.MaxPerMinute, d.ItemSpacingMs, d.FreeMisses, d.MaxBackoffMinutes, d.DepositMaxAgeHours)
-      .Should().Be((true, 60, 30, 50, 60, 250, 3, 30, 72));
-    var c = ReconcileWorker.Settings(new AutoReconcileOption { IntervalSeconds = 0, MaxPerRun = 0, MaxPerMinute = 100000, MinAgeSeconds = -5, MaxBackoffMinutes = 0 });
-    (c.IntervalSeconds, c.MaxPerRun, c.MaxPerMinute, c.MinAgeSeconds, c.MaxBackoffMinutes).Should().Be((10, 1, 600, 0, 1));
+    (d.Enabled, d.IntervalSeconds, d.MinAgeSeconds, d.MaxPerRun, d.MaxGatewayCallsPerMinute, d.ItemSpacingMs, d.GiveUpAfterHours, d.DepositMaxAgeHours, d.MaxPauseSeconds)
+      .Should().Be((true, 60, 300, 20, 20, 250, 72, 72, 900));
+    var c = ReconcileWorker.Settings(new AutoReconcileOption { IntervalSeconds = 0, MaxPerRun = 0, MaxGatewayCallsPerMinute = 100000, MinAgeSeconds = -5, GiveUpAfterHours = 0, MaxPauseSeconds = 0 });
+    (c.IntervalSeconds, c.MaxPerRun, c.MaxGatewayCallsPerMinute, c.MinAgeSeconds, c.GiveUpAfterHours, c.MaxPauseSeconds).Should().Be((10, 1, 600, 0, 1, 1));
   }
 
   private static WithdrawalPrincipal Legacy(WithdrawStatus status, WithdrawalMethod method, bool payout = true) => new()

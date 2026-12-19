@@ -158,7 +158,7 @@
           "maximum": 500.0,
           "minimum": 1.0
         },
-        "MaxPerMinute": {
+        "MaxGatewayCallsPerMinute": {
           "type": "integer",
           "format": "int32",
           "maximum": 600.0,
@@ -170,22 +170,22 @@
           "maximum": 10000.0,
           "minimum": 0.0
         },
-        "FreeMisses": {
+        "GiveUpAfterHours": {
           "type": "integer",
           "format": "int32",
-          "maximum": 100.0,
-          "minimum": 0.0
-        },
-        "MaxBackoffMinutes": {
-          "type": "integer",
-          "format": "int32",
-          "maximum": 1440.0,
+          "maximum": 720.0,
           "minimum": 1.0
         },
         "DepositMaxAgeHours": {
           "type": "integer",
           "format": "int32",
           "maximum": 720.0,
+          "minimum": 1.0
+        },
+        "MaxPauseSeconds": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 86400.0,
           "minimum": 1.0
         }
       }

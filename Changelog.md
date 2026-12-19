@@ -1,3 +1,10 @@
+## [1.96.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.96.0...v1.96.1) (2026-12-19)
+
+
+### 🐛 Bug Fixes 🐛
+
+* date a late-credited deposit at the payment's paid time ([#121](https://github.com/AtomiCloud/nitroso.zinc/issues/121)) ([0328819](https://github.com/AtomiCloud/nitroso.zinc/commit/0328819c6ed54b50787e0a3cffae9187ca790463))
+
 ## [1.96.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.95.0...v1.96.0) (2026-12-19)
 
 

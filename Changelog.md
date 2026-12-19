@@ -1,3 +1,10 @@
+## [1.93.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.92.1...v1.93.0) (2026-12-19)
+
+
+### ✨ Features ✨
+
+* analysis money figures are owner-only (admins get null) ([#117](https://github.com/AtomiCloud/nitroso.zinc/issues/117)) ([26712dd](https://github.com/AtomiCloud/nitroso.zinc/commit/26712ddf4382a0d27c8a3575169bac5eab042475))
+
 ## [1.92.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.92.0...v1.92.1) (2026-12-19)
 
 

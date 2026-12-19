@@ -38,6 +38,11 @@ public class WithdrawalEmailClaimRepository(MainDbContext db) : IWithdrawalEmail
       WithdrawalEmailKind.CancelledUpgrade => await db.Withdrawals
         .Where(x => x.Id == id && x.UpgradeCancelEmailClaimedAt == null && x.Status == (byte)WithdrawStatus.Cancel)
         .ExecuteUpdateAsync(s => s.SetProperty(x => x.UpgradeCancelEmailClaimedAt, now)),
+      // legacy card withdrawal whose money came back because the card refused it
+      WithdrawalEmailKind.CardRefundRejected => await db.Withdrawals
+        .Where(x => x.Id == id && x.CardRefusalEmailClaimedAt == null && x.Method == (byte)WithdrawalMethod.CardRefund
+          && (x.Status == (byte)WithdrawStatus.Rejected || x.Status == (byte)WithdrawStatus.Cancel))
+        .ExecuteUpdateAsync(s => s.SetProperty(x => x.CardRefusalEmailClaimedAt, now)),
       _ => 0,
     };
     // The claim is committed: whatever happens next, the caller must learn it won. Syncing the

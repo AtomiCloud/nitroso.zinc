@@ -11,6 +11,12 @@ public enum WithdrawalEmailKind
   // single-source (contract v2.0): a card leg's refund failed and its money went
   // back to the wallet; claimed once per LEG
   CardRefundReturned,
+
+  // legacy flow: the card refused every refund of a card withdrawal and zinc
+  // returned the money to the wallet (or an owner recorded the refusal of one
+  // already rejected by hand); claimed once per withdrawal. Follows the
+  // customer's email opt-out.
+  CardRefundRejected,
 }
 
 public static class WithdrawalEmailPolicy

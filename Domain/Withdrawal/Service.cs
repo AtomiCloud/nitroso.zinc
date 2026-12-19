@@ -24,7 +24,10 @@ public class WithdrawalService(
   IWithdrawalLegService? legService = null,
   Domain.Withdrawal.Pieces.IWithdrawalPiecesConfig? piecesConfig = null,
   Domain.Payment.IFundingLossRepository? fundingLoss = null,
-  Domain.Audit.IAdminAuditLog? audit = null
+  Domain.Audit.IAdminAuditLog? audit = null,
+  ICardRefundRefusalRepository? refusals = null,
+  IWithdrawalCardRefusalNotifier? refusalNotifier = null,
+  ICardRefusalAudit? refusalAudit = null
 ) : IWithdrawalService
 {
   // Review #3: a wallet with an unresolved refund / dispute zinc did not make on its deposits is frozen: no
@@ -64,6 +67,34 @@ public class WithdrawalService(
       .Then(pool => pool.Sum(x => x.Refundable), Errors.MapNone);
   }
 
+  // "refundRejectedByCard": money a card refused (CardRefundRefusal) that is
+  // back in the wallet and not yet carried by a PayNow withdrawal, capped at
+  // what the wallet can spend now. PayNow may carry up to this much even under
+  // PayNowMode.FallbackOnly (GuardMethodPolicy).
+  public Task<Result<decimal>> RefundRejectedByCard(string userId) =>
+    walletRepo
+      .GetByUserId(userId)
+      .NullToError(userId)
+      .ThenAwait(w => this.RefusalAllowance(w));
+
+  private async Task<Result<List<CardRefundRefusal>>> Refusals(Guid walletId) =>
+    refusals == null ? new List<CardRefundRefusal>() : await refusals.ListByWallet(walletId);
+
+  private async Task<Result<decimal>> RefusalAllowance(WalletAggregate w)
+  {
+    if (refusals == null)
+      return 0m;
+    var listed = await refusals.ListByWallet(w.Principal.Id);
+    if (listed.IsFailure())
+      return listed.FailureOrDefault();
+    if (listed.SuccessOrDefault().Count == 0)
+      return 0m;
+    var used = await refusals.AllowanceUsed(w.Principal.Id);
+    if (used.IsFailure())
+      return used.FailureOrDefault();
+    return CardRefundRefusalRules.Allowance(w.Principal.Record.Usable, listed.SuccessOrDefault(), used.SuccessOrDefault());
+  }
+
   public Task<Result<WithdrawalPrincipal>> Create(
     string userId,
     WithdrawalRecord record,
@@ -96,6 +127,10 @@ public class WithdrawalService(
       record = record with { PayeeName = null };
 
     var withdrawalId = Guid.NewGuid();
+    // how much of this PayNow withdrawal the card-refusal allowance carries
+    // (decided by GuardMethodPolicy inside this transaction, before the reserve
+    // moves; the reserve write on the wallet row serializes concurrent creates)
+    var refusalShare = 0m;
     return transactionManager.Start(
       () =>
         walletRepo
@@ -117,7 +152,14 @@ public class WithdrawalService(
           // method policy: the admin-configured withdrawal settings decide
           // which rails accept NEW withdrawals right now (existing
           // withdrawals are unaffected — approve/webhooks run regardless)
-          .ThenAwait(w => this.GuardMethodPolicy(w, record, refundWindowDays))
+          .ThenAwait(async Task<Result<WalletAggregate>> (w) =>
+          {
+            var policy = await this.GuardMethodPolicy(w, record, refundWindowDays);
+            if (policy.IsFailure())
+              return (Result<WalletAggregate>)policy.FailureOrDefault();
+            refusalShare = policy.SuccessOrDefault();
+            return w;
+          })
           // a card-refund withdrawal is only accepted when the refundable
           // pool covers the net amount — checked BEFORE the reserve moves so
           // a hopeless request never locks the user's funds. The pool is
@@ -163,7 +205,14 @@ public class WithdrawalService(
                   StaffOnly = true, SelfServiceUserId = w.Principal.UserId,
                   Details = new Dictionary<string, string?> { ["method"] = record.Method.ToString(), ["flow"] = WithdrawalFlow.Legacy.ToString() },
                   Beneficiaries = record.Method == WithdrawalMethod.PayNow ? [new PayNowBeneficiary(record.PayeeName, record.PayNowNumber)] : [],
-                })));
+                })))
+              .ThenAwait(async Task<Result<WithdrawalPrincipal>> (created) =>
+              {
+                if (refusalShare <= 0m || refusals == null)
+                  return (Result<WithdrawalPrincipal>)created;
+                var stamped = await refusals.ConsumeAllowance(created.Id, refusalShare);
+                return stamped.IsFailure() ? stamped.FailureOrDefault() : created;
+              });
           })
     );
   }
@@ -200,7 +249,10 @@ public class WithdrawalService(
   // when the refundable pool cannot cover the requested amount (the pool is
   // computed once, only when FallbackOnly makes it relevant). Rejections are
   // distinguishable invalid-operation errors so the UI can explain why.
-  private async Task<Result<WalletAggregate>> GuardMethodPolicy(
+  // Returns how much of a PayNow withdrawal the card-refusal allowance
+  // carries (0 for card refunds): any PayNow withdrawal uses the allowance
+  // first, so refused money is never PayNow-able twice.
+  private async Task<Result<decimal>> GuardMethodPolicy(
     WalletAggregate w,
     WithdrawalRecord record,
     int refundWindowDays
@@ -219,13 +271,19 @@ public class WithdrawalService(
           WithdrawStatus.Pending,
           WithdrawalOperations.Create
         );
-      return w;
+      return 0m;
     }
+
+    var allowanceR = await this.RefusalAllowance(w);
+    if (allowanceR.IsFailure())
+      return allowanceR.FailureOrDefault();
+    var allowance = allowanceR.SuccessOrDefault();
+    var share = CardRefundRefusalRules.Consumed(record.Amount, allowance);
 
     switch (settings.PayNowMode)
     {
       case PayNowMode.Enabled:
-        return w;
+        return share;
       case PayNowMode.Disabled:
         return new InvalidWithdrawalOperationException(
           "PayNow withdrawals are currently disabled — use a card refund instead",
@@ -233,15 +291,21 @@ public class WithdrawalService(
           WithdrawalOperations.Create
         );
       default:
-        // FallbackOnly: PayNow only carries what the card rail cannot cover
+        // FallbackOnly: PayNow only carries what the card rail cannot cover —
+        // and, always, money a card already refused (owner ruling), up to the
+        // allowance; no other card money is unlocked by it
+        if (record.Amount <= allowance)
+          return share;
         var poolR = await this.ComputePool(w.Principal.Id, refundWindowDays);
         if (poolR.IsFailure())
           return poolR.FailureOrDefault();
         var pool = poolR.SuccessOrDefault().Sum(x => x.Refundable);
         if (pool < record.Amount)
-          return w;
+          return share;
         return new InvalidWithdrawalOperationException(
-          $"A card refund can cover this amount (refundable pool SGD {pool:0.00}) — PayNow is available only as a fallback when card refunds cannot cover the withdrawal",
+          allowance > 0m
+            ? $"A card refund can cover this amount (refundable pool SGD {pool:0.00}) — PayNow is available for up to SGD {Math.Floor(allowance * 100) / 100:0.00} (refunds your card declined), or as a fallback when card refunds cannot cover the withdrawal"
+            : $"A card refund can cover this amount (refundable pool SGD {pool:0.00}) — PayNow is available only as a fallback when card refunds cannot cover the withdrawal",
           WithdrawStatus.Pending,
           WithdrawalOperations.Create
         );
@@ -273,7 +337,11 @@ public class WithdrawalService(
         var gatewayR = await this.GatewayRefundsByIntent(payments.Select(p => p.PaymentIntentId));
         if (gatewayR.IsFailure())
           return (Result<List<RefundablePayment>>)gatewayR.FailureOrDefault();
-        return RefundPool.Compute(payments, fragmentsR.SuccessOrDefault(), gatewayR.SuccessOrDefault());
+        var refusedR = await this.Refusals(walletId);
+        if (refusedR.IsFailure())
+          return (Result<List<RefundablePayment>>)refusedR.FailureOrDefault();
+        return RefundPool.Compute(payments, fragmentsR.SuccessOrDefault(), gatewayR.SuccessOrDefault(),
+          CardRefundRefusalRules.RefusedByIntent(refusedR.SuccessOrDefault()));
       });
   }
 
@@ -1249,7 +1317,309 @@ public class WithdrawalService(
     return new Unit();
   }
 
+  // ------------------------------------------------------------ refund rejected by card
+  //
+  // Owner ruling: "if this happens, move the money to 'rejected' and it can be
+  // withdrawn by PayNow". When EVERY refund of a legacy card withdrawal's
+  // current attempt was refused at the gateway, zinc itself returns the whole
+  // reserve (ledger "Refund rejected by card", type WithdrawRejected), records
+  // the refusal facts (CardRefundRefusal: the pool stops offering that money to
+  // the same card and PayNow may carry it) and ends the withdrawal Rejected with
+  // a customer-facing note. Proof is the admin Reject proof (#110,
+  // GuardCardRelease: nothing of this withdrawal live at the gateway, no
+  // foreign refund after it, none settled) PLUS a fresh GET of each refund of
+  // the attempt answering FAILED / CANCELLED, all under the per-withdrawal send
+  // lock. Anything else — a sibling refund settled (partial), a refund never
+  // sent, in flight, unreadable — leaves the withdrawal exactly as it is
+  // (RequireManualIntervention) for a human.
+
+  // The webhook path: record the failure (park), then try the auto-return
+  // without waiting on an in-flight send. A failed or skipped try is not the
+  // webhook's failure: the parked withdrawal is returned as before.
   public async Task<Result<WithdrawalPrincipal>> FailRefundFragment(
+    Guid id,
+    string requestId,
+    string refundId,
+    string reason,
+    int? attempt
+  )
+  {
+    var parked = await this.FailRefundFragmentCore(id, requestId, refundId, reason, attempt);
+    if (!IsParkedLegacyCard(parked))
+      return parked;
+    var returned = await this.TryReturnRefused(id, wait: false);
+    return returned is { } r && r.IsSuccess() ? r : parked;
+  }
+
+  private static bool IsParkedLegacyCard(Result<WithdrawalPrincipal> r) =>
+    r.IsSuccess()
+    && r.Get() is { Flow: WithdrawalFlow.Legacy } p
+    && p.Record.Method == WithdrawalMethod.CardRefund
+    && p.Status.Status == WithdrawStatus.RequireManualIntervention;
+
+  // null = not attempted (feature not wired, or the send lock is busy and the
+  // caller must not wait). Otherwise the outcome: Rejected on success, or the
+  // reason it stays parked.
+  private async Task<Result<WithdrawalPrincipal>?> TryReturnRefused(Guid id, bool wait)
+  {
+    if (refusals == null)
+      return null;
+    IAsyncDisposable? held = null;
+    if (payoutLock != null)
+    {
+      held = wait ? await payoutLock.Lock(id) : await payoutLock.TryLock(id);
+      if (held == null)
+        return null;
+    }
+    Result<WithdrawalPrincipal> result;
+    List<CardRefundRefusal> recorded = [];
+    await using (held)
+    {
+      (result, recorded) = await this.ReturnRefusedLocked(id);
+    }
+    if (result.IsSuccess())
+    {
+      await this.AuditReturn(id, recorded);
+      if (refusalNotifier != null)
+        await refusalNotifier.TryNotify(id);
+    }
+    return result;
+  }
+
+  private async Task<(Result<WithdrawalPrincipal> Result, List<CardRefundRefusal> Recorded)> ReturnRefusedLocked(Guid id)
+  {
+    const string op = WithdrawalOperations.Reject;
+    var read = await repo.Get(id, null).NullToError(id.ToString());
+    if (read.IsFailure())
+      return (read.FailureOrDefault(), []);
+    var current = read.SuccessOrDefault();
+    var p = current.Principal;
+    (Result<WithdrawalPrincipal>, List<CardRefundRefusal>) Keep(string why) =>
+      (new InvalidWithdrawalOperationException($"The withdrawal stays for manual review: {why}", p.Status.Status, op), []);
+    if (p.Flow != WithdrawalFlow.Legacy || p.Record.Method != WithdrawalMethod.CardRefund)
+      return Keep("only a legacy card-refund withdrawal is returned automatically");
+    var early = await GuardStatus(current, op, WithdrawStatus.RequireManualIntervention);
+    if (early.IsFailure())
+      return (early.FailureOrDefault(), []);
+    if (p.Payout is not { } payout)
+      return Keep("it was never sent");
+
+    var fragmentsR = await refundRepo.ListByWithdrawal(id);
+    if (fragmentsR.IsFailure())
+      return (fragmentsR.FailureOrDefault(), []);
+    var fragments = fragmentsR.SuccessOrDefault();
+    if (fragments.Any(f => f.Status == RefundFragmentStatus.Settled))
+      // partial: money already reached a card. Returning only the refused part
+      // (plus a fair-share fee adjustment) is not done for the legacy flow
+      return Keep("a refund of this withdrawal settled, so only part of it was refused; resolve it by hand");
+    var attempt = AttemptFragments(fragments, id, payout.Attempt);
+    if (attempt.Count == 0)
+      return Keep("its current attempt has no refunds");
+    if (attempt.Any(f => f.AirwallexRefundId == null))
+      return Keep("a refund of its current attempt was never confirmed by Airwallex");
+
+    // proof 1 (#110): nothing of this withdrawal is live at the gateway
+    var guard = await this.GuardCardRelease(current, op);
+    if (guard.IsFailure())
+      return (guard.FailureOrDefault(), []);
+    // proof 2: every refund of the attempt, fetched fresh, is refused
+    var proven = await this.ProveRefused(current, attempt, CardRefundRefusalSource.Auto);
+    if (proven.IsFailure())
+      return (proven.FailureOrDefault(), []);
+    var facts = proven.SuccessOrDefault();
+    var returned = p.Record.Amount;
+
+    List<CardRefundRefusal> recorded = [];
+    var done = await transactionManager.Start(
+      () =>
+        repo.Get(id, null)
+          .NullToError(id.ToString())
+          .DoAwait(DoType.MapErrors, w => GuardStatus(w, op, WithdrawStatus.RequireManualIntervention))
+          .DoAwait(DoType.MapErrors, w => Task.FromResult<Result<int>>(
+            w.Principal.Payout?.Attempt == payout.Attempt ? 0
+              : new InvalidWithdrawalOperationException("The payout changed; reload and retry.", w.Principal.Status.Status, op)))
+          // exactly the fragments proven dead above, none settled since; they
+          // stop claiming the pool in this same transaction
+          .DoAwait(DoType.MapErrors, w => this.ReleaseProvenFragments(w, guard.SuccessOrDefault(), op))
+          .DoAwait(DoType.MapErrors, w => this.RestoreReserve(w, generator.RefundRejectedByCard(w.Principal.Record)))
+          .DoAwait(DoType.MapErrors, async _ =>
+          {
+            var inserted = await refusals!.Record(facts);
+            if (inserted.IsSuccess())
+              recorded = inserted.SuccessOrDefault();
+            return inserted;
+          })
+          .ThenAwait(_ =>
+            repo.Update(
+                null,
+                id,
+                null,
+                new WithdrawalStatus { Status = WithdrawStatus.Rejected },
+                new WithdrawalComplete
+                {
+                  Note = CardRefundRefusalRules.CustomerNote(returned),
+                  Receipt = null,
+                  CompletedAt = DateTime.UtcNow,
+                  CompleterId = null,
+                }
+              )
+              .NullToError(id.ToString())
+          )
+    );
+    return (done, done.IsSuccess() ? recorded : []);
+  }
+
+  private static List<WithdrawalRefundFragment> AttemptFragments(
+    IEnumerable<WithdrawalRefundFragment> fragments, Guid id, int attempt)
+  {
+    var prefix = $"{id}-{attempt}-";
+    return fragments
+      .Where(f => f.RequestId.StartsWith(prefix, StringComparison.Ordinal))
+      .OrderBy(f => f.RequestId, StringComparer.Ordinal)
+      .ToList();
+  }
+
+  // A refusal is only ever a fresh gateway GET of that exact refund answering
+  // FAILED / CANCELLED, for the fragment's own intent and amount. Any lookup
+  // failure or other answer refuses the whole set: nothing is recorded.
+  private async Task<Result<List<CardRefundRefusal>>> ProveRefused(
+    Withdrawal w, IReadOnlyList<WithdrawalRefundFragment> fragments, string source)
+  {
+    var facts = new List<CardRefundRefusal>();
+    var now = DateTime.UtcNow;
+    // the whole reserve went (or goes) back to the wallet: spread its gross
+    var shares = CardRefundRefusalRules.ReturnedShares(fragments.Select(f => f.Amount).ToList(), w.Principal.Record.Amount);
+    for (var i = 0; i < fragments.Count; i++)
+    {
+      var f = fragments[i];
+      Result<List<CardRefundRefusal>> Refuse(string why) =>
+        new InvalidWithdrawalOperationException(
+          $"Refund '{f.AirwallexRefundId ?? f.RequestId}' (SGD {f.Amount:0.00} to payment intent '{f.PaymentIntentId}') is not proven refused: {why}",
+          w.Principal.Status.Status, WithdrawalOperations.Reject);
+      if (f.AirwallexRefundId is not { } refundId)
+        return Refuse("it has no Airwallex refund id");
+      Result<RefundStatus> lookup;
+      try { lookup = await refundGateway.GetRefundStatus(refundId); }
+      catch (Exception e) { lookup = e; }
+      if (lookup.IsFailure())
+        return new RefundGatewayUnavailableException(
+          $"Could not read refund '{refundId}' from Airwallex to prove the card refused it — nothing was changed; try again later",
+          lookup.FailureOrDefault());
+      var s = lookup.SuccessOrDefault();
+      if (s.Outcome != PayoutOutcome.Failed)
+        return Refuse($"Airwallex reports it as '{s.GatewayStatus ?? s.Outcome.ToString()}', not FAILED / CANCELLED");
+      if ((s.ConfirmationNumber != null && s.ConfirmationNumber != refundId)
+          || (s.PaymentIntentId != null && s.PaymentIntentId != f.PaymentIntentId)
+          || (s.Amount != null && s.Amount != f.Amount))
+        return Refuse("Airwallex answered with a different refund, payment intent or amount");
+      facts.Add(new CardRefundRefusal
+      {
+        Id = Guid.NewGuid(),
+        PaymentIntentId = f.PaymentIntentId,
+        PaymentId = f.PaymentId,
+        WalletId = w.Wallet.Id,
+        WithdrawalId = w.Principal.Id,
+        FragmentId = f.Id,
+        Amount = f.Amount,
+        ReturnedAmount = shares[i],
+        GatewayRefundId = refundId,
+        ProvenAt = now,
+        Source = source,
+      });
+    }
+    return facts;
+  }
+
+  private async Task AuditReturn(Guid id, List<CardRefundRefusal> recorded)
+  {
+    // TODO(audit-trail): see ICardRefusalAudit — no-op until the audit trail lands
+    if (refusalAudit == null)
+      return;
+    try
+    {
+      var read = await repo.Get(id, null);
+      if (read.IsSuccess() && read.SuccessOrDefault() is { } w)
+        await refusalAudit.RefundRejectedByCard(w, w.Principal.Record.Amount, recorded);
+      foreach (var r in recorded)
+        await refusalAudit.RefusalRecorded(r, "system");
+    }
+    catch (Exception)
+    {
+      // best effort: the money decision is committed
+    }
+  }
+
+  // Owner only (POST admin/card-refund-refusals): for a legacy card withdrawal
+  // that was ALREADY rejected / cancelled by hand after its refund failed (its
+  // reserve is back in the wallet), re-GET every failed refund of its last
+  // attempt at the gateway and record the refusal facts. No money moves.
+  // All-or-nothing: if any failed refund is not proven refused, nothing is
+  // written. Idempotent: proving it again records nothing new.
+  public async Task<Result<CardRefundRefusalOutcome>> RecordCardRefundRefusals(
+    Guid id, string actorId, bool notifyCustomer)
+  {
+    if (refusals == null)
+      return new InvalidWithdrawalOperationException(
+        "Card refusal recording is unavailable", WithdrawStatus.Rejected, WithdrawalOperations.Reject);
+    List<CardRefundRefusal> recorded;
+    Withdrawal current;
+    await using (await this.SendLock(id))
+    {
+      var read = await repo.Get(id, null).NullToError(id.ToString());
+      if (read.IsFailure())
+        return read.FailureOrDefault();
+      current = read.SuccessOrDefault();
+      var p = current.Principal;
+      Result<CardRefundRefusalOutcome> Refuse(string why) =>
+        new InvalidWithdrawalOperationException(why, p.Status.Status, WithdrawalOperations.Reject);
+      if (p.Flow != WithdrawalFlow.Legacy || p.Record.Method != WithdrawalMethod.CardRefund)
+        return Refuse("Only a legacy card-refund withdrawal can carry card refusals");
+      if (p.Status.Status is not (WithdrawStatus.Rejected or WithdrawStatus.Cancel))
+        return Refuse("Only a Rejected or Cancelled withdrawal (its reserve is back in the wallet) can be recorded here; a parked one is returned by reconcile once every refund is proven refused");
+      if (p.Payout is not { } payout)
+        return Refuse("This withdrawal was never sent, so no card refused it");
+      var fragmentsR = await refundRepo.ListByWithdrawal(id);
+      if (fragmentsR.IsFailure())
+        return fragmentsR.FailureOrDefault();
+      var fragments = fragmentsR.SuccessOrDefault();
+      if (fragments.Any(f => f.Status == RefundFragmentStatus.Settled))
+        return Refuse("A refund of this withdrawal settled: money reached a card, so its refusals are not recorded automatically; resolve it by hand");
+      // only the last attempt: earlier attempts' money was re-planned, and
+      // counting it again would make more money PayNow-able than came back
+      var failed = AttemptFragments(fragments, id, payout.Attempt)
+        .Where(f => f.Status == RefundFragmentStatus.Failed && f.AirwallexRefundId != null)
+        .ToList();
+      if (failed.Count == 0)
+        return Refuse("This withdrawal has no failed refund with an Airwallex refund id in its last attempt");
+      var proven = await this.ProveRefused(current, failed, CardRefundRefusalSource.Admin);
+      if (proven.IsFailure())
+        return proven.FailureOrDefault();
+      var inserted = await transactionManager.Start(() => refusals.Record(proven.SuccessOrDefault()));
+      if (inserted.IsFailure())
+        return inserted.FailureOrDefault();
+      recorded = inserted.SuccessOrDefault();
+    }
+    if (refusalAudit != null)
+      foreach (var r in recorded)
+      {
+        try { await refusalAudit.RefusalRecorded(r, actorId); }
+        catch (Exception) { /* best effort */ }
+      }
+    if (notifyCustomer && refusalNotifier != null)
+      await refusalNotifier.TryNotify(id);
+    var all = await refusals.ListByWithdrawal(id);
+    if (all.IsFailure())
+      return all.FailureOrDefault();
+    return new CardRefundRefusalOutcome
+    {
+      Withdrawal = current.Principal,
+      Refusals = all.SuccessOrDefault(),
+      Recorded = recorded.Count,
+      NotificationRequested = notifyCustomer,
+    };
+  }
+
+  private async Task<Result<WithdrawalPrincipal>> FailRefundFragmentCore(
     Guid id,
     string requestId,
     string refundId,
@@ -1529,6 +1899,13 @@ public class WithdrawalService(
       return read.FailureOrDefault();
     var w = read.SuccessOrDefault();
     var payout = w.Principal.Payout;
+    // A parked legacy card withdrawal (sweep / admin only, never a poke): try
+    // the refused-by-card return again — e.g. the gateway could not be read
+    // when the failure arrived. Not proven: it stays parked, with the reason.
+    if (countInconclusive && refusals != null
+        && w.Principal.Record.Method == WithdrawalMethod.CardRefund
+        && w.Principal.Status.Status == WithdrawStatus.RequireManualIntervention)
+      return await this.TryReturnRefused(id, wait: true) ?? w.Principal;
     if ((w.Principal.Status.Status != WithdrawStatus.Processing
           && !(w.Principal.Status.Status is WithdrawStatus.Completed or WithdrawStatus.RequireManualIntervention && w.Principal.Record.Method == WithdrawalMethod.PayNow))
         || payout == null)
@@ -1571,6 +1948,14 @@ public class WithdrawalService(
         // so a row whose lookups keep failing rotates to the back of the sweep
         if (resolved == null || resolved.Value.IsFailure())
           await this.StampCardCheck(id, payout.Attempt);
+      }
+      // the sweep proved a refund failed and parked the withdrawal: once the
+      // lock is released, return it if every refund is proven refused
+      if (resolved is { } decided && IsParkedLegacyCard(decided))
+      {
+        var returned = await this.TryReturnRefused(id, wait: countInconclusive);
+        if (returned is { } r && r.IsSuccess())
+          return r;
       }
       if (resolved != null)
         return resolved.Value;
@@ -1848,7 +2233,7 @@ public class WithdrawalService(
           // parking is terminal for this sweep: the remaining fragments'
           // evidence keeps flowing in via webhooks or later sweeps
           return (
-            await this.FailRefundFragment(
+            await this.FailRefundFragmentCore(
               id,
               fragment.RequestId,
               refundId,

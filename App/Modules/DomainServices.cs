@@ -173,6 +173,11 @@ public static class DomainServices
     s.AddScoped<IWithdrawalUpgradeCancelService, WithdrawalUpgradeCancelService>();
     s.AddScoped<WithdrawalSettlementEffects>();
     s.AddScoped<IWithdrawalSettlementEffects>(sp => sp.GetRequiredService<WithdrawalSettlementEffects>());
+    // legacy card refunds the card refused (owner ruling: back to the wallet, PayNow-able)
+    s.AddScoped<ICardRefundRefusalRepository, CardRefundRefusalRepository>()
+      .AutoTrace<ICardRefundRefusalRepository>();
+    s.AddScoped<IWithdrawalCardRefusalNotifier, CardRefusalNotifier>();
+    // TODO(audit-trail): register an ICardRefusalAudit backed by AdminAuditEvents once it is on main
     s.AddScoped<IWithdrawalService, WithdrawalService>().AutoTrace<IWithdrawalService>();
 
     s.AddScoped<WithdrawalRepository>();

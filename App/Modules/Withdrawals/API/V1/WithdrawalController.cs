@@ -408,7 +408,8 @@ public partial class WithdrawalController(
   {
     var x = await this.GuardOrAllAsync(userId, AuthRoles.Field, AuthRoles.Admin)
       .ThenAwait(_ => service.RefundablePool(userId, this.RefundWindowDays))
-      .Then(pool => new RefundablePoolRes(pool, this.RefundWindowDays), Errors.MapNone);
+      .ThenAwait(pool => service.RefundRejectedByCard(userId)
+        .Then(rejected => new RefundablePoolRes(pool, this.RefundWindowDays, rejected), Errors.MapNone));
     return this.ReturnResult(x);
   }
 

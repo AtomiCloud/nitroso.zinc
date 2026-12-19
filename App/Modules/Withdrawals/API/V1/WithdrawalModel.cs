@@ -142,7 +142,11 @@ public record LegNoteReq(string? Note);
 
 // GET Withdrawal/refundable/{userId}: how much the user could withdraw via
 // card refunds right now, and the window that pool was computed over
-public record RefundablePoolRes(decimal Pool, int WindowDays);
+// RefundRejectedByCard: money a card refused (legacy card withdrawals) that is
+// back in the wallet and can be withdrawn by PayNow even when PayNow is only a
+// fallback — capped at the wallet's usable balance, minus what PayNow
+// withdrawals already carry. Not part of Pool (the card rail will not retry it).
+public record RefundablePoolRes(decimal Pool, int WindowDays, decimal RefundRejectedByCard = 0m);
 
 // Historic-refund reconciliation window (owner-only). Dates are inclusive
 // calendar days in the export's business timezone, like the export query.

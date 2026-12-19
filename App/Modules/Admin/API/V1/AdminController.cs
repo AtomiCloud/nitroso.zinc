@@ -167,6 +167,32 @@ public class AdminController(
     return json;
   }
 
+  // Owner only. For a legacy card-refund withdrawal that was ALREADY rejected
+  // or cancelled after its card refund failed (its money is back in the
+  // wallet): re-GET each failed refund of its last attempt at Airwallex and,
+  // only if every one answers FAILED / CANCELLED, record the card refusals so
+  // the money stops being offered to that card and becomes PayNow-able. No
+  // money moves. Idempotent (a repeat records nothing new); refused (409) when
+  // the gateway does not say FAILED.
+  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("card-refund-refusals")]
+  public async Task<ActionResult<RecordCardRefundRefusalsRes>> RecordCardRefundRefusals(
+    [FromBody] RecordCardRefundRefusalsReq req,
+    [FromServices] Domain.Withdrawal.IWithdrawalService withdrawals
+  )
+  {
+    var actor = this.Sub() ?? "unknown";
+    var x = await this.GuardRoleIgnoreCaseAsync(AuthRoles.Owner)
+      .ThenAwait(_ => withdrawals.RecordCardRefundRefusals(req.WithdrawalId, actor, req.NotifyCustomer))
+      .Then(o => new RecordCardRefundRefusalsRes(
+        o.Withdrawal.Id,
+        o.Withdrawal.Status.Status.ToString(),
+        o.Recorded,
+        o.NotificationRequested,
+        o.Refusals.Select(r => new CardRefundRefusalRes(r.Id, r.WithdrawalId, r.FragmentId, r.PaymentIntentId,
+          r.Amount, r.ReturnedAmount, r.GatewayRefundId, r.ProvenAt, r.Source)).ToList()), Errors.MapNone);
+    return this.ReturnResult(x);
+  }
+
   // Read-only: how many payments the "credited" resync scope would examine
   // (not SUCCEEDED, with a Deposit ledger row). DB only, no gateway call.
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpGet("payments/resync/credited/count")]

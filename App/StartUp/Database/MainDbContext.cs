@@ -72,6 +72,9 @@ public class MainDbContext(
 
   public DbSet<WithdrawalRefundData> WithdrawalRefunds { get; set; }
 
+  // legacy card refunds the card refused (proven by a fresh gateway GET)
+  public DbSet<CardRefundRefusalData> CardRefundRefusals { get; set; }
+
   // refunds / disputes on deposits that zinc did not make (review #3): freeze withdrawals until resolved
   public DbSet<FundingLossData> FundingLosses { get; set; }
 
@@ -370,6 +373,12 @@ public class MainDbContext(
     withdrawalRefund.HasIndex(x => x.RequestId).IsUnique();
     // review #3: the funding-loss freeze check correlates hand-made refunds to fragments by refund id
     withdrawalRefund.HasIndex(x => x.AirwallexRefundId);
+
+    var refusal = modelBuilder.Entity<CardRefundRefusalData>();
+    refusal.HasIndex(x => new { x.PaymentIntentId, x.GatewayRefundId }).IsUnique();
+    refusal.HasIndex(x => x.WalletId);
+    refusal.HasIndex(x => x.WithdrawalId);
+    refusal.ToTable(t => t.HasCheckConstraint("CK_CardRefundRefusals_Amount", "\"Amount\" > 0 AND \"ReturnedAmount\" >= 0"));
 
     // price breakdown captured at purchase: owned JSON, same convention as
     // PaymentData.Statuses; NULL column = booking predates persistence

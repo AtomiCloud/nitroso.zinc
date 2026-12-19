@@ -78,6 +78,49 @@ public class SingleSourceTests
   }
 
   [Fact]
+  public async Task Card_source_reports_the_first_and_last_top_up_of_its_one_piece()
+  {
+    var w = new LegWorld(x => x.Card(1, 30m, ageDays: 4, fingerprint: "fp_A"));
+    var card = (await w.Sources()).Sources.First(s => s.Key == Fp);
+    card.FirstTopUpAt.Should().Be(Now.AddDays(-4));
+    card.LastTopUpAt.Should().Be(Now.AddDays(-4));
+  }
+
+  [Fact]
+  public async Task Card_source_reports_the_earliest_and_latest_top_up_across_several_days_and_ignores_other_cards()
+  {
+    var w = new LegWorld(x => x.Card(1, 10m, ageDays: 3, fingerprint: "fp_A").Card(2, 20m, ageDays: 40, fingerprint: "fp_A")
+      .Card(3, 5m, ageDays: 9, fingerprint: "fp_A").Card(4, 7m, ageDays: 100, fingerprint: "fp_B").PayNow(5, 6m, ageDays: 200));
+    var sources = (await w.Sources()).Sources;
+    var a = sources.Single(s => s.Key == Fp);
+    (a.FirstTopUpAt, a.LastTopUpAt).Should().Be((Now.AddDays(-40), Now.AddDays(-3)), "only fp_A pieces count, PayNow money never does");
+    var b = sources.Single(s => s.Key == "card:fp_B");
+    (b.FirstTopUpAt, b.LastTopUpAt).Should().Be((Now.AddDays(-100), Now.AddDays(-100)));
+  }
+
+  [Fact]
+  public async Task A_fully_spent_card_piece_no_longer_counts_towards_the_top_up_dates()
+  {
+    var w = new LegWorld(x => x.Card(1, 20m, ageDays: 10, fingerprint: "fp_A").Card(2, 30m, ageDays: 2, fingerprint: "fp_A"));
+    var before = (await w.Sources()).Sources.Single(s => s.Key == Fp);
+    (before.FirstTopUpAt, before.LastTopUpAt).Should().Be((Now.AddDays(-10), Now.AddDays(-2)));
+
+    await w.CreateSource(Fp, 20m); // oldest first: the whole 10-day-old piece is taken
+    var after = (await w.Sources()).Sources.Single(s => s.Key == Fp);
+    after.Available.Should().Be(30m);
+    (after.FirstTopUpAt, after.LastTopUpAt).Should().Be((Now.AddDays(-2), Now.AddDays(-2)), "the spent piece is ignored");
+    after.AvailableUntil.Should().Be(Now.AddDays(-2).AddDays(177), "the existing field follows the same remaining pieces");
+  }
+
+  [Fact]
+  public async Task PayNow_source_has_no_top_up_dates()
+  {
+    var w = new LegWorld(x => x.Card(1, 20m, ageDays: 10, fingerprint: "fp_A").PayNow(2, 16m, ageDays: 9));
+    var payNow = (await w.Sources()).Sources.Single(s => s.Key == "paynow");
+    (payNow.FirstTopUpAt, payNow.LastTopUpAt).Should().Be((null, null));
+  }
+
+  [Fact]
   public async Task Cards_without_a_fingerprint_group_by_brand_and_last4_and_differ_by_card()
   {
     var w = new LegWorld(x => x.Card(1, 10m, ageDays: 5).Card(2, 12m, ageDays: 4, brand: "Mastercard", last4: "1111").Card(3, 8m, ageDays: 3));

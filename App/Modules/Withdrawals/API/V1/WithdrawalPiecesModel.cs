@@ -63,7 +63,10 @@ public record WithdrawalSourceRowRes(
   decimal Available,
   bool Verified,
   DateTime? AvailableUntil,
-  IReadOnlyList<string>? Reasons
+  IReadOnlyList<string>? Reasons,
+  // card sources only (null for PayNow): earliest / latest top-up among the pieces still holding money
+  DateTime? FirstTopUpAt = null,
+  DateTime? LastTopUpAt = null
 );
 
 public record WithdrawalSourcesRes(
@@ -142,7 +145,9 @@ public static class WithdrawalPiecesMapper
         Money(r.Available),
         r.Verified,
         r.Kind == WithdrawalSourceKind.Card ? Utc(r.AvailableUntil) : null,
-        r.Kind == WithdrawalSourceKind.PayNow ? r.Reasons : null
+        r.Kind == WithdrawalSourceKind.PayNow ? r.Reasons : null,
+        r.Kind == WithdrawalSourceKind.Card ? Utc(r.FirstTopUpAt) : null,
+        r.Kind == WithdrawalSourceKind.Card ? Utc(r.LastTopUpAt) : null
       )).ToArray()
     );
 

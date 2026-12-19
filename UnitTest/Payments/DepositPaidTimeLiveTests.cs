@@ -292,6 +292,59 @@ public class DepositPaidTimeLiveTests(WalletPiecesLivePostgres postgres) : IClas
     b.Deposits[0].CreatedAt.Should().BeCloseTo(paidAt, Db);
   }
 
+  // The legacy ledger replay (pieces activation / backfill, LegacyFunding) replays a late deposit at its
+  // CREDIT time: a booking made between its paid time and its credit is funded by what the wallet really
+  // held then, never by the later deposit; the replayed piece is still dated at the paid time.
+  [LocalPostgresFact]
+  public async Task The_legacy_replay_never_lets_a_late_deposit_fund_a_spend_made_before_it_was_credited()
+  {
+    var now = DateTime.UtcNow;
+    var paidAt = now.AddHours(-3);
+    // card top-up created 3h10m ago, paid 3h ago, credited only now; wallet: 10 booked, nothing usable
+    var rig = await NewRig(TimeSpan.FromHours(3) + TimeSpan.FromMinutes(10), usable: 0m, bookingReserve: 10m);
+    var payNow = Guid.NewGuid();
+    var payNowAt = now.AddMinutes(-150);
+    var booking = Guid.NewGuid();
+    await using (var seed = postgres.Context())
+    {
+      // a S$10 PayNow top-up credited on time 2h30m ago, then a S$10 booking 2h ago spent it
+      seed.Payments.Add(new PaymentData
+      {
+        Id = payNow, WalletId = rig.Wallet, CreatedAt = payNowAt, LastUpdated = payNowAt, ExternalReference = $"int_{payNow:N}",
+        Gateway = "Airwallex", Currency = "SGD", Status = "SUCCEEDED", Amount = 10, CapturedAmount = 10, Method = "paynow",
+        AdditionalData = JsonDocument.Parse("{}"), Statuses = new() { Statuses = [] },
+      });
+      seed.Transactions.Add(new TransactionData
+      {
+        Id = Guid.NewGuid(), WalletId = rig.Wallet, CreatedAt = payNowAt, PaymentId = payNow, Name = "Deposit via Airwallex",
+        Description = "synthetic", Amount = 10m, TransactionType = (short)TransactionType.Deposit,
+        From = Accounts.BunnyBooker.DisplayName, To = Accounts.Usable.DisplayName,
+      });
+      seed.PaymentCredits.Add(new PaymentCreditData { PaymentId = payNow, WalletId = rig.Wallet, Amount = 10m, CreatedAt = payNowAt });
+      seed.Transactions.Add(new TransactionData
+      {
+        Id = booking, WalletId = rig.Wallet, CreatedAt = now.AddHours(-2), Name = "Booking", Description = "synthetic",
+        Amount = 10m, TransactionType = (short)TransactionType.BookingRequest,
+        From = Accounts.Usable.DisplayName, To = Accounts.BookingReserve.DisplayName,
+      });
+      await seed.SaveChangesAsync();
+    }
+    Paid(rig, paidAt);
+    await Sync(rig, pieces: false, fee: 0m);
+    (await Read(rig)).Deposits.Should().HaveCount(2);
+
+    await using var db = postgres.Context();
+    var report = (await new WalletPiecesBackfill(db).Run(new() { DryRun = false, WalletIds = [rig.Wallet] })).Get();
+    report.Wallets.Should().ContainSingle().Which.Status.Should().Be("applied");
+
+    var lots = await db.WalletLots.AsNoTracking().Where(l => l.WalletId == rig.Wallet).ToArrayAsync();
+    var card = lots.Single(l => l.PaymentId == rig.Payment);
+    var paynow = lots.Single(l => l.PaymentId == payNow);
+    card.CreatedAt.Should().BeCloseTo(paidAt, Db, "the replayed piece keeps the paid time");
+    (card.Usable, card.BookingReserve).Should().Be((5m, 0m), "the card money arrived after the booking: it funded none of it");
+    (paynow.Usable, paynow.BookingReserve).Should().Be((0m, 10m), "the booking was funded by the PayNow money the wallet held");
+  }
+
   // Owner ruling #A: a late credit paid at T0 BEFORE a spend at T1 but credited at T2 AFTER it must leave the
   // card-refusal PayNow allowance exactly where an undated (credited-now) deposit leaves it.
   [LocalPostgresFact]

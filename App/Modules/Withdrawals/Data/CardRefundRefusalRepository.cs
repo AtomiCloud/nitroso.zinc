@@ -94,11 +94,15 @@ ON CONFLICT (""PaymentIntentId"", ""GatewayRefundId"") DO NOTHING");
       // became usable when it was credited: that moment is the immutable credit marker's CreatedAt
       // (PaymentCredits, never changed). A payment-linked row is placed at GREATEST(its date, the credit
       // time), so a backdated deposit never looks available before a spend it did not fund. (Its deposit
-      // fee row is written at the credit time already.) For an on-time credit the marker is a moment
-      // EARLIER than the row, so nothing moves.
+      // fee row is written at the credit time already.) Every credit since this rule is dated at its
+      // capture, so even an on-time webhook's row sits a few seconds before its marker and is placed at
+      // the marker (the moment it really became usable); rows written before it carry the marker's own
+      // time (the PaymentCredits backfill copied it from the row), so nothing historical moves.
       var rows = await (
           from t in db.Transactions.AsNoTracking()
           where t.WalletId == walletId && (t.From == usable || t.To == usable) && t.From != t.To
+            // a payment-linked row dated before `since` may still have been credited after it
+            && (t.CreatedAt >= since || t.PaymentId != null)
           let credited = t.PaymentId == null ? null
             : db.PaymentCredits.Where(c => c.PaymentId == t.PaymentId).Select(c => (DateTime?)c.CreatedAt).FirstOrDefault()
           let at = credited != null && credited > t.CreatedAt ? credited.Value : t.CreatedAt

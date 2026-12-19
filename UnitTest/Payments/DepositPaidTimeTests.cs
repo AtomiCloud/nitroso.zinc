@@ -86,6 +86,18 @@ public class DepositPaidTimeTests
   }
 
   [Fact]
+  public void Object_or_array_timestamps_are_unknown_and_the_rest_of_the_intent_still_reads()
+  {
+    var intent = Intent("""
+      { "id": "int_1", "status": "SUCCEEDED", "updated_at": { "nested": ["x", 1] }, "captured_amount": 5,
+        "latest_payment_attempt": { "id": "att_1", "status": "PAID", "updated_at": [1, 2, { "a": null }],
+          "payment_method": { "type": "paynow" } } }
+      """);
+    AirwallexPaidAt.FromIntent(intent).Should().BeNull();
+    (intent.CapturedAmount, intent.LatestPaymentAttempt!.PaymentMethod!.Type).Should().Be((5m, "paynow"));
+  }
+
+  [Fact]
   public void An_unreadable_attempt_timestamp_never_loses_the_webhooks_method()
   {
     using var doc = JsonDocument.Parse("""

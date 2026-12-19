@@ -42,8 +42,10 @@ public static class PaymentMapper
   public static PaymentRes ToRes(this Payment p) =>
     new(p.Principal.ToRes(), p.Wallet.ToRes(), p.Transaction?.ToRes());
 
-  public static CapturedPaymentRes ToRes(this CapturedPayment p) =>
-    new(p.PaymentIntentId, p.CapturedAmount, p.Currency, p.CreatedAt, p.Status);
+  // `owner` gates the amount (owner decision !A174): the captured rows sum to the owner-only
+  // Deposits.Captured of GET Booking/analysis, so a plain admin gets null, never 0
+  public static CapturedPaymentRes ToRes(this CapturedPayment p, bool owner) =>
+    new(p.PaymentIntentId, owner ? p.CapturedAmount : null, p.Currency, p.CreatedAt, p.Status);
 
   public static GatewayFeeSyncRes ToRes(this GatewayFeeSyncResult r) =>
     new(r.Synced, r.Missing, r.HasMore);

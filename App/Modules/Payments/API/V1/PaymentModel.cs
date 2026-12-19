@@ -74,10 +74,11 @@ public record PaymentRes(
 );
 
 // one captured intent (newest first); PaymentIntentId = the gateway's
-// external reference (the Airwallex intent id)
+// external reference (the Airwallex intent id).
+// CapturedAmount is OWNER-ONLY money (!A174): null for a plain admin.
 public record CapturedPaymentRes(
   string PaymentIntentId,
-  decimal CapturedAmount,
+  decimal? CapturedAmount,
   string Currency,
   DateTime CreatedAt,
   string Status

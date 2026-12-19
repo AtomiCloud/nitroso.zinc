@@ -220,3 +220,56 @@ public class AnalysisMoneyOwnerOnlyTests
       .Should().NotContain(t => t == typeof(decimal) || t == typeof(decimal?) || t == typeof(double) || t == typeof(float));
   }
 }
+
+// A captured-payment evidence row sums to the owner-only Deposits.Captured, so its amount is owner-only too.
+public class CapturedPaymentMoneyOwnerOnlyTests
+{
+  private static readonly Domain.Payment.CapturedPayment Row = new()
+  {
+    PaymentIntentId = "int_1", CapturedAmount = 77.77m, Currency = "SGD", CreatedAt = DateTime.UtcNow, Status = "SUCCEEDED",
+  };
+
+  [Fact]
+  public void An_owner_sees_the_captured_amount()
+  {
+    App.Modules.Payments.API.V1.PaymentMapper.ToRes(Row, true).CapturedAmount.Should().Be(77.77m);
+  }
+
+  [Fact]
+  public void A_plain_admin_gets_null_amount_but_keeps_the_evidence_columns()
+  {
+    var res = App.Modules.Payments.API.V1.PaymentMapper.ToRes(Row, false);
+    res.CapturedAmount.Should().BeNull();
+    (res.PaymentIntentId, res.Currency, res.Status).Should().Be(("int_1", "SGD", "SUCCEEDED"));
+  }
+}
+
+// Reflection guard: every money (decimal) member reachable from the owner-gated responses must be nullable, so a
+// money field added later cannot be forgotten by the mapper's owner switch (it would have to be made nullable to
+// be hidden, and this fails until it is).
+public class AnalysisResponsesMoneyIsNullableTests
+{
+  private static IEnumerable<string> NonNullableDecimals(Type t, HashSet<Type> seen, string path)
+  {
+    if (!seen.Add(t)) yield break;
+    foreach (var p in t.GetProperties())
+    {
+      var pt = p.PropertyType;
+      var name = $"{path}.{p.Name}";
+      if (pt == typeof(decimal) || pt == typeof(double) || pt == typeof(float)) { yield return name; continue; }
+      var elem = pt.IsArray ? pt.GetElementType()! : pt.IsGenericType ? pt.GetGenericArguments().LastOrDefault() : pt;
+      var inner = Nullable.GetUnderlyingType(elem ?? pt) ?? elem ?? pt;
+      if (inner.Namespace?.StartsWith("App.") == true)
+        foreach (var n in NonNullableDecimals(inner, seen, name)) yield return n;
+    }
+  }
+
+  [Theory]
+  [InlineData(typeof(App.Modules.Bookings.API.V1.BookingAnalysisRes))]
+  [InlineData(typeof(App.Modules.Bookings.API.V1.BookingBoostPageRes))]
+  [InlineData(typeof(App.Modules.Payments.API.V1.CapturedPaymentRes))]
+  public void No_non_nullable_money_field_is_reachable(Type root)
+  {
+    NonNullableDecimals(root, [], root.Name).Should().BeEmpty();
+  }
+}

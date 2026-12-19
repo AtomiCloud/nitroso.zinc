@@ -14,7 +14,7 @@ using Npgsql.EntityFrameworkCore.PostgreSQL.Metadata;
 namespace App.Migrations
 {
     [DbContext(typeof(MainDbContext))]
-    [Migration("20261219031814_AddWithdrawalPayoutProvenAttempt")]
+    [Migration("20261219042354_AddWithdrawalPayoutProvenAttempt")]
     partial class AddWithdrawalPayoutProvenAttempt
     {
         /// <inheritdoc />
@@ -1091,6 +1091,90 @@ namespace App.Migrations
                     b.ToTable("WebhookEvents");
                 });
 
+            modelBuilder.Entity("App.Modules.Roles.Data.RoleSightingData", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("LastSeenAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Role")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<string>("UserId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("UserId", "Role")
+                        .IsUnique();
+
+                    b.ToTable("RoleSightings", t =>
+                        {
+                            t.HasCheckConstraint("CK_RoleSightings_Role", "\"Role\" IN ('admin', 'owner')");
+                        });
+                });
+
+            modelBuilder.Entity("App.Modules.Roles.Data.UserRoleGrantData", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("GrantedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("GrantedBy")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("Reason")
+                        .HasMaxLength(1024)
+                        .HasColumnType("character varying(1024)");
+
+                    b.Property<string>("RevokeReason")
+                        .HasMaxLength(1024)
+                        .HasColumnType("character varying(1024)");
+
+                    b.Property<DateTime?>("RevokedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("RevokedBy")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("Role")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<string>("UserId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("UserId");
+
+                    b.HasIndex("UserId", "Role")
+                        .IsUnique()
+                        .HasDatabaseName("IX_UserRoleGrants_Active")
+                        .HasFilter("\"RevokedAt\" IS NULL");
+
+                    b.ToTable("UserRoleGrants", t =>
+                        {
+                            t.HasCheckConstraint("CK_UserRoleGrants_Role", "\"Role\" IN ('admin', 'owner')");
+                        });
+                });
+
             modelBuilder.Entity("App.Modules.Schedules.Data.ScheduleData", b =>
                 {
                     b.Property<DateOnly>("Date")
@@ -1372,6 +1456,65 @@ namespace App.Migrations
                     b.ToTable("Wallets");
                 });
 
+            modelBuilder.Entity("App.Modules.Withdrawals.Data.CardRefundRefusalData", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<decimal>("Amount")
+                        .HasPrecision(16, 8)
+                        .HasColumnType("numeric(16,8)");
+
+                    b.Property<Guid>("FragmentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("GatewayRefundId")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<Guid>("PaymentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("PaymentIntentId")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<DateTime>("ProvenAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<decimal>("ReturnedAmount")
+                        .HasPrecision(16, 8)
+                        .HasColumnType("numeric(16,8)");
+
+                    b.Property<string>("Source")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<Guid>("WalletId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("WithdrawalId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("WalletId");
+
+                    b.HasIndex("WithdrawalId");
+
+                    b.HasIndex("PaymentIntentId", "GatewayRefundId")
+                        .IsUnique();
+
+                    b.ToTable("CardRefundRefusals", t =>
+                        {
+                            t.HasCheckConstraint("CK_CardRefundRefusals_Amount", "\"Amount\" > 0 AND \"ReturnedAmount\" >= 0");
+                        });
+                });
+
             modelBuilder.Entity("App.Modules.Withdrawals.Data.FeeData", b =>
                 {
                     b.Property<Guid>("Id")
@@ -1416,6 +1559,16 @@ namespace App.Migrations
 
                     b.Property<DateTime?>("CardRefundEmailDueAt")
                         .HasColumnType("timestamp with time zone");
+
+                    b.Property<decimal>("CardRefusalAllowance")
+                        .HasPrecision(16, 8)
+                        .HasColumnType("numeric(16,8)");
+
+                    b.Property<DateTime?>("CardRefusalEmailClaimedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int?>("CardRefusalParkedAttempt")
+                        .HasColumnType("integer");
 
                     b.Property<string>("ClientRequestHash")
                         .HasMaxLength(256)

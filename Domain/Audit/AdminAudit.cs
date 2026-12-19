@@ -15,6 +15,7 @@ public static class AdminAuditTypes
   public const string WalletPromo = "wallet.promo";
 
   // (2) withdrawal decisions (legacy and pieces flows)
+  public const string WithdrawalCreateForUser = "withdrawal.create_for_user";
   public const string WithdrawalApprove = "withdrawal.approve";
   public const string WithdrawalReject = "withdrawal.reject";
   public const string WithdrawalCancel = "withdrawal.cancel";
@@ -80,6 +81,8 @@ public record AdminAuditEntry
   // a self-service call (the owning user cancelling, or editing their own PayNow details) is not an
   // admin action: recorded only when the caller is an admin or tin
   public bool StaffOnly { get; init; }
+  // the owner of the money: a staff member acting on their OWN wallet is self-service too (not recorded)
+  public string? SelfServiceUserId { get; init; }
 
   public static string Money(decimal value) => value.ToString("0.00######", CultureInfo.InvariantCulture);
 }

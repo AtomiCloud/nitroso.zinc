@@ -183,6 +183,7 @@ public class RefundReconciliationRunner(
         {
           Type = Domain.Audit.AdminAuditTypes.WithdrawalRefundAttach, Outcome = "attached",
           WithdrawalId = match.WithdrawalId, SubjectId = rows.Single().Id, SubjectKind = "WithdrawalRefund",
+          WalletId = owner.WalletId, UserId = owner.UserId,
           Amount = rows.Single().Amount,
           Details = new Dictionary<string, string?> { ["airwallexRefundId"] = match.Refund.Id, ["paymentIntentId"] = match.Refund.PaymentIntentId },
         }));

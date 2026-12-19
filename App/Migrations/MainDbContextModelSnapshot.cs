@@ -45,8 +45,8 @@ namespace App.Migrations
                         .HasColumnType("numeric(16,8)");
 
                     b.Property<string>("BeneficiaryHash")
-                        .HasMaxLength(1024)
-                        .HasColumnType("character varying(1024)");
+                        .HasMaxLength(4096)
+                        .HasColumnType("character varying(4096)");
 
                     b.Property<string>("Details")
                         .IsRequired()

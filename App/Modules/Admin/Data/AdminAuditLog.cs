@@ -51,7 +51,8 @@ public class AdminAuditLog(
     try
     {
       var (actorId, actorKind) = actor.Current();
-      if (entry.StaffOnly && actorKind is AdminAuditActorKinds.User or AdminAuditActorKinds.System)
+      if (entry.StaffOnly && (actorKind is AdminAuditActorKinds.User or AdminAuditActorKinds.System
+            || (entry.SelfServiceUserId != null && entry.SelfServiceUserId == actorId)))
         return new Unit();
       // Same-transaction rule: never write the trail on its own. A caller that is not inside the
       // action's transaction is a bug; failing here fails (and rolls back) the action instead.
@@ -112,6 +113,8 @@ public class AdminAuditLog(
       .Where(b => !string.IsNullOrWhiteSpace(b.Name) || !string.IsNullOrWhiteSpace(b.Phone))
       .Select(b => Hmac(Normalize(b.Name) + "\n" + new string((b.Phone ?? "").Where(char.IsDigit).ToArray())))
       .Distinct().Order(StringComparer.Ordinal).ToArray();
+    // 64 hex + comma each: at most 63 fit the column; more distinct payees in one action are counted, not dropped silently
+    if (hashes.Length > 63) hashes = [.. hashes.Take(62), $"+{hashes.Length - 62}"];
     return hashes.Length == 0 ? null : string.Join(",", hashes);
   }
 

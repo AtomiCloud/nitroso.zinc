@@ -11,11 +11,17 @@ immutable row in `AdminAuditEvents`. Read access is owner-only (!A174).
   not a silent gap.
 - **Append-only.** Migration `AddAdminAuditEvents` installs `admin_audit_events_append_only()`:
   `BEFORE UPDATE OR DELETE` (per row) and `BEFORE TRUNCATE` triggers raise. There is no update or
-  delete API, and no foreign key can cascade into the table.
+  delete API, and no foreign key can cascade into the table. This stops the application and any
+  ordinary SQL. It does not stop the table owner on purpose (`ALTER TABLE ... DISABLE TRIGGER`,
+  `session_replication_role = replica`, or a later migration); a separate owning role with
+  REVOKEd UPDATE/DELETE/TRUNCATE for the runtime role would close that.
 - **No PII.** Rows hold ids, amounts and enum words. A PayNow beneficiary is stored only as
   `BeneficiaryHash`: HMAC-SHA256 (keyed with the service encryption secret) of the normalised
   name and phone digits. It shows "same / changed beneficiary" without the phone being
-  recoverable. Card last4 / fingerprint are never stored. The admin's own reason / note is kept.
+  recoverable. Card last4 / fingerprint are never stored. The admin's own reason / note is kept
+  as typed (it is the point of the trail): it is immutable, so admins must not put personal data
+  in it. Rotating the encryption secret changes every later hash, so "same beneficiary"
+  comparisons only hold within one secret.
 - **Actor.** `ActorId` is the JWT subject. `ActorKind` is `tin` whenever the token carries the tin
   role (even alongside admin), else `admin`, else `user`, else `system`.
 
@@ -26,6 +32,7 @@ immutable row in `AdminAuditEvents`. Read access is owner-only (!A174).
 | `POST Admin/inflow/{userId}`                                                           | `wallet.admin_inflow` (credit, ledger id)          |
 | `POST Admin/outflow/{userId}`                                                          | `wallet.admin_outflow` (debit, ledger id)          |
 | `POST Admin/promo/{userId}`                                                            | `wallet.promo` (credit, ledger id)                 |
+| `POST withdrawals/{userId}` (legacy; an admin creating for another user)               | `withdrawal.create_for_user`                       |
 | `POST withdrawals/{id}/approve` (legacy and pieces; admin or tin)                      | `withdrawal.approve` (`approved` / `redrive`)      |
 | `POST withdrawals/{id}/reject`                                                         | `withdrawal.reject`                                |
 | `POST withdrawals/{userId}/{id}/cancel`, `POST withdrawals/{id}/cancel` (admin caller) | `withdrawal.cancel`                                |
@@ -57,6 +64,21 @@ Not audited, on purpose:
 - `DELETE Transaction/{id}` and `DELETE withdrawals/{id}` always refuse (financial evidence).
   `DELETE Payment/...` only deletes rows that never held money.
 - Dry runs and reads.
+
+Notes:
+
+- Approve is recorded as the decision, in the claim transaction BEFORE the gateway call. If the
+  gateway then definitively rejects a first send and the withdrawal returns to Pending, the trail
+  still shows the approval; the withdrawal row shows what happened next.
+- Wallet-pieces backfill commits per wallet: if the audit write fails on one wallet, the wallets
+  before it are already applied (and audited); a re-run reports them as `already-has-lots`.
+
+Not covered yet (lead / owner decision):
+
+- Booking endpoints that move wallet money when called by an admin or tin: `Booking/refund`,
+  `complete`, `complete-no-collect`, `revert`, `recovery-expire`, and admin-for-user
+  `cancel`, `terminate`, `purchase`, `prioritize`.
+- Pricing configuration: costs and cost policies, discounts, priority settings, KTMB cost / FX.
 
 ## Read API
 

@@ -25,7 +25,9 @@ public partial class LegacyWithdrawalLiveTests
   {
     var rig = await NewRig();
     await rig.PayNowDeposit(50);
+    rig.Actor.Id = rig.User; // the owner requests it (self-service)
     var w = Rig.Ok(await rig.CreatePayNow(30));
+    rig.Actor.Id = rig.Admin;
     rig.Actor.Id = rig.Admin;
 
     Rig.Ok(await rig.Run(s => s.Approve(w.Id)));
@@ -56,7 +58,9 @@ public partial class LegacyWithdrawalLiveTests
   {
     var rig = await NewRig();
     await rig.PayNowDeposit(50);
+    rig.Actor.Id = rig.User; // the owner requests it (self-service)
     var w = Rig.Ok(await rig.CreatePayNow(30));
+    rig.Actor.Id = rig.Admin;
     Rig.Ok(await rig.Run(s => s.Approve(w.Id)));
     var confirmation = (await rig.Read(w.Id)).Payout!.ConfirmationNumber!;
 
@@ -84,6 +88,26 @@ public partial class LegacyWithdrawalLiveTests
     (reject.Type, reject.Reason, reject.Amount).Should().Be((AdminAuditTypes.WithdrawalReject, "duplicate", 20m));
     (await Audit(mine)).Should().BeEmpty();
     (await Audit(theirs)).Should().ContainSingle().Which.Type.Should().Be(AdminAuditTypes.WithdrawalCancel);
+  }
+
+  // Review #2: an admin creating a withdrawal FOR a user reserves that user's money (and names the payee):
+  // one row. The owner (even a staff member on their own wallet) requesting their own: none.
+  [LocalPostgresFact]
+  public async Task Creating_a_withdrawal_for_a_user_is_audited_and_requesting_your_own_is_not()
+  {
+    var rig = await NewRig();
+    await rig.PayNowDeposit(60);
+    rig.Actor.Id = rig.Admin;
+    var forUser = Rig.Ok(await rig.CreatePayNow(20));
+    rig.Actor.Id = rig.User; // a staff member on their own wallet is self-service
+    var own = Rig.Ok(await rig.CreatePayNow(20));
+    Rig.Ok(await rig.Run(s => s.Cancel(own.Id, rig.User, "mine")));
+
+    var row = (await Audit(forUser.Id)).Should().ContainSingle().Subject;
+    (row.Type, row.ActorId, row.Amount, row.UserId).Should().Be((AdminAuditTypes.WithdrawalCreateForUser, rig.Admin, 20m, rig.User));
+    row.LedgerTransactionId.Should().NotBeNull();
+    row.BeneficiaryHash.Should().MatchRegex("^[0-9a-f]{64}$");
+    (await Audit(own.Id)).Should().BeEmpty();
   }
 
   // The send lock opens the connection BEFORE the money transaction: a failed audit write must still roll
@@ -126,7 +150,9 @@ public partial class LegacyWithdrawalLiveTests
   {
     var rig = await NewRig();
     await rig.PayNowDeposit(50);
+    rig.Actor.Id = rig.User; // the owner requests it (self-service)
     var w = Rig.Ok(await rig.CreatePayNow(30));
+    rig.Actor.Id = rig.Admin;
     Rig.Ok(await rig.Run(s => s.Approve(w.Id)));
     await rig.Execute($"UPDATE \"Withdrawals\" SET \"Status\" = {(byte)WithdrawStatus.RequireManualIntervention} WHERE \"Id\" = {w.Id}");
     var confirmation = (await rig.Read(w.Id)).Payout!.ConfirmationNumber;

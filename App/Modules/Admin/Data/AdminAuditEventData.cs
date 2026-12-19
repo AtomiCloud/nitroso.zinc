@@ -34,7 +34,7 @@ public class AdminAuditEventData
   [MaxLength(16)] public string Direction { get; set; } = string.Empty;
 
   [MaxLength(4096)] public string? Reason { get; set; }
-  [MaxLength(1024)] public string? BeneficiaryHash { get; set; }
+  [MaxLength(4096)] public string? BeneficiaryHash { get; set; }
 
   [Column(TypeName = "jsonb")] public string Details { get; set; } = "{}";
 }

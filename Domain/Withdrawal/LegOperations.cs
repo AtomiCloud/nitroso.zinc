@@ -75,7 +75,7 @@ public partial class WithdrawalLegService
       return await audit.Pass(saved.Get(), AdminAuditPass.ForWithdrawal(w, reject ? AdminAuditTypes.WithdrawalReject : AdminAuditTypes.WithdrawalCancel,
         reject ? "rejected" : "cancelled", new Dictionary<string, string?> { ["released"] = AdminAuditEntry.Money(reserved) }) with
       {
-        LedgerTransactionId = recorded.Get().Id, Reason = note, StaffOnly = !reject,
+        LedgerTransactionId = recorded.Get().Id, Reason = note, StaffOnly = !reject, SelfServiceUserId = reject ? null : w.Wallet.UserId,
       });
     });
   }
@@ -106,7 +106,7 @@ public partial class WithdrawalLegService
         AdminAuditPass.ForWithdrawal(w, AdminAuditTypes.WithdrawalPayNowDetails, "updated", new Dictionary<string, string?>
         {
           ["hadBeneficiary"] = string.IsNullOrWhiteSpace(beforeBeneficiary.Name) && string.IsNullOrWhiteSpace(beforeBeneficiary.Phone) ? "false" : "true",
-        }) with { StaffOnly = true, Beneficiaries = [new PayNowBeneficiary(legalName, mobile)] });
+        }) with { StaffOnly = true, SelfServiceUserId = w.Wallet.UserId, Beneficiaries = [new PayNowBeneficiary(legalName, mobile)] });
       });
     }
     return await AfterCommit(result);

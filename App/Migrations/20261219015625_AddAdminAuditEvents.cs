@@ -35,7 +35,7 @@ namespace App.Migrations
                     Fee = table.Column<decimal>(type: "numeric(16,8)", precision: 16, scale: 8, nullable: true),
                     Direction = table.Column<string>(type: "character varying(16)", maxLength: 16, nullable: false),
                     Reason = table.Column<string>(type: "character varying(4096)", maxLength: 4096, nullable: true),
-                    BeneficiaryHash = table.Column<string>(type: "character varying(1024)", maxLength: 1024, nullable: true),
+                    BeneficiaryHash = table.Column<string>(type: "character varying(4096)", maxLength: 4096, nullable: true),
                     Details = table.Column<string>(type: "jsonb", nullable: false)
                 },
                 constraints: table =>

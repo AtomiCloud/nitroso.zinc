@@ -153,7 +153,17 @@ public class WithdrawalService(
             return walletRepo.PrepareWithdraw(w.Principal.Id, record.Amount, new WalletMutation(ledger))
               .NullToError(w.Principal.Id.ToString())
               .ThenAwait(_ => transactionRepository.Create(w.Principal.Id, ledger))
-              .ThenAwait(_ => repo.Create(w.Principal.Id, record, withdrawalId));
+              .ThenAwait(t => repo.Create(w.Principal.Id, record, withdrawalId)
+                // an admin creating a withdrawal FOR a user reserves that user's money (and may name the
+                // payee): audited; the owner requesting their own is self-service
+                .ThenAwait(p => audit.Pass(p, new AdminAuditEntry
+                {
+                  Type = AdminAuditTypes.WithdrawalCreateForUser, Outcome = "created", WithdrawalId = withdrawalId,
+                  WalletId = w.Principal.Id, UserId = w.Principal.UserId, Amount = record.Amount, LedgerTransactionId = t.Id,
+                  StaffOnly = true, SelfServiceUserId = w.Principal.UserId,
+                  Details = new Dictionary<string, string?> { ["method"] = record.Method.ToString(), ["flow"] = WithdrawalFlow.Legacy.ToString() },
+                  Beneficiaries = record.Method == WithdrawalMethod.PayNow ? [new PayNowBeneficiary(record.PayeeName, record.PayNowNumber)] : [],
+                })));
           })
     );
   }
@@ -333,7 +343,7 @@ public class WithdrawalService(
               .NullToError(id.ToString())
               // an admin cancelling (e.g. cancel-for-upgrade) is audited; the owner cancelling is not
               .ThenAwait(p => audit.Pass(p, AdminAuditPass.ForWithdrawal(w, AdminAuditTypes.WithdrawalCancel, "cancelled")
-                with { Reason = note, StaffOnly = true }))
+                with { Reason = note, StaffOnly = true, SelfServiceUserId = w.Wallet.UserId }))
           )
     );
   }

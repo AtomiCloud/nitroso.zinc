@@ -73,7 +73,7 @@ public interface ICardRefundRefusalRepository
 // One ledger row that moved Usable money: Delta > 0 credited Usable.
 public record UsableMove(DateTime At, decimal Delta, Guid? WithdrawalId, Domain.Transaction.TransactionType Type);
 
-// After a refusal is recorded: tell the customer once (opt-out respected) that
+// After a refusal is recorded: tell the customer once (always, even if opted out) that
 // the money is back in their wallet and can be withdrawn by PayNow. Best effort,
 // never fails the money path; the once-only claim lives on the withdrawal row.
 public interface IWithdrawalCardRefusalNotifier

@@ -26,9 +26,12 @@ public static class WithdrawalEmailPolicy
   // it tells the user their money request was cancelled, so it is sent even
   // when they opted out of notifications (like the booking Completed email).
   // The single-source "card refund failed, the money is back in your wallet,
-  // withdraw it by PayNow" notice is the same kind of money notice: always sent.
+  // withdraw it by PayNow" notice is the same kind of money notice: always sent,
+  // and so is the legacy "your card refund could not be completed" notice
+  // (CardRefundRejected): the money never reached the card (ruling 2026-12-19).
   public static bool AlwaysSent(WithdrawalEmailKind kind) =>
-    kind is WithdrawalEmailKind.CancelledUpgrade or WithdrawalEmailKind.CardRefundReturned;
+    kind is WithdrawalEmailKind.CancelledUpgrade or WithdrawalEmailKind.CardRefundReturned
+      or WithdrawalEmailKind.CardRefundRejected;
 
   public static bool HasAddress(UserRecord user) => !string.IsNullOrWhiteSpace(user.Email);
 

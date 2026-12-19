@@ -578,7 +578,7 @@ public class RefundRejectedByCardLiveTests(WalletPiecesLivePostgres postgres) : 
   // ------------------------------------------------------------ email
 
   [LocalPostgresFact]
-  public async Task The_customer_is_emailed_once_and_an_opt_out_is_respected()
+  public async Task The_customer_is_emailed_once_even_when_opted_out_of_notifications()
   {
     var rig = await NewRig();
     await rig.Card(10);
@@ -594,7 +594,8 @@ public class RefundRejectedByCardLiveTests(WalletPiecesLivePostgres postgres) : 
     var q = await Sent(quiet, 4);
     quiet.Outcomes[RefundId(q.Id, 1, 0)] = PayoutOutcome.Failed;
     Rig.Ok(await quiet.Fail(q.Id, 0)).Status.Status.Should().Be(WithdrawStatus.Rejected);
-    quiet.Mail.Messages.Should().BeEmpty();
+    // a transactional money notice: sent even to a customer who opted out (ruling 2026-12-19)
+    quiet.Mail.Messages.Should().ContainSingle().Which.Subject.Should().Contain("card refund could not be completed");
   }
 
   // ------------------------------------------------------------ admin endpoint

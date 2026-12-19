@@ -26,6 +26,12 @@ namespace App.Migrations
                 type: "timestamp with time zone",
                 nullable: true);
 
+            migrationBuilder.AddColumn<int>(
+                name: "CardRefusalParkedAttempt",
+                table: "Withdrawals",
+                type: "integer",
+                nullable: true);
+
             migrationBuilder.CreateTable(
                 name: "CardRefundRefusals",
                 columns: table => new
@@ -77,6 +83,10 @@ namespace App.Migrations
 
             migrationBuilder.DropColumn(
                 name: "CardRefusalEmailClaimedAt",
+                table: "Withdrawals");
+
+            migrationBuilder.DropColumn(
+                name: "CardRefusalParkedAttempt",
                 table: "Withdrawals");
         }
     }

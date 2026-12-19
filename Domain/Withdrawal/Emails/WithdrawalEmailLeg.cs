@@ -95,8 +95,8 @@ public interface IWithdrawalEmailService
   // the wallet, withdraw it by PayNow. Idempotent per leg; respects the opt-out.
   Task<CSharp_Result.Result<EmailSendOutcome>> SendCardRefundReturned(Withdrawal withdrawal, WithdrawalLeg leg);
 
-  // Legacy flow: the card issuer declined the refund(s) of this card
-  // withdrawal; `returned` is back in the wallet and can be withdrawn by
+  // Legacy flow: every refund of this card withdrawal failed at Airwallex;
+  // `returned` is back in the wallet and can be withdrawn by
   // PayNow. Once per withdrawal; respects the opt-out.
   Task<CSharp_Result.Result<EmailSendOutcome>> SendCardRefundRejected(Withdrawal withdrawal, decimal returned, string cardLabel) =>
     Task.FromResult<CSharp_Result.Result<EmailSendOutcome>>(EmailSendOutcome.SkippedNothingToSend);

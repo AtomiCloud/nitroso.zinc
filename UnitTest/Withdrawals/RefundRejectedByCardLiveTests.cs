@@ -133,6 +133,21 @@ public class RefundRejectedByCardLiveTests(WalletPiecesLivePostgres postgres) : 
       return intent;
     }
 
+    // money leaving Usable for good (an admin outflow, like a spend)
+    public async Task Outflow(decimal amount)
+    {
+      var ledger = Generator.AdminOutflow(amount, "Synthetic outflow");
+      await using var db = pg.Context();
+      var done = await Manager(db).Start<TransactionPrincipal>(async () =>
+      {
+        var moved = await Wallets(db).Collect(Wallet, amount, new WalletMutation(ledger));
+        if (moved.IsFailure()) return moved.FailureOrDefault()!;
+        return await Txs(db).Create(Wallet, ledger);
+      });
+      done.IsSuccess().Should().BeTrue(done.FailureOrDefault()?.ToString());
+      await Task.Delay(5);
+    }
+
     public async Task<WithdrawalPrincipal> CreateCard(decimal amount) => Ok(await Run(s => s.Create(User,
       new WithdrawalRecord { Amount = amount, Method = WithdrawalMethod.CardRefund, PayNowNumber = null })));
 
@@ -241,7 +256,7 @@ public class RefundRejectedByCardLiveTests(WalletPiecesLivePostgres postgres) : 
     var done = Rig.Ok(await rig.Fail(w.Id, 0));
 
     done.Status.Status.Should().Be(WithdrawStatus.Rejected);
-    done.Complete!.Note.Should().Contain("card issuer declined the refund").And.Contain("SGD 4.00").And.Contain("PayNow");
+    done.Complete!.Note.Should().Contain("refund to your card could not be completed").And.Contain("SGD 4.00").And.Contain("PayNow");
     done.Complete.CompleterId.Should().BeNull("zinc decided it, not an admin");
     (await rig.Books()).Should().Be((10m, 0m));
     var rejected = (await rig.Ledger(TransactionType.WithdrawRejected)).Should().ContainSingle().Subject;
@@ -283,10 +298,11 @@ public class RefundRejectedByCardLiveTests(WalletPiecesLivePostgres postgres) : 
     await rig.Card(30);
     var w = await Sent(rig, 20);
     rig.Outcomes[RefundId(w.Id, 1, 0)] = PayoutOutcome.Failed;
-    // park it first so the admin reject is a legal contender
-    rig.Feature = false;
+    // parked by the refund failure, but the proof could not be read yet, so
+    // the admin reject is a legal contender
+    rig.GetOverride = _ => new HttpRequestException("synthetic gateway outage");
     Rig.Ok(await rig.Fail(w.Id, 0)).Status.Status.Should().Be(WithdrawStatus.RequireManualIntervention);
-    rig.Feature = true;
+    rig.GetOverride = null;
 
     var racers = new[]
     {
@@ -330,6 +346,28 @@ public class RefundRejectedByCardLiveTests(WalletPiecesLivePostgres postgres) : 
     rig.GetOverride = null;
     Rig.Ok(await rig.Run(s => s.Reconcile(w.Id))).Status.Status.Should().Be(WithdrawStatus.Rejected);
     (await rig.Books()).Should().Be((10m, 0m));
+  }
+
+  [LocalPostgresFact]
+  public async Task A_row_parked_before_this_feature_is_never_auto_returned()
+  {
+    var rig = await NewRig();
+    await rig.Card(10);
+    rig.Feature = false;
+    var w = await Sent(rig, 4);
+    rig.Outcomes[RefundId(w.Id, 1, 0)] = PayoutOutcome.Failed;
+    Rig.Ok(await rig.Fail(w.Id, 0)).Status.Status.Should().Be(WithdrawStatus.RequireManualIntervention);
+    rig.Feature = true;
+
+    // a redelivered failure webhook and an admin reconcile leave it to the human
+    // (who may already be paying it out by hand)
+    Rig.Ok(await rig.Fail(w.Id, 0)).Status.Status.Should().Be(WithdrawStatus.RequireManualIntervention);
+    var reconcile = await rig.Run(s => s.Reconcile(w.Id));
+    reconcile.IsFailure().Should().BeTrue();
+    reconcile.FailureOrDefault()!.Message.Should().Contain("not parked by a refund failure");
+    (await rig.Read(w.Id)).Status.Status.Should().Be(WithdrawStatus.RequireManualIntervention);
+    (await rig.Books()).Should().Be((6m, 4m));
+    (await rig.Refusals()).Should().BeEmpty();
   }
 
   [LocalPostgresFact]
@@ -445,6 +483,39 @@ public class RefundRejectedByCardLiveTests(WalletPiecesLivePostgres postgres) : 
   }
 
   [LocalPostgresFact]
+  public async Task Refused_money_that_was_spent_is_not_revived_by_a_new_card_deposit()
+  {
+    var rig = await NewRig();
+    await rig.Card(10);
+    var w = await Sent(rig, 4);
+    rig.Outcomes[RefundId(w.Id, 1, 0)] = PayoutOutcome.Failed;
+    Rig.Ok(await rig.Fail(w.Id, 0));
+    (await rig.PayNowable()).Should().Be(4m);
+
+    await rig.Outflow(10);
+    (await rig.PayNowable()).Should().Be(0m);
+    await rig.Card(10);
+    (await rig.PayNowable()).Should().Be(0m, "fresh card money never becomes PayNow-able through an old refusal");
+    (await rig.CreatePayNow(4)).IsFailure().Should().BeTrue();
+  }
+
+  [LocalPostgresFact]
+  public async Task Taking_the_refused_money_out_of_the_pool_unlocks_no_other_card_money()
+  {
+    var rig = await NewRig();
+    await rig.Card(100);
+    var w = await Sent(rig, 100);
+    rig.Outcomes[RefundId(w.Id, 1, 0)] = PayoutOutcome.Failed;
+    Rig.Ok(await rig.Fail(w.Id, 0)).Status.Status.Should().Be(WithdrawStatus.Rejected);
+    await rig.Card(50); // intent B: card money the card rail can still cover
+    (await rig.Pool()).Should().Be(50m);
+    (await rig.PayNowable()).Should().Be(100m);
+
+    (await rig.CreatePayNow(150)).IsFailure().Should().BeTrue("B's 50 can still go back to its card");
+    Rig.Ok(await rig.CreatePayNow(100));
+  }
+
+  [LocalPostgresFact]
   public async Task Two_concurrent_PayNow_requests_never_both_use_the_same_refused_money()
   {
     var rig = await NewRig();
@@ -480,7 +551,7 @@ public class RefundRejectedByCardLiveTests(WalletPiecesLivePostgres postgres) : 
     Rig.Ok(await rig.Fail(w.Id, 0));
     Rig.Redelivered(await rig.Fail(w.Id, 0));
     Rig.Ok(await rig.Run(s => s.RecordCardRefundRefusals(w.Id, rig.Admin, true)));
-    rig.Mail.Messages.Should().ContainSingle().Which.Subject.Should().Contain("declined the refund");
+    rig.Mail.Messages.Should().ContainSingle().Which.Subject.Should().Contain("card refund could not be completed");
 
     var quiet = await NewRig(emailNotifications: false);
     await quiet.Card(10);
@@ -539,6 +610,32 @@ public class RefundRejectedByCardLiveTests(WalletPiecesLivePostgres postgres) : 
     (await rig.PayNowable()).Should().Be(4m);
     rig.Mail.Messages.Should().ContainSingle("the PayNow-available email goes out once");
     Rig.Ok(await rig.CreatePayNow(4));
+  }
+
+  [LocalPostgresFact]
+  public async Task Admin_recording_refuses_when_a_refund_of_the_last_attempt_never_reached_Airwallex()
+  {
+    var rig = await NewRig();
+    await rig.Card(60);
+    await rig.Card(40);
+    rig.Feature = false;
+    var w = await rig.CreateCard(100); // two fragments
+    var calls = 0;
+    // the second refund POST is refused by Airwallex: no refund id, it never reached a card
+    rig.Gateway.RefundBehavior = request => Interlocked.Increment(ref calls) == 2
+      ? new HttpRequestException("synthetic refusal to create")
+      : null;
+    (await rig.Run(s => s.Approve(w.Id))).IsFailure().Should().BeTrue();
+    rig.Gateway.RefundBehavior = null;
+    rig.Outcomes[RefundId(w.Id, 1, 0)] = PayoutOutcome.Failed;
+    Rig.Ok(await rig.Fail(w.Id, 0)).Status.Status.Should().Be(WithdrawStatus.RequireManualIntervention);
+    Rig.Ok(await rig.Run(s => s.Reject(w.Id, rig.Admin, "refund failed"))).Status.Status.Should().Be(WithdrawStatus.Rejected);
+    rig.Feature = true;
+
+    var recorded = await rig.Run(s => s.RecordCardRefundRefusals(w.Id, rig.Admin, false));
+
+    recorded.IsFailure().Should().BeTrue("only 60 was refused; spreading the whole 100 over it would unlock money no card refused");
+    (await rig.Refusals()).Should().BeEmpty();
   }
 
   [LocalPostgresFact]

@@ -66,6 +66,9 @@ public class WithdrawalData
   // carries (refused card money made PayNow-able; 0 = none). Counted as used
   // while the withdrawal is not Cancelled / Rejected.
   [Precision(16, 8)] public decimal CardRefusalAllowance { get; set; }
+  // legacy card withdrawal parked by a refund failure: the payout attempt it
+  // was parked in (only such a row is auto-returned when the card refused)
+  public int? CardRefusalParkedAttempt { get; set; }
   [MaxLength(64)]
   public string? GatewayStatus { get; set; }
   public DateTime? GatewayCheckedAt { get; set; }

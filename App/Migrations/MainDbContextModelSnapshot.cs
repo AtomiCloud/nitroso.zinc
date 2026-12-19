@@ -1498,6 +1498,9 @@ namespace App.Migrations
                     b.Property<DateTime?>("CardRefundEmailDueAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<int?>("CardRefusalParkedAttempt")
+                        .HasColumnType("integer");
+
                     b.Property<string>("ClientRequestHash")
                         .HasMaxLength(256)
                         .HasColumnType("character varying(256)");

@@ -344,7 +344,7 @@ public class TransactionGenerator : ITransactionGenerator
       Name = "Refund rejected by card",
       Description =
         $"The Withdrawal Request of SGD {amount:0.00} to the "
-        + $"{Destination(record)} could not be refunded: the card issuer declined the refund. "
+        + $"{Destination(record)} could not be refunded: the refund to your card failed. "
         + $"SGD {amount:0.00} has been moved to your "
         + $"Usable Account from your Withdraw Reserve Account; you can withdraw it by PayNow.",
       Amount = amount,

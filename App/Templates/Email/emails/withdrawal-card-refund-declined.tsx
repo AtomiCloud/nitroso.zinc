@@ -2,8 +2,8 @@ import { Heading, Text } from '@react-email/components';
 import { EmailLayout } from './lib/layout';
 import { CallToAction } from './lib/call-to-action';
 
-// Legacy flow: the card issuer declined every refund of a card-refund
-// withdrawal. zinc returned the money to the wallet, and it can now be
+// Legacy flow: every refund of a card-refund withdrawal failed at Airwallex
+// (wording stays neutral: FAILED / CANCELLED is not always the issuer). zinc returned the money to the wallet, and it can now be
 // withdrawn by PayNow (it no longer goes back to that card).
 export default function WithdrawalCardRefundDeclined({
   baseUrl = '{{ baseUrl }}',
@@ -24,13 +24,13 @@ export default function WithdrawalCardRefundDeclined({
       supportEmail={supportEmail}
       whatsappUrl={whatsappUrl}
       telegramUrl={telegramUrl}
-      subject="Your card issuer declined the refund"
+      subject="Your card refund could not be completed"
       previewText="The money is back in your wallet. You can withdraw it by PayNow."
     >
-      <Heading>Your card issuer declined the refund, {userName}</Heading>
+      <Heading>Your card refund could not be completed, {userName}</Heading>
       <Text>
-        We tried to refund your withdrawal of SGD {amount} to your {cardLabel}, but your card issuer declined the
-        refund. Your money is safe: SGD {returnedAmount} is back in your BunnyBooker wallet.
+        We tried to refund your withdrawal of SGD {amount} to your {cardLabel}, but the refund could not be
+        completed. Your money is safe: SGD {returnedAmount} is back in your BunnyBooker wallet.
       </Text>
       <Text>
         This money can no longer go back to that card. To get it out, open Withdraw in the app and choose PayNow. You

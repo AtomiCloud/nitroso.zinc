@@ -114,7 +114,7 @@ public record BackfillPaymentMethodsRes(
 public record ResyncCreditedCountRes(int Count);
 
 // POST api/v1/admin/card-refund-refusals (owner only). NotifyCustomer: also
-// send the customer the "your card issuer declined the refund; the money is
+// send the customer the "your card refund could not be completed; the money is
 // back; withdraw it by PayNow" email (once per withdrawal; opt-out respected).
 public record RecordCardRefundRefusalsReq(Guid WithdrawalId, bool NotifyCustomer = false);
 

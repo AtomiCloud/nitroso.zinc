@@ -1,5 +1,6 @@
 using App.StartUp.Database;
 using CSharp_Result;
+using Domain.Transaction;
 using Domain.Withdrawal;
 using Microsoft.EntityFrameworkCore;
 
@@ -68,20 +69,79 @@ ON CONFLICT (""PaymentIntentId"", ""GatewayRefundId"") DO NOTHING");
     }
   }
 
-  public async Task<Result<decimal>> AllowanceUsed(Guid walletId)
+  public async Task<Result<Dictionary<Guid, decimal>>> AllowanceShares(Guid walletId)
   {
     try
     {
       return await db.Withdrawals.AsNoTracking()
-        .Where(x => x.WalletId == walletId && x.CardRefusalAllowance > 0
-          && x.Status != (byte)WithdrawStatus.Cancel && x.Status != (byte)WithdrawStatus.Rejected)
-        .SumAsync(x => x.CardRefusalAllowance);
+        .Where(x => x.WalletId == walletId && x.CardRefusalAllowance > 0)
+        .ToDictionaryAsync(x => x.Id, x => x.CardRefusalAllowance);
     }
     catch (Exception e)
     {
-      logger.LogError(e, "Failed summing the card refusal allowance used by Wallet '{WalletId}'", walletId);
+      logger.LogError(e, "Failed listing the card refusal allowance shares of Wallet '{WalletId}'", walletId);
       return e;
     }
+  }
+
+  public async Task<Result<List<UsableMove>>> ListUsableMoves(Guid walletId, DateTime since)
+  {
+    try
+    {
+      var usable = Accounts.Usable.DisplayName;
+      var rows = await db.Transactions.AsNoTracking()
+        .Where(t => t.WalletId == walletId && t.CreatedAt >= since && (t.From == usable || t.To == usable) && t.From != t.To)
+        .OrderBy(t => t.CreatedAt).ThenBy(t => t.Id)
+        .Select(t => new { t.CreatedAt, t.Amount, t.From, t.WithdrawalId, t.TransactionType })
+        .ToArrayAsync();
+      return rows
+        .Select(t => new UsableMove(t.CreatedAt, t.From == usable ? -t.Amount : t.Amount, t.WithdrawalId, (TransactionType)t.TransactionType))
+        .ToList();
+    }
+    catch (Exception e)
+    {
+      logger.LogError(e, "Failed listing the Usable moves of Wallet '{WalletId}'", walletId);
+      return e;
+    }
+  }
+
+  public async Task<Result<int>> MarkParkedByRefusal(Guid withdrawalId, int attempt)
+  {
+    try
+    {
+      var n = await db.Withdrawals.Where(x => x.Id == withdrawalId)
+        .ExecuteUpdateAsync(s => s.SetProperty(x => x.CardRefusalParkedAttempt, attempt));
+      await this.Resync(withdrawalId);
+      return n;
+    }
+    catch (Exception e)
+    {
+      logger.LogError(e, "Failed marking Withdrawal '{WithdrawalId}' as parked by a refund failure", withdrawalId);
+      return e;
+    }
+  }
+
+  public async Task<Result<int?>> ParkedByRefusalAttempt(Guid withdrawalId)
+  {
+    try
+    {
+      return await db.Withdrawals.AsNoTracking().Where(x => x.Id == withdrawalId)
+        .Select(x => x.CardRefusalParkedAttempt).FirstOrDefaultAsync();
+    }
+    catch (Exception e)
+    {
+      logger.LogError(e, "Failed reading the refusal park of Withdrawal '{WithdrawalId}'", withdrawalId);
+      return e;
+    }
+  }
+
+  // A column written by ExecuteUpdate bypasses the change tracker: a tracked
+  // copy of the row would otherwise write its stale value back on the next
+  // whole-row save of this scope (the legacy repository saves whole rows).
+  private async Task Resync(Guid withdrawalId)
+  {
+    var tracked = db.ChangeTracker.Entries<WithdrawalData>().FirstOrDefault(x => x.Entity.Id == withdrawalId);
+    if (tracked != null) await tracked.ReloadAsync();
   }
 
   public async Task<Result<int>> ConsumeAllowance(Guid withdrawalId, decimal amount)
@@ -90,6 +150,7 @@ ON CONFLICT (""PaymentIntentId"", ""GatewayRefundId"") DO NOTHING");
     {
       var n = await db.Withdrawals.Where(x => x.Id == withdrawalId)
         .ExecuteUpdateAsync(s => s.SetProperty(x => x.CardRefusalAllowance, amount));
+      await this.Resync(withdrawalId);
       return n == 1 ? n : new InvalidOperationException($"Withdrawal '{withdrawalId}' was not found to stamp its card refusal allowance");
     }
     catch (Exception e)

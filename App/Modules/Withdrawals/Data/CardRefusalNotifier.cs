@@ -5,7 +5,7 @@ using Microsoft.EntityFrameworkCore;
 
 namespace App.Modules.Withdrawals.Data;
 
-// After a card refusal is recorded: the "your card issuer declined the refund;
+// After a card refusal is recorded: the "your card refund could not be completed;
 // the money is back in your wallet; withdraw it by PayNow" email, once per
 // withdrawal (claim column CardRefusalEmailClaimedAt), opt-out respected.
 // Best effort: the money decision is already committed.

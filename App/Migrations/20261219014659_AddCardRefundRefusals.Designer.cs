@@ -14,7 +14,7 @@ using Npgsql.EntityFrameworkCore.PostgreSQL.Metadata;
 namespace App.Migrations
 {
     [DbContext(typeof(MainDbContext))]
-    [Migration("20261219013038_AddCardRefundRefusals")]
+    [Migration("20261219014659_AddCardRefundRefusals")]
     partial class AddCardRefundRefusals
     {
         /// <inheritdoc />
@@ -1380,6 +1380,9 @@ namespace App.Migrations
 
                     b.Property<DateTime?>("CardRefusalEmailClaimedAt")
                         .HasColumnType("timestamp with time zone");
+
+                    b.Property<int?>("CardRefusalParkedAttempt")
+                        .HasColumnType("integer");
 
                     b.Property<string>("ClientRequestHash")
                         .HasMaxLength(256)

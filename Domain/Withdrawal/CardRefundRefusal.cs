@@ -52,14 +52,26 @@ public interface ICardRefundRefusalRepository
   // already recorded is left exactly as it is. Returns the rows that were new.
   Task<Result<List<CardRefundRefusal>>> Record(IReadOnlyCollection<CardRefundRefusal> refusals);
 
-  // How much of the wallet's refusal allowance PayNow withdrawals already
-  // carry: the CardRefusalAllowance of its withdrawals that are not Cancelled
-  // or Rejected (a cancelled / rejected PayNow gives its share back).
-  Task<Result<decimal>> AllowanceUsed(Guid walletId);
+  // withdrawal id -> how much of that PayNow withdrawal the refusal allowance
+  // carried (Withdrawals.CardRefusalAllowance > 0), whatever its status
+  Task<Result<Dictionary<Guid, decimal>>> AllowanceShares(Guid walletId);
 
   // Stamp how much of a NEW PayNow withdrawal the refusal allowance carries.
   Task<Result<int>> ConsumeAllowance(Guid withdrawalId, decimal amount);
+
+  // The wallet's ledger rows that moved Usable money at or after 'since',
+  // oldest first (the allowance replay)
+  Task<Result<List<UsableMove>>> ListUsableMoves(Guid walletId, DateTime since);
+
+  // A legacy card withdrawal was parked by a refund failure (not by anything
+  // else) in this payout attempt: only such a row is ever auto-returned, so a
+  // row parked before this feature, or for another reason, is left to a human.
+  Task<Result<int>> MarkParkedByRefusal(Guid withdrawalId, int attempt);
+  Task<Result<int?>> ParkedByRefusalAttempt(Guid withdrawalId);
 }
+
+// One ledger row that moved Usable money: Delta > 0 credited Usable.
+public record UsableMove(DateTime At, decimal Delta, Guid? WithdrawalId, Domain.Transaction.TransactionType Type);
 
 // After a refusal is recorded: tell the customer once (opt-out respected) that
 // the money is back in their wallet and can be withdrawn by PayNow. Best effort,
@@ -86,19 +98,76 @@ public interface ICardRefusalAudit
 
 public static class CardRefundRefusalRules
 {
-  // the customer-facing note on an auto-returned withdrawal
+  // The customer-facing note on an auto-returned withdrawal. Neutral on WHY:
+  // Airwallex FAILED / CANCELLED does not always mean the issuer refused.
   public static string CustomerNote(decimal amount) =>
-    $"Your card issuer declined the refund. SGD {amount:0.00} is back in your wallet; you can withdraw it by PayNow.";
+    $"The refund to your card could not be completed. SGD {amount:0.00} is back in your wallet; you can withdraw it by PayNow.";
 
   public static IReadOnlyDictionary<string, decimal> RefusedByIntent(IEnumerable<CardRefundRefusal> refusals) =>
     refusals
       .GroupBy(r => r.PaymentIntentId, StringComparer.Ordinal)
       .ToDictionary(g => g.Key, g => g.Sum(r => r.ReturnedAmount), StringComparer.Ordinal);
 
-  // "refundRejectedByCard": refused money not yet carried by a PayNow
-  // withdrawal, never more than the wallet can actually spend right now
-  public static decimal Allowance(decimal usable, IEnumerable<CardRefundRefusal> refusals, decimal used) =>
-    Math.Max(0m, Math.Min(usable, refusals.Sum(r => r.ReturnedAmount) - used));
+  // "refundRejectedByCard": refused money that is still in the wallet and not
+  // yet carried by a PayNow withdrawal. Replayed in time order over the
+  // wallet's Usable ledger since the first refusal, so it never exceeds the
+  // refused money actually left:
+  //   - a refusal grants its ReturnedAmount once its money is back (at the
+  //     later of its proof and its withdrawal's return row), but never more
+  //     than the Usable balance at that moment holds beyond what is already
+  //     granted (the same money refused twice counts once);
+  //   - after every Usable move the allowance is clamped to the balance: the
+  //     refused money that was spent is gone, and a fresh deposit never
+  //     revives it;
+  //   - a PayNow withdrawal request takes its stamped share; its cancel /
+  //     reject gives the share back.
+  // Balances are walked back from 'usableNow'.
+  public static decimal Allowance(
+    decimal usableNow,
+    IReadOnlyList<CardRefundRefusal> refusals,
+    IReadOnlyList<UsableMove> moves,
+    IReadOnlyDictionary<Guid, decimal> payNowShares
+  )
+  {
+    if (refusals.Count == 0)
+      return 0m;
+    var ordered = moves.OrderBy(m => m.At).ToList();
+    var balance = usableNow - ordered.Sum(m => m.Delta);
+    var grants = refusals
+      .Select(r =>
+      {
+        var returned = ordered
+          .Where(m => m.WithdrawalId == r.WithdrawalId && m.Delta > 0
+            && m.Type is Domain.Transaction.TransactionType.WithdrawRejected or Domain.Transaction.TransactionType.WithdrawCancelled)
+          .Select(m => (DateTime?)m.At)
+          .Max();
+        return (At: returned is { } at && at > r.ProvenAt ? at : r.ProvenAt, Amount: r.ReturnedAmount);
+      })
+      .OrderBy(g => g.At)
+      .ToList();
+    var allowance = 0m;
+    var next = 0;
+    void GrantBefore(DateTime instant)
+    {
+      for (; next < grants.Count && grants[next].At < instant; next++)
+        allowance += Math.Max(0m, Math.Min(grants[next].Amount, balance - allowance));
+    }
+    foreach (var m in ordered)
+    {
+      GrantBefore(m.At);
+      balance += m.Delta;
+      if (m.WithdrawalId is { } id && payNowShares.TryGetValue(id, out var share))
+      {
+        if (m.Type == Domain.Transaction.TransactionType.WithdrawRequest)
+          allowance -= share;
+        else if (m.Delta > 0)
+          allowance += share;
+      }
+      allowance = Math.Max(0m, Math.Min(allowance, Math.Max(0m, balance)));
+    }
+    GrantBefore(DateTime.MaxValue);
+    return Math.Max(0m, Math.Min(allowance, usableNow));
+  }
 
   // The gross amount that went back to the wallet, spread over the refused
   // refunds in proportion to their amounts (whole cents, the last one takes the

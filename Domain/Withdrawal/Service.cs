@@ -87,12 +87,18 @@ public class WithdrawalService(
     var listed = await refusals.ListByWallet(w.Principal.Id);
     if (listed.IsFailure())
       return listed.FailureOrDefault();
-    if (listed.SuccessOrDefault().Count == 0)
+    var facts = listed.SuccessOrDefault();
+    if (facts.Count == 0)
       return 0m;
-    var used = await refusals.AllowanceUsed(w.Principal.Id);
-    if (used.IsFailure())
-      return used.FailureOrDefault();
-    return CardRefundRefusalRules.Allowance(w.Principal.Record.Usable, listed.SuccessOrDefault(), used.SuccessOrDefault());
+    var shares = await refusals.AllowanceShares(w.Principal.Id);
+    if (shares.IsFailure())
+      return shares.FailureOrDefault();
+    // every Usable move since shortly before the first refusal was proven
+    // (an auto-return's ledger row lands just after its proof)
+    var moves = await refusals.ListUsableMoves(w.Principal.Id, facts.Min(f => f.ProvenAt).AddHours(-1));
+    if (moves.IsFailure())
+      return moves.FailureOrDefault();
+    return CardRefundRefusalRules.Allowance(w.Principal.Record.Usable, facts, moves.SuccessOrDefault(), shares.SuccessOrDefault());
   }
 
   public Task<Result<WithdrawalPrincipal>> Create(
@@ -300,11 +306,14 @@ public class WithdrawalService(
         if (poolR.IsFailure())
           return poolR.FailureOrDefault();
         var pool = poolR.SuccessOrDefault().Sum(x => x.Refundable);
-        if (pool < record.Amount)
+        // the pool no longer holds the refused money, so it is compared with
+        // the part of the request the allowance does NOT carry: other card
+        // money is PayNow-able only when the card rail cannot cover it
+        if (pool < record.Amount - allowance)
           return share;
         return new InvalidWithdrawalOperationException(
           allowance > 0m
-            ? $"A card refund can cover this amount (refundable pool SGD {pool:0.00}) — PayNow is available for up to SGD {Math.Floor(allowance * 100) / 100:0.00} (refunds your card declined), or as a fallback when card refunds cannot cover the withdrawal"
+            ? $"A card refund can cover this amount (refundable pool SGD {pool:0.00}) — PayNow is available for up to SGD {Math.Floor(allowance * 100) / 100:0.00} (card refunds that could not be completed), or as a fallback when card refunds cannot cover the withdrawal"
             : $"A card refund can cover this amount (refundable pool SGD {pool:0.00}) — PayNow is available only as a fallback when card refunds cannot cover the withdrawal",
           WithdrawStatus.Pending,
           WithdrawalOperations.Create
@@ -1403,6 +1412,14 @@ public class WithdrawalService(
       return (early.FailureOrDefault(), []);
     if (p.Payout is not { } payout)
       return Keep("it was never sent");
+    // only a row a refund failure parked in THIS attempt (after this feature
+    // shipped): a row parked before it, or by the reconcile cap, may already
+    // be in a human's hands (e.g. paid out by hand) and is never touched
+    var parkedR = await refusals!.ParkedByRefusalAttempt(id);
+    if (parkedR.IsFailure())
+      return (parkedR.FailureOrDefault(), []);
+    if (parkedR.SuccessOrDefault() != payout.Attempt)
+      return Keep("it was not parked by a refund failure of its current attempt; resolve it by hand (reject, then record the refusal)");
 
     var fragmentsR = await refundRepo.ListByWithdrawal(id);
     if (fragmentsR.IsFailure())
@@ -1508,10 +1525,8 @@ public class WithdrawalService(
       var s = lookup.SuccessOrDefault();
       if (s.Outcome != PayoutOutcome.Failed)
         return Refuse($"Airwallex reports it as '{s.GatewayStatus ?? s.Outcome.ToString()}', not FAILED / CANCELLED");
-      if ((s.ConfirmationNumber != null && s.ConfirmationNumber != refundId)
-          || (s.PaymentIntentId != null && s.PaymentIntentId != f.PaymentIntentId)
-          || (s.Amount != null && s.Amount != f.Amount))
-        return Refuse("Airwallex answered with a different refund, payment intent or amount");
+      if (s.ConfirmationNumber != refundId || s.PaymentIntentId != f.PaymentIntentId || s.Amount != f.Amount)
+        return Refuse("Airwallex did not confirm this exact refund, payment intent and amount");
       facts.Add(new CardRefundRefusal
       {
         Id = Guid.NewGuid(),
@@ -1586,11 +1601,14 @@ public class WithdrawalService(
         return Refuse("A refund of this withdrawal settled: money reached a card, so its refusals are not recorded automatically; resolve it by hand");
       // only the last attempt: earlier attempts' money was re-planned, and
       // counting it again would make more money PayNow-able than came back
-      var failed = AttemptFragments(fragments, id, payout.Attempt)
-        .Where(f => f.Status == RefundFragmentStatus.Failed && f.AirwallexRefundId != null)
-        .ToList();
+      // every refund of the last attempt must be a failed one Airwallex
+      // created: the whole gross is spread over them, so one that never
+      // reached the gateway would make money PayNow-able that no card refused
+      var failed = AttemptFragments(fragments, id, payout.Attempt);
       if (failed.Count == 0)
-        return Refuse("This withdrawal has no failed refund with an Airwallex refund id in its last attempt");
+        return Refuse("This withdrawal has no refund in its last attempt");
+      if (failed.Any(f => f.Status != RefundFragmentStatus.Failed || f.AirwallexRefundId == null))
+        return Refuse("Not every refund of this withdrawal's last attempt is a failed refund Airwallex created; resolve it by hand");
       var proven = await this.ProveRefused(current, failed, CardRefundRefusalSource.Admin);
       if (proven.IsFailure())
         return proven.FailureOrDefault();
@@ -1701,7 +1719,13 @@ public class WithdrawalService(
                 null,
                 null
               )
-              .NullToError(id.ToString());
+              .NullToError(id.ToString())
+              // remember WHY it is parked: only such a row is auto-returned
+              .DoAwait(DoType.MapErrors, parked =>
+                refusals == null || parked.Flow != WithdrawalFlow.Legacy || parked.Record.Method != WithdrawalMethod.CardRefund
+                  || parked.Payout is not { } parkedPayout
+                  ? Task.FromResult<Result<int>>(0)
+                  : refusals.MarkParkedByRefusal(id, parkedPayout.Attempt));
           })
     );
   }

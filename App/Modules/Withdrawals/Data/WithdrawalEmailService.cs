@@ -197,7 +197,7 @@ public class WithdrawalEmailService(
       var message = new SmtpEmailMessage
       {
         To = withdrawal.User.Record.Email!,
-        Subject = "BunnyBooker - Your card issuer declined the refund",
+        Subject = "BunnyBooker - Your card refund could not be completed",
         Body = html.SuccessOrDefault(),
         IsHtml = true,
         MessageId = $"<withdrawal-declined-{withdrawal.Principal.Id}@bunnybooker.com>",

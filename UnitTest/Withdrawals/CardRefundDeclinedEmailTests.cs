@@ -32,7 +32,7 @@ public class CardRefundDeclinedEmailTests
     var text = System.Text.RegularExpressions.Regex.Replace(
       System.Net.WebUtility.HtmlDecode(System.Text.RegularExpressions.Regex.Replace(html, "<[^>]+>", " ")), @"\s+", " ");
 
-    text.Should().Contain("your card issuer declined the refund")
+    text.Should().Contain("the refund could not be completed")
       .And.Contain("SGD 4.00 is back in your BunnyBooker wallet")
       .And.Contain("Visa •••• 4242")
       .And.Contain("choose PayNow")

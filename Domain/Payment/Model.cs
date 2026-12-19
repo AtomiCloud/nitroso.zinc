@@ -103,6 +103,12 @@ public record PaymentRecord
 
   public required JsonDocument AdditionalData { get; init; }
 
+  // The gateway's time of the capture (a SUCCEEDED intent), when known. Not
+  // stored on the payment row: it dates the credit (PaymentService.CreditOnce),
+  // so a deposit credited hours or days late is still dated when it was paid.
+  // Null = unknown (the credit is dated now).
+  public DateTime? PaidAt { get; init; }
+
   public PaymentRecord WithMethod(CapturedMethod m) =>
     this with
     {

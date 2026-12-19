@@ -40,6 +40,8 @@ public class AirwallexEventAdapter
       var method = AirwallexMethodExtractor.FromEventAttempt(evt.Data.Payload.LatestPaymentAttempt);
       if (method is not null)
         record = record.WithMethod(method);
+      // dates the credit (a redelivered event hours later is still dated when paid)
+      record = record with { PaidAt = AirwallexPaidAt.FromEvent(evt) };
     }
     return (id, record, complete);
   }

@@ -26,6 +26,9 @@ public record GatewayIntentState
 
   // the method of the latest attempt (what the webhook records from the event that captured the money)
   public CapturedMethod? Method { get; init; }
+
+  // when the gateway captured the money (SUCCEEDED only; null = unknown): dates a late credit
+  public DateTime? PaidAt { get; init; }
 }
 
 public interface IPaymentIntentReader
@@ -101,6 +104,8 @@ public class PaymentReconcileService(
     {
       // the method only from the attempt that captured the money, as the webhook does
       if (fact.Method is not null) record = record.WithMethod(fact.Method);
+      // a late credit is dated when the money was paid, not now (CreditOnce clamps it)
+      record = record with { PaidAt = fact.PaidAt };
       return await this.Finish(audited, before, null, async () =>
       {
         var done = await payments.CompleteById(paymentId, record);

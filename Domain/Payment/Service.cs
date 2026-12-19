@@ -22,7 +22,10 @@ public class PaymentService(
   // The full captured amount is deposited first, then the deposit fee (if one
   // is configured — the default is zero) is collected out of Usable into the
   // fee account as its own ledger row. The fee is capped at the amount, so
-  // the collect can never overdraw what was just deposited.
+  // the collect can never overdraw what was just deposited. The fee row is
+  // dated NOW (when it really left Usable), never at a late deposit's paid
+  // time: a time-ordered ledger replay (LedgerReplay, ListUsableMoves) must
+  // always see the deposit before the fee collected out of it.
   private Task<Result<Payment>> ChargeDepositFee(Payment x)
   {
     return feeCalculator
@@ -45,6 +48,23 @@ public class PaymentService(
       });
   }
 
+  // When a credit is dated: the gateway's paid time, clamped to
+  // [the payment's CreatedAt, now]; unknown = now (a credit can never be dated
+  // before the intent existed, nor in the future).
+  public static DateTime CreditTime(DateTime? paidAt, DateTime paymentCreatedAt, DateTime now)
+  {
+    var utcNow = DateTime.SpecifyKind(now, DateTimeKind.Utc);
+    if (paidAt is not DateTime paid)
+      return utcNow;
+    var floor = DateTime.SpecifyKind(paymentCreatedAt, DateTimeKind.Utc);
+    var at = DateTime.SpecifyKind(paid.Kind == DateTimeKind.Local ? paid.ToUniversalTime() : paid, DateTimeKind.Utc);
+    if (at > utcNow)
+      at = utcNow;
+    if (at < floor)
+      at = floor > utcNow ? utcNow : floor;
+    return at;
+  }
+
   // Credits the wallet for a captured payment exactly once. Two independent
   // fences:
   //   1. the Deposit ledger row is linked to the payment (Transactions.PaymentId
@@ -57,7 +77,7 @@ public class PaymentService(
   //      ledger row is logged loudly for finance to reconcile by hand.
   // Either way a re-delivered or out-of-order SUCCEEDED event is acknowledged,
   // instead of failing and making the gateway retry the webhook forever.
-  private async Task<Result<Payment>> CreditOnce(Payment x)
+  private async Task<Result<Payment>> CreditOnce(Payment x, DateTime? paidAt)
   {
     var paymentId = x.Principal.Reference.Id;
     var claim = await repo.TryMarkCredited(paymentId, x.Wallet.Id, x.Principal.Record.CapturedAmount);
@@ -74,7 +94,12 @@ public class PaymentService(
       );
       return x;
     }
-    var ledger = generator.Deposit(x.Principal);
+    // the lot AND the Deposit ledger row carry the paid time, so a credit that
+    // lands hours or days late is still dated when the money arrived (the
+    // pieces card-refund window keys on the lot's CreatedAt). The credit
+    // marker keeps the real credit time (when the money became usable).
+    var at = CreditTime(paidAt, x.Principal.CreatedAt, DateTime.UtcNow);
+    var ledger = generator.Deposit(x.Principal) with { OccurredAt = at };
     var source = PaymentSource.FromMethod(x.Principal.Record.Method).Source;
     return await walletRepo
       .Deposit(
@@ -157,7 +182,7 @@ public class PaymentService(
         // update payment
         .UpdateById(id, record)
           .NullToError(id.ToString())
-          .ThenAwait(this.CreditOnce)
+          .ThenAwait(x => this.CreditOnce(x, record.PaidAt))
     );
   }
 
@@ -169,7 +194,7 @@ public class PaymentService(
         // update payment
         .UpdateByRef(reference, record)
           .NullToError(reference)
-          .ThenAwait(this.CreditOnce)
+          .ThenAwait(x => this.CreditOnce(x, record.PaidAt))
     );
   }
 

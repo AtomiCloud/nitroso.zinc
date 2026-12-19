@@ -89,13 +89,26 @@ ON CONFLICT (""PaymentIntentId"", ""GatewayRefundId"") DO NOTHING");
     try
     {
       var usable = Accounts.Usable.DisplayName;
-      var rows = await db.Transactions.AsNoTracking()
-        .Where(t => t.WalletId == walletId && t.CreatedAt >= since && (t.From == usable || t.To == usable) && t.From != t.To)
-        .OrderBy(t => t.CreatedAt).ThenBy(t => t.Id)
-        .Select(t => new { t.CreatedAt, t.Amount, t.From, t.WithdrawalId, t.TransactionType })
+      // This walk replays the Usable balance in the order money REALLY moved. A late-credited deposit's
+      // ledger row is dated at the payment's paid time (PaymentService.CreditOnce), but the money only
+      // became usable when it was credited: that moment is the immutable credit marker's CreatedAt
+      // (PaymentCredits, never changed). A payment-linked row is placed at GREATEST(its date, the credit
+      // time), so a backdated deposit never looks available before a spend it did not fund. (Its deposit
+      // fee row is written at the credit time already.) For an on-time credit the marker is a moment
+      // EARLIER than the row, so nothing moves.
+      var rows = await (
+          from t in db.Transactions.AsNoTracking()
+          where t.WalletId == walletId && (t.From == usable || t.To == usable) && t.From != t.To
+          let credited = t.PaymentId == null ? null
+            : db.PaymentCredits.Where(c => c.PaymentId == t.PaymentId).Select(c => (DateTime?)c.CreatedAt).FirstOrDefault()
+          let at = credited != null && credited > t.CreatedAt ? credited.Value : t.CreatedAt
+          where at >= since
+          orderby at, t.Id
+          select new { At = at, t.Amount, t.From, t.WithdrawalId, t.TransactionType }
+        )
         .ToArrayAsync();
       return rows
-        .Select(t => new UsableMove(t.CreatedAt, t.From == usable ? -t.Amount : t.Amount, t.WithdrawalId, (TransactionType)t.TransactionType))
+        .Select(t => new UsableMove(t.At, t.From == usable ? -t.Amount : t.Amount, t.WithdrawalId, (TransactionType)t.TransactionType))
         .ToList();
     }
     catch (Exception e)

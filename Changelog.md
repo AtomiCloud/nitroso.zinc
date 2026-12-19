@@ -1,3 +1,10 @@
+## [1.92.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.91.0...v1.92.0) (2026-12-19)
+
+
+### ✨ Features ✨
+
+* refund rejected by card returns the money and makes it PayNow-able ([#113](https://github.com/AtomiCloud/nitroso.zinc/issues/113)) ([b9b5b18](https://github.com/AtomiCloud/nitroso.zinc/commit/b9b5b18153532e891d795e3abfd5391e31c80cf0)), closes [#110](https://github.com/AtomiCloud/nitroso.zinc/issues/110) [#111](https://github.com/AtomiCloud/nitroso.zinc/issues/111) [#112](https://github.com/AtomiCloud/nitroso.zinc/issues/112) [#114](https://github.com/AtomiCloud/nitroso.zinc/issues/114)
+
 ## [1.91.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.90.0...v1.91.0) (2026-12-19)
 
 

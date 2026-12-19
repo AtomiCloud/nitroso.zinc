@@ -138,6 +138,8 @@ ON CONFLICT (""PaymentIntentId"", ""GatewayRefundId"") DO NOTHING");
   // A column written by ExecuteUpdate bypasses the change tracker: a tracked
   // copy of the row would otherwise write its stale value back on the next
   // whole-row save of this scope (the legacy repository saves whole rows).
+  // ReloadAsync discards unsaved edits on that row: never call this in the
+  // middle of an edit of the same withdrawal (both callers run right after a save).
   private async Task Resync(Guid withdrawalId)
   {
     var tracked = db.ChangeTracker.Entries<WithdrawalData>().FirstOrDefault(x => x.Entity.Id == withdrawalId);

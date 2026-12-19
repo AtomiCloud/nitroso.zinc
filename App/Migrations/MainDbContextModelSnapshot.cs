@@ -1453,6 +1453,65 @@ namespace App.Migrations
                     b.ToTable("Wallets");
                 });
 
+            modelBuilder.Entity("App.Modules.Withdrawals.Data.CardRefundRefusalData", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<decimal>("Amount")
+                        .HasPrecision(16, 8)
+                        .HasColumnType("numeric(16,8)");
+
+                    b.Property<Guid>("FragmentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("GatewayRefundId")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<Guid>("PaymentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("PaymentIntentId")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<DateTime>("ProvenAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<decimal>("ReturnedAmount")
+                        .HasPrecision(16, 8)
+                        .HasColumnType("numeric(16,8)");
+
+                    b.Property<string>("Source")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<Guid>("WalletId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("WithdrawalId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("WalletId");
+
+                    b.HasIndex("WithdrawalId");
+
+                    b.HasIndex("PaymentIntentId", "GatewayRefundId")
+                        .IsUnique();
+
+                    b.ToTable("CardRefundRefusals", t =>
+                        {
+                            t.HasCheckConstraint("CK_CardRefundRefusals_Amount", "\"Amount\" > 0 AND \"ReturnedAmount\" >= 0");
+                        });
+                });
+
             modelBuilder.Entity("App.Modules.Withdrawals.Data.FeeData", b =>
                 {
                     b.Property<Guid>("Id")
@@ -1496,6 +1555,13 @@ namespace App.Migrations
                         .HasColumnType("numeric(16,8)");
 
                     b.Property<DateTime?>("CardRefundEmailDueAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<decimal>("CardRefusalAllowance")
+                        .HasPrecision(16, 8)
+                        .HasColumnType("numeric(16,8)");
+
+                    b.Property<DateTime?>("CardRefusalEmailClaimedAt")
                         .HasColumnType("timestamp with time zone");
 
                     b.Property<int?>("CardRefusalParkedAttempt")

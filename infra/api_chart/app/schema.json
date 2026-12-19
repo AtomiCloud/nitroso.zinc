@@ -113,6 +113,9 @@
           "type": "boolean",
           "default": false
         },
+        "AutoReconcile": {
+          "$ref": "#/definitions/AutoReconcileOption"
+        },
         "GenerateConfig": {
           "type": "boolean"
         },
@@ -126,6 +129,64 @@
         "Mode": {
           "type": "string",
           "minLength": 1
+        }
+      }
+    },
+    "AutoReconcileOption": {
+      "title": "AutoReconcileOption",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "Enabled": {
+          "type": "boolean"
+        },
+        "IntervalSeconds": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 3600.0,
+          "minimum": 10.0
+        },
+        "MinAgeSeconds": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 86400.0,
+          "minimum": 0.0
+        },
+        "MaxPerRun": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 500.0,
+          "minimum": 1.0
+        },
+        "MaxPerMinute": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 600.0,
+          "minimum": 1.0
+        },
+        "ItemSpacingMs": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 10000.0,
+          "minimum": 0.0
+        },
+        "FreeMisses": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 100.0,
+          "minimum": 0.0
+        },
+        "MaxBackoffMinutes": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 1440.0,
+          "minimum": 1.0
+        },
+        "DepositMaxAgeHours": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 720.0,
+          "minimum": 1.0
         }
       }
     },

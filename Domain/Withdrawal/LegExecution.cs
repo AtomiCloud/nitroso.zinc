@@ -776,6 +776,8 @@ public partial class WithdrawalLegService
 
   public Task<Result<WithdrawalPrincipal>> Reconcile(Guid id) => Reconcile(id, true);
   public async Task<Result<WithdrawalPrincipal>> Reconcile(Guid id, bool countInconclusive) => await RunWithEffects(id, () => ReconcileCore(id, countInconclusive));
+  public async Task<Result<WithdrawalPrincipal>> Reconcile(Guid id, bool countInconclusive, bool allRails) =>
+    await RunWithEffects(id, () => ReconcileCore(id, countInconclusive, allRails));
 
   public async Task<Result<WithdrawalPrincipal>> ObserveRefund(Guid id, int legNo, int attempt, string refundId,
     PayoutOutcome outcome, string? status, string? arn = null) =>
@@ -855,7 +857,7 @@ public partial class WithdrawalLegService
 
   // ---------------------------------------------------------------- reconcile
 
-  private async Task<Result<WithdrawalPrincipal>> ReconcileCore(Guid id, bool countInconclusive = true)
+  private async Task<Result<WithdrawalPrincipal>> ReconcileCore(Guid id, bool countInconclusive = true, bool allRails = false)
   {
     var peek = await PeekPieces(id);
     if (peek.IsFailure()) return peek.FailureOrDefault();
@@ -869,8 +871,12 @@ public partial class WithdrawalLegService
 
     // Gateway reads happen outside any lock; every state change goes through the guarded observers.
     var candidates = w0.Principal.Legs.Where(l => !ended && l.Attempt > 0 && l.Receipt == null && !l.PostSettlementFailure
-      && (countInconclusive || l.Rail == WithdrawalLegRail.PayNow));
+      && (countInconclusive || allRails || l.Rail == WithdrawalLegRail.PayNow));
     var ordered = countInconclusive ? candidates.OrderBy(l => l.LegNo)
+      // the automatic reconcile is there for legs still in flight: those first, so a slow look at a settled
+      // leg can never use up the time box before them
+      : allRails ? candidates.OrderBy(l => l.Status != WithdrawalLegStatus.Processing).ThenBy(l => l.Payout?.GatewayCheckedAt != null)
+        .ThenBy(l => l.Payout?.GatewayCheckedAt).ThenBy(l => l.LegNo)
       : candidates.OrderBy(l => l.Payout?.GatewayCheckedAt != null).ThenBy(l => l.Payout?.GatewayCheckedAt).ThenBy(l => l.LegNo);
     var budget = global::System.Diagnostics.Stopwatch.StartNew(); var checkedLegs = 0;
     foreach (var leg in ordered)

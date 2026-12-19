@@ -51,6 +51,9 @@ public interface IWithdrawalLegService
   Task<Result<WithdrawalPrincipal>> ResolveLateSettlement(Guid id, Guid legId, string resolvedBy, string note);
   Task<Result<WithdrawalPrincipal>> Reconcile(Guid id);
   Task<Result<WithdrawalPrincipal>> Reconcile(Guid id, bool countInconclusive) => Reconcile(id);
+  // allRails (the automatic reconcile worker only): a non-counting reconcile that also re-checks card
+  // legs, which a webhook poke leaves to the refund.* events
+  Task<Result<WithdrawalPrincipal>> Reconcile(Guid id, bool countInconclusive, bool allRails) => Reconcile(id, countInconclusive);
   Task<Result<WithdrawalPrincipal>> ObserveRefund(Guid id, int legNo, int attempt, string refundId,
     PayoutOutcome outcome, string? status, string? arn = null);
   Task<Result<WithdrawalPrincipal>> ObservePayout(Guid id, int legNo, int attempt, string transferId,

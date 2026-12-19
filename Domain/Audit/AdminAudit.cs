@@ -43,6 +43,9 @@ public static class AdminAuditTypes
   public const string FundingLossResolve = "funding_loss.resolve";
   public const string PaymentResyncRestore = "payment.resync_restore";
   public const string PaymentMethodBackfill = "payment.method_backfill";
+  // an admin re-reading one deposit's intent at the gateway (POST admin/payments/{id}/sync): credits it
+  // through the webhook's own path when the intent SUCCEEDED but its webhook never arrived
+  public const string PaymentSync = "payment.sync";
   public const string WalletPiecesBackfill = "wallet.pieces_backfill";
 
   // (4) booking money actions an admin or tin performs (the owner's own self-service is not recorded)

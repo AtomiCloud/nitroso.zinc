@@ -1,7 +1,10 @@
 using System.Security.Claims;
 using App.StartUp.Options.Auth;
+using App.StartUp.Registry;
 using App.StartUp.Services.Auth;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.IdentityModel.Tokens;
 
@@ -30,6 +33,12 @@ public static class AuthService
       .AutoTrace<IAuthorizationHandler>();
 
     services.AddSingleton<IAuthHelper, AuthHelper>().AutoTrace<IAuthHelper>();
+
+    // zinc-managed staff roles (!A174): effective roles = JWT roles ∪ active grants, added as claims
+    // so every existing policy and IAuthHelper check sees them
+    services.TryAddSingleton(TimeProvider.System);
+    services.AddSingleton<IRoleGrantCache, RoleGrantCache>();
+    services.AddTransient<IClaimsTransformation, RoleGrantClaimsTransformation>();
 
     var s = o.Settings!;
     var domain = $"https://{s.Domain}";
@@ -90,6 +99,14 @@ public static class AuthService
             }
           );
         }
+
+        // canonical lowercase "owner" is always present for an effective owner (the claims
+        // transformation adds it for JWT casing variants and zinc grants)
+        if (!p.ContainsKey(AuthPolicies.OnlyOwner))
+          opt.AddPolicy(
+            AuthPolicies.OnlyOwner,
+            pb => pb.Requirements.AddAllScope(s.Issuer, AuthRoles.Field, AuthRoles.Owner)
+          );
       })
       .AddSingleton<IAuthorizationMiddlewareResultHandler, AuthorizationResultTransformer>();
 

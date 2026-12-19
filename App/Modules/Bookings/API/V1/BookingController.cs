@@ -174,7 +174,7 @@ public class BookingController(
   // client computes profit = revenue − cost. Only blocks with completed
   // tickets are returned, ordered by date then bucket. After/Before are
   // inclusive travel dates; null = unbounded.
-  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpGet("analysis/profit")]
+  [Authorize(Policy = AuthPolicies.OnlyOwner), HttpGet("analysis/profit")]
   public async Task<ActionResult<IEnumerable<BookingProfitAnalysisRowRes>>> ProfitAnalysis(
     [FromQuery] BookingProfitAnalysisQueryReq query,
     [FromServices] BookingProfitAnalysisQueryReqValidator profitValidator
@@ -193,7 +193,7 @@ public class BookingController(
 
   // Monthly P&L for the admin Analysis page. Every source is bucketed on its
   // SGT calendar month; empty months are omitted and the client derives nets.
-  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpGet("analysis/pnl")]
+  [Authorize(Policy = AuthPolicies.OnlyOwner), HttpGet("analysis/pnl")]
   public async Task<ActionResult<IEnumerable<BookingPnlAnalysisRowRes>>> PnlAnalysis(
     [FromQuery] BookingPnlAnalysisQueryReq query,
     [FromServices] BookingPnlAnalysisQueryReqValidator pnlValidator
@@ -217,7 +217,7 @@ public class BookingController(
   // bucket on their SGT calendar month (payment CreatedAt,
   // booking/withdrawal CompletedAt, gateway-fee TransactedAt); empty months
   // are omitted, rows sort month-ascending.
-  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpGet("pnl/terminal")]
+  [Authorize(Policy = AuthPolicies.OnlyOwner), HttpGet("pnl/terminal")]
   public async Task<ActionResult<IEnumerable<BookingPnlTerminalRowRes>>> PnlTerminal(
     [FromQuery] BookingPnlTerminalQueryReq query,
     [FromServices] BookingPnlTerminalQueryReqValidator pnlTerminalValidator

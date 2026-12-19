@@ -67,6 +67,10 @@ public static class AdminAuditTypes
   // admin-granted roles feed discount and priority targeting
   public const string PricingExtraRoleGrant = "pricing.extra_role.grant";
   public const string PricingExtraRoleRemove = "pricing.extra_role.remove";
+
+  // (6) staff role management inside zinc (!A174): an owner granting / revoking admin or owner
+  public const string RoleGrant = "role.grant";
+  public const string RoleRevoke = "role.revoke";
 }
 
 public static class AdminAuditDirections

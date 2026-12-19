@@ -6,6 +6,7 @@ using App.Modules.Invoices.Data;
 using App.Modules.Milestones.Data;
 using App.Modules.Passengers.Data;
 using App.Modules.Payments.Data;
+using App.Modules.Roles.Data;
 using App.Modules.Schedules.Data;
 using App.Modules.Timings.Data;
 using App.Modules.Transactions.Data;
@@ -111,6 +112,11 @@ public class MainDbContext(
 
   public DbSet<TimingData> Timings { get; set; }
 
+  // zinc-managed staff role grants (admin / owner) and the staff roles seen on validated JWTs (!A174)
+  public DbSet<UserRoleGrantData> UserRoleGrants { get; set; }
+
+  public DbSet<RoleSightingData> RoleSightings { get; set; }
+
   private static readonly string[] J2WTiming =
   [
     "05:00:00",
@@ -166,6 +172,16 @@ public class MainDbContext(
     audit.HasIndex(x => new { x.WithdrawalId, x.Seq });
     audit.HasIndex(x => new { x.ActorId, x.Seq });
     audit.HasIndex(x => x.OccurredAt);
+
+    var roleGrant = modelBuilder.Entity<UserRoleGrantData>();
+    roleGrant.HasIndex(x => x.UserId);
+    // at most one ACTIVE grant per (user, role); revoked rows stay as history
+    roleGrant.HasIndex(x => new { x.UserId, x.Role }).IsUnique().HasFilter("\"RevokedAt\" IS NULL")
+      .HasDatabaseName("IX_UserRoleGrants_Active");
+    roleGrant.ToTable(t => t.HasCheckConstraint("CK_UserRoleGrants_Role", "\"Role\" IN ('admin', 'owner')"));
+    var sighting = modelBuilder.Entity<RoleSightingData>();
+    sighting.HasIndex(x => new { x.UserId, x.Role }).IsUnique();
+    sighting.ToTable(t => t.HasCheckConstraint("CK_RoleSightings_Role", "\"Role\" IN ('admin', 'owner')"));
 
     var fundingLoss = modelBuilder.Entity<FundingLossData>();
     fundingLoss.HasIndex(x => new { x.Kind, x.GatewayObjectId }).IsUnique();

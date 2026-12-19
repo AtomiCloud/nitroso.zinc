@@ -52,7 +52,7 @@ public class InvoiceController(
   // in-method guard would be the single thing between any authenticated
   // caller and full financial figures, so a refactor that dropped or
   // reordered one line would fail open.
-  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpGet("inputs")]
+  [Authorize(Policy = AuthPolicies.OnlyOwner), HttpGet("inputs")]
   public async Task<ActionResult<InvoiceInputRowRes>> Inputs(
     [FromQuery] InvoiceInputQueryReq query
   )
@@ -69,7 +69,7 @@ public class InvoiceController(
   //
   // Same two gates as above: these are the partnership's commercial terms,
   // not operational config.
-  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpGet("settings")]
+  [Authorize(Policy = AuthPolicies.OnlyOwner), HttpGet("settings")]
   public async Task<ActionResult<InvoiceSettingsRes>> Settings()
   {
     var x = await this.GuardRoleIgnoreCaseAsync(AuthRoles.Owner)
@@ -89,7 +89,7 @@ public class InvoiceController(
   // Queue a change to the agreed terms (immediate when EffectiveAt is
   // omitted). Insert-only: this never edits the live row, because an invoice
   // already issued under the old terms has to stay explicable.
-  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("settings")]
+  [Authorize(Policy = AuthPolicies.OnlyOwner), HttpPost("settings")]
   public async Task<ActionResult<InvoiceSettingsChangeRes>> SetSettings(
     [FromBody] SetInvoiceSettingsReq req
   )
@@ -103,7 +103,7 @@ public class InvoiceController(
 
   // Queue a change to one partner's terms, keyed by Suffix. Retiring a
   // partner is Active = false, never a delete.
-  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("settings/partners")]
+  [Authorize(Policy = AuthPolicies.OnlyOwner), HttpPost("settings/partners")]
   public async Task<ActionResult<InvoicePartnerChangeRes>> SetPartner(
     [FromBody] SetInvoicePartnerReq req
   )
@@ -126,7 +126,7 @@ public class InvoiceController(
   // The arithmetic here is pinned against the issued June, July and August
   // invoices to the cent — see UnitTest/Invoices. Nothing about this endpoint
   // reads or writes the database.
-  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("preview")]
+  [Authorize(Policy = AuthPolicies.OnlyOwner), HttpPost("preview")]
   public async Task<ActionResult<InvoiceComputedRes>> Preview([FromBody] PreviewInvoiceReq req)
   {
     var x = await this.GuardRoleIgnoreCaseAsync(AuthRoles.Owner)
@@ -142,7 +142,7 @@ public class InvoiceController(
 
   // Every month on record, newest first. No frozen payloads — see
   // InvoiceDocumentRepository.List.
-  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpGet]
+  [Authorize(Policy = AuthPolicies.OnlyOwner), HttpGet]
   public async Task<ActionResult<IEnumerable<InvoiceSummaryRes>>> List()
   {
     var x = await this.GuardRoleIgnoreCaseAsync(AuthRoles.Owner)
@@ -157,7 +157,7 @@ public class InvoiceController(
   // calculator is NOT called, so this reports what was actually paid rather
   // than what today's engine would say — which is the entire point of the
   // freeze (see Domain/Invoice/InvoiceDocument.cs).
-  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpGet("{id:guid}")]
+  [Authorize(Policy = AuthPolicies.OnlyOwner), HttpGet("{id:guid}")]
   public async Task<ActionResult<InvoiceDocumentRes>> Get(Guid id)
   {
     var x = await this.GuardRoleIgnoreCaseAsync(AuthRoles.Owner)
@@ -175,7 +175,7 @@ public class InvoiceController(
   // Refuses a month that already has an issued invoice — void it first. That
   // check is here rather than at issue time so the operator is told before
   // doing the work, not after.
-  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("drafts")]
+  [Authorize(Policy = AuthPolicies.OnlyOwner), HttpPost("drafts")]
   public async Task<ActionResult<InvoiceDocumentRes>> SaveDraft([FromBody] SaveInvoiceDraftReq req)
   {
     var x = await this.GuardRoleIgnoreCaseAsync(AuthRoles.Owner)
@@ -187,7 +187,7 @@ public class InvoiceController(
 
   // Freeze a draft. The figures are NOT recomputed here: what the operator
   // reviewed is what gets issued, even if a booking moved in between.
-  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/issue")]
+  [Authorize(Policy = AuthPolicies.OnlyOwner), HttpPost("{id:guid}/issue")]
   public async Task<ActionResult<InvoiceDocumentRes>> Issue(Guid id)
   {
     var x = await this.GuardRoleIgnoreCaseAsync(AuthRoles.Owner)
@@ -200,7 +200,7 @@ public class InvoiceController(
   // as they are — only the status and the void fields change, because an
   // invoice that was sent and then retracted is part of the record and so is
   // what it said.
-  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/void")]
+  [Authorize(Policy = AuthPolicies.OnlyOwner), HttpPost("{id:guid}/void")]
   public async Task<ActionResult<InvoiceDocumentRes>> Void(Guid id, [FromBody] VoidInvoiceReq req)
   {
     var x = await this.GuardRoleIgnoreCaseAsync(AuthRoles.Owner)
@@ -219,7 +219,7 @@ public class InvoiceController(
   // documents already sent. What to do about a difference (reissue, credit
   // note, leave it) is a human decision; this project has already had one
   // where "leave it" was the right answer.
-  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpGet("{id:guid}/drift")]
+  [Authorize(Policy = AuthPolicies.OnlyOwner), HttpGet("{id:guid}/drift")]
   public async Task<ActionResult<InvoiceDriftRes>> Drift(Guid id)
   {
     var x = await this.GuardRoleIgnoreCaseAsync(AuthRoles.Owner)
@@ -254,7 +254,7 @@ public class InvoiceController(
   // differs. Storing a mistyped input as an issued invoice would give a wrong
   // number the strongest claim this system can make about money, and nobody
   // re-reads a settled month. See Domain/Invoice/InvoiceAttestation.cs.
-  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("transcribe")]
+  [Authorize(Policy = AuthPolicies.OnlyOwner), HttpPost("transcribe")]
   public async Task<ActionResult<InvoiceDocumentRes>> Transcribe(
     [FromBody] TranscribeInvoiceReq req
   )
@@ -311,7 +311,7 @@ public class InvoiceController(
   // Content-Disposition is inline, not attachment: the point is to open it,
   // read it, and press Ctrl+P. A download would put an .html file in the
   // operator's Downloads folder with an extra click before they can see it.
-  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpGet("{id:guid}/document")]
+  [Authorize(Policy = AuthPolicies.OnlyOwner), HttpGet("{id:guid}/document")]
   [ProducesResponseType<string>(StatusCodes.Status200OK, "text/html")]
   public async Task<ActionResult> Document(Guid id, [FromQuery] string suffix)
   {
@@ -353,7 +353,7 @@ public class InvoiceController(
   // a table of figures and hoping.
   //
   // Persists nothing.
-  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("preview/document")]
+  [Authorize(Policy = AuthPolicies.OnlyOwner), HttpPost("preview/document")]
   [ProducesResponseType<string>(StatusCodes.Status200OK, "text/html")]
   public async Task<ActionResult> PreviewDocument(
     [FromBody] PreviewInvoiceReq req,

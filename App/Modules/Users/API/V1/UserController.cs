@@ -63,7 +63,7 @@ public class UserController(
   // Owner-only listing of users explicitly tagged as partners through
   // ExtraRoles. Role matching is case-insensitive so legacy/manual role
   // casing cannot hide a partner or deny a legitimate owner.
-  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpGet("partners")]
+  [Authorize(Policy = AuthPolicies.OnlyOwner), HttpGet("partners")]
   public async Task<ActionResult<IEnumerable<PartnerUserRes>>> Partners()
   {
     var x = await this.GuardRoleIgnoreCaseAsync(AuthRoles.Owner)
@@ -74,7 +74,7 @@ public class UserController(
 
   // Owner-only monthly economics for this user's wallet. Each event is
   // bucketed by its inclusive SGT source date; empty months are omitted.
-  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpGet("{id}/pnl")]
+  [Authorize(Policy = AuthPolicies.OnlyOwner), HttpGet("{id}/pnl")]
   public async Task<ActionResult<IEnumerable<PartnerPnlRowRes>>> PartnerPnl(
     string id,
     [FromQuery] PartnerPnlQueryReq query,

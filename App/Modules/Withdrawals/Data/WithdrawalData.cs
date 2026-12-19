@@ -79,6 +79,9 @@ public class WithdrawalData
   [MaxLength(1000)]
   public string? PayoutRemarks { get; set; }
   public DateTime? PayoutRequestedAt { get; set; }
+  // legacy stuck-Pending: the attempt counter at which the GET-only proof covered EVERY
+  // request id this withdrawal could have used (see LegacyPayoutProof); null = never proven
+  public int? PayoutProvenAttempt { get; set; }
 
   // Complete
   public DateTime? CompletedAt { get; set; }

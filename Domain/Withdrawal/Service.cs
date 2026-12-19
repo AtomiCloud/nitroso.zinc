@@ -572,6 +572,8 @@ public class WithdrawalService(
                 WithdrawStatus.RequireManualIntervention
               )
           )
+          // paying by hand while an earlier transfer may still land would pay the user twice
+          .DoAwait(DoType.MapErrors, w => GuardEarlierAttempts(w, WithdrawalOperations.Complete))
           .DoAwait(DoType.MapErrors, w => Task.FromResult<Result<int>>(
             w.Principal.Payout?.Attempt == current.Principal.Payout?.Attempt ? 0
               : new InvalidWithdrawalOperationException("The payout changed; reload and retry.", w.Principal.Status.Status, WithdrawalOperations.Complete)))
@@ -2170,9 +2172,8 @@ public class WithdrawalService(
       var allDefinite = true;
       foreach (var candidate in candidates)
       {
-        Result<IReadOnlyList<GatewayPayout>> listed;
-        try { listed = await payoutGateway.ListPayoutsByRequestId(candidate); }
-        catch (Exception e) { listed = e; }
+        var listed = await WithinLookupTimeout(() =>
+          payoutGateway.ListPayoutsByRequestId(candidate, id.ToString("D"), LegacyPayoutProof.ListingFrom(w.Principal)));
         listings[candidate] = listed.IsSuccess() ? listed.SuccessOrDefault() : null;
         // one unknown id already makes the proof impossible: stop asking
         if (listed.IsFailure()) { allDefinite = false; break; }
@@ -2180,12 +2181,8 @@ public class WithdrawalService(
       (bool Asked, bool Failed, GatewayPayout? Found) byTransferId = (false, false, null);
       if (allDefinite && proven.ConfirmationNumber is { } stored)
       {
-        try
-        {
-          var looked = await payoutGateway.GetPayoutByTransferId(stored);
-          byTransferId = (true, looked.IsFailure(), looked.IsSuccess() ? looked.SuccessOrDefault() : null);
-        }
-        catch (Exception) { byTransferId = (true, true, null); }
+        var looked = await WithinLookupTimeout(() => payoutGateway.GetPayoutByTransferId(stored));
+        byTransferId = (true, looked.IsFailure(), looked.IsSuccess() ? looked.SuccessOrDefault() : null);
       }
       var evidence = LegacyPayoutProof.Decide(id, candidates, listings, proven.ConfirmationNumber, byTransferId);
       var checkedIds = string.Join(", ", candidates);
@@ -2197,12 +2194,12 @@ public class WithdrawalService(
         {
           var word = (evidence.Found.FirstOrDefault(t => t.RequestId == current)?.GatewayStatus
             ?? evidence.Found.FirstOrDefault()?.GatewayStatus ?? "FAILED").ToUpperInvariant();
-          var proof = $"Proven safe at {now:yyyy-MM-ddTHH:mm:ssZ}: Airwallex has no live or paid transfer for this withdrawal. "
+          var proof = $"Proven at {now:yyyy-MM-ddTHH:mm:ssZ}: Airwallex has no live or paid zinc-created transfer for this withdrawal. "
             + $"Checked request ids {checkedIds}{storedNote}; transfers found: {LegacyPayoutProof.Describe(evidence.Found)}. "
-            + "Reject, cancel or approve again is safe.";
+            + "A payout made by hand on the Airwallex dashboard is not visible to this check: confirm there was none before rejecting.";
           return await this.RecordLegacyProof(id, proven, now, payout => payout with
           {
-            GatewayStatus = word, GatewayCheckedAt = now, LastError = proof,
+            GatewayStatus = word, GatewayCheckedAt = now, LastError = proof, ProvenAttempt = proven.Attempt,
           }, (w2, p2) => audit.Pass(p2, AdminAuditPass.ForWithdrawal(w2, AdminAuditTypes.WithdrawalPayoutProvenRetired,
             evidence.Found.Count == 0 ? "no_transfer" : "all_failed", new Dictionary<string, string?>
             {
@@ -2297,8 +2294,26 @@ public class WithdrawalService(
     if (payout.Attempt <= 0 && payout.ConfirmationNumber == null) return null;
     if (LegacyPayoutProof.IsRetired(payout)) return null;
     return new InvalidWithdrawalOperationException(
-      $"An earlier PayNow transfer of this withdrawal may still exist at Airwallex. Refresh its status first: zinc must prove no transfer is alive or paid before it can {operation.ToLowerInvariant()} it.",
+      $"An earlier PayNow transfer of this withdrawal may still exist at Airwallex. An admin must refresh its status first: zinc has to prove no transfer of it is alive or paid before it can {operation.ToLowerInvariant()} it.",
       p.Status.Status, operation);
+  }
+
+  // A gateway call made while holding the send lock never holds it for long: a
+  // call cut off at LookupTimeout (or one that throws) is an unknown answer.
+  private static async Task<Result<T>> WithinLookupTimeout<T>(Func<Task<Result<T>>> call)
+  {
+    try
+    {
+      var task = call();
+      var done = await Task.WhenAny(task, Task.Delay(LegacyPayoutProof.LookupTimeout));
+      if (done != task)
+        return new TimeoutException("The Airwallex lookup did not answer in time.");
+      return await task;
+    }
+    catch (Exception e)
+    {
+      return e;
+    }
   }
 
   private static Task<Result<int>> GuardEarlierAttempts(Withdrawal w, string operation) =>

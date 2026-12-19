@@ -25,8 +25,32 @@ public static class LegacyPayoutProof
 
   private static readonly string[] FailedStatuses = ["FAILED", "CANCELLED", "REJECTED", "RETURNED"];
 
-  public static bool IsRetired(WithdrawalPayout p) =>
+  public static bool HasTerminalWord(WithdrawalPayout p) =>
     !p.PostSettlementFailure && FailedStatuses.Contains(p.GatewayStatus?.ToUpperInvariant());
+
+  // Definitively failed for EVERY attempt. A terminal GatewayStatus is only ever
+  // written for the LATEST attempt (RecordPayoutProgress / FailPayout match the
+  // attempt), so on its own it proves nothing about earlier ones: older zinc
+  // requeued parked rows without asking the gateway, and an earlier attempt can
+  // be in flight or PAID behind a later FAILED one. It is enough only when there
+  // never was an earlier attempt, or when the full proof covered this attempt.
+  public static bool IsRetired(WithdrawalPayout p) =>
+    HasTerminalWord(p) && (p.Attempt <= 1 || p.ProvenAttempt == p.Attempt);
+
+  // The argon-facing "definitively failed" of a legacy payout: the gateway word,
+  // and for a stuck-Pending row also IsRetired (so Approve / Reject / Cancel are
+  // only offered when zinc will accept them).
+  public static bool DefinitivelyFailed(WithdrawalPrincipal w, WithdrawalPayout p) =>
+    HasTerminalWord(p) && (!Applies(w) || IsRetired(p));
+
+  // The listing window: explicit, never the gateway's default (the transfers
+  // listing without from_created_at only covers the last 30 days). A day of
+  // slack before the withdrawal was created; no transfer of it can be older.
+  public static DateTime ListingFrom(WithdrawalPrincipal p) => p.CreatedAt.AddDays(-1);
+
+  // Gateway calls made under the send lock are cut off after this long (a
+  // cut-off call is simply an unknown answer).
+  public static readonly TimeSpan LookupTimeout = TimeSpan.FromSeconds(20);
 
   // Every request id this withdrawal could ever have used for a PayNow transfer
   public static IReadOnlyList<string> CandidateRequestIds(Guid id, int attempt)
@@ -42,7 +66,9 @@ public static class LegacyPayoutProof
     p.Flow == WithdrawalFlow.Legacy
     && p.Status.Status == WithdrawStatus.Pending
     && p.Record.Method == WithdrawalMethod.PayNow
-    && p.Payout != null;
+    && p.Payout is { } payout
+    // something was sent (or a transfer id is held); attempt 0 never reached the gateway
+    && (payout.Attempt > 0 || payout.ConfirmationNumber != null);
 
   // null = may be proven now; otherwise why not
   public static string? Refusal(WithdrawalPrincipal p, DateTime now)
@@ -89,9 +115,12 @@ public static class LegacyPayoutProof
     foreach (var c in candidates)
       foreach (var t in listings[c]!)
       {
-        // the strict gateway already refuses foreign items; never trust a mismatch anyway
-        if (!string.Equals(t.RequestId, c, StringComparison.Ordinal))
-          return new Evidence(Verdict.Unknown, [], $"Airwallex listed transfer {t.Id} under another request id for {c}.");
+        // If the gateway's request_id filter is a prefix match, asking for "{id}" or
+        // "{id}-1" also returns "{id}-1x": still this withdrawal's, and judged under its
+        // own id. One outside the candidates means more attempts than the counter says,
+        // and anything else means the filter was not applied: no proof either way.
+        if (!candidates.Contains(t.RequestId, StringComparer.Ordinal))
+          return new Evidence(Verdict.Unknown, [], $"Airwallex listed transfer {t.Id} under request id {t.RequestId}, outside the ids checked for {c}.");
         if (found.All(f => f.Id != t.Id)) found.Add(t);
       }
     if (storedTransferId != null)

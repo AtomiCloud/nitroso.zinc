@@ -1,4 +1,3 @@
-using App.Modules.Admin.Data;
 using App.Modules.Withdrawals.API.V1;
 using CSharp_Result;
 using Domain.Audit;
@@ -18,7 +17,7 @@ namespace UnitTest.Withdrawals;
 public partial class LegacyWithdrawalLiveTests
 {
   // what older zinc left behind: Pending, a fee snapshot and an attempt counter, no gateway word
-  private async Task Stick(Rig rig, Guid id, int attempt, string? transferId = null, DateTime? requestedAt = null)
+  private async Task Stick(Rig rig, Guid id, int attempt, string? transferId = null, DateTime? requestedAt = null, string? gatewayStatus = null)
   {
     await using var db = postgres.Context();
     var row = await db.Withdrawals.SingleAsync(x => x.Id == id);
@@ -26,7 +25,7 @@ public partial class LegacyWithdrawalLiveTests
     row.PayoutAttempt = attempt;
     row.ConfirmationNumber = transferId;
     row.PayoutRequestedAt = requestedAt;
-    row.GatewayStatus = null;
+    row.GatewayStatus = gatewayStatus;
     await db.SaveChangesAsync();
     _ = rig;
   }
@@ -55,6 +54,8 @@ public partial class LegacyWithdrawalLiveTests
     (await rig.Run(s => s.Reject(id, rig.Admin, "stuck"))).FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>();
     (await rig.Run(s => s.Cancel(id, rig.User, "stuck"))).FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>();
     (await rig.Run(s => s.Approve(id))).FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>();
+    (await rig.Run(s => s.Complete(id, rig.Admin, "paid by hand", new MemoryStream([1])))).FailureOrDefault()
+      .Should().BeOfType<InvalidWithdrawalOperationException>("paying by hand while an earlier transfer may land pays twice");
     (await rig.Books()).Should().Be(books);
     rig.Gateway.PayoutCalls.Should().BeEmpty("nothing is ever sent while an earlier transfer may exist");
     (await rig.Read(id)).Status.Status.Should().Be(WithdrawStatus.Pending);
@@ -73,12 +74,16 @@ public partial class LegacyWithdrawalLiveTests
     var proven = Rig.Ok(await rig.Run(s => s.Reconcile(id)));
 
     rig.Gateway.ListedRequestIds.Should().Equal(Candidates(id, 2));
+    var created = (await rig.Read(id)).CreatedAt;
+    rig.Gateway.ListingScopes.Should().OnlyContain(x => x.OwnerPrefix == id.ToString() && x.From == created.AddDays(-1),
+      "an explicit window from a day before the withdrawal, never the gateway's 30-day default");
+    proven.Payout!.ProvenAttempt.Should().Be(2);
     rig.Gateway.ListedRequestIds.Should().Contain([id.ToString(), $"{id}-0", $"{id}-1", $"{id}-2", $"{id}-5"]);
     proven.Status.Status.Should().Be(WithdrawStatus.Pending);
     proven.Payout!.GatewayStatus.Should().Be("FAILED");
     proven.Payout.ToRes().DefinitivelyFailed.Should().BeTrue("argon shows Reject / Cancel / Approve for a definitively failed payout");
     proven.Payout.GatewayCheckedAt.Should().NotBeNull();
-    proven.Payout.LastError.Should().StartWith("Proven safe").And.Contain($"{id}-5");
+    proven.Payout.LastError.Should().StartWith("Proven at").And.Contain($"{id}-5");
     (await rig.Books()).Should().Be(books, "the proof never moves money");
     var audit = (await Audit(id)).Should().ContainSingle().Subject;
     (audit.Type, audit.Outcome, audit.ActorId).Should().Be((AdminAuditTypes.WithdrawalPayoutProvenRetired, "no_transfer", rig.Admin));
@@ -94,6 +99,52 @@ public partial class LegacyWithdrawalLiveTests
     (await rig.Run(s => s.Cancel(id, rig.User, "again"))).IsFailure().Should().BeTrue();
     (await rig.Books()).Should().Be((books.Usable + 10, books.WithdrawReserve - 10), "released exactly once");
     rig.Gateway.PayoutCalls.Should().BeEmpty();
+  }
+
+  // Review blocker: older zinc requeued a parked row without asking the gateway,
+  // so attempt 1 may be PAID behind a later attempt 2 that FAILED. The FAILED word
+  // speaks only for attempt 2: nothing may release the reserve until the full
+  // proof has looked at every attempt, and here it must refuse.
+  [LocalPostgresFact]
+  public async Task A_failed_latest_attempt_does_not_retire_earlier_ones()
+  {
+    var rig = await StuckRig();
+    var id = await rig.Seed(10, WithdrawalMethod.PayNow);
+    await Stick(rig, id, attempt: 2, gatewayStatus: "FAILED");
+    rig.Gateway.Transfers[$"{id}-1"] = [Transfer($"{id}-1", "PAID")];
+    rig.Gateway.Transfers[$"{id}-2"] = [Transfer($"{id}-2", "FAILED")];
+    (await rig.Read(id)).ToRes().Payout!.DefinitivelyFailed.Should().BeFalse("argon must not offer Reject / Cancel / Approve");
+    await ReleasingActionsAreRefused(rig, id);
+
+    var after = Rig.Ok(await rig.Run(s => s.Reconcile(id)));
+
+    rig.Gateway.ListedRequestIds.Should().Equal(Candidates(id, 2), "the terminal word alone never short-circuits the proof");
+    (after.Status.Status, after.Payout!.GatewayStatus, after.Payout.ProvenAttempt).Should().Be((WithdrawStatus.Pending, "FAILED", (int?)null));
+    after.Payout.LastError.Should().StartWith("NOT safe").And.Contain("PAID");
+    await ReleasingActionsAreRefused(rig, id);
+
+    // once attempt 1 is gone too, the proof retires the row for every attempt and Reject works
+    rig.Gateway.Transfers.Remove($"{id}-1");
+    var proven = Rig.Ok(await rig.Run(s => s.Reconcile(id)));
+    proven.Payout!.ProvenAttempt.Should().Be(2);
+    proven.ToRes().Payout!.DefinitivelyFailed.Should().BeTrue();
+    var books = await rig.Books();
+    Rig.Ok(await rig.Run(s => s.Reject(id, rig.Admin, "proven")));
+    (await rig.Books()).Should().Be((books.Usable + 10, books.WithdrawReserve - 10));
+  }
+
+  // The one-attempt case keeps today's behaviour: a first send the gateway refused
+  // definitively (REJECTED) is retired without a proof.
+  [LocalPostgresFact]
+  public async Task A_single_definitively_rejected_attempt_needs_no_proof()
+  {
+    var rig = await StuckRig();
+    var id = await rig.Seed(10, WithdrawalMethod.PayNow);
+    await Stick(rig, id, attempt: 1, gatewayStatus: "REJECTED");
+    (await rig.Read(id)).ToRes().Payout!.DefinitivelyFailed.Should().BeTrue();
+    Rig.Ok(await rig.Run(s => s.Reconcile(id)));
+    rig.Gateway.ListedRequestIds.Should().BeEmpty();
+    Rig.Ok(await rig.Run(s => s.Reject(id, rig.Admin, "refused by the gateway")));
   }
 
   [LocalPostgresFact]

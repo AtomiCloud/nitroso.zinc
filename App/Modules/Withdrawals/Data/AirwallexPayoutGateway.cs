@@ -70,9 +70,9 @@ public class AirwallexPayoutGateway(AirWallexClient client) : IPayoutGateway
     return MapStatus(lookup.SuccessOrDefault(), requestId, confirmationNumber);
   }
 
-  public async Task<Result<IReadOnlyList<GatewayPayout>>> ListPayoutsByRequestId(string requestId)
+  public async Task<Result<IReadOnlyList<GatewayPayout>>> ListPayoutsByRequestId(string requestId, string ownerPrefix, DateTime createdFromUtc)
   {
-    var listed = await client.ListTransfersByRequestIdStrict(requestId);
+    var listed = await client.ListTransfersByRequestIdStrict(requestId, ownerPrefix, createdFromUtc);
     if (listed.IsFailure()) return listed.FailureOrDefault();
     return listed.SuccessOrDefault().Select(ToGatewayPayout).ToArray();
   }

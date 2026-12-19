@@ -89,6 +89,45 @@ public class LegacyPayoutProofTests
   }
 
   [Fact]
+  public void A_prefix_matched_item_is_judged_under_its_own_id_and_one_outside_the_candidates_proves_nothing()
+  {
+    var ids = LegacyPayoutProof.CandidateRequestIds(Id, 2);
+    var listings = AllEmpty(ids);
+    // a prefix filter: asking for the bare id also returns "{id}-1"
+    listings[Id.ToString()] = [T($"{Id}-1", PayoutOutcome.Failed, "a")];
+    listings[$"{Id}-1"] = [T($"{Id}-1", PayoutOutcome.Failed, "a")];
+    var e = LegacyPayoutProof.Decide(Id, ids, listings, null, NotAsked);
+    (e.Verdict, e.Found.Count).Should().Be((LegacyPayoutProof.Verdict.Retired, 1));
+    listings[$"{Id}-1"] = [T($"{Id}-1", PayoutOutcome.Failed, "a"), T($"{Id}-10", PayoutOutcome.Failed, "b")];
+    LegacyPayoutProof.Decide(Id, ids, listings, null, NotAsked).Verdict.Should().Be(LegacyPayoutProof.Verdict.Unknown);
+    listings[$"{Id}-1"] = [T($"{Id}-L1-1", PayoutOutcome.Failed, "c")];
+    LegacyPayoutProof.Decide(Id, ids, listings, null, NotAsked).Verdict.Should().Be(LegacyPayoutProof.Verdict.Unknown);
+  }
+
+  // Review blocker: a terminal word is only ever written for the LATEST attempt.
+  [Fact]
+  public void A_terminal_word_retires_alone_only_when_there_was_one_attempt()
+  {
+    WithdrawalPayout P(int attempt, string? word, int? proven = null) =>
+      new() { ConfirmationNumber = null, Fee = 0.25m, Attempt = attempt, GatewayStatus = word, ProvenAttempt = proven };
+    LegacyPayoutProof.IsRetired(P(1, "REJECTED")).Should().BeTrue();
+    LegacyPayoutProof.IsRetired(P(1, null)).Should().BeFalse();
+    LegacyPayoutProof.IsRetired(P(2, "FAILED")).Should().BeFalse("attempt 1 may be in flight or paid behind it");
+    LegacyPayoutProof.IsRetired(P(2, "FAILED", proven: 1)).Should().BeFalse("the proof covered an older counter");
+    LegacyPayoutProof.IsRetired(P(2, "FAILED", proven: 2)).Should().BeTrue();
+    LegacyPayoutProof.IsRetired(P(2, null, proven: 2)).Should().BeFalse();
+    LegacyPayoutProof.IsRetired(P(2, "FAILED", proven: 2) with { PostSettlementFailure = true }).Should().BeFalse();
+
+    // argon's flag follows the same rule for a stuck-Pending row, and the bare word elsewhere
+    var pending = Row() with { Payout = P(2, "FAILED") };
+    LegacyPayoutProof.DefinitivelyFailed(pending, pending.Payout!).Should().BeFalse();
+    var proven = Row() with { Payout = P(2, "FAILED", proven: 2) };
+    LegacyPayoutProof.DefinitivelyFailed(proven, proven.Payout!).Should().BeTrue();
+    var parked = Row(status: WithdrawStatus.RequireManualIntervention) with { Payout = P(2, "FAILED") };
+    LegacyPayoutProof.DefinitivelyFailed(parked, parked.Payout!).Should().BeTrue();
+  }
+
+  [Fact]
   public void A_stored_transfer_id_must_be_read_found_and_ours()
   {
     var ids = LegacyPayoutProof.CandidateRequestIds(Id, 1);
@@ -120,6 +159,10 @@ public class LegacyPayoutProofTests
     LegacyPayoutProof.Applies(Row(method: WithdrawalMethod.CardRefund)).Should().BeFalse();
     LegacyPayoutProof.Applies(Row(status: WithdrawStatus.Processing)).Should().BeFalse();
     LegacyPayoutProof.Applies(Row(payout: false)).Should().BeFalse();
+    var never = Row();
+    LegacyPayoutProof.Applies(never with { Payout = never.Payout! with { Attempt = 0 } }).Should().BeFalse("attempt 0 never reached the gateway");
+    LegacyPayoutProof.Applies(never with { Payout = never.Payout! with { Attempt = 0, ConfirmationNumber = "trf" } }).Should().BeTrue();
+    LegacyPayoutProof.ListingFrom(never).Should().Be(never.CreatedAt.AddDays(-1));
   }
 
   [Fact]
@@ -144,10 +187,13 @@ public class LegacyPayoutProofTests
   [InlineData(200, """{"items":[]}""", 0)]
   [InlineData(200, """{"items":[],"page_after":null}""", 0)]
   [InlineData(200, """{"items":[],"page_after":""}""", 0)]
+  [InlineData(200, """{"items":[],"page_after":"cursor"}""", 0)]
+  [InlineData(200, """{"items":[{"id":"tr_1","request_id":"934afa7f-5230-42a8-ab69-2ff81c459b12-1","status":"FAILED"}],"page_after":"cursor"}""", 1)]
+  [InlineData(200, """{"items":[{"id":"tr_1","request_id":"934afa7f-5230-42a8-ab69-2ff81c459b12-12","status":"FAILED"}]}""", 1)]
   [InlineData(200, """{"items":[{"id":"tr_1","request_id":"934afa7f-5230-42a8-ab69-2ff81c459b12-1","status":"FAILED"}],"has_more":false}""", 1)]
   public void A_definite_listing_is_read(int status, string body, int count)
   {
-    var r = AirWallexClient.ParseStrictTransferListing(status, body, Rq);
+    var r = AirWallexClient.ParseStrictTransferListing(status, body, Rq, Id.ToString());
     r.IsSuccess().Should().BeTrue(r.FailureOrDefault()?.Message);
     r.Get().Should().HaveCount(count);
   }
@@ -165,14 +211,31 @@ public class LegacyPayoutProofTests
   [InlineData(200, """{"items":{}}""")]
   [InlineData(200, """{"items":[],"has_more":true}""")]
   [InlineData(200, """{"items":[],"has_more":"yes"}""")]
-  [InlineData(200, """{"items":[],"page_after":"cursor"}""")]
-  [InlineData(200, """{"items":[{"id":"tr_1","request_id":"934afa7f-5230-42a8-ab69-2ff81c459b12-10","status":"PAID"}]}""")]
+  [InlineData(200, """{"items":[],"page_after":7}""")]
+  [InlineData(200, """{"items":[{"id":"tr_1","request_id":"someone-else-1","status":"PAID"}]}""")]
+  [InlineData(200, """{"items":[{"id":"tr_1","request_id":"934afa7f-5230-42a8-ab69-2ff81c459b13-1","status":"PAID"}]}""")]
   [InlineData(200, """{"items":[{"id":"tr_1","status":"PAID"}]}""")]
   [InlineData(200, """{"items":[{"id":"","request_id":"934afa7f-5230-42a8-ab69-2ff81c459b12-1","status":"PAID"}]}""")]
   [InlineData(200, """{"items":[1]}""")]
   public void Anything_else_is_not_absent(int status, string body)
   {
-    AirWallexClient.ParseStrictTransferListing(status, body, Rq).IsFailure().Should().BeTrue();
+    AirWallexClient.ParseStrictTransferListing(status, body, Rq, Id.ToString()).IsFailure().Should().BeTrue();
+  }
+
+  [Fact]
+  public void A_cursor_on_a_full_page_means_more_and_a_prefix_item_needs_the_owner()
+  {
+    var one = """{"items":[{"id":"tr_1","request_id":"934afa7f-5230-42a8-ab69-2ff81c459b12-1","status":"FAILED"}],"page_after":"c"}""";
+    AirWallexClient.ParseStrictTransferListing(200, one, Rq, Id.ToString(), pageSize: 1).IsFailure().Should().BeTrue();
+    var prefix = """{"items":[{"id":"tr_1","request_id":"934afa7f-5230-42a8-ab69-2ff81c459b12-12","status":"FAILED"}]}""";
+    AirWallexClient.ParseStrictTransferListing(200, prefix, Rq).IsFailure().Should().BeTrue("without an owner only the exact id is accepted");
+  }
+
+  [Fact]
+  public void The_listing_window_is_explicit()
+  {
+    AirWallexClient.StrictListingPath(Rq, new DateTime(2026, 7, 1, 0, 0, 0, DateTimeKind.Utc), new DateTime(2026, 12, 19, 3, 4, 5, DateTimeKind.Utc))
+      .Should().Be($"api/v1/transfers?request_id={Rq}&from_created_at=2026-07-01T00%3A00%3A00%2B0000&to_created_at=2026-12-19T03%3A04%3A05%2B0000&page=0&page_size=100");
   }
 
   private sealed class Handler(HttpStatusCode code, string body) : HttpMessageHandler
@@ -208,21 +271,23 @@ public class LegacyPayoutProofTests
   {
     var (gw, h) = Gateway(HttpStatusCode.OK,
       """{"items":[{"id":"tr_1","request_id":"934afa7f-5230-42a8-ab69-2ff81c459b12-1","status":"PAID"}],"has_more":false}""");
-    var listed = await gw.ListPayoutsByRequestId(Rq);
+    var listed = await gw.ListPayoutsByRequestId(Rq, Id.ToString(), new DateTime(2026, 7, 1, 0, 0, 0, DateTimeKind.Utc));
     listed.IsSuccess().Should().BeTrue();
     listed.Get().Should().ContainSingle().Which.Outcome.Should().Be(PayoutOutcome.Settled);
-    h.Calls.Should().ContainSingle().Which.Should().Be(
-      ($"/api/v1/transfers?request_id={Rq}&page=0&page_size=1", AirWallexClient.TransferApiVersion));
+    var call = h.Calls.Should().ContainSingle().Subject;
+    call.Version.Should().Be(AirWallexClient.TransferApiVersion);
+    call.PathAndQuery.Should().StartWith($"/api/v1/transfers?request_id={Rq}&from_created_at=2026-07-01T00%3A00%3A00%2B0000&to_created_at=")
+      .And.EndWith("&page=0&page_size=100");
   }
 
   [Fact]
   public async Task A_404_or_a_timeout_from_the_listing_is_a_failure_not_absent()
   {
     var (gw404, _) = Gateway(HttpStatusCode.NotFound, "");
-    (await gw404.ListPayoutsByRequestId(Rq)).IsFailure().Should().BeTrue();
+    (await gw404.ListPayoutsByRequestId(Rq, Id.ToString(), DateTime.UtcNow.AddDays(-200))).IsFailure().Should().BeTrue();
     var (gwT, h) = Gateway(HttpStatusCode.OK, """{"items":[]}""");
     h.Throw = new TaskCanceledException("timeout");
-    (await gwT.ListPayoutsByRequestId(Rq)).IsFailure().Should().BeTrue();
+    (await gwT.ListPayoutsByRequestId(Rq, Id.ToString(), DateTime.UtcNow.AddDays(-200))).IsFailure().Should().BeTrue();
   }
 
   [Fact]

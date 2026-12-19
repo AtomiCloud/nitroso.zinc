@@ -95,8 +95,10 @@ internal sealed class LegGateway : IRefundGateway, IPayoutGateway, IWithdrawalSt
   public List<string> ListedRequestIds { get; } = [];
   public List<string> LookedUpTransferIds { get; } = [];
 
-  public Task<Result<IReadOnlyList<GatewayPayout>>> ListPayoutsByRequestId(string requestId)
+  public List<(string OwnerPrefix, DateTime From)> ListingScopes { get; } = [];
+  public Task<Result<IReadOnlyList<GatewayPayout>>> ListPayoutsByRequestId(string requestId, string ownerPrefix, DateTime createdFromUtc)
   {
+    lock (ListingScopes) ListingScopes.Add((ownerPrefix, createdFromUtc));
     lock (ListedRequestIds) ListedRequestIds.Add(requestId);
     if (ListPayoutsAnswer != null) return ListPayoutsAnswer(requestId);
     return Task.FromResult<Result<IReadOnlyList<GatewayPayout>>>(

@@ -72,15 +72,16 @@ public interface IPayoutGateway
   // else by the deterministic request id
   Task<Result<PayoutStatus>> GetPayoutStatus(string requestId, string? confirmationNumber);
 
-  // STRICT listing by request id, for proving a transfer does NOT exist. Success
-  // only for a definite answer: HTTP 200 whose body has an `items` array, no
-  // further page, and every item carrying exactly this request id. An empty
-  // list is the gateway saying "no transfer was ever created with this request
-  // id". Anything else (non-200 including 404, timeout, unparseable or partial
+  // STRICT listing by request id over an explicit created-at window (from
+  // createdFromUtc to now), for proving a transfer does NOT exist. Success only
+  // for a definite answer: HTTP 200 whose body has an `items` array, no further
+  // page, and every item carrying this request id or at least one starting with
+  // ownerPrefix (this withdrawal's id; a prefix-matching filter). An empty list
+  // is the gateway saying "no transfer was created with this request id". Anything else (non-200 including 404, timeout, unparseable or partial
   // body, more pages, an item under another request id) is a FAILURE — never
   // read as "absent". Default: not supported (fails), so a gateway that cannot
   // answer strictly can never authorize anything.
-  Task<Result<IReadOnlyList<GatewayPayout>>> ListPayoutsByRequestId(string requestId) =>
+  Task<Result<IReadOnlyList<GatewayPayout>>> ListPayoutsByRequestId(string requestId, string ownerPrefix, DateTime createdFromUtc) =>
     Task.FromResult<Result<IReadOnlyList<GatewayPayout>>>(
       new NotSupportedException("This payout gateway cannot list transfers by request id."));
 

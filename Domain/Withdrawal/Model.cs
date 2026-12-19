@@ -142,6 +142,11 @@ public record WithdrawalPayout
   public string? Reference { get; init; }
   public string? Remarks { get; init; }
   public DateTime? RequestedAt { get; init; }
+  // Legacy stuck-Pending: the Attempt at which the GET-only proof covered every
+  // request id this withdrawal could have used (LegacyPayoutProof). A terminal
+  // GatewayStatus only speaks for the LATEST attempt; with more than one attempt
+  // the payout is retired only when this equals Attempt. Null = never proven.
+  public int? ProvenAttempt { get; init; }
   public required string? ConfirmationNumber { get; init; }
 
   // Fee snapshotted at approval so the ledger always matches the transfer

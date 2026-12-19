@@ -28,7 +28,7 @@ namespace UnitTest.Withdrawals;
 // DbContext + service graph, like one request scope. Interleavings are forced
 // with gates and observed through pg_stat_activity, never with sleeps.
 // Synthetic rows only.
-public class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres) : IClassFixture<WalletPiecesLivePostgres>
+public partial class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres) : IClassFixture<WalletPiecesLivePostgres>
 {
   private static readonly TransactionGenerator Generator = new();
 
@@ -46,6 +46,10 @@ public class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres) : ICla
     public MailBox Mail { get; } = new();
 
     public WithdrawalSettingsRecord Settings { get; } = new() { CardRefundEnabled = true, PayNowMode = PayNowMode.Enabled, SweepEnabled = false };
+    // who the admin audit trail sees as the caller (every legacy live rig writes the real trail)
+    public UnitTest.Admin.TestAuditActor Actor { get; } = new();
+    // replaces the real audit log (e.g. one whose writes fail)
+    public Domain.Audit.IAdminAuditLog? AuditOverride { get; set; }
 
     private static IOptions<AppOption> Off => Options.Create(new AppOption { WalletPiecesEnabled = false });
     public static WalletRepository Wallets(MainDbContext db) => new(db, NullLogger<WalletRepository>.Instance, Off);
@@ -64,7 +68,7 @@ public class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres) : ICla
           new PayNowPayoutReceipt(), new WithdrawalCompletedEmail(Mail, Mail, new MailMonitor<DomainOptions>(new())),
           new MailMonitor<WithdrawalOption>(new()), NullLogger<WithdrawalSettlementEffects>.Instance,
           new WithdrawalEmailService(Mail, Mail, new MailMonitor<DomainOptions>(new()), new WithdrawalEmailClaimRepository(db))) : null,
-        payoutLock: new WithdrawalPayoutDeliveryRepository(db));
+        payoutLock: new WithdrawalPayoutDeliveryRepository(db), audit: AuditOverride ?? UnitTest.Admin.AdminAuditKit.Log(db, Actor));
       return (svc, db);
     }
 

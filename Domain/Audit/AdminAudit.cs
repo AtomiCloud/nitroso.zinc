@@ -1,0 +1,182 @@
+using System.Globalization;
+using CSharp_Result;
+
+namespace Domain.Audit;
+
+// The append-only trail of admin (and tin) money actions (owner decision !A162). One row per action,
+// written by IAdminAuditLog.Record INSIDE the database transaction that performs the action: the row
+// commits with the action or not at all. The table refuses UPDATE / DELETE / TRUNCATE at the database.
+// Rows hold ids and amounts only: a PayNow beneficiary is stored as a keyed hash, never its name or phone.
+public static class AdminAuditTypes
+{
+  // (1) wallet balance changes made by an admin
+  public const string WalletAdminInflow = "wallet.admin_inflow";
+  public const string WalletAdminOutflow = "wallet.admin_outflow";
+  public const string WalletPromo = "wallet.promo";
+
+  // (2) withdrawal decisions (legacy and pieces flows)
+  public const string WithdrawalCreateForUser = "withdrawal.create_for_user";
+  public const string WithdrawalApprove = "withdrawal.approve";
+  public const string WithdrawalReject = "withdrawal.reject";
+  public const string WithdrawalCancel = "withdrawal.cancel";
+  public const string WithdrawalManualComplete = "withdrawal.manual_complete";
+  public const string WithdrawalForceCompletePayout = "withdrawal.force_complete_payout";
+  public const string WithdrawalRequeue = "withdrawal.requeue";
+  public const string WithdrawalPayNowDetails = "withdrawal.paynow_details";
+  public const string WithdrawalLegMarkPaid = "withdrawal.leg.mark_paid";
+  public const string WithdrawalLegSwitchToPayNow = "withdrawal.leg.switch_to_paynow";
+  public const string WithdrawalLegClaimManual = "withdrawal.leg.claim_manual";
+  public const string WithdrawalLegReleaseManual = "withdrawal.leg.release_manual";
+  public const string WithdrawalLegResolveLateSettlement = "withdrawal.leg.resolve_late_settlement";
+  public const string WithdrawalRefundAttach = "withdrawal.refund_reconcile_attach";
+
+  // (3) fees, withdrawal settings, funding losses and admin payment repairs
+  public const string FeeAdd = "fee.add";
+  public const string FeeCancel = "fee.cancel";
+  public const string WithdrawalSettingsCreate = "withdrawal_settings.create";
+  public const string FundingLossResolve = "funding_loss.resolve";
+  public const string PaymentResyncRestore = "payment.resync_restore";
+  public const string PaymentMethodBackfill = "payment.method_backfill";
+  public const string WalletPiecesBackfill = "wallet.pieces_backfill";
+}
+
+public static class AdminAuditDirections
+{
+  public const string Credit = "credit";
+  public const string Debit = "debit";
+  public const string None = "none";
+}
+
+public static class AdminAuditActorKinds
+{
+  public const string Admin = "admin";
+  public const string Tin = "tin";
+  public const string User = "user";
+  public const string System = "system";
+}
+
+// Transient: hashed by the recorder (keyed HMAC), never persisted as is.
+public record PayNowBeneficiary(string? Name, string? Phone);
+
+public record AdminAuditEntry
+{
+  public required string Type { get; init; }
+  public string Outcome { get; init; } = "applied";
+  public Guid? WalletId { get; init; }
+  public string? UserId { get; init; }
+  public Guid? WithdrawalId { get; init; }
+  public Guid? LegId { get; init; }
+  public Guid? LedgerTransactionId { get; init; }
+  // the other row the action acted on (fee event, settings row, funding loss, payment, refund fragment)
+  public Guid? SubjectId { get; init; }
+  public string? SubjectKind { get; init; }
+  public decimal? Amount { get; init; }
+  public decimal? Fee { get; init; }
+  public string Direction { get; init; } = AdminAuditDirections.None;
+  // the admin's own reason / note for the action
+  public string? Reason { get; init; }
+  public IReadOnlyList<PayNowBeneficiary> Beneficiaries { get; init; } = [];
+  // ids, amounts and enum words only — never a name, phone, email or card detail
+  public IReadOnlyDictionary<string, string?> Details { get; init; } = new Dictionary<string, string?>();
+  // a self-service call (the owning user cancelling, or editing their own PayNow details) is not an
+  // admin action: recorded only when the caller is an admin or tin
+  public bool StaffOnly { get; init; }
+  // the owner of the money: a staff member acting on their OWN wallet is self-service too (not recorded)
+  public string? SelfServiceUserId { get; init; }
+
+  public static string Money(decimal value) => value.ToString("0.00######", CultureInfo.InvariantCulture);
+}
+
+public record AdminAuditEvent
+{
+  public required Guid Id { get; init; }
+  public required long Seq { get; init; }
+  public required DateTime OccurredAt { get; init; }
+  public required string ActorId { get; init; }
+  public required string ActorKind { get; init; }
+  public required string Type { get; init; }
+  public required string Outcome { get; init; }
+  public Guid? WalletId { get; init; }
+  public string? UserId { get; init; }
+  public Guid? WithdrawalId { get; init; }
+  public Guid? LegId { get; init; }
+  public Guid? LedgerTransactionId { get; init; }
+  public Guid? SubjectId { get; init; }
+  public string? SubjectKind { get; init; }
+  public decimal? Amount { get; init; }
+  public decimal? Fee { get; init; }
+  public required string Direction { get; init; }
+  public string? Reason { get; init; }
+  public string? BeneficiaryHash { get; init; }
+  public required IReadOnlyDictionary<string, string?> Details { get; init; }
+}
+
+public record AdminAuditQuery
+{
+  public Guid? WalletId { get; init; }
+  public Guid? WithdrawalId { get; init; }
+  public string? ActorId { get; init; }
+  public DateTime? From { get; init; }
+  public DateTime? To { get; init; }
+  // the previous page's NextCursor (exclusive), newest first
+  public long? Cursor { get; init; }
+  public int Limit { get; init; } = 50;
+}
+
+public record AdminAuditPage(IReadOnlyList<AdminAuditEvent> Items, long? NextCursor);
+
+public interface IAdminAuditLog
+{
+  // Writes one row in the CURRENT database transaction. Fails (and so rolls the action back) when no
+  // transaction is open: an audited action can never commit without its row.
+  Task<Result<Unit>> Record(AdminAuditEntry entry);
+
+  Task<Result<AdminAuditPage>> Search(AdminAuditQuery query, CancellationToken ct = default);
+}
+
+public static class AdminAuditExtensions
+{
+  // null log (tests that do not wire it) records nothing
+  public static Task<Result<Unit>> RecordOrSkip(this IAdminAuditLog? log, AdminAuditEntry entry) =>
+    log == null ? Task.FromResult<Result<Unit>>(new Unit()) : log.Record(entry);
+
+  // records, then passes the action's own result through (a failed record fails the action)
+  public static async Task<Result<T>> Audited<T>(this IAdminAuditLog? log, Result<T> result, Func<T, AdminAuditEntry?> entry)
+  {
+    if (log == null || result.IsFailure()) return result;
+    var e = entry(result.Get());
+    if (e == null) return result;
+    var recorded = await log.Record(e);
+    return recorded.IsFailure() ? recorded.FailureOrDefault()! : result;
+  }
+}
+
+public static class AdminAuditPass
+{
+  // records, then hands the value on; a failed record fails (and so rolls back) the action
+  public static async Task<Result<T>> Pass<T>(this IAdminAuditLog? log, T value, AdminAuditEntry entry)
+  {
+    var r = await log.RecordOrSkip(entry);
+    if (r.IsFailure()) return r.FailureOrDefault()!;
+    return value;
+  }
+
+  // the common fields of a withdrawal decision: ids, the requested amount, method and flow (no PII)
+  public static AdminAuditEntry ForWithdrawal(Domain.Withdrawal.Withdrawal w, string type, string outcome,
+    IReadOnlyDictionary<string, string?>? extra = null)
+  {
+    var details = new Dictionary<string, string?>
+    {
+      ["method"] = w.Principal.Record.Method.ToString(),
+      ["flow"] = w.Principal.Flow.ToString(),
+      ["statusBefore"] = w.Principal.Status.Status.ToString(),
+    };
+    if (w.Principal.Payout is { } payout) details["attempt"] = payout.Attempt.ToString(CultureInfo.InvariantCulture);
+    foreach (var (k, v) in extra ?? new Dictionary<string, string?>()) details[k] = v;
+    return new AdminAuditEntry
+    {
+      Type = type, Outcome = outcome, WithdrawalId = w.Principal.Id, WalletId = w.Wallet.Id, UserId = w.Wallet.UserId,
+      Amount = w.Principal.Record.Amount, Details = details,
+    };
+  }
+}

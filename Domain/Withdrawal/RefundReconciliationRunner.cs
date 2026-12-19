@@ -54,7 +54,9 @@ public record RefundAttachment
 public class RefundReconciliationRunner(
   IWithdrawalRefundRepository refundRepo,
   IRefundGateway gateway,
-  ILogger<RefundReconciliationRunner> logger
+  ILogger<RefundReconciliationRunner> logger,
+  ITransactionManager? transactionManager = null,
+  Domain.Audit.IAdminAuditLog? audit = null
 )
 {
   public async Task<Result<RefundReconciliationReport>> Report(
@@ -174,7 +176,18 @@ public class RefundReconciliationRunner(
         continue;
       }
 
-      var createdR = await refundRepo.CreateMany([ToFragment(match, owner, nowUtc)]);
+      // the fragment relabels a gateway refund as this withdrawal's money: it and its admin audit row
+      // commit together
+      Task<Result<List<WithdrawalRefundFragment>>> Attach() => refundRepo.CreateMany([ToFragment(match, owner, nowUtc)])
+        .ThenAwait(rows => Domain.Audit.AdminAuditPass.Pass(audit, rows, new Domain.Audit.AdminAuditEntry
+        {
+          Type = Domain.Audit.AdminAuditTypes.WithdrawalRefundAttach, Outcome = "attached",
+          WithdrawalId = match.WithdrawalId, SubjectId = rows.Single().Id, SubjectKind = "WithdrawalRefund",
+          WalletId = owner.WalletId, UserId = owner.UserId,
+          Amount = rows.Single().Amount,
+          Details = new Dictionary<string, string?> { ["airwallexRefundId"] = match.Refund.Id, ["paymentIntentId"] = match.Refund.PaymentIntentId },
+        }));
+      var createdR = transactionManager == null ? await Attach() : await transactionManager.Start(Attach);
       if (createdR.IsFailure())
         return createdR.FailureOrDefault();
       var created = createdR.SuccessOrDefault().Single();

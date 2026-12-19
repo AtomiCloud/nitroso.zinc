@@ -74,6 +74,9 @@ public class MainDbContext(
   // refunds / disputes on deposits that zinc did not make (review #3): freeze withdrawals until resolved
   public DbSet<FundingLossData> FundingLosses { get; set; }
 
+  // append-only trail of admin money actions (!A162): a trigger refuses UPDATE / DELETE / TRUNCATE
+  public DbSet<App.Modules.Admin.Data.AdminAuditEventData> AdminAuditEvents { get; set; }
+
   public DbSet<WithdrawalSettingsData> WithdrawalSettings { get; set; }
 
   public DbSet<FeeData> Fees { get; set; }
@@ -157,6 +160,13 @@ public class MainDbContext(
 
   protected override void OnModelCreating(ModelBuilder modelBuilder)
   {
+    var audit = modelBuilder.Entity<App.Modules.Admin.Data.AdminAuditEventData>();
+    audit.HasIndex(x => x.Seq).IsUnique();
+    audit.HasIndex(x => new { x.WalletId, x.Seq });
+    audit.HasIndex(x => new { x.WithdrawalId, x.Seq });
+    audit.HasIndex(x => new { x.ActorId, x.Seq });
+    audit.HasIndex(x => x.OccurredAt);
+
     var fundingLoss = modelBuilder.Entity<FundingLossData>();
     fundingLoss.HasIndex(x => new { x.Kind, x.GatewayObjectId }).IsUnique();
     fundingLoss.HasIndex(x => x.WalletId);

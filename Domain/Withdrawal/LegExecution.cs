@@ -1,4 +1,5 @@
 using CSharp_Result;
+using Domain.Audit;
 using Microsoft.Extensions.Logging;
 using Domain.Exceptions;
 using Domain.Payment;
@@ -557,6 +558,23 @@ public partial class WithdrawalLegService
     }
     var saved2 = await SaveAndRollup(w, Replace(legs, changed.ToArray()));
     if (saved2.IsFailure()) return saved2.FailureOrDefault();
+    // the approval decision, committed with the claim BEFORE any gateway call (one row per approve)
+    var sending = work.Select(x => x.Leg).OrderBy(l => l.LegNo).ToArray();
+    var approved = await audit.RecordOrSkip(AdminAuditPass.ForWithdrawal(w, AdminAuditTypes.WithdrawalApprove,
+      pending.Length > 0 ? "approved" : "redrive", new Dictionary<string, string?>
+      {
+        ["legs"] = string.Join(";", sending.Select(l => $"{l.Id}:{l.LegNo}:{l.Rail}:{AdminAuditEntry.Money(l.Gross)}:{AdminAuditEntry.Money(l.Net)}:{l.Attempt}")),
+        ["legCount"] = sending.Length.ToString(),
+        ["redriveCount"] = redrive.Length.ToString(),
+        ["sendingGross"] = AdminAuditEntry.Money(sending.Sum(l => l.Gross)),
+        ["sendingNet"] = AdminAuditEntry.Money(sending.Sum(l => l.Net)),
+      }) with
+    {
+      LegId = sending.Length == 1 ? sending[0].Id : null,
+      Fee = sending.Sum(l => l.Fee),
+      Beneficiaries = paynow.Values.Select(b => new PayNowBeneficiary(b.Name, b.Phone)).ToArray(),
+    });
+    if (approved.IsFailure()) return approved.FailureOrDefault()!;
     return new Claim(saved2.Get(), null, work);
   }
 

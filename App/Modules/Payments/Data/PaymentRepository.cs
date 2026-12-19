@@ -9,7 +9,8 @@ using Microsoft.EntityFrameworkCore;
 
 namespace App.Modules.Payments.Data;
 
-public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logger)
+public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logger,
+  global::Domain.Audit.IAdminAuditLog? audit = null)
   : IPaymentRepository,
     IPaymentSyncRepository,
     IPaymentMethodBackfillRepository
@@ -381,6 +382,19 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
       );
       db.Payments.Update(row);
       await db.SaveChangesAsync(ct);
+      // the admin repair (payments/resync apply) relabels the payment: audited in this transaction
+      var recorded = await global::Domain.Audit.AdminAuditExtensions.RecordOrSkip(audit, new global::Domain.Audit.AdminAuditEntry
+      {
+        Type = global::Domain.Audit.AdminAuditTypes.PaymentResyncRestore, Outcome = "restored",
+        SubjectId = paymentId, SubjectKind = "Payment", WalletId = row.WalletId, Amount = newCaptured,
+        Details = new Dictionary<string, string?>
+        {
+          ["statusBefore"] = expectedStatus, ["capturedBefore"] = global::Domain.Audit.AdminAuditEntry.Money(expectedCaptured),
+          ["statusAfter"] = PaymentStatusGuard.Succeeded,
+        },
+      });
+      if (recorded.IsFailure())
+        return recorded.FailureOrDefault()!;
       scope.Complete();
       return PaymentRestoreResult.Done();
     }
@@ -537,12 +551,26 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
              WHERE ""Id"" = (SELECT ""WalletId"" FROM ""Payments"" WHERE ""Id"" = {paymentId})",
           ct
         );
-        if (source != unknown)
-          await db.Database.ExecuteSqlInterpolatedAsync(
+        var relabelled = source == unknown ? 0
+          : await db.Database.ExecuteSqlInterpolatedAsync(
             $@"UPDATE ""WalletLots"" SET ""Source"" = {source}
                WHERE ""PaymentId"" = {paymentId} AND ""Source"" = {unknown}",
             ct
           );
+        // the admin repair (payments/methods/backfill apply) relabels the deposit's money: audited here
+        var walletId = await db.Payments.AsNoTracking().Where(x => x.Id == paymentId).Select(x => x.WalletId).FirstAsync(ct);
+        var recorded = await global::Domain.Audit.AdminAuditExtensions.RecordOrSkip(audit, new global::Domain.Audit.AdminAuditEntry
+        {
+          Type = global::Domain.Audit.AdminAuditTypes.PaymentMethodBackfill, Outcome = "written",
+          SubjectId = paymentId, SubjectKind = "Payment", WalletId = walletId,
+          Details = new Dictionary<string, string?>
+          {
+            ["method"] = method.Method, ["lotSource"] = ((global::Domain.Wallet.Lots.LotSource)source).ToString(),
+            ["lotsRelabelled"] = relabelled.ToString(),
+          },
+        });
+        if (recorded.IsFailure())
+          return recorded.FailureOrDefault()!;
       }
       scope.Complete();
       return changed == 1

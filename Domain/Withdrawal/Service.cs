@@ -1,4 +1,5 @@
 using CSharp_Result;
+using Domain.Audit;
 using Domain.Exceptions;
 using Domain.Transaction;
 using Domain.Wallet;
@@ -22,7 +23,8 @@ public class WithdrawalService(
   IWithdrawalPayoutLock? payoutLock = null,
   IWithdrawalLegService? legService = null,
   Domain.Withdrawal.Pieces.IWithdrawalPiecesConfig? piecesConfig = null,
-  Domain.Payment.IFundingLossRepository? fundingLoss = null
+  Domain.Payment.IFundingLossRepository? fundingLoss = null,
+  Domain.Audit.IAdminAuditLog? audit = null
 ) : IWithdrawalService
 {
   // Review #3: a wallet with an unresolved refund / dispute zinc did not make on its deposits is frozen: no
@@ -151,7 +153,17 @@ public class WithdrawalService(
             return walletRepo.PrepareWithdraw(w.Principal.Id, record.Amount, new WalletMutation(ledger))
               .NullToError(w.Principal.Id.ToString())
               .ThenAwait(_ => transactionRepository.Create(w.Principal.Id, ledger))
-              .ThenAwait(_ => repo.Create(w.Principal.Id, record, withdrawalId));
+              .ThenAwait(t => repo.Create(w.Principal.Id, record, withdrawalId)
+                // an admin creating a withdrawal FOR a user reserves that user's money (and may name the
+                // payee): audited; the owner requesting their own is self-service
+                .ThenAwait(p => audit.Pass(p, new AdminAuditEntry
+                {
+                  Type = AdminAuditTypes.WithdrawalCreateForUser, Outcome = "created", WithdrawalId = withdrawalId,
+                  WalletId = w.Principal.Id, UserId = w.Principal.UserId, Amount = record.Amount, LedgerTransactionId = t.Id,
+                  StaffOnly = true, SelfServiceUserId = w.Principal.UserId,
+                  Details = new Dictionary<string, string?> { ["method"] = record.Method.ToString(), ["flow"] = WithdrawalFlow.Legacy.ToString() },
+                  Beneficiaries = record.Method == WithdrawalMethod.PayNow ? [new PayNowBeneficiary(record.PayeeName, record.PayNowNumber)] : [],
+                })));
           })
     );
   }
@@ -314,7 +326,7 @@ public class WithdrawalService(
             DoType.MapErrors,
             w => this.RestoreReserve(w, generator.CancelWithdrawalRequest(w.Principal.Record))
           )
-          .ThenAwait(_ =>
+          .ThenAwait(w =>
             repo.Update(
                 userId,
                 id,
@@ -329,6 +341,9 @@ public class WithdrawalService(
                 }
               )
               .NullToError(id.ToString())
+              // an admin cancelling (e.g. cancel-for-upgrade) is audited; the owner cancelling is not
+              .ThenAwait(p => audit.Pass(p, AdminAuditPass.ForWithdrawal(w, AdminAuditTypes.WithdrawalCancel, "cancelled")
+                with { Reason = note, StaffOnly = true, SelfServiceUserId = w.Wallet.UserId }))
           )
     );
   }
@@ -391,7 +406,7 @@ public class WithdrawalService(
             w => this.RestoreReserve(w, generator.RejectWithdrawalRequest(w.Principal.Record))
           )
           // reject the withdrawal request
-          .ThenAwait(_ =>
+          .ThenAwait(w =>
             repo.Update(
                 null,
                 id,
@@ -406,6 +421,8 @@ public class WithdrawalService(
                 }
               )
               .NullToError(id.ToString())
+              .ThenAwait(p => audit.Pass(p, AdminAuditPass.ForWithdrawal(w, AdminAuditTypes.WithdrawalReject, "rejected",
+                new Dictionary<string, string?> { ["releasedFragments"] = (release?.Count ?? 0).ToString() }) with { Reason = note }))
           )
     );
   }
@@ -520,7 +537,14 @@ public class WithdrawalService(
                     }) with { Fee = fee }
                   )
                   .NullToError(id.ToString())
-              ));
+              )
+              .ThenAwait(p => audit.Pass(p, AdminAuditPass.ForWithdrawal(w, AdminAuditTypes.WithdrawalManualComplete, "completed",
+                new Dictionary<string, string?> { ["releasedFragments"] = (release?.Count ?? 0).ToString() }) with
+                {
+                  Fee = fee, Direction = AdminAuditDirections.Debit, Reason = string.IsNullOrEmpty(note) ? null : note,
+                  Beneficiaries = w.Principal.Record.Method == WithdrawalMethod.PayNow
+                    ? [new PayNowBeneficiary(w.Principal.Record.PayeeName, w.Principal.Record.PayNowNumber)] : [],
+                })));
           })
     );
   }
@@ -667,7 +691,18 @@ public class WithdrawalService(
                     payout
                   )
                   .NullToError(id.ToString())
-                  .Then(_ => (w, payout, redrive), Errors.MapNone)
+                  // the approval decision, committed with the claim (before any gateway call)
+                  .ThenAwait(_ => audit.Pass((w, payout, redrive), AdminAuditPass.ForWithdrawal(w, AdminAuditTypes.WithdrawalApprove,
+                    redrive ? "redrive" : "approved", new Dictionary<string, string?>
+                    {
+                      ["attempt"] = payout.Attempt.ToString(),
+                      ["byMachine"] = byMachine ? "true" : "false",
+                    }) with
+                  {
+                    Fee = payout.Fee,
+                    Beneficiaries = w.Principal.Record.Method == WithdrawalMethod.PayNow
+                      ? [new PayNowBeneficiary(w.Principal.Record.PayeeName, w.Principal.Record.PayNowNumber)] : [],
+                  }))
               );
             })
       );
@@ -1369,7 +1404,16 @@ public class WithdrawalService(
                     }
                   )
                   .NullToError(id.ToString())
-              );
+              )
+              // only the admin force-completion is an admin action; the webhook path is not audited
+              .ThenAwait(p => completerId == null
+                ? Task.FromResult<Result<WithdrawalPrincipal>>(p)
+                : audit.Pass(p, AdminAuditPass.ForWithdrawal(w, AdminAuditTypes.WithdrawalForceCompletePayout, "completed",
+                  new Dictionary<string, string?> { ["attempt"] = payout.Attempt.ToString() }) with
+                  {
+                    Fee = payout.Fee, Direction = AdminAuditDirections.Debit,
+                    Beneficiaries = [new PayNowBeneficiary(w.Principal.Record.PayeeName, w.Principal.Record.PayNowNumber)],
+                  }));
           })
     );
     if (result.IsSuccess() && settlementEffects != null)
@@ -1878,6 +1922,8 @@ public class WithdrawalService(
                   }
               )
               .NullToError(id.ToString())
+              .ThenAwait(p => audit.Pass(p, AdminAuditPass.ForWithdrawal(w, AdminAuditTypes.WithdrawalRequeue, "requeued",
+                new Dictionary<string, string?> { ["releasedFragments"] = release.Count.ToString() })))
           )
     );
   }
@@ -2450,7 +2496,18 @@ public class WithdrawalService(
     WithdrawalSettingsRecord record
   )
   {
-    return settingsRepo.Create(record);
+    // the settings row and its audit row in one transaction
+    return transactionManager.Start(() => settingsRepo.Create(record)
+      .ThenAwait(s => audit.Pass(s, new AdminAuditEntry
+      {
+        Type = AdminAuditTypes.WithdrawalSettingsCreate, SubjectId = s.Id, SubjectKind = "WithdrawalSettings",
+        Details = new Dictionary<string, string?>
+        {
+          ["cardRefundEnabled"] = record.CardRefundEnabled ? "true" : "false",
+          ["payNowMode"] = record.PayNowMode.ToString(),
+          ["sweepEnabled"] = record.SweepEnabled ? "true" : "false",
+        },
+      })));
   }
 
   // Collects the full reserved amount: net to BunnyBooker (paid out to the

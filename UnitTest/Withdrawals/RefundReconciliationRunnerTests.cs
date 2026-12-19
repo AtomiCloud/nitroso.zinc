@@ -57,6 +57,27 @@ public class RefundReconciliationRunnerTests
     fragment.CreatedAt.Should().Be(From.AddDays(10));
   }
 
+  // !A162: attaching relabels a gateway refund as this withdrawal's money — one admin audit entry per
+  // attached fragment, written inside the fragment's transaction; a re-run (nothing attached) writes none.
+  [Fact]
+  public async Task Apply_audits_each_attached_fragment_once_inside_its_transaction()
+  {
+    var repo = new FakeRepo();
+    var withdrawal = repo.AddCandidate(amount: 100m);
+    var gateway = new FakeGateway { Refunds = { Refund("rfd_1", 100m, From.AddDays(10)) } };
+    var tx = new UnitTest.Admin.FlagTransactionManager();
+    var audit = new UnitTest.Admin.RecordingAuditLog(() => tx.InTx);
+    var runner = new RefundReconciliationRunner(repo, gateway, NullLogger<RefundReconciliationRunner>.Instance, tx, audit);
+
+    (await runner.Apply(From, To, Now)).Get().Attached.Should().Be(1);
+    (await runner.Apply(From, To, Now)).Get().Attached.Should().Be(0);
+
+    var e = audit.Entries.Should().ContainSingle().Subject;
+    (e.Type, e.WithdrawalId, e.Amount, e.SubjectId).Should().Be((Domain.Audit.AdminAuditTypes.WithdrawalRefundAttach,
+      withdrawal.Id, 100m, repo.Fragments.Single().Id));
+    e.Details["airwallexRefundId"].Should().Be("rfd_1");
+  }
+
   // The ambiguous bucket is never applied. This is the safety property the
   // whole two-phase design exists for.
   [Fact]

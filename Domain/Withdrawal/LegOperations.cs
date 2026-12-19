@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Logging;
 using CSharp_Result;
+using Domain.Audit;
 using Domain.Exceptions;
 using Domain.Transaction;
 using Domain.Wallet;
@@ -62,12 +63,19 @@ public partial class WithdrawalLegService
       if (restored.IsFailure()) return restored.FailureOrDefault();
       var recorded = await transactions.Create(w.Wallet.Id, ledger);
       if (recorded.IsFailure()) return recorded.FailureOrDefault();
-      return await legsRepo.Save(p with {
+      var saved = await legsRepo.Save(p with {
         Status = new WithdrawalStatus { Status = reject ? WithdrawStatus.Rejected : WithdrawStatus.Cancel },
         Complete = new WithdrawalComplete { CompletedAt = Now, CompleterId = completerId, Note = note, Receipt = null },
         // a reject/cancel also releases what returned legs still held back as fee
         Legs = p.Legs.Select(l => l.Status is WithdrawalLegStatus.ReturnedToWallet ? l with { FeeRetained = 0 } : l.Status is WithdrawalLegStatus.SwitchedToPayNow ? l
           : l with { Status = WithdrawalLegStatus.Cancelled }).ToArray(), ManualReason = null,
+      });
+      if (saved.IsFailure()) return saved;
+      // reject is always an admin decision; a cancel only when an admin (not the owner) makes it
+      return await audit.Pass(saved.Get(), AdminAuditPass.ForWithdrawal(w, reject ? AdminAuditTypes.WithdrawalReject : AdminAuditTypes.WithdrawalCancel,
+        reject ? "rejected" : "cancelled", new Dictionary<string, string?> { ["released"] = AdminAuditEntry.Money(reserved) }) with
+      {
+        LedgerTransactionId = recorded.Get().Id, Reason = note, StaffOnly = !reject, SelfServiceUserId = reject ? null : w.Wallet.UserId,
       });
     });
   }
@@ -90,9 +98,15 @@ public partial class WithdrawalLegService
           || p.Status.Status == WithdrawStatus.RequireManualIntervention && p.ManualReason == "paynow_details_required"))
         return Problem("paynow_details_locked", 409, "PayNow details can only change before submission or while waiting for details.");
       var (legalName, mobile) = details.Get();
+      var beforeBeneficiary = new PayNowBeneficiary(p.Record.PayeeName, p.Record.PayNowNumber);
       p = p with { Record = p.Record with { PayeeName = legalName, PayNowNumber = mobile }, ManualReason = null };
       // Submitted beneficiaries live on their own legs and remain immutable.
-      return await SaveAndRollup(w with { Principal = p }, p.Legs);
+      // An admin editing a user's PayNow payee is audited (the new beneficiary as a keyed hash only).
+      return await Audited(await SaveAndRollup(w with { Principal = p }, p.Legs),
+        AdminAuditPass.ForWithdrawal(w, AdminAuditTypes.WithdrawalPayNowDetails, "updated", new Dictionary<string, string?>
+        {
+          ["hadBeneficiary"] = string.IsNullOrWhiteSpace(beforeBeneficiary.Name) && string.IsNullOrWhiteSpace(beforeBeneficiary.Phone) ? "false" : "true",
+        }) with { StaffOnly = true, SelfServiceUserId = w.Wallet.UserId, Beneficiaries = [new PayNowBeneficiary(legalName, mobile)] });
       });
     }
     return await AfterCommit(result);
@@ -150,7 +164,11 @@ public partial class WithdrawalLegService
         changed.Add(pending with { Gross = pending.Gross + leg.Net, Net = pending.Net + leg.Net,
           Verified = pending.Verified && leg.Verified, Slices = slices });
       }
-      return await SaveAndRollup(w, changed.OrderBy(l => l.LegNo).ToArray());
+      return await Audited(await SaveAndRollup(w, changed.OrderBy(l => l.LegNo).ToArray()),
+        LegEntry(w, leg, AdminAuditTypes.WithdrawalLegSwitchToPayNow, "switched") with
+        {
+          Beneficiaries = [new PayNowBeneficiary(p.Record.PayeeName, p.Record.PayNowNumber)],
+        });
     }));
   }
 
@@ -186,9 +204,12 @@ public partial class WithdrawalLegService
       if (ClaimRequired(p, leg) && !leg.ManualClaimed) return ManualClaimRequired();
       var saved = await storage.Save(receipt);
       if (saved.IsFailure()) return saved.FailureOrDefault();
-      return await SaveAndRollup(w, p.Legs.Select(l => l.Id != legId ? l : l with {
+      return await Audited(await SaveAndRollup(w, p.Legs.Select(l => l.Id != legId ? l : l with {
         Status = WithdrawalLegStatus.Completed, CompletedAt = Now, Receipt = saved.Get(), CompleterId = completerId,
-      }).ToArray());
+      }).ToArray()), LegEntry(w, leg, AdminAuditTypes.WithdrawalLegMarkPaid, "paid") with
+      {
+        Direction = AdminAuditDirections.Debit, Beneficiaries = LegBeneficiary(p, leg),
+      });
     }));
   }
 
@@ -230,7 +251,8 @@ public partial class WithdrawalLegService
       if (refusal != null) return refusal.Value.Held ? p : refusal.Value.Problem;
       if (!SameFailedAttempt(before!, leg)) return Problem("leg_not_failed", 409, "The failed attempt changed. Reload and try again.");
       if (await LossFrozen(w.Wallet.Id) is { } frozenNow) return frozenNow;
-      return await SaveAndRollup(w, Replace(p.Legs, leg! with { ManualClaimedBy = claimedBy, ManualClaimedAt = Now, ManualClaimNote = reason }));
+      return await Audited(await SaveAndRollup(w, Replace(p.Legs, leg! with { ManualClaimedBy = claimedBy, ManualClaimedAt = Now, ManualClaimNote = reason })),
+        LegEntry(w, leg!, AdminAuditTypes.WithdrawalLegClaimManual, "claimed") with { Reason = reason });
     }));
   }
 
@@ -277,7 +299,8 @@ public partial class WithdrawalLegService
       if (leg.ManualClaimedBy != releasedBy)
         return Problem("manual_claim_held", 409, "Only the admin who claimed this leg can release it (or mark it paid).");
       logger?.LogWarning("Manual-resolution claim of leg {LegId} on withdrawal {WithdrawalId} (by {ClaimedBy}) released by {ReleasedBy}", legId, id, leg.ManualClaimedBy, releasedBy);
-      return await SaveAndRollup(w, Replace(p.Legs, leg with { ManualClaimedBy = null, ManualClaimedAt = null, ManualClaimNote = null }));
+      return await Audited(await SaveAndRollup(w, Replace(p.Legs, leg with { ManualClaimedBy = null, ManualClaimedAt = null, ManualClaimNote = null })),
+        LegEntry(w, leg, AdminAuditTypes.WithdrawalLegReleaseManual, "released"));
     }));
 
   // ---------------------------------------------------------------- #14 late settlement after return
@@ -301,7 +324,8 @@ public partial class WithdrawalLegService
       var legs = Replace(p.Legs, leg with { LateResolvedAt = Now, LateResolvedBy = resolvedBy, LateResolutionNote = reason,
         Status = leg.Status == WithdrawalLegStatus.Failed ? WithdrawalLegStatus.Completed : leg.Status,
         CompletedAt = leg.Status == WithdrawalLegStatus.Failed ? leg.LateSettledAt : leg.CompletedAt });
-      if (p.Complete == null) return await SaveAndRollup(w, legs);
+      var entry = LegEntry(w, leg, AdminAuditTypes.WithdrawalLegResolveLateSettlement, "resolved") with { Reason = reason };
+      if (p.Complete == null) return await Audited(await SaveAndRollup(w, legs), entry);
       // the withdrawal had already ended (collected, rejected or cancelled): back to its terminal state, unless
       // another incident is still open. It is never re-rolled: its reserve was settled or released already.
       var postFailure = legs.Any(l => l.PostSettlementFailure || l.Payout?.PostSettlementFailure == true);
@@ -310,9 +334,9 @@ public partial class WithdrawalLegService
       var terminal = p.ReserveCollectedAt == null
         ? (p.Complete?.CompleterId == w.Wallet.UserId ? WithdrawStatus.Cancel : WithdrawStatus.Rejected) // Restore: cancel by the owner, reject by an admin
         : legs.All(l => l.Status is WithdrawalLegStatus.ReturnedToWallet or WithdrawalLegStatus.Cancelled) ? WithdrawStatus.Rejected : WithdrawStatus.Completed;
-      return await legsRepo.Save(p with { Legs = legs,
+      return await Audited(await legsRepo.Save(p with { Legs = legs,
         Status = new WithdrawalStatus { Status = postFailure || lateOpen ? WithdrawStatus.RequireManualIntervention : terminal },
-        ManualReason = postFailure ? "post_settlement_failure" : lateOpen ? "late_settlement_after_return" : null });
+        ManualReason = postFailure ? "post_settlement_failure" : lateOpen ? "late_settlement_after_return" : null }), entry);
     }), id);
   }
 
@@ -353,6 +377,22 @@ public partial class WithdrawalLegService
       || r.Amount != fragment.Amount || r.Outcome != PayoutOutcome.Failed)) return refuse;
     return new Unit();
   }
+
+  // the admin audit row of a committed leg decision, in the same transaction (a failed record fails it)
+  private async Task<Result<WithdrawalPrincipal>> Audited(Result<WithdrawalPrincipal> saved, AdminAuditEntry entry) =>
+    saved.IsFailure() ? saved : await audit.Pass(saved.Get(), entry);
+
+  private static AdminAuditEntry LegEntry(Withdrawal w, WithdrawalLeg leg, string type, string outcome) =>
+    AdminAuditPass.ForWithdrawal(w, type, outcome, new Dictionary<string, string?>
+    {
+      ["legNo"] = leg.LegNo.ToString(), ["rail"] = leg.Rail.ToString(), ["legStatusBefore"] = leg.Status.ToString(),
+      ["legAttempt"] = leg.Attempt.ToString(), ["withdrawalAmount"] = AdminAuditEntry.Money(w.Principal.Record.Amount),
+      ["net"] = AdminAuditEntry.Money(leg.Net),
+    }) with { LegId = leg.Id, Amount = leg.Gross, Fee = leg.Fee };
+
+  private static IReadOnlyList<PayNowBeneficiary> LegBeneficiary(WithdrawalPrincipal p, WithdrawalLeg leg) =>
+    leg.Rail == WithdrawalLegRail.PayNow
+      ? [new PayNowBeneficiary(leg.PayNowFullName ?? p.Record.PayeeName, leg.PayNowPhone ?? p.Record.PayNowNumber)] : [];
 
   private async Task<Result<WithdrawalPrincipal>> SaveAndRollup(Withdrawal w, IReadOnlyList<WithdrawalLeg> legs)
   {

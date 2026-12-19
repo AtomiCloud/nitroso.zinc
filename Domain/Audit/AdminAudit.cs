@@ -155,6 +155,8 @@ public record AdminAuditQuery
   public Guid? WalletId { get; init; }
   public Guid? WithdrawalId { get; init; }
   public string? ActorId { get; init; }
+  // exact event types to keep (OR within the list, AND with the other filters); null / empty = every type
+  public IReadOnlyList<string>? Types { get; init; }
   public DateTime? From { get; init; }
   public DateTime? To { get; init; }
   // the previous page's NextCursor (exclusive), newest first

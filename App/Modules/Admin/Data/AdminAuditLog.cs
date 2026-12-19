@@ -91,6 +91,11 @@ public class AdminAuditLog(
       if (query.WalletId is { } wallet) q = q.Where(x => x.WalletId == wallet);
       if (query.WithdrawalId is { } withdrawal) q = q.Where(x => x.WithdrawalId == withdrawal);
       if (!string.IsNullOrWhiteSpace(query.ActorId)) q = q.Where(x => x.ActorId == query.ActorId);
+      if (query.Types is { Count: > 0 } types)
+      {
+        var wanted = types.ToArray();
+        q = q.Where(x => wanted.Contains(x.Type));
+      }
       if (query.From is { } from) q = q.Where(x => x.OccurredAt >= from);
       if (query.To is { } to) q = q.Where(x => x.OccurredAt < to);
       if (query.Cursor is { } cursor) q = q.Where(x => x.Seq < cursor);

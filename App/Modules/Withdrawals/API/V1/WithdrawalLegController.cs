@@ -102,6 +102,24 @@ public partial class WithdrawalController
     return this.ReturnResult(await FullLegResponse(await legs.MarkPaid(id, legId, this.Sub()!, stream)));
   }
 
+  // #13: claim a failed single-source card leg for manual resolution BEFORE paying it by hand
+  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/claim-manual")]
+  public async Task<ActionResult<WithdrawalRes>> ClaimLegManual(Guid id, Guid legId, [FromBody] LegNoteReq req,
+    [FromServices] IWithdrawalLegService legs) =>
+    this.ReturnResult(await FullLegResponse(await legs.ClaimManualResolution(id, legId, this.Sub() ?? string.Empty, req.Note ?? string.Empty)));
+
+  // gives the leg back to the automatic return to the wallet
+  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/release-manual")]
+  public async Task<ActionResult<WithdrawalRes>> ReleaseLegManual(Guid id, Guid legId,
+    [FromServices] IWithdrawalLegService legs) =>
+    this.ReturnResult(await FullLegResponse(await legs.ReleaseManualResolution(id, legId, this.Sub() ?? string.Empty)));
+
+  // #14: closes the finance incident of a refund that settled after its leg went back to the wallet
+  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/resolve-late-settlement")]
+  public async Task<ActionResult<WithdrawalRes>> ResolveLateSettlement(Guid id, Guid legId, [FromBody] LegNoteReq req,
+    [FromServices] IWithdrawalLegService legs) =>
+    this.ReturnResult(await FullLegResponse(await legs.ResolveLateSettlement(id, legId, this.Sub() ?? string.Empty, req.Note ?? string.Empty)));
+
   private Task<Result<WithdrawalRes>> FullLegResponse(Result<WithdrawalPrincipal> principal) =>
     principal.ToAsyncResult().ThenAwait(p => service.Get(p.Id, null).NullToError(p.Id.ToString()))
       .Then(w => w.ToRes(this.CanSeePayoutDiagnostics), Errors.MapNone).ThenAwait(enrich.Enrich);

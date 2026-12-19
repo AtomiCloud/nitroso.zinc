@@ -311,7 +311,12 @@ public class MainDbContext(
       t.HasCheckConstraint("CK_WithdrawalLegs_Returned", "\"Status\" <> 7 OR (\"Rail\" = 0 AND \"ReturnedAt\" IS NOT NULL)");
       // fair-share fee: only a returned leg may hold part of its gross back, never more than the gross
       t.HasCheckConstraint("CK_WithdrawalLegs_FeeRetained", "\"FeeRetained\" >= 0 AND \"FeeRetained\" <= \"Gross\" AND (\"FeeRetained\" = 0 OR \"Status\" = 7)");
+      // #13 a manual-resolution claim is all-or-nothing and only ever on a card leg
+      t.HasCheckConstraint("CK_WithdrawalLegs_ManualClaim", "(\"ManualClaimedBy\" IS NULL) = (\"ManualClaimedAt\" IS NULL) AND (\"ManualClaimedBy\" IS NULL OR \"Rail\" = 0)");
+      // #14 a late settlement only exists on a card leg whose money already reached the customer another way (returned 7 / cancelled 5 / paid by hand 2 / claimed failed 3)
+      t.HasCheckConstraint("CK_WithdrawalLegs_LateSettlement", "(\"LateSettledAt\" IS NULL OR (\"Rail\" = 0 AND \"Status\" IN (2, 3, 5, 7))) AND (\"LateResolvedAt\" IS NULL OR \"LateSettledAt\" IS NOT NULL)");
     });
+    leg.HasIndex(x => x.LateSettledAt).HasFilter("\"LateSettledAt\" IS NOT NULL AND \"LateResolvedAt\" IS NULL");
     var slice = modelBuilder.Entity<WithdrawalLegSliceData>();
     slice.HasKey(x => new { x.LegId, x.LotId });
     slice.HasOne(x => x.Leg).WithMany(x => x.Slices).HasForeignKey(x => x.LegId).OnDelete(DeleteBehavior.Cascade);

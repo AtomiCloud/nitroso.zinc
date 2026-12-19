@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using CSharp_Result;
 using Domain.Exceptions;
 using Domain.Transaction;
@@ -19,6 +20,12 @@ public partial class WithdrawalLegService
   {
     var peek = await withdrawals.Get(id, userId).NullToError(id.ToString());
     if (peek.IsFailure()) return peek.FailureOrDefault();
+    if (peek.Get().Principal.Complete != null)
+      return Problem("withdrawal_in_flight", 409, "This withdrawal already ended; its reserve was settled or released.");
+    if (peek.Get().Principal.Legs.Any(l => l.LateSettlementOpen))
+      return WithdrawalsFrozen();
+    if (peek.Get().Principal.Legs.Any(l => l.ManualClaimed && l.Status == WithdrawalLegStatus.Failed))
+      return Problem("withdrawal_in_flight", 409, "A leg is held for manual resolution (an admin may be paying it by hand): release the claim first.");
     if (peek.Get().Principal.Legs.Any(l => l.PostSettlementFailure || l.Status is WithdrawalLegStatus.Processing or WithdrawalLegStatus.Completed
       || l.Attempt > 0 && !l.DefinitivelyFailed && l.Status is not (WithdrawalLegStatus.SwitchedToPayNow or WithdrawalLegStatus.ReturnedToWallet)))
       return Problem("withdrawal_in_flight", 409, "The reserve cannot be released while any leg has settled or may still move money.");
@@ -34,7 +41,8 @@ public partial class WithdrawalLegService
       if (read.IsFailure()) return read.FailureOrDefault();
       var w = read.Get();
       var p = w.Principal;
-      if (p.Flow != WithdrawalFlow.Pieces || p.ReserveCollectedAt != null
+      if (p.Flow != WithdrawalFlow.Pieces || p.ReserveCollectedAt != null || p.Complete != null
+        || p.Legs.Any(l => l.ManualClaimed && l.Status == WithdrawalLegStatus.Failed || l.LateSettlementOpen)
         || proven.Any(old => !SameFailedAttempt(old, p.Legs.SingleOrDefault(l => l.Id == old.Id)))
         || p.Legs.Where(l => l.DefinitivelyFailed).Any(current => !proven.Any(old => old.Id == current.Id && SameFailedAttempt(old, current)))
         || (reject ? !(p.Status.Status is WithdrawStatus.Pending or WithdrawStatus.RequireManualIntervention
@@ -146,6 +154,16 @@ public partial class WithdrawalLegService
     }));
   }
 
+  // #13: in a single-source card withdrawal the SERVICE returns a failed card leg to the wallet, so a manual
+  // payment of that same leg would pay it twice (the manual payout is irreversible, the money is also back
+  // in the wallet). The only way to take the leg over is a durable manual-resolution claim made BEFORE the
+  // external payment; it suppresses the automatic return (see ReturnableLeg) and MarkPaid requires it.
+  private static bool ClaimRequired(WithdrawalPrincipal p, WithdrawalLeg leg) =>
+    ReturnsFailedCardLegs(p) && leg.Rail == WithdrawalLegRail.Card;
+
+  private static WithdrawalPiecesException ManualClaimRequired() => Problem("manual_claim_required", 409,
+    "This failed card leg goes back to the wallet automatically. Claim it for manual resolution before paying it by hand.");
+
   public async Task<Result<WithdrawalPrincipal>> MarkPaid(Guid id, Guid legId, string completerId, Stream receipt)
   {
     var peek = await withdrawals.Get(id, null).NullToError(id.ToString());
@@ -153,6 +171,7 @@ public partial class WithdrawalLegService
     var before = peek.Get().Principal.Legs.SingleOrDefault(l => l.Id == legId);
     if (before?.DefinitivelyFailed != true)
       return Problem("leg_not_failed", 409, "Manual payment requires a definitively failed leg.");
+    if (ClaimRequired(peek.Get().Principal, before) && !before.ManualClaimed) return ManualClaimRequired();
     var proof = await ProveFailure(before);
     if (proof.IsFailure()) return proof.FailureOrDefault();
     return await AfterCommit(await Money<WithdrawalPrincipal>(async () => {
@@ -163,12 +182,119 @@ public partial class WithdrawalLegService
       if (p.Flow != WithdrawalFlow.Pieces || p.ReserveCollectedAt != null || leg?.DefinitivelyFailed != true
         || !SameFailedAttempt(before, leg))
         return Problem("leg_not_failed", 409, "Manual payment requires a definitively failed leg.");
+      // re-decided under the wallet + withdrawal lock, where the automatic return also decides
+      if (ClaimRequired(p, leg) && !leg.ManualClaimed) return ManualClaimRequired();
       var saved = await storage.Save(receipt);
       if (saved.IsFailure()) return saved.FailureOrDefault();
       return await SaveAndRollup(w, p.Legs.Select(l => l.Id != legId ? l : l with {
         Status = WithdrawalLegStatus.Completed, CompletedAt = Now, Receipt = saved.Get(), CompleterId = completerId,
       }).ToArray());
     }));
+  }
+
+  // ---------------------------------------------------------------- #13 manual-resolution claim
+
+  // An admin durably takes a FAILED card leg of a single-source card withdrawal over, BEFORE paying it by hand.
+  // Decided under the same wallet + withdrawal lock as the automatic return: exactly one of {claim, return}
+  // wins. Claim first: the return refuses the leg (the withdrawal parks as manual_resolution_claimed) and
+  // MarkPaid becomes possible. Return first: the money is already back in the wallet and the claim is refused,
+  // so nobody pays it by hand on top.
+  public async Task<Result<WithdrawalPrincipal>> ClaimManualResolution(Guid id, Guid legId, string claimedBy, string note)
+  {
+    var reason = note?.Trim();
+    if (string.IsNullOrWhiteSpace(claimedBy) || string.IsNullOrEmpty(reason) || reason.Length > 500)
+      return Problem("manual_claim_note_required", 400, "A claim needs the admin and a short reason (up to 500 characters).");
+    var peek = await PeekPieces(id);
+    if (peek.IsFailure()) return peek.FailureOrDefault();
+    var before = peek.Get().Principal.Legs.SingleOrDefault(l => l.Id == legId);
+    var early = ClaimRefusal(peek.Get().Principal, before, claimedBy);
+    if (early != null) return early.Value.Held ? peek.Get().Principal : early.Value.Problem;
+    var proof = await ProveFailure(before!);
+    if (proof.IsFailure()) return proof.FailureOrDefault();
+    return await AfterCommit(await Money<WithdrawalPrincipal>(async () =>
+    {
+      var read = await legsRepo.Lock(id).NullToError(id.ToString());
+      if (read.IsFailure()) return read.FailureOrDefault();
+      var w = read.Get(); var p = w.Principal;
+      var leg = p.Legs.SingleOrDefault(l => l.Id == legId);
+      var refusal = ClaimRefusal(p, leg, claimedBy);
+      if (refusal != null) return refusal.Value.Held ? p : refusal.Value.Problem;
+      if (!SameFailedAttempt(before!, leg)) return Problem("leg_not_failed", 409, "The failed attempt changed. Reload and try again.");
+      return await SaveAndRollup(w, Replace(p.Legs, leg! with { ManualClaimedBy = claimedBy, ManualClaimedAt = Now, ManualClaimNote = reason }));
+    }));
+  }
+
+  // null = claimable. Held = already claimed by this admin (idempotent success).
+  private static (WithdrawalPiecesException Problem, bool Held)? ClaimRefusal(WithdrawalPrincipal p, WithdrawalLeg? leg, string claimedBy)
+  {
+    if (leg == null || p.Flow != WithdrawalFlow.Pieces || p.ReserveCollectedAt != null || !ClaimRequired(p, leg))
+    {
+      if (leg?.Status == WithdrawalLegStatus.ReturnedToWallet)
+        return (Problem("leg_already_returned", 409, "The money of this leg is already back in the wallet; there is nothing to pay by hand."), false);
+      return (Problem("manual_claim_not_applicable", 409, "Only a failed card leg of an unsettled single-source card withdrawal can be claimed."), false);
+    }
+    if (leg.ManualClaimed)
+      return leg.ManualClaimedBy == claimedBy && leg.Status == WithdrawalLegStatus.Failed
+        ? (Problem("manual_claim_held", 409, "Already claimed."), true)
+        : (Problem("manual_claim_held", 409, "This leg is already claimed for manual resolution by another admin."), false);
+    if (!leg.DefinitivelyFailed) return (Problem("leg_not_failed", 409, "Only a definitively failed leg can be claimed."), false);
+    return null;
+  }
+
+  // Gives the leg back to the automatic return (the withdrawal goes back to Processing and the return runs now).
+  public Task<Result<WithdrawalPrincipal>> ReleaseManualResolution(Guid id, Guid legId, string releasedBy) =>
+    RunWithEffects(id, async () => await Money<WithdrawalPrincipal>(async () =>
+    {
+      var read = await legsRepo.Lock(id).NullToError(id.ToString());
+      if (read.IsFailure()) return read.FailureOrDefault();
+      var w = read.Get(); var p = w.Principal;
+      var leg = p.Legs.SingleOrDefault(l => l.Id == legId);
+      if (p.Flow != WithdrawalFlow.Pieces || p.ReserveCollectedAt != null || leg is not { ManualClaimed: true, Status: WithdrawalLegStatus.Failed } || leg.Receipt != null)
+        return Problem("manual_claim_not_held", 409, "This leg is not held for manual resolution.");
+      // a refund that settled while the leg was claimed is a double-payment incident: the claim record stays until finance resolves it
+      if (leg.LateSettlementOpen)
+        return Problem("late_settlement_open", 409, "A refund of this leg settled while it was claimed; resolve the late settlement first.");
+      // only the admin who claimed it may give it back: the claimer may already have paid it by hand
+      if (leg.ManualClaimedBy != releasedBy)
+        return Problem("manual_claim_held", 409, "Only the admin who claimed this leg can release it (or mark it paid).");
+      logger?.LogWarning("Manual-resolution claim of leg {LegId} on withdrawal {WithdrawalId} (by {ClaimedBy}) released by {ReleasedBy}", legId, id, leg.ManualClaimedBy, releasedBy);
+      return await SaveAndRollup(w, Replace(p.Legs, leg with { ManualClaimedBy = null, ManualClaimedAt = null, ManualClaimNote = null }));
+    }));
+
+  // ---------------------------------------------------------------- #14 late settlement after return
+
+  // An admin confirms finance has dealt with a refund that settled after its leg went back to the wallet
+  // (debit / recovery booked elsewhere). Until then the wallet stays frozen for new withdrawals.
+  public async Task<Result<WithdrawalPrincipal>> ResolveLateSettlement(Guid id, Guid legId, string resolvedBy, string note)
+  {
+    var reason = note?.Trim();
+    if (string.IsNullOrWhiteSpace(resolvedBy) || string.IsNullOrEmpty(reason) || reason.Length > 500)
+      return Problem("late_resolution_note_required", 400, "Resolving needs the admin and a short note (up to 500 characters).");
+    var peek = await PeekPieces(id);
+    if (peek.IsFailure()) return peek.FailureOrDefault();
+    return await AfterCommit(await Locked<WithdrawalPrincipal>(id, peek.Get().Wallet.UserId, async w =>
+    {
+      var p = w.Principal;
+      var leg = p.Legs.SingleOrDefault(l => l.Id == legId);
+      if (leg is not { LateSettlementOpen: true })
+        return Problem("late_settlement_not_open", 409, "This leg has no open late-settlement incident.");
+      // a claimed failed leg whose refund settled anyway really was paid by that refund: it ends Completed
+      var legs = Replace(p.Legs, leg with { LateResolvedAt = Now, LateResolvedBy = resolvedBy, LateResolutionNote = reason,
+        Status = leg.Status == WithdrawalLegStatus.Failed ? WithdrawalLegStatus.Completed : leg.Status,
+        CompletedAt = leg.Status == WithdrawalLegStatus.Failed ? leg.LateSettledAt : leg.CompletedAt });
+      if (p.Complete == null) return await SaveAndRollup(w, legs);
+      // the withdrawal had already ended (collected, rejected or cancelled): back to its terminal state, unless
+      // another incident is still open. It is never re-rolled: its reserve was settled or released already.
+      var postFailure = legs.Any(l => l.PostSettlementFailure || l.Payout?.PostSettlementFailure == true);
+      var lateOpen = legs.Any(l => l.LateSettlementOpen);
+      // collected: all legs returned = Rejected, else Completed; released by a reject (no collect) = Rejected
+      var terminal = p.ReserveCollectedAt == null
+        ? (p.Complete?.CompleterId == w.Wallet.UserId ? WithdrawStatus.Cancel : WithdrawStatus.Rejected) // Restore: cancel by the owner, reject by an admin
+        : legs.All(l => l.Status is WithdrawalLegStatus.ReturnedToWallet or WithdrawalLegStatus.Cancelled) ? WithdrawStatus.Rejected : WithdrawStatus.Completed;
+      return await legsRepo.Save(p with { Legs = legs,
+        Status = new WithdrawalStatus { Status = postFailure || lateOpen ? WithdrawStatus.RequireManualIntervention : terminal },
+        ManualReason = postFailure ? "post_settlement_failure" : lateOpen ? "late_settlement_after_return" : null });
+    }), id);
   }
 
   private static WithdrawalPiecesException SingleSourceRefusal() => Problem(PiecesProblem.NotSupportedForSingleSource, 400,
@@ -232,14 +358,17 @@ public partial class WithdrawalLegService
     // Same conditions as ReturnPending: only a leg that WILL go back to the wallet is not
     // a human's problem (yet).
     var otherFailed = legs.Any(l => l.Status == WithdrawalLegStatus.Failed && !(ReturnsFailedCardLegs(p) && ReturnableLeg(l)));
-    var status = allReturned ? WithdrawStatus.Rejected
+    // #14: a refund that settled after its leg went back to the wallet is a finance incident until resolved
+    var lateOpen = legs.Any(l => l.LateSettlementOpen);
+    var claimed = legs.Any(l => l.ManualClaimed && l.Status == WithdrawalLegStatus.Failed);
+    var status = lateOpen ? WithdrawStatus.RequireManualIntervention : allReturned ? WithdrawStatus.Rejected
       : postFailure || needsDetails || unknown || otherFailed || returnStuck
       ? WithdrawStatus.RequireManualIntervention
       : returning ? WithdrawStatus.Processing
       : allFinal ? WithdrawStatus.Completed
       : legs.Any(l => l.Status == WithdrawalLegStatus.Processing) ? WithdrawStatus.Processing : WithdrawStatus.Pending;
-    var reason = allReturned ? null : postFailure ? "post_settlement_failure" : needsDetails ? "paynow_details_required"
-      : unknown ? "payout_unknown" : otherFailed ? "leg_failed"
+    var reason = postFailure ? "post_settlement_failure" : lateOpen ? "late_settlement_after_return" : allReturned ? null
+      : needsDetails ? "paynow_details_required" : unknown ? "payout_unknown" : claimed ? "manual_resolution_claimed" : otherFailed ? "leg_failed"
       : returnStuck ? "card_refund_return_stuck" : returning ? "card_refund_returning" : null;
     if (p.ReserveCollectedAt == null && allReturned)
     {

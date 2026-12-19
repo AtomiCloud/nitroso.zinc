@@ -160,6 +160,9 @@ public static class WithdrawalMapper
     CompletedAt = data.CompletedAt, CompleterId = data.CompleterId, Receipt = data.Receipt, PayoutReceipt = data.PayoutReceipt, PayNowFullName = data.PayNowFullName,
     PayNowPhone = data.PayNowPhone, PostSettlementFailure = data.PostSettlementFailure, CreateRefused = data.CreateRefused, DispatchStartedAt = data.DispatchStartedAt,
     ReturnedAt = data.ReturnedAt, FeeRetained = data.FeeRetained,
+    ManualClaimedBy = data.ManualClaimedBy, ManualClaimedAt = data.ManualClaimedAt, ManualClaimNote = data.ManualClaimNote,
+    LateSettledAt = data.LateSettledAt, LateResolvedAt = data.LateResolvedAt, LateResolvedBy = data.LateResolvedBy,
+    LateResolutionNote = data.LateResolutionNote,
     Slices = data.Slices.OrderBy(x => x.PieceCreatedAt).ThenBy(x => x.LotId).Select(x => x.ToDomain()).ToArray(),
   };
 
@@ -194,6 +197,9 @@ public static class WithdrawalMapper
     data.DispatchStartedAt = leg.DispatchStartedAt;
     data.ReturnedAt = leg.ReturnedAt;
     data.FeeRetained = leg.FeeRetained;
+    data.ManualClaimedBy = leg.ManualClaimedBy; data.ManualClaimedAt = leg.ManualClaimedAt; data.ManualClaimNote = leg.ManualClaimNote;
+    data.LateSettledAt = leg.LateSettledAt; data.LateResolvedAt = leg.LateResolvedAt;
+    data.LateResolvedBy = leg.LateResolvedBy; data.LateResolutionNote = leg.LateResolutionNote;
     return data;
   }
 

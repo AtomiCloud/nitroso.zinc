@@ -77,6 +77,23 @@ public class WithdrawalLegRepository(MainDbContext db, ILogger<WithdrawalLegRepo
     .Include(x => x.Legs).ThenInclude(x => x.Slices)
     .Include(x => x.Legs).ThenInclude(x => x.Refund);
 
+  public async Task<Result<bool>> HasOpenLateSettlement(Guid walletId)
+  {
+    try
+    {
+      RequireTransaction();
+      // the caller holds this wallet's row lock: a late settlement committed by a webhook or reconcile is
+      // serialized against it, never missed
+      return await db.WithdrawalLegs.AsNoTracking()
+        .AnyAsync(l => l.Withdrawal.WalletId == walletId && l.LateSettledAt != null && l.LateResolvedAt == null);
+    }
+    catch (Exception e)
+    {
+      logger.LogError(e, "Failed checking open late settlements for wallet {WalletId}", walletId);
+      return e;
+    }
+  }
+
   public async Task<Result<Withdrawal?>> FindByClientRequestId(Guid walletId, Guid key)
   {
     try

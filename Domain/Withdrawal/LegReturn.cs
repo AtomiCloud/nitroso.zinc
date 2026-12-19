@@ -23,12 +23,15 @@ namespace Domain.Withdrawal;
 public partial class WithdrawalLegService
 {
   private static bool ReturnableWithdrawal(WithdrawalPrincipal p) =>
-    p.Flow == WithdrawalFlow.Pieces && p.Source is { Kind: WithdrawalSourceKind.Card } && p.ReserveCollectedAt == null
+    p.Flow == WithdrawalFlow.Pieces && p.Source is { Kind: WithdrawalSourceKind.Card } && p.ReserveCollectedAt == null && p.Complete == null
     && p.Status.Status is not (WithdrawStatus.Completed or WithdrawStatus.Rejected or WithdrawStatus.Cancel);
 
   private static bool ReturnableLeg(WithdrawalLeg l) =>
     l.Rail == WithdrawalLegRail.Card && l.Status == WithdrawalLegStatus.Failed && l.DefinitivelyFailed
-    && !l.PostSettlementFailure && l.Payout?.PostSettlementFailure != true && l.Receipt == null;
+    && !l.PostSettlementFailure && l.Payout?.PostSettlementFailure != true && l.Receipt == null
+    // #13: a durable manual-resolution claim suppresses the automatic return (the claim and the return are
+    // both decided under the wallet + withdrawal lock, so exactly one of them wins)
+    && !l.ManualClaimed;
 
   // Failed card legs of this withdrawal go back to the wallet (single-source card, reserve
   // not yet collected) instead of waiting for a human.

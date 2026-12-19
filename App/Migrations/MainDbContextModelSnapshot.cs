@@ -1465,8 +1465,33 @@ namespace App.Migrations
                     b.Property<bool>("HasCard")
                         .HasColumnType("boolean");
 
+                    b.Property<string>("LateResolutionNote")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.Property<DateTime?>("LateResolvedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("LateResolvedBy")
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<DateTime?>("LateSettledAt")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<int>("LegNo")
                         .HasColumnType("integer");
+
+                    b.Property<string>("ManualClaimNote")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.Property<DateTime?>("ManualClaimedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("ManualClaimedBy")
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
 
                     b.Property<decimal>("Net")
                         .HasPrecision(16, 8)
@@ -1549,6 +1574,9 @@ namespace App.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("LateSettledAt")
+                        .HasFilter("\"LateSettledAt\" IS NOT NULL AND \"LateResolvedAt\" IS NULL");
+
                     b.HasIndex("RefundFragmentId")
                         .IsUnique();
 
@@ -1560,6 +1588,10 @@ namespace App.Migrations
                             t.HasCheckConstraint("CK_WithdrawalLegs_FeeRetained", "\"FeeRetained\" >= 0 AND \"FeeRetained\" <= \"Gross\" AND (\"FeeRetained\" = 0 OR \"Status\" = 7)");
 
                             t.HasCheckConstraint("CK_WithdrawalLegs_Identity", "\"LegNo\" > 0 AND \"Attempt\" >= 0");
+
+                            t.HasCheckConstraint("CK_WithdrawalLegs_LateSettlement", "(\"LateSettledAt\" IS NULL OR (\"Rail\" = 0 AND \"Status\" IN (2, 3, 5, 7))) AND (\"LateResolvedAt\" IS NULL OR \"LateSettledAt\" IS NOT NULL)");
+
+                            t.HasCheckConstraint("CK_WithdrawalLegs_ManualClaim", "(\"ManualClaimedBy\" IS NULL) = (\"ManualClaimedAt\" IS NULL) AND (\"ManualClaimedBy\" IS NULL OR \"Rail\" = 0)");
 
                             t.HasCheckConstraint("CK_WithdrawalLegs_Money", "\"Gross\" > 0 AND \"Fee\" >= 0 AND \"Net\" >= 0 AND \"Gross\" = \"Fee\" + \"Net\"");
 

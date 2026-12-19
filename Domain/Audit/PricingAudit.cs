@@ -15,7 +15,7 @@ public static class PricingAudit
   private static string N(decimal v) => AdminAuditEntry.Money(v);
   private static string? D(DateTime? v) => v?.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
   private static string? D(DateOnly? v) => v?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-  private static string? D(TimeOnly? v) => v?.ToString("HH:mm", CultureInfo.InvariantCulture);
+  private static string? D(TimeOnly? v) => v?.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
 
   private static AdminAuditEntry Entry(string type, string outcome, Guid? subjectId, string subjectKind,
     IReadOnlyDictionary<string, string?> details, IReadOnlyDictionary<string, string?>? before = null,

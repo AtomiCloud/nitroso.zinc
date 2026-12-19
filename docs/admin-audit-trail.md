@@ -83,7 +83,7 @@ Tin completes and reverts bookings automatically, so those rows are written with
 Pricing rows carry the record the admin saved (`details`) and, for update / delete / priority settings, the values it
 replaced (`before.*`), so a change reads without the row before it. `subjectKind` is `Cost`, `CostPolicy`, `Discount`,
 `PrioritySettings`, `PriorityAccess`, `KtmbCost`, `KtmbFxRate` or `UserExtraRole` (admin-granted roles feed discount and priority targeting). Policy and discount names are admin labels; discount
-targets are user ids and role names. A change that did nothing (unknown id, user already allowlisted) writes no row.
+targets are user ids and role names. A request that changed nothing because its target does not exist (unknown id, user already allowlisted / already has the role, nothing to remove) writes no row. Saving an existing policy or discount with identical values is still an admin action and is recorded.
 
 Not audited, on purpose:
 

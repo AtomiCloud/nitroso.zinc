@@ -1,3 +1,10 @@
+## [1.96.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.95.0...v1.96.0) (2026-12-19)
+
+
+### ✨ Features ✨
+
+* auto-reconcile safety net — 20/min global Airwallex budget, 429 pause, 3-day give-up; ack other env's webhooks ([#120](https://github.com/AtomiCloud/nitroso.zinc/issues/120)) ([d4e5d6d](https://github.com/AtomiCloud/nitroso.zinc/commit/d4e5d6dccbf8339b32211443ba4744cea41227bd))
+
 ## [1.95.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.94.0...v1.95.0) (2026-12-19)
 
 

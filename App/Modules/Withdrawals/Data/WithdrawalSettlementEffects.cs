@@ -79,18 +79,30 @@ public class WithdrawalSettlementEffects(
     var settled = await repo.SettledCardRefunds(p.Id, p.Payout.Attempt);
     var paid = settled.Sum(x => x.Amount);
     var net = p.Record.Amount - p.Payout.Fee;
-    // never send a receipt whose lines do not add up to what was withdrawn
-    if (settled.Count == 0 || Math.Round(paid, 2) != Math.Round(net, 2))
-      return new InvalidOperationException(
-        $"Settled card refunds (SGD {paid:0.00}) do not match the net withdrawal (SGD {net:0.00}); the completion email was not sent.");
     var legs = settled.Select((x, i) => new WithdrawalEmailLeg
     {
       Id = i.ToString(), Rail = WithdrawalEmailLegRail.Card, Status = WithdrawalEmailLegStatus.Completed,
       Gross = x.Amount, Fee = 0, Net = x.Amount, CardBrand = x.Brand, CardLast4 = x.Last4,
-    }).ToArray();
+    }).ToList();
+    // Rule for what the receipt lists: one line per settled refund fragment of the current attempt. An admin
+    // who completed the withdrawal BY HAND (Complete.CompleterId set) attests the whole net reached the
+    // customer, so whatever the settled fragments do not cover is ONE extra "Card" line for that remainder
+    // (zinc cannot know the card of a hand payment). A webhook completion has no such remainder: its
+    // fragments must add up exactly. Either way the lines must add up to the net, to the cent.
+    var remainder = Math.Round(net, 2) - Math.Round(paid, 2);
+    if (p.Complete.CompleterId != null && remainder > 0)
+      legs.Add(new WithdrawalEmailLeg
+      {
+        Id = legs.Count.ToString(), Rail = WithdrawalEmailLegRail.Card, Status = WithdrawalEmailLegStatus.Completed,
+        Gross = remainder, Fee = 0, Net = remainder, ManualRemainder = true,
+      });
+    var listed = legs.Sum(x => x.Net);
+    if (legs.Count == 0 || Math.Round(listed, 2) != Math.Round(net, 2))
+      return new InvalidOperationException(
+        $"Card refund lines (SGD {listed:0.00}) do not match the net withdrawal (SGD {net:0.00}); the completion email was not sent.");
     // the fee is the legacy payout fee, stated once (FinalFee: not persisted, a projection for the email)
     var projected = w with { Principal = p with { FinalFee = p.Payout.Fee } };
-    var sent = await cardEmails.SendWithdrawalCompleted(projected, legs);
+    var sent = await cardEmails.SendWithdrawalCompleted(projected, legs.ToArray());
     return sent.IsFailure() ? sent.FailureOrDefault() : new Unit();
   }
 }

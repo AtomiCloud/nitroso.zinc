@@ -47,6 +47,10 @@ public record WithdrawalEmailLeg
   // instead of burning the once-only claim on an email that misses its receipt.
   public bool PaidByHand { get; init; }
 
+  // Card legs only: the part of a legacy card refund withdrawal that an admin paid by hand when completing it
+  // manually (no card of ours behind it), so the receipt shows it without a card or statement note.
+  public bool ManualRemainder { get; init; }
+
   public decimal Gross { get; init; }
   public required decimal Fee { get; init; }
   public required decimal Net { get; init; }

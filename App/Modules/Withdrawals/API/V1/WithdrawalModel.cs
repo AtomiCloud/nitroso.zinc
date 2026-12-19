@@ -227,5 +227,8 @@ public record SetWithdrawalSettingsReq(
 public record WithdrawalSettingsRes(
   bool CardRefundEnabled,
   string PayNowMode,
-  bool SweepEnabled
+  bool SweepEnabled,
+  // Withdrawal:MinWithdrawalAmount (SGD): the smallest withdrawal request the server accepts, so a client
+  // need not hard-code it. Added after the first release: older clients ignore it.
+  decimal? MinWithdrawalAmount = null
 );

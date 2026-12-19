@@ -125,6 +125,9 @@ public static class DomainServices
     s.AddScoped<IPriorityAccessRepository, PriorityAccessRepository>()
       .AutoTrace<IPriorityAccessRepository>();
 
+    // admin pricing mutations (priority settings / allowlist, KTMB cost / FX) with their audit rows
+    s.AddScoped<IPricingConfigService, PricingConfigService>().AutoTrace<IPricingConfigService>();
+
     // Milestones (snatching-algo change markers for the stats page)
     s.AddScoped<IMilestoneRepository, MilestoneRepository>().AutoTrace<IMilestoneRepository>();
 

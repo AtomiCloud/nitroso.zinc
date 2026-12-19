@@ -18,6 +18,8 @@ public record WithdrawalCompletedEmailModel
   public const string StatementNote =
     "shows on your statement as AIRWALLEX; if this card was cancelled, the bank still credits the account it belonged to";
 
+  public const string PaidByHandLabel = "Refund processed by our team";
+
   public required IReadOnlyList<CardLegLine> CardLegs { get; init; }
   public required IReadOnlyList<PayNowLegLine> PayNowLegs { get; init; }
   public required string Fee { get; init; }
@@ -53,7 +55,11 @@ public record WithdrawalCompletedEmailModel
     }
     var cardLegs = paid
       .Where(l => l.Rail == WithdrawalEmailLegRail.Card)
-      .Select(l => new CardLegLine(CardLabel(l.CardBrand, l.CardLast4), Money(l.Net), StatementNote))
+      // an amount an admin paid by hand (a card withdrawal completed manually) is not a card refund of ours:
+      // no card, no statement note
+      .Select(l => l.ManualRemainder
+        ? new CardLegLine(PaidByHandLabel, Money(l.Net), "")
+        : new CardLegLine(CardLabel(l.CardBrand, l.CardLast4), Money(l.Net), StatementNote))
       .ToArray();
     var payNowLegs = paid
       .Where(l => l.Rail == WithdrawalEmailLegRail.PayNow)

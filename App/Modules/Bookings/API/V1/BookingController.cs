@@ -36,6 +36,7 @@ public class BookingController(
   PriorityEligibilityQueryValidator priorityEligibilityQueryValidator,
   IPrioritySettingsRepository prioritySettingsRepo,
   IPriorityAccessRepository priorityAccessRepo,
+  IPricingConfigService pricing,
   IBookingAnalysisRepository analysisRepo,
   IKtmbCostRepository ktmbCostRepo,
   IKtmbFxRateRepository ktmbFxRateRepo,
@@ -283,7 +284,7 @@ public class BookingController(
     var x = await ktmbCostValidator
       .ValidateAsyncResult(req, "Invalid SetKtmbCostReq")
       .ThenAwait(r =>
-        ktmbCostRepo.Add(r.Direction.DirectionToDomain(), r.Cost, r.EffectiveAt)
+        pricing.SetKtmbCost(r.Direction.DirectionToDomain(), r.Cost, r.EffectiveAt)
       )
       .Then(c => c.ToRes(), Errors.MapNone);
     return this.ReturnResult(x);
@@ -314,7 +315,7 @@ public class BookingController(
   {
     var x = await ktmbFxRateValidator
       .ValidateAsyncResult(req, "Invalid SetKtmbFxRateReq")
-      .ThenAwait(r => ktmbFxRateRepo.Add(r.Rate, r.EffectiveAt))
+      .ThenAwait(r => pricing.SetKtmbFxRate(r.Rate, r.EffectiveAt))
       .Then(c => c.ToRes(), Errors.MapNone);
     return this.ReturnResult(x);
   }
@@ -909,7 +910,7 @@ public class BookingController(
   {
     var x = await setPrioritySettingsReqValidator
       .ValidateAsyncResult(req, "Invalid SetPrioritySettingsReq")
-      .ThenAwait(r => prioritySettingsRepo.Create(r.ToDomain()))
+      .ThenAwait(r => pricing.SetPrioritySettings(r.ToDomain()))
       .Then(s => s.Record.ToRes(), Errors.MapNone);
     return this.ReturnResult(x);
   }
@@ -926,14 +927,14 @@ public class BookingController(
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("priority/access/{userId}")]
   public async Task<ActionResult<PriorityAccessRes>> AddPriorityAccess(string userId)
   {
-    var x = await priorityAccessRepo.Add(userId).Then(a => a.ToRes(), Errors.MapNone);
+    var x = await pricing.AddPriorityAccess(userId).Then(a => a.ToRes(), Errors.MapNone);
     return this.ReturnResult(x);
   }
 
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpDelete("priority/access/{userId}")]
   public async Task<ActionResult> RemovePriorityAccess(string userId)
   {
-    var x = await priorityAccessRepo.Remove(userId);
+    var x = await pricing.RemovePriorityAccess(userId);
     return this.ReturnUnitNullableResult(
       x,
       new EntityNotFound("Priority access not found", typeof(PriorityAccess), userId)

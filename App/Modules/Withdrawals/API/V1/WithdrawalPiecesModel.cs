@@ -70,7 +70,9 @@ public record WithdrawalSourcesRes(
   DateTime SyncedAt,
   bool Verified,
   FeeSpecRes FeeSpec,
-  IReadOnlyList<WithdrawalSourceRowRes> Sources
+  IReadOnlyList<WithdrawalSourceRowRes> Sources,
+  // Withdrawal:MinWithdrawalAmount (SGD): the smallest withdrawal request the server accepts
+  decimal? MinWithdrawalAmount = null
 );
 
 public record QuoteCardLegRes(

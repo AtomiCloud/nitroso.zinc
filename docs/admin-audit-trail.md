@@ -27,33 +27,63 @@ immutable row in `AdminAuditEvents`. Read access is owner-only (!A174).
 
 ## Audited actions
 
-| Endpoint                                                                               | Event type                                         |
-| -------------------------------------------------------------------------------------- | -------------------------------------------------- |
-| `POST Admin/inflow/{userId}`                                                           | `wallet.admin_inflow` (credit, ledger id)          |
-| `POST Admin/outflow/{userId}`                                                          | `wallet.admin_outflow` (debit, ledger id)          |
-| `POST Admin/promo/{userId}`                                                            | `wallet.promo` (credit, ledger id)                 |
-| `POST withdrawals/{userId}` (legacy; an admin creating for another user)               | `withdrawal.create_for_user`                       |
-| `POST withdrawals/{id}/approve` (legacy and pieces; admin or tin)                      | `withdrawal.approve` (`approved` / `redrive`)      |
-| `POST withdrawals/{id}/reject`                                                         | `withdrawal.reject`                                |
-| `POST withdrawals/{userId}/{id}/cancel`, `POST withdrawals/{id}/cancel` (admin caller) | `withdrawal.cancel`                                |
-| `POST admin/withdrawals/cancel-for-upgrade` (each cancelled withdrawal)                | `withdrawal.cancel`                                |
-| `POST withdrawals/{id}/complete` (manual, receipt)                                     | `withdrawal.manual_complete` (debit)               |
-| `POST withdrawals/{id}/complete-payout` (legacy)                                       | `withdrawal.force_complete_payout` (debit)         |
-| `POST withdrawals/{id}/requeue`                                                        | `withdrawal.requeue`                               |
-| `PUT withdrawals/{id}/paynow-details` (admin caller)                                   | `withdrawal.paynow_details` (new beneficiary hash) |
-| `POST withdrawals/{id}/legs/{legId}/switch-to-paynow`                                  | `withdrawal.leg.switch_to_paynow`                  |
-| `POST withdrawals/{id}/legs/{legId}/mark-paid`                                         | `withdrawal.leg.mark_paid` (debit)                 |
-| `POST withdrawals/{id}/legs/{legId}/claim-manual`                                      | `withdrawal.leg.claim_manual`                      |
-| `POST withdrawals/{id}/legs/{legId}/release-manual`                                    | `withdrawal.leg.release_manual`                    |
-| `POST withdrawals/{id}/legs/{legId}/resolve-late-settlement`                           | `withdrawal.leg.resolve_late_settlement`           |
-| `POST withdrawals/reconcile-refunds` (apply; each attached fragment)                   | `withdrawal.refund_reconcile_attach`               |
-| `POST Fee/{type}`                                                                      | `fee.add`                                          |
-| `DELETE Fee/{id}`                                                                      | `fee.cancel`                                       |
-| `POST withdrawals/settings`                                                            | `withdrawal_settings.create`                       |
-| `POST admin/funding-losses/{id}/resolve`                                               | `funding_loss.resolve`                             |
-| `POST Admin/payments/resync` (apply; each restored payment)                            | `payment.resync_restore`                           |
-| `POST Admin/payments/methods/backfill` (apply; each written payment)                   | `payment.method_backfill`                          |
-| `POST admin/wallet-pieces/backfill` (apply; each activated wallet)                     | `wallet.pieces_backfill`                           |
+| Endpoint                                                                               | Event type                                             |
+| -------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| `POST Admin/inflow/{userId}`                                                           | `wallet.admin_inflow` (credit, ledger id)              |
+| `POST Admin/outflow/{userId}`                                                          | `wallet.admin_outflow` (debit, ledger id)              |
+| `POST Admin/promo/{userId}`                                                            | `wallet.promo` (credit, ledger id)                     |
+| `POST withdrawals/{userId}` (legacy; an admin creating for another user)               | `withdrawal.create_for_user`                           |
+| `POST withdrawals/{id}/approve` (legacy and pieces; admin or tin)                      | `withdrawal.approve` (`approved` / `redrive`)          |
+| `POST withdrawals/{id}/reject`                                                         | `withdrawal.reject`                                    |
+| `POST withdrawals/{userId}/{id}/cancel`, `POST withdrawals/{id}/cancel` (admin caller) | `withdrawal.cancel`                                    |
+| `POST admin/withdrawals/cancel-for-upgrade` (each cancelled withdrawal)                | `withdrawal.cancel`                                    |
+| `POST withdrawals/{id}/complete` (manual, receipt)                                     | `withdrawal.manual_complete` (debit)                   |
+| `POST withdrawals/{id}/complete-payout` (legacy)                                       | `withdrawal.force_complete_payout` (debit)             |
+| `POST withdrawals/{id}/requeue`                                                        | `withdrawal.requeue`                                   |
+| `PUT withdrawals/{id}/paynow-details` (admin caller)                                   | `withdrawal.paynow_details` (new beneficiary hash)     |
+| `POST withdrawals/{id}/legs/{legId}/switch-to-paynow`                                  | `withdrawal.leg.switch_to_paynow`                      |
+| `POST withdrawals/{id}/legs/{legId}/mark-paid`                                         | `withdrawal.leg.mark_paid` (debit)                     |
+| `POST withdrawals/{id}/legs/{legId}/claim-manual`                                      | `withdrawal.leg.claim_manual`                          |
+| `POST withdrawals/{id}/legs/{legId}/release-manual`                                    | `withdrawal.leg.release_manual`                        |
+| `POST withdrawals/{id}/legs/{legId}/resolve-late-settlement`                           | `withdrawal.leg.resolve_late_settlement`               |
+| `POST withdrawals/reconcile-refunds` (apply; each attached fragment)                   | `withdrawal.refund_reconcile_attach`                   |
+| `POST Fee/{type}`                                                                      | `fee.add`                                              |
+| `DELETE Fee/{id}`                                                                      | `fee.cancel`                                           |
+| `POST withdrawals/settings`                                                            | `withdrawal_settings.create`                           |
+| `POST admin/funding-losses/{id}/resolve`                                               | `funding_loss.resolve`                                 |
+| `POST Admin/payments/resync` (apply; each restored payment)                            | `payment.resync_restore`                               |
+| `POST Admin/payments/methods/backfill` (apply; each written payment)                   | `payment.method_backfill`                              |
+| `POST admin/wallet-pieces/backfill` (apply; each activated wallet)                     | `wallet.pieces_backfill`                               |
+| `POST Booking/refund/{id}` (admin or tin)                                              | `booking.refund` (credit, ledger id)                   |
+| `POST Booking/complete/{id}` (admin or tin: collects the reserve)                      | `booking.complete` (debit, ledger id)                  |
+| `POST Booking/complete-no-collect/{id}`                                                | `booking.complete_no_collect` (no money, reserve held) |
+| `POST Booking/revert/{id}` (admin or tin, `force` in details)                          | `booking.revert` (status only, no money)               |
+| `POST Booking/duplicate/{id}` (admin or tin: full refund)                              | `booking.duplicate` (credit, ledger id)                |
+| `POST Booking/recovery-expire` (each booking it ends)                                  | `booking.recovery_expire` (credit, ledger id)          |
+| `POST Booking/cancel/{id}` (admin for another user)                                    | `booking.cancel` (credit, ledger id)                   |
+| `POST Booking/terminate/{id}` (admin for another user)                                 | `booking.terminate` (credit refund + fee, ledger id)   |
+| `POST Booking/{userId}/purchase` (admin for another user)                              | `booking.purchase` (debit: reserve, ledger id)         |
+| `POST Booking/{id}/prioritize` (admin for another user)                                | `booking.prioritize` (debit fee, or `granted_free`)    |
+| `POST Cost`                                                                            | `pricing.cost.create` (amount = new base cost)         |
+| `POST Cost/policies`, `PUT Cost/policies/{id}`, `DELETE Cost/policies/{id}`            | `pricing.cost_policy.create / update / delete`         |
+| `POST Discount`, `PUT Discount/{id}`, `DELETE Discount/{id}`                           | `pricing.discount.create / update / delete`            |
+| `POST Booking/priority/settings`                                                       | `pricing.priority_settings.set`                        |
+| `POST Booking/priority/access/{userId}`, `DELETE Booking/priority/access/{userId}`     | `pricing.priority_access.add / remove`                 |
+| `POST Booking/ktmb-cost`                                                               | `pricing.ktmb_cost.set`                                |
+| `POST Booking/ktmb-fx`                                                                 | `pricing.ktmb_fx.set`                                  |
+| `POST User/{id}/roles/{role}`, `DELETE User/{id}/roles/{role}` (admin-granted roles)   | `pricing.extra_role.grant / remove`                    |
+
+Booking rows carry `walletId`, `userId`, `subjectKind = Booking` + `subjectId` (the booking), the booking amount, and
+`ledgerTransactionId` of the ledger row the action wrote. `details` has the booking slot (direction, date, time), the
+status it was in, and the priority fee that was returned with it (if any). The passenger is never recorded. The
+owner cancelling / terminating / buying / prioritizing their own booking is self-service and not recorded; an admin
+doing it for someone else, and every refund / complete / revert / duplicate / recovery-expire by an admin or tin, is.
+Tin completes and reverts bookings automatically, so those rows are written with `actorKind = tin`.
+
+Pricing rows carry the record the admin saved (`details`) and, for update / delete / priority settings, the values it
+replaced (`before.*`), so a change reads without the row before it. `subjectKind` is `Cost`, `CostPolicy`, `Discount`,
+`PrioritySettings`, `PriorityAccess`, `KtmbCost`, `KtmbFxRate` or `UserExtraRole` (admin-granted roles feed discount and priority targeting). Policy and discount names are admin labels; discount
+targets are user ids and role names. A request that changed nothing because its target does not exist (unknown id, user already allowlisted / already has the role, nothing to remove) writes no row. Saving an existing policy or discount with identical values is still an admin action and is recorded.
 
 Not audited, on purpose:
 
@@ -73,12 +103,10 @@ Notes:
 - Wallet-pieces backfill commits per wallet: if the audit write fails on one wallet, the wallets
   before it are already applied (and audited); a re-run reports them as `already-has-lots`.
 
-Not covered yet (lead / owner decision):
-
-- Booking endpoints that move wallet money when called by an admin or tin: `Booking/refund`,
-  `complete`, `complete-no-collect`, `revert`, `recovery-expire`, and admin-for-user
-  `cancel`, `terminate`, `purchase`, `prioritize`.
-- Pricing configuration: costs and cost policies, discounts, priority settings, KTMB cost / FX.
+Booking routes that are NOT audited, because no wallet money moves and nothing is relabelled: `buying`,
+`recovering`, `recover-revert`, `manual-intervention` (status moves of a booking that keeps its reserve),
+`ticket` (artefact repair), per-booking `ktmb-cost` / `ktmb-refund` (analysis facts about what KTMB charged, not
+configuration) and the reads. Not covered: invoice settings (partner terms, not customer pricing).
 
 ## Read API
 
@@ -107,7 +135,7 @@ Response (`AdminAuditPageRes`):
       "legId": "uuid?",
       "ledgerTransactionId": "uuid?",
       "subjectId": "uuid?",
-      "subjectKind": "Fee | WithdrawalSettings | FundingLoss | Payment | WithdrawalRefund | null",
+      "subjectKind": "Fee | WithdrawalSettings | FundingLoss | Payment | WithdrawalRefund | Booking | Cost | CostPolicy | Discount | PrioritySettings | PriorityAccess | KtmbCost | KtmbFxRate | UserExtraRole | null",
       "amount": 40.0,
       "fee": 1.0,
       "direction": "credit | debit | none",
@@ -119,3 +147,20 @@ Response (`AdminAuditPageRes`):
   "nextCursor": 41
 }
 ```
+
+## Related withdrawal and API follow-ups
+
+- **Manual complete emails the customer (legacy card refund).** `POST withdrawals/{id}/complete` on a legacy
+  `CardRefund` withdrawal (parked or pending) stamps `CardRefundEmailDueAt` in the completing transaction, exactly like
+  the automatic completion. After the commit the once-only claim runs and the email goes out; a failed email is
+  logged and never touches the money. The receipt lists one line per settled refund fragment (with its card), plus
+  ONE line, "Refund processed by our team" (no card, no Airwallex statement note), for whatever the admin paid by hand (the net minus the settled fragments). The lines always add up
+  to the net, to the cent; if they cannot, nothing is sent. A card withdrawal completed before this release has no
+  marker and is never emailed by any path.
+- **`mark-paid` belongs to the claim holder.** A leg claimed with `claim-manual` can only be marked paid by the admin
+  who claimed it. Anyone else gets `409 manual_claim_held`. There is no owner override: the holder releases the
+  claim first, and the next admin claims it themselves. (`release-manual` was already holder-only.)
+- **`Retry-After` is exposed by CORS** on every policy, so the browser can read it on a `429`.
+- **The minimum withdrawal is in the API.** `GET Withdrawal/settings/current` (and the `POST Withdrawal/settings`
+  response) and `GET Withdrawal/sources` carry `minWithdrawalAmount` (SGD, from `Withdrawal:MinWithdrawalAmount`).
+  It is a new field: clients that do not read it are unaffected.

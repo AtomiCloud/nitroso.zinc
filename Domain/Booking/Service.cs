@@ -1,4 +1,6 @@
+using System.Globalization;
 using CSharp_Result;
+using Domain.Audit;
 using Domain.Exceptions;
 using Domain.Timings;
 using Domain.Transaction;
@@ -23,7 +25,8 @@ public class BookingService(
   IPriorityAccessRepository priorityAccessRepo,
   IUserRepository userRepo,
   ILogger<BookingService> logger,
-  TimeProvider? timeProvider = null
+  TimeProvider? timeProvider = null,
+  IAdminAuditLog? audit = null
 ) : IBookingService
 {
   private TimeProvider Clock { get; } = timeProvider ?? TimeProvider.System;
@@ -99,9 +102,18 @@ public class BookingService(
               return walletRepo
                 .BookStart(x.Principal.Id, cost, new WalletMutation(ledger))
                 .NullToError(userId)
-                .ThenAwait(w => transactionRepo.Create(w.Id, ledger));
+                .ThenAwait(w => transactionRepo.Create(w.Id, ledger)
+                  .ThenAwait(t => repo.Create(userId, t.Id, record, breakdown)
+                    // an admin buying FOR a user reserves that user's money: audited in the same
+                    // transaction; the owner buying for themselves is self-service
+                    .ThenAwait(p => audit.Pass(p, new AdminAuditEntry
+                    {
+                      Type = AdminAuditTypes.BookingPurchase, Outcome = "purchased", WalletId = w.Id, UserId = userId,
+                      SubjectId = p.Id, SubjectKind = "Booking", LedgerTransactionId = t.Id, Amount = cost,
+                      Direction = AdminAuditDirections.Debit, StaffOnly = true, SelfServiceUserId = userId,
+                      Details = BookingDetails(record, null),
+                    }))));
             })
-            .ThenAwait(x => repo.Create(userId, x.Id, record, breakdown))
       )
       .DoAwait(DoType.Ignore, _ => cdcRepository.Add("create"));
   }
@@ -217,7 +229,7 @@ public class BookingService(
               return Task.FromResult((Result<int>)r);
             }
           )
-          .ThenAwait(_ =>
+          .ThenAwait(b =>
             repo.Update(
               null,
               id,
@@ -225,6 +237,10 @@ public class BookingService(
               null,
               null
             )
+            .NullToError(id.ToString())
+            // an admin or tin putting a stuck booking back into the queue: status only, no money moves
+            .ThenAwait(p => audit.Pass<BookingPrincipal?>(p, BookingAudit(b, AdminAuditTypes.BookingRevert, "reverted", AdminAuditDirections.None,
+              extra: new Dictionary<string, string?> { ["force"] = force ? "true" : "false" })))
           )
     );
   }
@@ -357,6 +373,7 @@ public class BookingService(
 
     var r = await this.DuplicateWhen(
       c.Id,
+      AdminAuditTypes.BookingRecoveryExpire,
       b =>
         b.Principal.Status.Status == BookStatus.Pending
         && b.Principal.Complete.BookingNumber == null
@@ -526,7 +543,7 @@ public class BookingService(
               )
               // deliberately NO BookEnd and NO transaction row: the reserve stays
               // held for manual settlement (per the admin's chosen resolution)
-              .ThenAwait(_ =>
+              .ThenAwait(b =>
                 repo.Update(
                   null,
                   id,
@@ -543,6 +560,10 @@ public class BookingService(
                     TicketNumber = ticketNo,
                   }
                 )
+                .NullToError(id.ToString())
+                // no money moves, but the admin knowingly leaves the held reserve to be settled by hand
+                .ThenAwait(p => audit.Pass(p, BookingAudit(b, AdminAuditTypes.BookingCompleteNoCollect, "completed_no_collect",
+                  AdminAuditDirections.None, extra: new Dictionary<string, string?> { ["reserveHeld"] = "true" })))
               )
               .NullToError(id.ToString())
               .ThenAwait(x => repo.Get(null, x.Id))
@@ -598,12 +619,13 @@ public class BookingService(
                   return Task.FromResult((Result<int>)r);
                 }
               )
-              // Settle and record the same ledger identity in this transaction.
+              // Settle and record the same ledger identity in this transaction, with its audit row.
               .ThenAwait(b =>
-                this.SettleBooking(
+                this.SettleAudited(
                   b,
                   transactionGenerator.CompleteBooking(b.Transaction.Record, b.Principal.Record),
-                  collect: true
+                  collect: true,
+                  AdminAuditTypes.BookingComplete, "completed", AdminAuditDirections.Debit
                 )
               )
               // Update booking
@@ -903,10 +925,12 @@ public class BookingService(
             // Restore this booking’s reserved slices and record the same ledger.
             .DoAwait(
               DoType.MapErrors,
-              b => this.SettleBooking(
+              b => this.SettleAudited(
                 b,
                 transactionGenerator.CancelBooking(b.Transaction.Record, b.Principal.Record),
-                collect: false
+                collect: false,
+                AdminAuditTypes.BookingCancel, "cancelled", AdminAuditDirections.Credit,
+                selfService: true
               )
             )
             // return the priority fee: the user backed out before delivery,
@@ -948,6 +972,7 @@ public class BookingService(
   public Task<Result<BookingPrincipal?>> Duplicate(Guid id) =>
     this.DuplicateWhen(
       id,
+      AdminAuditTypes.BookingDuplicate,
       b =>
         b.Principal.Status.Status
           is BookStatus.Recovering
@@ -960,6 +985,7 @@ public class BookingService(
   // the transaction against the freshly read booking
   private Task<Result<BookingPrincipal?>> DuplicateWhen(
     Guid id,
+    string auditType,
     Func<Booking, bool> allowed,
     string refusal
   )
@@ -992,10 +1018,11 @@ public class BookingService(
             // Restore this booking’s reserved slices and record the same ledger.
             .DoAwait(
               DoType.MapErrors,
-              b => this.SettleBooking(
+              b => this.SettleAudited(
                 b,
                 transactionGenerator.DuplicateBooking(b.Transaction.Record, b.Principal.Record),
-                collect: false
+                collect: false,
+                auditType, auditType == AdminAuditTypes.BookingRecoveryExpire ? "expired" : "duplicate", AdminAuditDirections.Credit
               )
             )
             // return the priority fee: no ticket was delivered by us, so the
@@ -1103,7 +1130,9 @@ public class BookingService(
                 return walletRepo
                   .Deposit(t.Booking.Wallet.Id, t.Refund, new WalletMutation(ledger))
                   .NullToError(t.Booking.Wallet.Id.ToString())
-                  .ThenAwait(_ => transactionRepo.Create(t.Booking.Wallet.Id, ledger));
+                  .ThenAwait(_ => transactionRepo.Create(t.Booking.Wallet.Id, ledger))
+                  .ThenAwait(tx => audit.Pass(tx, BookingAudit(t.Booking, AdminAuditTypes.BookingTerminate, "terminated",
+                    AdminAuditDirections.Credit, ledgerId: tx.Id, amount: t.Refund, fee: t.Fee, selfService: true)));
               }
             )
             // update the booking
@@ -1168,10 +1197,11 @@ public class BookingService(
             // Restore this booking’s reserved slices and record the same ledger.
             .DoAwait(
               DoType.MapErrors,
-              b => this.SettleBooking(
+              b => this.SettleAudited(
                 b,
                 transactionGenerator.RefundBooking(b.Transaction.Record, b.Principal.Record),
-                collect: false
+                collect: false,
+                AdminAuditTypes.BookingRefund, "refunded", AdminAuditDirections.Credit
               )
             )
             // return the priority fee: zinc failed to secure the ticket, so
@@ -1227,6 +1257,52 @@ public class BookingService(
     return repo.Count(dateNow, timeNow, query.Date, query.Direction);
   }
 
+  // ---- admin money audit (!A162 coverage): an admin or tin acting on a booking leaves one row, written in
+  // the action's own transaction; the owner acting on their own booking is self-service (not recorded).
+  private static IReadOnlyDictionary<string, string?> BookingDetails(BookingRecord r, Booking? b)
+  {
+    var d = new Dictionary<string, string?>
+    {
+      ["trainDirection"] = r.Direction.ToString(),
+      ["date"] = r.Date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+      ["time"] = r.Time.ToString("HH:mm", CultureInfo.InvariantCulture),
+    };
+    if (b != null)
+    {
+      d["statusBefore"] = b.Principal.Status.Status.ToString();
+      if (b.Principal.Priority && b.Principal.PriorityFee is > 0)
+        d["priorityFee"] = AdminAuditEntry.Money(b.Principal.PriorityFee.Value);
+    }
+    return d;
+  }
+
+  private static AdminAuditEntry BookingAudit(
+    Booking b, string type, string outcome, string direction, Guid? ledgerId = null, decimal? amount = null,
+    decimal? fee = null, bool selfService = false, IReadOnlyDictionary<string, string?>? extra = null)
+  {
+    var details = new Dictionary<string, string?>(BookingDetails(b.Principal.Record, b));
+    foreach (var (k, v) in extra ?? new Dictionary<string, string?>()) details[k] = v;
+    return new AdminAuditEntry
+    {
+      Type = type, Outcome = outcome, WalletId = b.Wallet.Id, UserId = b.Principal.UserId,
+      SubjectId = b.Principal.Id, SubjectKind = "Booking", LedgerTransactionId = ledgerId,
+      Amount = amount ?? b.Transaction.Record.Amount, Fee = fee, Direction = direction, Details = details,
+      StaffOnly = true, SelfServiceUserId = selfService ? b.Principal.UserId : null,
+    };
+  }
+
+  // SettleBooking, then its audit row (the ledger row it just wrote is the one the audit row points at)
+  private async Task<Result<TransactionPrincipal>> SettleAudited(
+    Booking b, TransactionRecord generated, bool collect, string type, string outcome, string direction,
+    bool selfService = false)
+  {
+    var settled = await this.SettleBooking(b, generated, collect);
+    if (settled.IsFailure()) return settled;
+    var recorded = await audit.RecordOrSkip(BookingAudit(b, type, outcome, direction,
+      ledgerId: settled.SuccessOrDefault().Id, selfService: selfService));
+    return recorded.IsFailure() ? recorded.FailureOrDefault()! : settled;
+  }
+
   // Every settlement carries the original hold and actual booking identity.
   private Task<Result<TransactionPrincipal>> SettleBooking(
     Booking b,
@@ -1246,7 +1322,7 @@ public class BookingService(
       .ThenAwait(_ => transactionRepo.Create(b.Wallet.Id, ledger));
   }
 
-  private Task<Result<int>> ChargePriorityFee(Booking b, decimal fee)
+  private Task<Result<Guid>> ChargePriorityFee(Booking b, decimal fee)
   {
     var ledger = transactionGenerator.PriorityFeeCharge(fee, b.Principal.Record) with
     {
@@ -1256,7 +1332,7 @@ public class BookingService(
       .Collect(b.Wallet.Id, fee, new WalletMutation(ledger))
       .NullToError(b.Wallet.Id.ToString())
       .ThenAwait(_ => transactionRepo.Create(b.Wallet.Id, ledger))
-      .Then(_ => 0, Errors.MapNone);
+      .Then(t => t.Id, Errors.MapNone);
   }
 
   // Returns the priority-fee snapshot to Usable with a ledger row. Runs inside
@@ -1540,13 +1616,23 @@ public class BookingService(
             // books neither — a "SGD 0.00 charged" row would contradict the
             // fee being disabled/waived). On the booking-scoped path an
             // eligible answer always carries a concrete fee.
-            .DoAwait(
-              DoType.MapErrors,
-              t =>
-                t.e.Fee > 0
-                  ? this.ChargePriorityFee(t.b, t.e.Fee.Value)
-                  : Task.FromResult((Result<int>)0)
-            )
+            .ThenAwait(async t =>
+            {
+              Guid? ledgerId = null;
+              if (t.e.Fee > 0)
+              {
+                var charged = await this.ChargePriorityFee(t.b, t.e.Fee.Value);
+                if (charged.IsFailure())
+                  return (Result<(Booking b, PriorityEligibility e)>)charged.FailureOrDefault()!;
+                ledgerId = charged.SuccessOrDefault();
+              }
+              // an admin boosting someone else's booking spends that user's money (or grants a free boost):
+              // audited in this transaction; the owner prioritizing their own booking is self-service
+              return await audit.Pass(t, BookingAudit(t.b, AdminAuditTypes.BookingPrioritize, t.e.Fee > 0 ? "charged" : "granted_free",
+                t.e.Fee > 0 ? AdminAuditDirections.Debit : AdminAuditDirections.None, ledgerId: ledgerId,
+                amount: t.e.Fee ?? 0m, selfService: true,
+                extra: new Dictionary<string, string?> { ["policy"] = t.e.PolicyName }));
+            })
             // flag the booking + snapshot the charged fee for the refund
             // path; a FREE boost snapshots null (nothing was charged, so
             // there is nothing to refund — the refund path must stay silent).

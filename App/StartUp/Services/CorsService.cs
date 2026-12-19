@@ -41,6 +41,13 @@ public static class CorsService
       builder.WithHeaders(headers);
   }
 
+  // A browser app (argon) can only read response headers the policy exposes. Retry-After is how a
+  // 429 (customer rate limit) says when to come back, so it is exposed on every policy.
+  public const string RetryAfterHeader = "Retry-After";
+
+  private static void AddExposedHeaders(this CorsPolicyBuilder builder) =>
+    builder.WithExposedHeaders(RetryAfterHeader);
+
   private static void AddMethods(this CorsPolicyBuilder builder, string[]? methods)
   {
     if (methods == null)
@@ -57,6 +64,7 @@ public static class CorsService
       {
         build.AddPreflightMaxAge(config.PreflightMaxAge);
         build.AddHeaders(config.Headers);
+        build.AddExposedHeaders();
         build.AddMethods(config.Methods);
         build.AddOrigins(config.Origins);
         build.AddSupportCredentials(config.SupportCredentials);

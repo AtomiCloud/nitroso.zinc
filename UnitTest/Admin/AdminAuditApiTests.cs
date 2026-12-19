@@ -15,7 +15,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 
 namespace UnitTest.Admin;
 
-// GET api/v1/admin/audit: OWNER only (!A174) — the OnlyAdmin policy plus an owner role check, like
+// GET api/v1/admin/audit: OWNER only (!A174) — the OnlyAdmin policy (plus an inner owner role check), like
 // Withdrawal/export — and read-only (no write, update or delete endpoint exists).
 public class AdminAuditApiTests
 {
@@ -107,7 +107,7 @@ public class AdminAuditApiTests
       .Where(m => m.GetCustomAttributes<HttpMethodAttribute>().Any()).ToArray();
     actions.Should().ContainSingle();
     actions[0].GetCustomAttributes<HttpMethodAttribute>().SelectMany(a => a.HttpMethods).Should().Equal("GET");
-    actions[0].GetCustomAttribute<AuthorizeAttribute>()!.Policy.Should().Be(AuthPolicies.OnlyAdmin);
+    actions[0].GetCustomAttribute<AuthorizeAttribute>()!.Policy.Should().Be(AuthPolicies.OnlyOwner);
     typeof(AdminAuditController).GetCustomAttribute<RouteAttribute>()!.Template.Should().Be("api/v{version:apiVersion}/admin/audit");
     typeof(IAdminAuditLog).GetMethods().Select(m => m.Name).Should().BeEquivalentTo(["Record", "Search"], "no update or delete exists");
   }

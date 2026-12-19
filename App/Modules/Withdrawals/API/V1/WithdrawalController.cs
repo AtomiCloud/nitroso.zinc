@@ -146,7 +146,7 @@ public partial class WithdrawalController(
   //
   // The owner role is matched case-insensitively (Descope role casing is not
   // guaranteed); a missing role surfaces as the normal 403 domain problem.
-  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpGet("export")]
+  [Authorize(Policy = AuthPolicies.OnlyOwner), HttpGet("export")]
   [ProducesResponseType<string>(StatusCodes.Status200OK, "text/csv")]
   public async Task<ActionResult> Export([FromQuery] ExportWithdrawalQuery query)
   {
@@ -219,7 +219,7 @@ public partial class WithdrawalController(
   //
   // Same two gates as Export, for the same reason: this walks the whole
   // withdrawal ledger of every affected user.
-  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpGet("reconcile-refunds")]
+  [Authorize(Policy = AuthPolicies.OnlyOwner), HttpGet("reconcile-refunds")]
   public async Task<ActionResult<RefundReconciliationRes>> ReconcileRefundsReport(
     [FromQuery] ReconcileRefundsQuery query,
     [FromServices] ReconcileRefundsQueryValidator validator,
@@ -242,7 +242,7 @@ public partial class WithdrawalController(
   // match is re-derived from fresh gateway and database state inside the
   // runner, so this cannot be steered toward an assignment phase 1 would not
   // have offered. Idempotent: a refund that already has a fragment is skipped.
-  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("reconcile-refunds")]
+  [Authorize(Policy = AuthPolicies.OnlyOwner), HttpPost("reconcile-refunds")]
   public async Task<ActionResult<RefundReconciliationApplyRes>> ReconcileRefundsApply(
     [FromQuery] ReconcileRefundsQuery query,
     [FromServices] ReconcileRefundsQueryValidator validator,

@@ -75,9 +75,9 @@ public static class AdminAuditMapper
   };
 }
 
-// The append-only trail of admin money actions (!A162), newest first. OWNER only (!A174): the OnlyAdmin
-// policy keeps customer JWTs and tin's M2M token out of the action body, and the owner check narrows it to
-// owners (same two gates as Withdrawal/export and reconcile-refunds). There is no write, update or delete
+// The append-only trail of admin money actions (!A162), newest first. OWNER only (!A174): the OnlyOwner
+// policy (JWT owner or a zinc owner grant) keeps admins, customers and tin out; the inner owner check is
+// defence in depth (same gates as Withdrawal/export and reconcile-refunds). There is no write, update or delete
 // endpoint: rows are written only inside the audited actions, and the table refuses UPDATE / DELETE.
 [ApiVersion(1.0)]
 [ApiController]
@@ -85,7 +85,7 @@ public static class AdminAuditMapper
 [Route("api/v{version:apiVersion}/admin/audit")]
 public class AdminAuditController(IAdminAuditLog audit, IAuthHelper h) : AtomiControllerBase(h)
 {
-  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpGet]
+  [Authorize(Policy = AuthPolicies.OnlyOwner), HttpGet]
   public async Task<ActionResult<AdminAuditPageRes>> Search([FromQuery] AdminAuditQueryReq query)
   {
     var x = await this.GuardRoleIgnoreCaseAsync(AuthRoles.Owner)

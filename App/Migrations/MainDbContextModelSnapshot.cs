@@ -1088,6 +1088,90 @@ namespace App.Migrations
                     b.ToTable("WebhookEvents");
                 });
 
+            modelBuilder.Entity("App.Modules.Roles.Data.RoleSightingData", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("LastSeenAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Role")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<string>("UserId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("UserId", "Role")
+                        .IsUnique();
+
+                    b.ToTable("RoleSightings", t =>
+                        {
+                            t.HasCheckConstraint("CK_RoleSightings_Role", "\"Role\" IN ('admin', 'owner')");
+                        });
+                });
+
+            modelBuilder.Entity("App.Modules.Roles.Data.UserRoleGrantData", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("GrantedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("GrantedBy")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("Reason")
+                        .HasMaxLength(1024)
+                        .HasColumnType("character varying(1024)");
+
+                    b.Property<string>("RevokeReason")
+                        .HasMaxLength(1024)
+                        .HasColumnType("character varying(1024)");
+
+                    b.Property<DateTime?>("RevokedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("RevokedBy")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("Role")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<string>("UserId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("UserId");
+
+                    b.HasIndex("UserId", "Role")
+                        .IsUnique()
+                        .HasDatabaseName("IX_UserRoleGrants_Active")
+                        .HasFilter("\"RevokedAt\" IS NULL");
+
+                    b.ToTable("UserRoleGrants", t =>
+                        {
+                            t.HasCheckConstraint("CK_UserRoleGrants_Role", "\"Role\" IN ('admin', 'owner')");
+                        });
+                });
+
             modelBuilder.Entity("App.Modules.Schedules.Data.ScheduleData", b =>
                 {
                     b.Property<DateOnly>("Date")

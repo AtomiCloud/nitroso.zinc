@@ -10,6 +10,7 @@ using App.Modules.Passengers.Data;
 using App.Modules.Payments;
 using App.Modules.Payments.Airwallex;
 using App.Modules.Payments.Data;
+using App.Modules.Roles.Data;
 using App.Modules.Schedules.Data;
 using App.Modules.System;
 using App.Modules.Timings.Data;
@@ -31,6 +32,7 @@ using Domain.Invoice;
 using Domain.Milestone;
 using Domain.Passenger;
 using Domain.Payment;
+using Domain.Roles;
 using Domain.Schedule;
 using Domain.Timings;
 using Domain.Transaction;
@@ -52,6 +54,9 @@ public static class DomainServices
     s.AddScoped<IUserWipeService, UserWipeService>().AutoTrace<IUserWipeService>();
 
     s.AddScoped<IUserRepository, UserRepository>().AutoTrace<IUserRepository>();
+
+    // zinc-managed staff roles (!A174)
+    s.AddScoped<IRoleGrantRepository, RoleGrantRepository>().AutoTrace<IRoleGrantRepository>();
 
     s.AddScoped<IPartnerEconomicsRepository, PartnerEconomicsRepository>()
       .AutoTrace<IPartnerEconomicsRepository>();

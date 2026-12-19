@@ -580,12 +580,20 @@ public class WithdrawalExporterTests
       // this harness has to declare an equivalent one or the middleware throws
       // "policy not found" before it ever evaluates the endpoint. Same shape as
       // the config: all of ["admin"] on the roles claim.
+      // Export is OnlyOwner (!A174); in production the claims transformation adds the canonical
+      // "owner" role for any casing, mirrored here by a case-insensitive assertion.
       .AddAuthorization(opt =>
+      {
         opt.AddPolicy(
           AuthPolicies.OnlyAdmin,
           pb => pb.RequireAssertion(ctx => ctx.User.HasClaim(AuthRoles.Field, AuthRoles.Admin))
-        )
-      )
+        );
+        opt.AddPolicy(
+          AuthPolicies.OnlyOwner,
+          pb => pb.RequireAssertion(ctx => ctx.User.HasClaim(c =>
+            c.Type == AuthRoles.Field && c.Value.Equals(AuthRoles.Owner, StringComparison.OrdinalIgnoreCase)))
+        );
+      })
       .AddAuthentication(TestAuthenticationScheme.Name)
       .AddScheme<TestAuthenticationOptions, TestAuthenticationScheme>(
         TestAuthenticationScheme.Name,

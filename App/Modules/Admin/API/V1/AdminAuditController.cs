@@ -17,6 +17,8 @@ public record AdminAuditQueryReq
   public Guid? WalletId { get; init; }
   public Guid? WithdrawalId { get; init; }
   public string? ActorId { get; init; }
+  // comma-separated exact event types, e.g. "wallet.admin_inflow,wallet.promo" (max 100, each <= 64 chars)
+  public string? Types { get; init; }
   // inclusive lower / exclusive upper bound on OccurredAt (UTC)
   public DateTime? From { get; init; }
   public DateTime? To { get; init; }
@@ -68,10 +70,20 @@ public static class AdminAuditMapper
     _ => DateTime.SpecifyKind(value!.Value, DateTimeKind.Utc),
   };
 
+  public const int MaxTypes = 100;
+  public const int MaxTypeLength = 64;
+
+  // trimmed, empty entries dropped, de-duplicated (first spelling kept, case-sensitive: types are exact)
+  public static IReadOnlyList<string> ParseTypes(string? types) =>
+    string.IsNullOrWhiteSpace(types)
+      ? []
+      : types.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Distinct(StringComparer.Ordinal).ToArray();
+
   public static AdminAuditQuery ToDomain(this AdminAuditQueryReq q) => new()
   {
     WalletId = q.WalletId, WithdrawalId = q.WithdrawalId, ActorId = q.ActorId,
     From = Utc(q.From), To = Utc(q.To), Cursor = q.Cursor, Limit = q.Limit ?? 50,
+    Types = ParseTypes(q.Types) is { Count: > 0 } t ? t : null,
   };
 }
 
@@ -102,6 +114,9 @@ public class AdminAuditController(IAdminAuditLog audit, IAuthHelper h) : AtomiCo
     if (q.Cursor is <= 0) errors["Cursor"] = ["Cursor must be a positive number from a previous page"];
     if (q.From != null && q.To != null && q.From >= q.To) errors["From"] = ["From must be before To"];
     if (q.ActorId is { Length: > 256 }) errors["ActorId"] = ["ActorId is too long"];
+    var types = AdminAuditMapper.ParseTypes(q.Types);
+    if (types.Count > AdminAuditMapper.MaxTypes) errors["Types"] = [$"Types can list at most {AdminAuditMapper.MaxTypes} event types"];
+    else if (types.Any(t => t.Length > AdminAuditMapper.MaxTypeLength)) errors["Types"] = [$"Each type must be at most {AdminAuditMapper.MaxTypeLength} characters"];
     return errors.Count == 0 ? q : new ValidationError("Invalid AdminAuditQuery", errors).ToException();
   }
 }

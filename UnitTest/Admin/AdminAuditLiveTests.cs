@@ -369,4 +369,48 @@ public class AdminAuditLiveTests(WalletPiecesLivePostgres postgres)
     (await log.Search(new AdminAuditQuery { WithdrawalId = Guid.NewGuid() })).Get().Items.Should().BeEmpty();
     first.Items[0].Details.Should().NotBeNull();
   }
+
+  [LocalPostgresFact]
+  public async Task Search_types_filter_is_exact_combines_with_other_filters_and_pages_before_the_limit()
+  {
+    var (wallet, user) = await kit.NewWallet();
+    var (otherWallet, otherUser) = await kit.NewWallet();
+    // newest first: out(1.5), in(4), out(3), in(2), in(1) on `wallet`; one inflow on the other wallet
+    var steps = new (string Kind, decimal Amount)[] { ("in", 1), ("in", 2), ("out", 3), ("in", 4), ("out", 1.5m) };
+    foreach (var (kind, amount) in steps)
+    {
+      await using var db = pg.Context();
+      var svc = Admin(db, AdminAuditKit.Log(db, new TestAuditActor()));
+      (await (kind == "in" ? svc.TransferIn(user, amount, $"credit {amount}") : svc.TransferOut(user, amount, $"debit {amount}")))
+        .IsSuccess().Should().BeTrue();
+    }
+    await using (var db = pg.Context())
+      (await Admin(db, AdminAuditKit.Log(db, new TestAuditActor())).TransferIn(otherUser, 9, "other")).IsSuccess().Should().BeTrue();
+
+    await using var read = pg.Context();
+    var log = AdminAuditKit.Log(read, new TestAuditActor());
+    async Task<AdminAuditPage> Search(AdminAuditQuery q) => (await log.Search(q)).Get();
+
+    (await Search(new AdminAuditQuery { WalletId = wallet, Types = [AdminAuditTypes.WalletAdminInflow] })).Items
+      .Select(x => x.Amount).Should().Equal(4m, 2m, 1m);
+    (await Search(new AdminAuditQuery { WalletId = wallet, Types = [AdminAuditTypes.WalletAdminInflow, AdminAuditTypes.WalletAdminOutflow] })).Items
+      .Should().HaveCount(5);
+    (await Search(new AdminAuditQuery { WalletId = wallet, Types = ["wallet.nope"] })).Items.Should().BeEmpty();
+    // exact, not a prefix or case-insensitive match
+    (await Search(new AdminAuditQuery { WalletId = wallet, Types = ["wallet", "WALLET.ADMIN_INFLOW"] })).Items.Should().BeEmpty();
+    // AND with the wallet filter: the other wallet's inflow is not in it
+    (await Search(new AdminAuditQuery { WalletId = otherWallet, Types = [AdminAuditTypes.WalletAdminInflow] })).Items
+      .Select(x => x.Amount).Should().Equal(9m);
+    (await Search(new AdminAuditQuery { WalletId = otherWallet, Types = [AdminAuditTypes.WalletAdminOutflow] })).Items.Should().BeEmpty();
+    // empty / null list = no filter
+    (await Search(new AdminAuditQuery { WalletId = wallet, Types = [] })).Items.Should().HaveCount(5);
+
+    // keyset paging: the filter applies before the limit, so a page is full of matches only
+    var first = await Search(new AdminAuditQuery { WalletId = wallet, Types = [AdminAuditTypes.WalletAdminInflow], Limit = 2 });
+    first.Items.Select(x => x.Amount).Should().Equal(4m, 2m);
+    first.NextCursor.Should().NotBeNull();
+    var second = await Search(new AdminAuditQuery { WalletId = wallet, Types = [AdminAuditTypes.WalletAdminInflow], Limit = 2, Cursor = first.NextCursor });
+    second.Items.Select(x => x.Amount).Should().Equal(1m);
+    second.NextCursor.Should().BeNull();
+  }
 }

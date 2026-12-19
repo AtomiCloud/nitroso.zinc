@@ -112,9 +112,13 @@ configuration) and the reads. Not covered: invoice settings (partner terms, not 
 
 ## Read API
 
-`GET /api/v1/admin/audit?walletId=&withdrawalId=&actorId=&from=&to=&cursor=&limit=`
+`GET /api/v1/admin/audit?walletId=&withdrawalId=&actorId=&types=&from=&to=&cursor=&limit=`
 
 - Owner only: `OnlyAdmin` policy plus the `owner` role (case-insensitive). A plain admin gets 403.
+- `types` is an optional comma-separated list of EXACT event types (e.g. `wallet.admin_inflow,wallet.promo`;
+  no prefix or case-insensitive match). Entries are trimmed, empty ones ignored and duplicates dropped; at most 100
+  entries, each up to 64 chars (else 400). Omitted or empty = every type. It combines with the other filters by AND
+  and applies before `limit`, so paging with `cursor` / `nextCursor` returns full pages of matches only.
 - Newest first. `limit` 1..200 (default 50). Pass `nextCursor` back as `cursor` for the next page.
 - `from` is inclusive, `to` exclusive (UTC).
 

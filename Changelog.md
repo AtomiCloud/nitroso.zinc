@@ -1,3 +1,10 @@
+## [1.91.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.90.0...v1.91.0) (2026-12-19)
+
+
+### ✨ Features ✨
+
+* owner vs admin staff roles managed inside zinc ([#114](https://github.com/AtomiCloud/nitroso.zinc/issues/114)) ([c799592](https://github.com/AtomiCloud/nitroso.zinc/commit/c7995928dd6a8e327d6bb700bd3e98d2f0f96f0a))
+
 ## [1.90.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.89.0...v1.90.0) (2026-12-19)
 
 

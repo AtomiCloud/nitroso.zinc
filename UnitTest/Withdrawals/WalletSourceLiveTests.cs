@@ -1,5 +1,6 @@
 using Domain.Withdrawal;
 using Domain.Withdrawal.Pieces;
+using Microsoft.EntityFrameworkCore;
 using UnitTest.Wallets;
 
 namespace UnitTest.Withdrawals;
@@ -69,5 +70,23 @@ public class WalletSourceLiveTests(WalletPiecesLivePostgres postgres)
     var visa = view.Sources[1];
     visa.AvailableUntil.Should().Be(visa.FirstTopUpAt!.Value.AddDays(177), "the earliest top-up's refund window closes first");
     visa.LastTopUpAt.Should().BeAfter(visa.FirstTopUpAt.Value);
+  }
+
+  [LocalPostgresFact]
+  public async Task A_pending_withdrawal_stored_under_an_old_per_token_key_still_approves_to_its_own_intent()
+  {
+    var rig = await NewRig();
+    var a = await rig.Card(5m, method: "googlepay", last4: "2267", fingerprint: "tok_2267");
+    var p = await rig.CreateSource(GPayVisa, 5m);
+    // as if created before this change: the old per-token key and the token's last4
+    await using (var raw = pg.Context())
+      await raw.Database.ExecuteSqlInterpolatedAsync(
+        $"UPDATE \"Withdrawals\" SET \"SourceKey\" = {"card:tok_2267"}, \"SourceCardLast4\" = {"2267"} WHERE \"Id\" = {p.Id}");
+    (await rig.Read(p.Id)).Source!.Key.Should().Be("card:tok_2267");
+
+    await rig.ApproveOk(p.Id);
+    rig.Gateway.RefundCalls.Select(r => r.PaymentIntentId).Should().Equal(a.Intent);
+    (await rig.Read(p.Id)).Source!.Key.Should().Be("card:tok_2267", "approve never re-keys a stored withdrawal");
+    await kit.AssertInvariant(rig.Wallet);
   }
 }

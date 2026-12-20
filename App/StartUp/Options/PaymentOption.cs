@@ -10,11 +10,27 @@ public class PaymentOption
 
   // The smallest top-up (payment intent) a customer can create, in SGD. Default 5.00 keeps
   // production as it always was; staging lowers it (radon values.<landscape>.yaml) so live
-  // tests on the shared Airwallex account cost cents. Must stay at or above what Airwallex
-  // itself accepts for every method on the hosted page (cards, Google/Apple Pay, PayNow).
+  // tests on the shared Airwallex account cost less. This is the hard server minimum.
   // Exposed read-only to clients by GET Payment/limits so the Top up sheet agrees with it.
   [Range(0.01, 999.99)]
   public decimal MinDepositAmount { get; set; } = 5.00m;
+
+  // Hosted checkout method minimums, advertised to the UI. Null inherits the hard
+  // minimum. Card includes Google Pay and Apple Pay. The HPP methods parameter is
+  // browser-controlled; these are NOT server-side per-method enforcement.
+  [Range(0.01, 999.99)]
+  public decimal? MinDepositAmountCard { get; set; }
+
+  [Range(0.01, 999.99)]
+  public decimal? MinDepositAmountPayNow { get; set; }
+
+  public decimal CardMinimum() => this.MinDepositAmountCard ?? this.MinDepositAmount;
+
+  public decimal PayNowMinimum() => this.MinDepositAmountPayNow ?? this.MinDepositAmount;
+
+  public bool HasValidMethodMinimums() =>
+    IsValidMinDeposit(this.CardMinimum()) && IsValidMinDeposit(this.PayNowMinimum())
+    && this.CardMinimum() >= this.MinDepositAmount && this.PayNowMinimum() >= this.MinDepositAmount;
 
   // whole cents, at most 999.99 (CreatePaymentReqValidator caps an amount at PrecisionScale(5, 2))
   public static bool IsValidMinDeposit(decimal min) =>

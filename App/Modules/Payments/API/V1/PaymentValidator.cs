@@ -43,14 +43,17 @@ public class GatewayFeeSyncQueryReqValidator : AbstractValidator<GatewayFeeSyncQ
 public class CreatePaymentReqValidator : AbstractValidator<CreatePaymentReq>
 {
   // without options (tests, old call sites): the historical S$5.00 minimum
-  public CreatePaymentReqValidator() : this(new PaymentOption().MinDepositAmount) { }
+  public CreatePaymentReqValidator() : this(new PaymentOption()) { }
 
   // DI picks this one: Payment:MinDepositAmount (default 5.00; staging lowers it)
-  public CreatePaymentReqValidator(IOptions<PaymentOption> options) : this(options.Value.MinDepositAmount) { }
+  public CreatePaymentReqValidator(IOptions<PaymentOption> options) : this(options.Value) { }
 
-  private CreatePaymentReqValidator(decimal minDeposit)
+  private CreatePaymentReqValidator(PaymentOption options)
   {
+    var minDeposit = options.MinDepositAmount;
     this.MinDeposit = minDeposit;
+    this.MinDepositCard = options.CardMinimum();
+    this.MinDepositPayNow = options.PayNowMinimum();
     this.RuleFor(x => x.Currency).NotNull().ValidEnum(["SGD"]);
 
     this.RuleFor(x => x.Amount).NotNull()
@@ -60,4 +63,6 @@ public class CreatePaymentReqValidator : AbstractValidator<CreatePaymentReq>
   }
 
   public decimal MinDeposit { get; }
+  public decimal MinDepositCard { get; }
+  public decimal MinDepositPayNow { get; }
 }

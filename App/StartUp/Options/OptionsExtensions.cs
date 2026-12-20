@@ -158,6 +158,10 @@ public static class OptionsExtensions
       .Validate(
         payment => PaymentOption.IsValidMinDeposit(payment.MinDepositAmount),
         "Payment:MinDepositAmount must be whole cents between 0.01 and 999.99"
+      )
+      .Validate(
+        payment => payment.HasValidMethodMinimums(),
+        "Payment method minimums must be whole cents between MinDepositAmount and 999.99"
       );
 
     // Register Terminator Options

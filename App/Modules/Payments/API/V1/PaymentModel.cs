@@ -84,6 +84,11 @@ public record CapturedPaymentRes(
   string Status
 );
 
-// GET Payment/limits: the top-up limits in effect (Payment:MinDepositAmount, SGD), so the
-// Top up sheet need not hard-code them. Any signed-in caller may read it.
-public record PaymentLimitsRes(decimal MinDepositAmount, string Currency);
+// GET Payment/limits: the hard API minimum plus advertised hosted method minimums.
+// The hosted checkout's method filter is browser-controlled, not server enforcement.
+public record PaymentLimitsRes(
+  decimal MinDepositAmount,
+  string Currency,
+  decimal MinDepositAmountCard,
+  decimal MinDepositAmountPayNow
+);

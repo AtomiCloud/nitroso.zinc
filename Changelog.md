@@ -1,3 +1,16 @@
+## [1.99.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.98.1...v1.99.0) (2026-12-20)
+
+
+### ✨ Features ✨
+
+* **withdrawals:** back to card, one choice over every card source ([a70ffeb](https://github.com/AtomiCloud/nitroso.zinc/commit/a70ffeb444c073b198df9298b24bc013f5818de7))
+
+
+### 🐛 Bug Fixes 🐛
+
+* **withdrawals:** name wallet refunds by wallet in emails and ledger ([a7416da](https://github.com/AtomiCloud/nitroso.zinc/commit/a7416da6e399501d303259aa5398a2f6c3139751)), closes [#125](https://github.com/AtomiCloud/nitroso.zinc/issues/125)
+* **withdrawals:** older wallet legs take their wallet from the source ([f1ae25c](https://github.com/AtomiCloud/nitroso.zinc/commit/f1ae25c8870c6b3a5311996e4a29da71084f1d68)), closes [#125](https://github.com/AtomiCloud/nitroso.zinc/issues/125)
+
 ## [1.98.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.98.0...v1.98.1) (2026-12-20)
 
 

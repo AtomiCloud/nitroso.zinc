@@ -1,6 +1,7 @@
 using Domain;
 using Domain.Withdrawal;
 using Domain.Withdrawal.Pieces;
+using FeeSpecRes = App.Modules.Fees.API.V1.FeeSpecRes;
 
 namespace App.Modules.Withdrawals.API.V1;
 
@@ -8,7 +9,8 @@ namespace App.Modules.Withdrawals.API.V1;
 // docs/withdrawal-pieces-api.md: camelCase, money rounded half-even to 2dp,
 // timestamps UTC at whole seconds.
 
-public record FeeSpecRes(decimal Percentage, decimal FlatAmount, decimal? Cap);
+// Same wire shape as the Fees module's FeeSpecRes; reuse it so Swagger has one "FeeSpecRes" schema
+// (two records with the same name made /swagger/v1/swagger.json fail with a schemaId clash).
 
 public record PieceCardRes(string? Brand, string? Last4);
 

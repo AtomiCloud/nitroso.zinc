@@ -204,7 +204,7 @@ public partial class WithdrawalLegService(
         Id = Guid.NewGuid(), WithdrawalId = id, Rail = WithdrawalLegRail.Card,
         Gross = c.Gross, Fee = c.Fee, Net = c.Net, AbsorbedByFee = c.AbsorbedByFee,
         Status = c.AbsorbedByFee ? WithdrawalLegStatus.Skipped : WithdrawalLegStatus.Pending,
-        Verified = c.Verified, Card = c.Card, Slices = [Slice(c.LotId, c.Gross) with { Fee = c.Fee }],
+        Verified = c.Verified, Card = c.Card, CardVia = c.Via, Slices = [Slice(c.LotId, c.Gross) with { Fee = c.Fee }],
       }).ToList();
       if (q.PayNowLeg is { } pn)
       {

@@ -135,7 +135,7 @@ public class WithdrawalPiecesApiTests
     var (c, svc) = World();
     var json = Json(OkValue(await c.Sources(null, svc, On)));
 
-    Keys(json).Should().Equal("syncedAt", "verified", "feeSpec", "sources", "minWithdrawalAmount");
+    Keys(json).Should().Equal("syncedAt", "verified", "feeSpec", "sources", "minWithdrawalAmount", "allCards"); // allCards is additive
     json.GetProperty("minWithdrawalAmount").GetDecimal().Should().Be(1m, "the configured minimum is exposed so clients do not hard-code it");
     json.GetProperty("verified").GetBoolean().Should().BeTrue();
     var sources = json.GetProperty("sources").EnumerateArray().ToArray();
@@ -166,6 +166,31 @@ public class WithdrawalPiecesApiTests
     payNow.GetProperty("topUpCount").ValueKind.Should().Be(JsonValueKind.Null);
     payNow.GetProperty("afterAvailableUntil").ValueKind.Should().Be(JsonValueKind.Null);
     payNow.GetProperty("reasons").EnumerateArray().Select(r => r.GetString()).Should().Equal("paynow_deposit");
+    // "Back to card": every card source together, kept out of "sources" (old clients list those as boxes)
+    var all = json.GetProperty("allCards");
+    Keys(all).Should().Equal("key", "kind", "card", "available", "verified", "availableUntil", "reasons", "firstTopUpAt", "lastTopUpAt",
+      "via", "topUpCount", "afterAvailableUntil");
+    (all.GetProperty("key").GetString(), all.GetProperty("kind").GetString()).Should().Be(("card", "card"));
+    all.GetProperty("card").GetProperty("last4").ValueKind.Should().Be(JsonValueKind.Null);
+    all.GetProperty("available").GetDecimal().Should().Be(30m);
+    all.GetProperty("availableUntil").GetString().Should().Be("2027-05-14T03:12:44Z");
+    all.GetProperty("topUpCount").GetInt32().Should().Be(1);
+    all.GetProperty("via").ValueKind.Should().Be(JsonValueKind.Null);
+  }
+
+  [Fact]
+  public async Task A_back_to_card_quote_labels_each_leg_with_its_payment_and_deadline()
+  {
+    var (c, svc) = World();
+    var json = Json(OkValue(await c.Quote(new WithdrawalQuoteReq { Source = "card", Amount = 30m }, svc, On)));
+    json.GetProperty("source").GetProperty("key").GetString().Should().Be("card");
+    json.GetProperty("payNowLeg").ValueKind.Should().Be(JsonValueKind.Null);
+    var leg = json.GetProperty("cardLegs").EnumerateArray().Single();
+    leg.GetProperty("card").GetProperty("last4").GetString().Should().Be("4242");
+    leg.GetProperty("via").ValueKind.Should().Be(JsonValueKind.Null, "a plain card");
+    leg.GetProperty("refundUntil").GetString().Should().Be("2027-05-14T03:12:44Z");
+    leg.GetProperty("paymentRef").GetString().Should().MatchRegex("^[0-9A-F]{8}$");
+    (leg.GetProperty("gross").GetDecimal(), leg.GetProperty("net").GetDecimal()).Should().Be((30m, 29.25m));
   }
 
   [Fact]
@@ -202,7 +227,8 @@ public class WithdrawalPiecesApiTests
     json.GetProperty("payNowLeg").ValueKind.Should().Be(JsonValueKind.Null);
     json.GetProperty("needsPayNowDetails").GetBoolean().Should().BeFalse();
     var leg = json.GetProperty("cardLegs").EnumerateArray().Single();
-    Keys(leg).Should().Equal("lotId", "card", "pieceCreatedAt", "gross", "fee", "net", "absorbedByFee", "verified");
+    Keys(leg).Should().Equal("lotId", "card", "pieceCreatedAt", "gross", "fee", "net", "absorbedByFee", "verified",
+      "via", "refundUntil", "paymentRef"); // the last three are additive (Back to card breakdown)
     (leg.GetProperty("gross").GetDecimal(), leg.GetProperty("fee").GetDecimal(), leg.GetProperty("net").GetDecimal())
       .Should().Be((30m, 0.75m, 29.25m));
     json.GetProperty("source").GetProperty("card").GetProperty("brand").GetString().Should().Be("visa");

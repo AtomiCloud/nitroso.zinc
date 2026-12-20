@@ -2,6 +2,7 @@ using App.Modules.Users.API.V1;
 using App.Modules.Wallets.API.V1;
 using App.Utility;
 using Domain.Withdrawal;
+using Domain.Withdrawal.Pieces;
 
 namespace App.Modules.Withdrawals.API.V1;
 
@@ -96,12 +97,23 @@ public static class WithdrawalMapper
       w.Completer?.ToRes(),
       w.Wallet.ToRes(),
       w.Refunds.Select(x => x.ToRes(includePayoutDiagnostics))
-    ) { Legs = w.Principal.Flow == WithdrawalFlow.Legacy ? [] : w.Principal.Legs.Select(l => l.ToRes(includePayoutDiagnostics, w.Principal.Record)).ToArray() };
+    ) { Legs = w.Principal.Flow == WithdrawalFlow.Legacy ? [] : w.Principal.Legs.Select(l => l.ToRes(includePayoutDiagnostics, w.Principal.Record, w.Principal.Source)).ToArray() };
 
-  public static WithdrawalLegRes ToRes(this WithdrawalLeg leg, bool includePayoutDiagnostics = false, WithdrawalRecord? record = null) =>
-    new(leg.Id, leg.Rail.ToString(), leg.Status.ToString(), leg.AbsorbedByFee,
+  // card legs: the recorded wallet, else (legs created before it was recorded) the wallet a
+  // wallet:<method>:<brand> source groups
+  private static string? LegVia(WithdrawalLeg leg, WithdrawalSource? source) =>
+    leg.Rail != WithdrawalLegRail.Card ? null
+      : leg.CardVia ?? (source is { Kind: WithdrawalSourceKind.Card } ? WithdrawalSources.WalletVia(source.Key) : null);
+
+  public static WithdrawalLegRes ToRes(this WithdrawalLeg leg, bool includePayoutDiagnostics = false, WithdrawalRecord? record = null,
+    WithdrawalSource? source = null)
+  {
+    var via = LegVia(leg, source);
+    var cardSlice = leg.Rail == WithdrawalLegRail.Card ? leg.Slices.FirstOrDefault() : null;
+    return new(leg.Id, leg.Rail.ToString(), leg.Status.ToString(), leg.AbsorbedByFee,
       WithdrawalPiecesMapper.Money(leg.Gross), WithdrawalPiecesMapper.Money(leg.Fee), WithdrawalPiecesMapper.Money(leg.Net),
-      leg.Verified, leg.Rail != WithdrawalLegRail.Card || leg.Card == null ? null : new PieceCardRes(leg.Card.Brand, leg.Card.Last4),
+      leg.Verified, leg.Rail != WithdrawalLegRail.Card || leg.Card == null ? null
+        : new PieceCardRes(leg.Card.Brand, via != null && !includePayoutDiagnostics ? null : leg.Card.Last4),
       leg.Slices.Select(s => new WithdrawalLegSliceRes(s.LotId, WithdrawalPiecesMapper.Money(s.Amount), s.Source.ToString(), s.PieceCreatedAt)).ToArray(),
       leg.Rail == WithdrawalLegRail.Card ? leg.Refund?.ToRes(includePayoutDiagnostics) : null,
       leg.Rail == WithdrawalLegRail.PayNow && leg.Payout is { } payout
@@ -112,7 +124,9 @@ public static class WithdrawalMapper
       leg.Rail == WithdrawalLegRail.PayNow ? new PayNowBeneficiaryRes(leg.PayNowFullName ?? record?.PayeeName, leg.PayNowPhone ?? record?.PayNowNumber) : null,
       WithdrawalPiecesMapper.Money(leg.FeeRetained),
       leg.ManualClaimed, includePayoutDiagnostics ? leg.ManualClaimedBy : null, leg.ManualClaimedAt, includePayoutDiagnostics ? leg.ManualClaimNote : null,
-      leg.LateSettledAt, leg.LateSettlementOpen, leg.LateResolvedAt, includePayoutDiagnostics ? leg.LateResolutionNote : null);
+      leg.LateSettledAt, leg.LateSettlementOpen, leg.LateResolvedAt, includePayoutDiagnostics ? leg.LateResolutionNote : null,
+      via, cardSlice?.PieceCreatedAt, WithdrawalPiecesMapper.PaymentRef(cardSlice?.PaymentId));
+  }
 
   private static PayoutReceiptRes? LegReceipt(WithdrawalLeg leg)
   {

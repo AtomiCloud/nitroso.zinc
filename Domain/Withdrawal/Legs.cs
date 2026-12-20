@@ -45,6 +45,9 @@ public record WithdrawalLeg
   public int Attempt { get; init; }
   public IReadOnlyList<WithdrawalLegSlice> Slices { get; init; } = [];
   public PieceCard? Card { get; init; }
+  // card legs: the phone wallet ("googlepay" / "applepay") the refunded payment was made with;
+  // null for a plain card, for PayNow legs and for legs created before it was recorded
+  public string? CardVia { get; init; }
   public Guid? RefundFragmentId { get; init; }
   public WithdrawalRefundFragment? Refund { get; init; }
   public WithdrawalPayout? Payout { get; init; }

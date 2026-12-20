@@ -1,4 +1,3 @@
-using Microsoft.Extensions.Options;
 using App.StartUp.Options.Auth;
 using App.StartUp.Options.Logging;
 using App.StartUp.Options.Metrics;
@@ -6,6 +5,7 @@ using App.StartUp.Options.Swagger;
 using App.StartUp.Options.Traces;
 using App.StartUp.Registry;
 using App.Utility;
+using Microsoft.Extensions.Options;
 
 namespace App.StartUp.Options;
 

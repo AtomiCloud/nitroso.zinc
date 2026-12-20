@@ -1,3 +1,10 @@
+## [1.98.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.98.0...v1.98.1) (2026-12-20)
+
+
+### 🐛 Bug Fixes 🐛
+
+* **swagger:** reuse the Fees FeeSpecRes in withdrawal pieces so swagger.json generates ([a4c167e](https://github.com/AtomiCloud/nitroso.zinc/commit/a4c167ee098cfc7dafc168f86115788d17b42f7e))
+
 ## [1.98.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.97.0...v1.98.0) (2026-12-20)
 
 

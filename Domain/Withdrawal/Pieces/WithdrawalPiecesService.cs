@@ -126,6 +126,7 @@ public class WithdrawalPiecesService(
       Verified = rows.All(r => r.Verified),
       FeeSpec = c.FeeSpec,
       Sources = rows,
+      AllCards = WithdrawalSources.AllCardsRow(c.Pieces),
     };
   }
 

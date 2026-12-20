@@ -49,6 +49,10 @@ public record WithdrawalSourcesView
   public required bool Verified { get; init; }
   public required FeeSpec FeeSpec { get; init; }
   public required IReadOnlyList<WithdrawalSourceRow> Sources { get; init; }
+
+  // "Back to card": every card source together (key "card"); kept OUT of Sources so a client
+  // that lists Sources as boxes never shows it as one more card
+  public WithdrawalSourceRow? AllCards { get; init; }
 }
 
 // Pure single-source rules (contract v2.0, "READ THIS FIRST"). A source is where
@@ -72,6 +76,13 @@ public static class WithdrawalSources
   public static readonly IReadOnlySet<string> WalletMethods = new HashSet<string>(StringComparer.Ordinal) { "googlepay", "applepay" };
 
   public const string WalletKeyPrefix = "wallet:";
+
+  // "Back to card" (additive, after contract v2.0): ONE choice over the card part of EVERY card
+  // source. The amount is split oldest piece first (a piece's refund window closes
+  // CardRailWindow after its top-up, so oldest first is also earliest-expiring first), one card
+  // leg per piece, and each leg refunds ONLY its own payment's intent: nothing is ever merged
+  // across payments. Can never collide with a per-card key (card:<...> / wallet:<...> / intent:<...>).
+  public const string AllCardsKey = "card";
 
   // wallet:<method>:<brand> for a wallet payment (Payments.Method googlepay / applepay);
   // else card:<fingerprint>; else card:<brand>-<last4>; else intent:<payment intent id>.
@@ -104,9 +115,32 @@ public static class WithdrawalSources
   private static IEnumerable<WithdrawablePiece> Oldest(IEnumerable<WithdrawablePiece> pieces) =>
     pieces.OrderBy(p => p.CreatedAt).ThenBy(p => p.LotId);
 
+  // every piece with money on the card rail, oldest first
+  private static IEnumerable<WithdrawablePiece> CardPieces(IEnumerable<WithdrawablePiece> pieces) =>
+    Oldest(pieces.Where(p => p.CardAmount > 0m && p.CardSourceKey != null));
+
   private static IEnumerable<IGrouping<string, WithdrawablePiece>> CardGroups(IEnumerable<WithdrawablePiece> pieces) =>
-    Oldest(pieces.Where(p => p.CardAmount > 0m && p.CardSourceKey != null))
-      .GroupBy(p => p.CardSourceKey!, StringComparer.Ordinal);
+    CardPieces(pieces).GroupBy(p => p.CardSourceKey!, StringComparer.Ordinal);
+
+  // The "Back to card" row: every card piece with card money, summed. Always answered (available
+  // may be 0) so a client can tell a server that supports it from one that does not.
+  public static WithdrawalSourceRow AllCardsRow(IEnumerable<WithdrawablePiece> all)
+  {
+    var cards = CardPieces(all.Where(p => p.Available > 0m)).ToArray();
+    return new WithdrawalSourceRow
+    {
+      Key = AllCardsKey,
+      Kind = WithdrawalSourceKind.Card,
+      Card = new PieceCard(null, null),
+      TopUpCount = cards.Length,
+      AfterAvailableUntil = PieceReason.PayNowRail,
+      Available = cards.Sum(p => p.CardAmount),
+      Verified = cards.All(p => p.Verified),
+      AvailableUntil = cards.Where(p => p.CardRailUntil != null).Select(p => p.CardRailUntil).Min(),
+      FirstTopUpAt = cards.Length == 0 ? null : cards.Min(p => p.CreatedAt),
+      LastTopUpAt = cards.Length == 0 ? null : cards.Max(p => p.CreatedAt),
+    };
+  }
 
   // Card sources ordered by their oldest piece (only those with money), then the
   // PayNow row, which is always present (available may be 0).
@@ -142,7 +176,8 @@ public static class WithdrawalSources
   }
 
   // Converts (source, amount) into rail-specific picks: inside the chosen source,
-  // oldest piece first (createdAt, then lot id). Problems:
+  // oldest piece first (createdAt, then lot id). Source "card" (AllCardsKey) is every card
+  // source together. Problems:
   //   amount_invalid           amount <= 0, more than 2 decimals, or absurdly large
   //   source_not_found         no card source with that key holds money
   //   amount_exceeds_available amount > what the source holds (data.available)
@@ -170,6 +205,15 @@ public static class WithdrawalSources
       source = new WithdrawalSource(WithdrawalSource.PayNowKey, WithdrawalSourceKind.PayNow);
       eligible = Oldest(pieces.Where(p => p.PayNowAmount > 0m)).Select(p => (p, p.PayNowAmount)).ToArray();
       rail = PickRail.PayNow;
+    }
+    else if (key == AllCardsKey)
+    {
+      var cards = CardPieces(pieces).ToArray();
+      if (cards.Length == 0)
+        return Problem(PiecesProblem.SourceNotFound, 400, "There is no money to send back to a card.");
+      source = new WithdrawalSource(AllCardsKey, WithdrawalSourceKind.Card, new PieceCard(null, null));
+      eligible = cards.Select(p => (p, p.CardAmount)).ToArray();
+      rail = PickRail.Card;
     }
     else
     {

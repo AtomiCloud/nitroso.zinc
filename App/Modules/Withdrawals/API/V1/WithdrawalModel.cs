@@ -132,7 +132,11 @@ public record WithdrawalLegRes(Guid Id, string Rail, string Status, bool Absorbe
   // #13 an admin holds this failed card leg for manual resolution (the automatic return is suppressed)
   bool ManualClaimed = false, string? ManualClaimedBy = null, DateTime? ManualClaimedAt = null, string? ManualClaimNote = null,
   // #14 a refund settled after this leg's money went back to the wallet; open until an admin resolves it
-  DateTime? LateSettledAt = null, bool LateSettlementOpen = false, DateTime? LateResolvedAt = null, string? LateResolutionNote = null);
+  DateTime? LateSettledAt = null, bool LateSettlementOpen = false, DateTime? LateResolvedAt = null, string? LateResolutionNote = null,
+  // card legs (additive, display only): the phone wallet the refunded payment was made with ("googlepay" /
+  // "applepay"; card.last4 is then null for customers: it would be a device token's), when that payment
+  // topped the wallet up, and a short reference of the payment this leg refunds (its own payment only)
+  string? Via = null, DateTime? TopUpAt = null, string? PaymentRef = null);
 public record PayNowBeneficiaryRes(string? FullName, string? Phone);
 
 public record PayNowDetailsReq(string? PayNowFullName, string? PayNowPhone);

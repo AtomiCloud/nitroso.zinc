@@ -151,7 +151,7 @@ public static class WithdrawalMapper
     RailChangedReason = data.RailChangedReason, Gross = data.Gross, Fee = data.Fee, Net = data.Net,
     AbsorbedByFee = data.AbsorbedByFee, Verified = data.Verified,
     Status = (WithdrawalLegStatus)data.Status, Attempt = data.Attempt,
-    Card = data.HasCard ? new PieceCard(data.CardBrand, data.CardLast4) : null,
+    Card = data.HasCard ? new PieceCard(data.CardBrand, data.CardLast4) : null, CardVia = data.CardVia,
     RefundFragmentId = data.RefundFragmentId, Refund = data.Refund?.ToDomain(),
     Payout = data.PayoutFee is not decimal fee ? null : new WithdrawalPayout
     {
@@ -183,7 +183,7 @@ public static class WithdrawalMapper
     data.Gross = leg.Gross; data.Fee = leg.Fee; data.Net = leg.Net;
     data.AbsorbedByFee = leg.AbsorbedByFee; data.Verified = leg.Verified;
     data.Status = (byte)leg.Status; data.Attempt = leg.Attempt;
-    data.HasCard = leg.Card != null; data.CardBrand = leg.Card?.Brand; data.CardLast4 = leg.Card?.Last4;
+    data.HasCard = leg.Card != null; data.CardBrand = leg.Card?.Brand; data.CardLast4 = leg.Card?.Last4; data.CardVia = leg.CardVia;
     data.RefundFragmentId = leg.RefundFragmentId;
     data.ConfirmationNumber = leg.Payout?.ConfirmationNumber;
     data.PayoutFee = leg.Payout?.Fee; data.PayoutAttempt = leg.Payout?.Attempt ?? 0;

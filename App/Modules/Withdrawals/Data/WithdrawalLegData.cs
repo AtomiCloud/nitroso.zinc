@@ -23,6 +23,8 @@ public class WithdrawalLegData
   public bool HasCard { get; set; }
   [MaxLength(64)] public string? CardBrand { get; set; }
   [MaxLength(4)] public string? CardLast4 { get; set; }
+  // the phone wallet the refunded payment was made with (googlepay / applepay); display only
+  [MaxLength(16)] public string? CardVia { get; set; }
   public Guid? RefundFragmentId { get; set; }
   public WithdrawalRefundData? Refund { get; set; }
   [MaxLength(64)] public string? ConfirmationNumber { get; set; }

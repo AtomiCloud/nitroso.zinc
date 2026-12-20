@@ -131,6 +131,13 @@ public record WithdrawablePiece
   // after this instant the card part turns PayNow; null unless a Card piece
   public DateTime? CardRailUntil { get; init; }
   public required bool Verified { get; init; }
+
+  // the funding payment behind a Card piece (lot.PaymentId); display only, null otherwise
+  public Guid? PaymentId { get; init; }
+
+  // the phone wallet ("googlepay" / "applepay") a Card piece was paid with, from its card source
+  // key; null for a plain card and any other piece
+  public string? Via => this.CardSourceKey == null ? null : WithdrawalSources.WalletVia(this.CardSourceKey);
 }
 
 // Which rail of the piece a pick draws on. null (v1 picks): the card part first,
@@ -177,6 +184,13 @@ public record QuoteCardLeg
   // net is 0: the leg is never executed
   public required bool AbsorbedByFee { get; init; }
   public required bool Verified { get; init; }
+
+  // display only (not in the quote hash): the phone wallet the piece was paid with (null for a
+  // plain card), the last instant its card refund window is open, and the funding payment the
+  // leg refunds (each card leg refunds ONLY this payment's own intent)
+  public string? Via { get; init; }
+  public DateTime? RefundUntil { get; init; }
+  public Guid? PaymentId { get; init; }
 }
 
 public record QuotePayNowPart(Guid LotId, decimal Amount, string Reason);

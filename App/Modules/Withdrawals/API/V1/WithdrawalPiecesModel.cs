@@ -83,7 +83,11 @@ public record WithdrawalSourcesRes(
   FeeSpecRes FeeSpec,
   IReadOnlyList<WithdrawalSourceRowRes> Sources,
   // Withdrawal:MinWithdrawalAmount (SGD): the smallest withdrawal request the server accepts
-  decimal? MinWithdrawalAmount = null
+  decimal? MinWithdrawalAmount = null,
+  // additive: "Back to card", every card source together (key "card", card brand/last4 null).
+  // Quote / create with source "card" split the amount over the card pieces oldest first (one
+  // refund per payment, each to its own payment). Absent on servers without it.
+  WithdrawalSourceRowRes? AllCards = null
 );
 
 public record QuoteCardLegRes(
@@ -94,7 +98,13 @@ public record QuoteCardLegRes(
   decimal Fee,
   decimal Net,
   bool AbsorbedByFee,
-  bool Verified
+  bool Verified,
+  // additive, display only: the phone wallet the payment was made with ("googlepay" / "applepay",
+  // card.last4 is then null: it would be a device token's), the last instant this payment can
+  // still be refunded to its card, and a short reference of the payment this leg refunds
+  string? Via = null,
+  DateTime? RefundUntil = null,
+  string? PaymentRef = null
 );
 
 public record QuotePayNowPartRes(Guid LotId, decimal Amount, string Reason);
@@ -160,8 +170,16 @@ public static class WithdrawalPiecesMapper
         r.Kind == WithdrawalSourceKind.Card ? r.Via : null,
         r.Kind == WithdrawalSourceKind.Card ? r.TopUpCount : null,
         r.Kind == WithdrawalSourceKind.Card ? r.AfterAvailableUntil : null
-      )).ToArray()
+      )).ToArray(),
+      AllCards: v.AllCards is { } all ? all.ToRowRes() : null
     );
+
+  private static WithdrawalSourceRowRes ToRowRes(this WithdrawalSourceRow r) =>
+    new(r.Key, r.Kind.ToRes(), (r.Card ?? new PieceCard(null, null)).ToRes(), Money(r.Available), r.Verified, Utc(r.AvailableUntil), null,
+      Utc(r.FirstTopUpAt), Utc(r.LastTopUpAt), r.Via, r.TopUpCount, r.AfterAvailableUntil);
+
+  // short display reference of a payment (first 8 hex digits of its id); never the gateway intent id
+  public static string? PaymentRef(Guid? paymentId) => paymentId is Guid id ? id.ToString("N")[..8].ToUpperInvariant() : null;
 
   public static IEnumerable<QuotePick> ToPicks(this WithdrawalQuoteReq req) =>
     (req.Picks ?? []).Select(p => new QuotePick(p.LotId, p.Amount));
@@ -202,13 +220,16 @@ public static class WithdrawalPiecesMapper
       q.CardLegs
         .Select(l => new QuoteCardLegRes(
           l.LotId,
-          new(l.Card.Brand, l.Card.Last4),
+          new(l.Card.Brand, l.Via == null ? l.Card.Last4 : null),
           Utc(l.PieceCreatedAt),
           Money(l.Gross),
           Money(l.Fee),
           Money(l.Net),
           l.AbsorbedByFee,
-          l.Verified
+          l.Verified,
+          l.Via,
+          Utc(l.RefundUntil),
+          PaymentRef(l.PaymentId)
         ))
         .ToArray(),
       q.PayNowLeg == null

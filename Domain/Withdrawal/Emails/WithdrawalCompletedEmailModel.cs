@@ -59,7 +59,7 @@ public record WithdrawalCompletedEmailModel
       // no card, no statement note
       .Select(l => l.ManualRemainder
         ? new CardLegLine(PaidByHandLabel, Money(l.Net), "")
-        : new CardLegLine(CardLabel(l.CardBrand, l.CardLast4), Money(l.Net), StatementNote))
+        : new CardLegLine(CardLabel(l.CardBrand, l.CardLast4, l.CardVia), Money(l.Net), StatementNote))
       .ToArray();
     var payNowLegs = paid
       .Where(l => l.Rail == WithdrawalEmailLegRail.PayNow)
@@ -100,10 +100,14 @@ public record WithdrawalCompletedEmailModel
     Math.Round(v, 2, MidpointRounding.ToEven).ToString("0.00", CultureInfo.InvariantCulture);
 
   // "visa" + "4242" -> "Visa •••• 4242". Brand is gateway text: only letters,
-  // digits, space and '-' survive; last4 must be exactly 4 digits.
-  public static string CardLabel(string? brand, string? last4)
+  // digits, space and '-' survive; last4 must be exactly 4 digits. A phone-wallet
+  // payment ("googlepay" / "applepay") is "Visa via Google Pay": its last4 is a
+  // device token's and is never shown.
+  public static string CardLabel(string? brand, string? last4, string? via = null)
   {
     var b = DisplayBrand(brand);
+    var wallet = via?.Trim().ToLowerInvariant() switch { "googlepay" => "Google Pay", "applepay" => "Apple Pay", _ => null };
+    if (wallet != null) return b == null ? wallet : $"{b} via {wallet}";
     var l4 = last4 is { Length: 4 } && last4.All(char.IsAsciiDigit) ? last4 : null;
     return (b, l4) switch
     {

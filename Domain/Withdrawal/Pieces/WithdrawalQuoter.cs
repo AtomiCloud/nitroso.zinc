@@ -167,6 +167,7 @@ public static class WithdrawalQuoter
       CardSourceKey = lot.Source == LotSource.Card ? input.CardSourceKey : null,
       CardRailUntil = cardRailUntil,
       Verified = input.Verified,
+      PaymentId = lot.Source == LotSource.Card ? lot.PaymentId : null,
     };
   }
 
@@ -295,6 +296,9 @@ public static class WithdrawalQuoter
         Net = x.Gross - cardFee[x.Piece.LotId],
         AbsorbedByFee = x.Gross - cardFee[x.Piece.LotId] == 0m,
         Verified = x.Piece.Verified,
+        Via = x.Piece.Via,
+        RefundUntil = x.Piece.CardRailUntil,
+        PaymentId = x.Piece.PaymentId,
       })
       .ToImmutableArray();
 

@@ -51,7 +51,8 @@ internal sealed class LegLiveKit(WalletPiecesLivePostgres pg)
     return (wallet, user);
   }
 
-  public async Task<Fund> Deposit(Guid wallet, decimal amount, LotSource source)
+  public async Task<Fund> Deposit(Guid wallet, decimal amount, LotSource source, string method = "card", string brand = "visa",
+    string last4 = "4242", string? fingerprint = null)
   {
     Guid? payment = null;
     string? intent = null;
@@ -63,8 +64,8 @@ internal sealed class LegLiveKit(WalletPiecesLivePostgres pg)
       seed.Payments.Add(new PaymentData {
         Id = payment.Value, WalletId = wallet, CreatedAt = DateTime.UtcNow, LastUpdated = DateTime.UtcNow,
         ExternalReference = intent, Gateway = "Airwallex", Currency = "SGD", Status = "SUCCEEDED", CapturedAmount = amount,
-        Method = source == LotSource.Card ? "card" : "pay_now", CardBrand = source == LotSource.Card ? "visa" : null,
-        CardLast4 = source == LotSource.Card ? "4242" : null,
+        Method = source == LotSource.Card ? method : "pay_now", CardBrand = source == LotSource.Card ? brand : null,
+        CardLast4 = source == LotSource.Card ? last4 : null, CardFingerprint = source == LotSource.Card ? fingerprint : null,
         AdditionalData = JsonDocument.Parse("{}"), Statuses = new() { Statuses = [] },
       });
       await seed.SaveChangesAsync();

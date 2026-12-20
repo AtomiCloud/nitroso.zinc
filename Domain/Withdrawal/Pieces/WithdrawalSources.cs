@@ -27,6 +27,19 @@ public record WithdrawalSourceRow
 
   // PayNow source: which kinds of money are in it (contract order)
   public IReadOnlyList<string> Reasons { get; init; } = [];
+
+  // card sources: the phone wallet the payments were made with ("googlepay" / "applepay"), when
+  // the source groups wallet payments (key wallet:<method>:<brand>). A wallet hands the gateway a
+  // fresh device token per payment, so the real card behind them can never be proven: only the
+  // brand is shown, never a token's last4. null for a plain card and for PayNow.
+  public string? Via { get; init; }
+
+  // card sources: how many top-ups (pieces) still hold card money in this source; 0 for PayNow
+  public int TopUpCount { get; init; }
+
+  // card sources: where the money of a part goes once its card refund window closes
+  // (AvailableUntil, the earliest such instant in the source): always PayNow
+  public string? AfterAvailableUntil { get; init; }
 }
 
 // GET /Withdrawal/sources
@@ -51,14 +64,42 @@ public static class WithdrawalSources
     PieceReason.NoRefundRoom, PieceReason.CardRefundFailed, PieceReason.CardRefundDisabled,
   ];
 
-  // card:<fingerprint>; else card:<brand>-<last4>; else intent:<payment intent id>
-  public static string CardKey(string? fingerprint, string? brand, string? last4, string intentId)
+  // Payments.Method values of a phone wallet over a card. Each such payment carries the wallet's
+  // per-payment DEVICE token (its own last4 and fingerprint), never the real card, so payments of
+  // one wallet and brand are shown as ONE source. Grouping is display / selection only: every
+  // card leg still refunds its own payment intent, so the money returns to whichever card funded
+  // that payment.
+  public static readonly IReadOnlySet<string> WalletMethods = new HashSet<string>(StringComparer.Ordinal) { "googlepay", "applepay" };
+
+  public const string WalletKeyPrefix = "wallet:";
+
+  // wallet:<method>:<brand> for a wallet payment (Payments.Method googlepay / applepay);
+  // else card:<fingerprint>; else card:<brand>-<last4>; else intent:<payment intent id>.
+  // Plain cards are NEVER merged across fingerprints.
+  public static string CardKey(string? fingerprint, string? brand, string? last4, string intentId, string? method = null)
   {
+    var m = method?.Trim().ToLowerInvariant();
+    if (m != null && WalletMethods.Contains(m))
+      return string.IsNullOrWhiteSpace(brand) ? $"{WalletKeyPrefix}{m}" : $"{WalletKeyPrefix}{m}:{brand.Trim().ToLowerInvariant()}";
     if (!string.IsNullOrWhiteSpace(fingerprint)) return $"card:{fingerprint.Trim()}";
     if (!string.IsNullOrWhiteSpace(brand) && !string.IsNullOrWhiteSpace(last4))
       return $"card:{brand.Trim().ToLowerInvariant()}-{last4.Trim()}";
     return $"intent:{intentId}";
   }
+
+  // the wallet method of a wallet:<method>[:<brand>] key; null for any other key
+  public static string? WalletVia(string key)
+  {
+    if (!key.StartsWith(WalletKeyPrefix, StringComparison.Ordinal)) return null;
+    var rest = key[WalletKeyPrefix.Length..];
+    var colon = rest.IndexOf(':');
+    return colon < 0 ? rest : rest[..colon];
+  }
+
+  // The card a source is labelled with: a wallet source shows the brand only (each payment's
+  // last4 is a different device token, so no single last4 is true for the source)
+  private static PieceCard SourceCard(string key, PieceCard? first) =>
+    WalletVia(key) != null ? new PieceCard(first?.Brand, null) : first ?? new PieceCard(null, null);
 
   private static IEnumerable<WithdrawablePiece> Oldest(IEnumerable<WithdrawablePiece> pieces) =>
     pieces.OrderBy(p => p.CreatedAt).ThenBy(p => p.LotId);
@@ -76,7 +117,10 @@ public static class WithdrawalSources
     {
       Key = g.Key,
       Kind = WithdrawalSourceKind.Card,
-      Card = g.First().Card ?? new PieceCard(null, null),
+      Card = SourceCard(g.Key, g.First().Card),
+      Via = WalletVia(g.Key),
+      TopUpCount = g.Count(),
+      AfterAvailableUntil = PieceReason.PayNowRail,
       Available = g.Sum(p => p.CardAmount),
       Verified = g.All(p => p.Verified),
       AvailableUntil = g.Where(p => p.CardRailUntil != null).Select(p => p.CardRailUntil).Min(),
@@ -132,7 +176,7 @@ public static class WithdrawalSources
       var group = CardGroups(pieces).FirstOrDefault(g => g.Key == key);
       if (group == null)
         return Problem(PiecesProblem.SourceNotFound, 400, $"There is no money to withdraw to '{key}'.");
-      source = new WithdrawalSource(group.Key, WithdrawalSourceKind.Card, group.First().Card ?? new PieceCard(null, null));
+      source = new WithdrawalSource(group.Key, WithdrawalSourceKind.Card, SourceCard(group.Key, group.First().Card));
       eligible = group.Select(p => (p, p.CardAmount)).ToArray();
       rail = PickRail.Card;
     }

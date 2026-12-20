@@ -42,9 +42,10 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
     // who the admin audit trail sees as the caller (every live rig writes the real trail)
     public UnitTest.Admin.TestAuditActor Actor { get; } = new();
 
-    public async Task<LegLiveKit.Fund> Card(decimal amount)
+    public async Task<LegLiveKit.Fund> Card(decimal amount, string method = "card", string brand = "visa", string last4 = "4242",
+      string? fingerprint = null)
     {
-      var fund = await t.kit.Deposit(Wallet, amount, LotSource.Card);
+      var fund = await t.kit.Deposit(Wallet, amount, LotSource.Card, method, brand, last4, fingerprint);
       Captured[fund.Intent!] = amount;
       return fund;
     }

@@ -43,6 +43,9 @@ public static class PieceReason
   public const string Promo = "promo";
   public const string PayNowDisabled = "paynow_disabled";
 
+  // the rail a card part moves to once its card refund window closes (sources: afterAvailableUntil)
+  public const string PayNowRail = "paynow";
+
   // Funding eligibility (blocked reasons). Card money only ever leaves by PayNow
   // when the card intent behind it is PROVEN to still hold it.
   //   funding_unverified  the gateway fact that would prove the card funding is

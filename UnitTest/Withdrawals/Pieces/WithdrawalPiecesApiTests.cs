@@ -141,7 +141,8 @@ public class WithdrawalPiecesApiTests
     var sources = json.GetProperty("sources").EnumerateArray().ToArray();
     sources.Select(x => x.GetProperty("key").GetString()).Should().Equal("card:visa-4242", "paynow");
     foreach (var x in sources)
-      Keys(x).Should().Equal("key", "kind", "card", "available", "verified", "availableUntil", "reasons", "firstTopUpAt", "lastTopUpAt");
+      Keys(x).Should().Equal("key", "kind", "card", "available", "verified", "availableUntil", "reasons", "firstTopUpAt", "lastTopUpAt",
+        "via", "topUpCount", "afterAvailableUntil"); // the last three are additive (wallet grouping)
     var card = sources[0];
     card.GetProperty("kind").GetString().Should().Be("card");
     Keys(card.GetProperty("card")).Should().Equal("brand", "last4");
@@ -151,6 +152,9 @@ public class WithdrawalPiecesApiTests
     card.GetProperty("firstTopUpAt").GetString().Should().Be("2026-11-18T03:12:44Z"); // created
     card.GetProperty("lastTopUpAt").GetString().Should().Be("2026-11-18T03:12:44Z");
     card.GetProperty("reasons").ValueKind.Should().Be(JsonValueKind.Null);
+    card.GetProperty("via").ValueKind.Should().Be(JsonValueKind.Null, "a plain card");
+    card.GetProperty("topUpCount").GetInt32().Should().Be(1);
+    card.GetProperty("afterAvailableUntil").GetString().Should().Be("paynow");
     var payNow = sources[1];
     payNow.GetProperty("kind").GetString().Should().Be("paynow");
     payNow.GetProperty("card").ValueKind.Should().Be(JsonValueKind.Null);
@@ -158,6 +162,9 @@ public class WithdrawalPiecesApiTests
     payNow.GetProperty("availableUntil").ValueKind.Should().Be(JsonValueKind.Null);
     payNow.GetProperty("firstTopUpAt").ValueKind.Should().Be(JsonValueKind.Null);
     payNow.GetProperty("lastTopUpAt").ValueKind.Should().Be(JsonValueKind.Null);
+    payNow.GetProperty("via").ValueKind.Should().Be(JsonValueKind.Null);
+    payNow.GetProperty("topUpCount").ValueKind.Should().Be(JsonValueKind.Null);
+    payNow.GetProperty("afterAvailableUntil").ValueKind.Should().Be(JsonValueKind.Null);
     payNow.GetProperty("reasons").EnumerateArray().Select(r => r.GetString()).Should().Equal("paynow_deposit");
   }
 
@@ -180,7 +187,8 @@ public class WithdrawalPiecesApiTests
     payNow.GetProperty("parts").EnumerateArray().Single().GetProperty("reason").GetString().Should().Be("paynow_deposit");
     json.GetProperty("needsPayNowDetails").GetBoolean().Should().BeTrue();
     var source = json.GetProperty("source");
-    Keys(source).Should().Equal("key", "kind", "card");
+    Keys(source).Should().Equal("key", "kind", "card", "via"); // via is additive (wallet sources)
+    source.GetProperty("via").ValueKind.Should().Be(JsonValueKind.Null);
     source.GetProperty("key").GetString().Should().Be("paynow");
     source.GetProperty("kind").GetString().Should().Be("paynow");
     source.GetProperty("card").ValueKind.Should().Be(JsonValueKind.Null);

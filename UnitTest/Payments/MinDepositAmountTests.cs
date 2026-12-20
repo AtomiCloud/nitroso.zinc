@@ -65,7 +65,64 @@ public class MinDepositAmountTests
   {
     var controller = new PaymentController(null!, null!, new SearchPaymentQueryValidator(), Validator((decimal)min), null!, null!);
     var res = controller.Limits().Result.Should().BeOfType<OkObjectResult>().Subject.Value.Should().BeOfType<PaymentLimitsRes>().Subject;
-    res.Should().Be(new PaymentLimitsRes((decimal)min, "SGD"));
+    res.Should().Be(new PaymentLimitsRes((decimal)min, "SGD", (decimal)min, (decimal)min));
+  }
+
+  [Fact]
+  public void Staging_advertises_card_and_wallets_from_5_and_PayNow_from_1()
+  {
+    var options = new PaymentOption { MinDepositAmount = 1m, MinDepositAmountCard = 5m, MinDepositAmountPayNow = 1m };
+    var validator = new CreatePaymentReqValidator(Options.Create(options));
+    var controller = new PaymentController(null!, null!, new SearchPaymentQueryValidator(), validator, null!, null!);
+    var res = ((OkObjectResult)controller.Limits().Result!).Value;
+    res.Should().Be(new PaymentLimitsRes(1m, "SGD", 5m, 1m));
+    // Accepted limitation: the hosted method is chosen later in the browser.
+    validator.Validate(new CreatePaymentReq(1m, "SGD")).IsValid.Should().BeTrue();
+    validator.Validate(new CreatePaymentReq(0.99m, "SGD")).IsValid.Should().BeFalse();
+  }
+
+  [Theory]
+  [InlineData(null, null, 5, 5)]
+  [InlineData(10.00, null, 10.00, 5.00)]
+  [InlineData(null, 6.00, 5.00, 6.00)]
+  public void Each_missing_method_minimum_inherits_the_legacy_setting(double? card, double? payNow, double expectedCard, double expectedPayNow)
+  {
+    var options = new PaymentOption { MinDepositAmountCard = card is {} c ? (decimal)c : null, MinDepositAmountPayNow = payNow is {} p ? (decimal)p : null };
+    options.CardMinimum().Should().Be((decimal)expectedCard);
+    options.PayNowMinimum().Should().Be((decimal)expectedPayNow);
+  }
+
+  [Theory]
+  [InlineData(null, null, true)]
+  [InlineData(5.00, 1.00, true)]
+  [InlineData(0.99, 1.00, false)]
+  [InlineData(5.00, 0.99, false)]
+  [InlineData(5.001, 1.00, false)]
+  [InlineData(5.00, 1.001, false)]
+  [InlineData(1000.00, 1.00, false)]
+  [InlineData(5.00, 1000.00, false)]
+  public void Method_minimums_are_whole_cents_and_cannot_undercut_the_hard_minimum(double? card, double? payNow, bool valid)
+  {
+    new PaymentOption { MinDepositAmount = 1m, MinDepositAmountCard = card is {} c ? (decimal)c : null, MinDepositAmountPayNow = payNow is {} p ? (decimal)p : null }
+      .HasValidMethodMinimums().Should().Be(valid);
+  }
+
+  [Fact]
+  public async Task Shipped_config_schema_describes_both_nullable_method_minimums()
+  {
+    var dir = AppContext.BaseDirectory;
+    while (dir != null && !File.Exists(Path.Combine(dir, "App", "Config", "schema.json")))
+      dir = Path.GetDirectoryName(dir);
+    var shipped = await NJsonSchema.JsonSchema.FromFileAsync(Path.Combine(dir!, "App", "Config", "schema.json"));
+    var generated = NJsonSchema.JsonSchema.FromType<PaymentOption>();
+    foreach (var name in new[] { "MinDepositAmountCard", "MinDepositAmountPayNow" })
+    {
+      var actual = shipped.Definitions["Payment"].Properties[name];
+      var expected = generated.Properties[name];
+      actual.Type.Should().Be(expected.Type);
+      actual.Minimum.Should().Be(expected.Minimum);
+      actual.Maximum.Should().Be(expected.Maximum);
+    }
   }
 
   // the production wiring: FluentValidation's assembly scan + MS DI must pick the IOptions

@@ -1,3 +1,20 @@
+## [1.101.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.100.0...v1.101.0) (2026-12-20)
+
+
+### ✨ Features ✨
+
+* **payments:** configurable minimum top-up (Payment:MinDepositAmount) ([6455e06](https://github.com/AtomiCloud/nitroso.zinc/commit/6455e06522d205c8060ea50b9c093d7d742f6c88))
+
+
+### 🐛 Bug Fixes 🐛
+
+* **payments:** min top-up must be whole cents a top-up can reach ([97cf4ae](https://github.com/AtomiCloud/nitroso.zinc/commit/97cf4ae0a0726fe5a79bdf1a7cbb15681d835998))
+
+
+### 🧪 Tests 🧪
+
+* **withdrawals:** cheap test with two card refunds (1/1/1 in, book 2) ([2496601](https://github.com/AtomiCloud/nitroso.zinc/commit/2496601858ce8ca81a0cc3b15232bd20e9d023c4))
+
 ## [1.100.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.99.0...v1.100.0) (2026-12-20)
 
 

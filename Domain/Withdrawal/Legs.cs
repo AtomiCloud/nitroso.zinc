@@ -49,6 +49,12 @@ public record WithdrawalLeg
   // null for a plain card, for PayNow legs and for legs created before it was recorded
   public string? CardVia { get; init; }
   public Guid? RefundFragmentId { get; init; }
+
+  // card legs: the recorded wallet, else (a leg created before CardVia was recorded) the wallet its
+  // withdrawal's wallet:<method>:<brand> source groups; null for a plain card and for PayNow legs
+  public string? ViaFor(WithdrawalSource? source) =>
+    this.Rail != WithdrawalLegRail.Card ? null
+      : this.CardVia ?? (source is { Kind: WithdrawalSourceKind.Card } ? WithdrawalSources.WalletVia(source.Key) : null);
   public WithdrawalRefundFragment? Refund { get; init; }
   public WithdrawalPayout? Payout { get; init; }
   public DateTime? CompletedAt { get; init; }

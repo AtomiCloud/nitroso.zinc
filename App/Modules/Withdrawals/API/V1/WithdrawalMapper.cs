@@ -99,16 +99,10 @@ public static class WithdrawalMapper
       w.Refunds.Select(x => x.ToRes(includePayoutDiagnostics))
     ) { Legs = w.Principal.Flow == WithdrawalFlow.Legacy ? [] : w.Principal.Legs.Select(l => l.ToRes(includePayoutDiagnostics, w.Principal.Record, w.Principal.Source)).ToArray() };
 
-  // card legs: the recorded wallet, else (legs created before it was recorded) the wallet a
-  // wallet:<method>:<brand> source groups
-  private static string? LegVia(WithdrawalLeg leg, WithdrawalSource? source) =>
-    leg.Rail != WithdrawalLegRail.Card ? null
-      : leg.CardVia ?? (source is { Kind: WithdrawalSourceKind.Card } ? WithdrawalSources.WalletVia(source.Key) : null);
-
   public static WithdrawalLegRes ToRes(this WithdrawalLeg leg, bool includePayoutDiagnostics = false, WithdrawalRecord? record = null,
     WithdrawalSource? source = null)
   {
-    var via = LegVia(leg, source);
+    var via = leg.ViaFor(source);
     var cardSlice = leg.Rail == WithdrawalLegRail.Card ? leg.Slices.FirstOrDefault() : null;
     return new(leg.Id, leg.Rail.ToString(), leg.Status.ToString(), leg.AbsorbedByFee,
       WithdrawalPiecesMapper.Money(leg.Gross), WithdrawalPiecesMapper.Money(leg.Fee), WithdrawalPiecesMapper.Money(leg.Net),

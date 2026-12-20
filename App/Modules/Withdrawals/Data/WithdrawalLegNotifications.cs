@@ -30,7 +30,7 @@ public class WithdrawalLegNotifications(IWithdrawalEmailService emails, ILogger<
       Gross = l.Gross, Fee = l.Fee, Net = l.Net, AbsorbedByFee = l.AbsorbedByFee,
       CardBrand = l.Rail == WithdrawalLegRail.Card ? l.Card?.Brand : null,
       CardLast4 = l.Rail == WithdrawalLegRail.Card ? l.Card?.Last4 : null,
-      CardVia = l.Rail == WithdrawalLegRail.Card ? l.CardVia : null,
+      CardVia = l.ViaFor(p.Source),
       PayNowFullName = l.PayNowFullName ?? p.Record.PayeeName, PayNowPhone = l.PayNowPhone ?? p.Record.PayNowNumber,
       PaidByHand = l.Receipt != null,
       ReceiptPdf = l.Rail == WithdrawalLegRail.PayNow ? receipts.GetValueOrDefault(l.Id) : null,

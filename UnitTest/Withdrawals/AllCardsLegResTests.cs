@@ -52,6 +52,22 @@ public class AllCardsLegResTests
 
 public class WalletCardLabelTests
 {
+  [Fact]
+  public void A_leg_from_before_via_was_recorded_still_gets_its_wallet_from_the_source_for_emails_and_ledger()
+  {
+    var leg = new WithdrawalLeg
+    {
+      Id = Guid.NewGuid(), WithdrawalId = Guid.NewGuid(), Rail = WithdrawalLegRail.Card, Gross = 5m, Fee = 0m, Net = 5m,
+      Card = new PieceCard("visa", "2267"),
+    };
+    var wallet = new WithdrawalSource("wallet:googlepay:visa", WithdrawalSourceKind.Card, new PieceCard("visa", null));
+    Domain.Withdrawal.WithdrawalCompletedEmailModel.CardLabel(leg.Card!.Brand, leg.Card.Last4, leg.ViaFor(wallet))
+      .Should().Be("Visa via Google Pay");
+    leg.ViaFor(new WithdrawalSource("card:fp", WithdrawalSourceKind.Card)).Should().BeNull();
+    (leg with { Rail = WithdrawalLegRail.PayNow }).ViaFor(wallet).Should().BeNull();
+    (leg with { CardVia = "applepay" }).ViaFor(wallet).Should().Be("applepay");
+  }
+
   [Theory]
   [InlineData("visa", "2267", "googlepay", "Visa via Google Pay")]
   [InlineData("mastercard", "1111", "applepay", "Mastercard via Apple Pay")]

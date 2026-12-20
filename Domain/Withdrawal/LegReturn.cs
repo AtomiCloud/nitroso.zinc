@@ -202,7 +202,7 @@ public partial class WithdrawalLegService
     // a leg whose whole gross is held as fee has nothing to move; it is still returned
     if (amount > 0)
     {
-      var destination = string.Join(", ", returning.Select(l => WithdrawalCompletedEmailModel.CardLabel(l.Card?.Brand, l.Card?.Last4, l.CardVia)));
+      var destination = string.Join(", ", returning.Select(l => WithdrawalCompletedEmailModel.CardLabel(l.Card?.Brand, l.Card?.Last4, l.ViaFor(p.Source))));
       var ledger = generator.ReturnWithdrawalPart(p.Record, amount, destination) with { WithdrawalId = p.Id };
       var moved = await walletRepo.CancelWithdraw(w.Wallet.Id, amount, new WalletMutation(ledger) { Slices = move })
         .NullToError(w.Wallet.Id.ToString());

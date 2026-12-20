@@ -1,3 +1,15 @@
+## [1.98.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.97.0...v1.98.0) (2026-12-20)
+
+
+### ✨ Features ✨
+
+* group Google Pay payments into one withdraw source per brand ([db68f87](https://github.com/AtomiCloud/nitroso.zinc/commit/db68f87a398363967d3d0c3bcb79ce312ae25969))
+
+
+### 🧪 Tests 🧪
+
+* old per-token source key still approves to its own intent ([dc7c22c](https://github.com/AtomiCloud/nitroso.zinc/commit/dc7c22c505c49644a609440b0134773ef1cdee17))
+
 ## [1.97.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.96.1...v1.97.0) (2026-12-19)
 
 

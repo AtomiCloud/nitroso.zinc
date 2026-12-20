@@ -1,3 +1,10 @@
+## [1.100.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.99.0...v1.100.0) (2026-12-20)
+
+
+### 🧪 Tests 🧪
+
+* **withdrawals:** owner complex wallet scenario on real postgres ([0bcc52a](https://github.com/AtomiCloud/nitroso.zinc/commit/0bcc52a841f7ce1a3a23505d4662ea8fba65ed03))
+
 ## [1.99.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.98.1...v1.99.0) (2026-12-20)
 
 

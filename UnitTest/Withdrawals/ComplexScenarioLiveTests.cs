@@ -1,11 +1,18 @@
+using App.Modules.Costs.Data;
+using App.Modules.Discounts.Data;
 using App.Modules.Withdrawals.Data;
 using CSharp_Result;
 using Domain;
+using Domain.Audit;
+using Domain.Cost;
+using Domain.Discount;
 using Domain.Exceptions;
+using Domain.Timings;
 using Domain.Transaction;
 using Domain.Wallet;
 using Domain.Withdrawal;
 using Domain.Withdrawal.Pieces;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using UnitTest.Wallets;
 
@@ -106,6 +113,208 @@ public class ComplexScenarioLiveTests(WalletPiecesLivePostgres postgres)
     var q = await pieces.QuoteSource(rig.User, source, amount, true);
     q.IsSuccess().Should().BeTrue(q.FailureOrDefault()?.ToString());
     return q.Get();
+  }
+
+  // Reconstruct the owner's staging pricing in the isolated DB. Percentage discounts all
+  // apply to the S$10 subtotal, rather than to the result of the previous discount.
+  // Target every row to this synthetic user so other scenarios cannot inherit it.
+  private async Task<(Guid Discount, decimal Price)> DiscountedTrip(Rig rig)
+  {
+    await using var db = pg.Context();
+    var costs = new CostRepository(db, NullLogger<CostRepository>.Instance);
+    (await costs.Create(new CostRecord { Cost = 10m })).IsSuccess().Should().BeTrue();
+    var discounts = new DiscountRepository(db, NullLogger<DiscountRepository>.Instance);
+    var target = new DiscountTarget
+    {
+      MatchMode = DiscountMatchMode.All,
+      Matches = [new DiscountMatch { Type = DiscountMatchType.UserId, Value = rig.User }],
+    };
+    var testDiscount = Guid.Empty;
+    foreach (var (name, type, amount) in new[]
+             {
+               ("Old Friend", DiscountType.Flat, 1m), ("New Friend", DiscountType.Flat, 0.50m),
+               ("Premium", DiscountType.Percentage, 0.01m), ("Test2", DiscountType.Percentage, 0.64m),
+             })
+    {
+      var added = await discounts.Create(new DiscountRecord { Name = name, Description = "test", Type = type, Amount = amount }, target);
+      added.IsSuccess().Should().BeTrue();
+      if (name == "Test2") testDiscount = added.Get().Id;
+    }
+    var service = new CostService(costs, new CostPolicyRepository(db, NullLogger<CostPolicyRepository>.Instance),
+      discounts, new DiscountMatcher(NullLogger<DiscountMatcher>.Instance), new DiscountCalculator(), NullLogger<CostService>.Instance);
+    var price = await service.Materialize(rig.User, [], new BookingCostSpec
+    {
+      // A future midday slot keeps this regression useful after the manual trip's date.
+      Date = DateOnly.FromDateTime(DateTime.UtcNow.AddDays(10)), Time = new TimeOnly(12, 30), Direction = TrainDirection.WToJ,
+    });
+    price.IsSuccess().Should().BeTrue();
+    var cost = price.Get();
+    (cost.Cost, cost.Subtotal, cost.Final).Should().Be((10m, 10m, 2m));
+    cost.Discounts.Select(d => (d.Name, d.Type, d.Amount)).Should().BeEquivalentTo(new[]
+    {
+      ("Old Friend", DiscountType.Flat, 1m), ("New Friend", DiscountType.Flat, 0.50m),
+      ("Premium", DiscountType.Percentage, 0.01m), ("Test2", DiscountType.Percentage, 0.64m),
+    });
+    return (testDiscount, cost.Final);
+  }
+
+  private static void Totals(WithdrawalQuote quote, decimal gross, decimal fee, decimal net)
+  {
+    (quote.TotalGross, quote.TotalFee, quote.TotalNet).Should().Be((gross, fee, net));
+    quote.CardLegs.Should().OnlyContain(l => l.Net >= 1m, "every card refund in the revised scripts is at least S$1");
+  }
+
+  [LocalPostgresFact]
+  public async Task Owner_complex_tab_card_5_Google_Pay_5_PayNow_1_discounted_book_2_cancel_returns_10_56_for_0_44_fees()
+  {
+    var rig = await FourPercentRig();
+    await Balance(rig, 0m, 0m, 0m, "tab 1: empty wallet");
+    var (discount, price) = await DiscountedTrip(rig);
+    var a = await rig.Card(5m, fingerprint: "fp_card_a");
+    await Balance(rig, 5m, 0m, 0m, "tab 3: card A");
+    var b = await rig.Card(5m, method: "googlepay", last4: "2267", fingerprint: "tok_gpay_1");
+    await Balance(rig, 10m, 0m, 0m, "tab 4: Google Pay");
+    var p = await rig.PayNow(1m);
+    await Balance(rig, 11m, 0m, 0m, "tab 5: PayNow");
+    await Choices(rig, 10m, 1m, [(CardA, 5m), (GPayVisa, 5m)], "tab 5: choices");
+
+    var booking = await Book(rig, price);
+    await Balance(rig, 9m, 0m, 2m, "tab 6: discounted booking");
+    var lots = (await kit.Lots(rig.Wallet)).ToDictionary(l => l.Id);
+    (lots[a.Lot].Usable, lots[a.Lot].BookingReserve).Should().Be((3m, 2m));
+    (lots[b.Lot].Usable, lots[b.Lot].BookingReserve).Should().Be((5m, 0m));
+    (lots[p.Lot].Usable, lots[p.Lot].BookingReserve).Should().Be((1m, 0m));
+    await Choices(rig, 8m, 1m, [(CardA, 3m), (GPayVisa, 5m)], "tab 7: PayNow choice is still just S$1");
+    var payQuote = await Quote(rig, PayNow, 1m);
+    Totals(payQuote, 1m, 0.04m, 0.96m);
+    payQuote.CardLegs.Should().BeEmpty();
+    (payQuote.PayNowLeg!.Gross, payQuote.PayNowLeg.Fee, payQuote.PayNowLeg.Net).Should().Be((1m, 0.04m, 0.96m));
+    payQuote.PayNowLeg.Parts.Select(x => (x.LotId, x.Amount)).Should().Equal((p.Lot, 1m));
+    var pay = await rig.CreateSource(PayNow, 1m);
+    await Balance(rig, 8m, 1m, 2m, "tab 7: PayNow requested");
+    await rig.ApproveOk(pay.Id);
+    await Balance(rig, 8m, 1m, 2m, "tab 8: approved, in flight");
+    rig.Gateway.PayoutCalls.Should().ContainSingle().Which.Amount.Should().Be(0.96m);
+    await rig.Settle(pay.Id, 1);
+    (await rig.Read(pay.Id)).Status.Status.Should().Be(WithdrawStatus.Completed);
+    await Balance(rig, 8m, 0m, 2m, "tab 8: paid");
+
+    await CancelBooking(rig, booking);
+    await Balance(rig, 10m, 0m, 0m, "tab 9: cancellation restores the original card lot");
+    lots = (await kit.Lots(rig.Wallet)).ToDictionary(l => l.Id);
+    (lots[a.Lot].Usable, lots[b.Lot].Usable, lots[p.Lot].Usable).Should().Be((5m, 5m, 0m));
+    await Choices(rig, 10m, 0m, [(CardA, 5m), (GPayVisa, 5m)], "tab 10: withdraw the whole card balance");
+    var cardQuote = await Quote(rig, BackToCard, 10m);
+    Totals(cardQuote, 10m, 0.40m, 9.60m);
+    cardQuote.PayNowLeg.Should().BeNull();
+    cardQuote.CardLegs.Select(l => (l.PaymentId, l.Via, l.Gross, l.Fee, l.Net)).Should().Equal(
+      (a.Payment, (string?)null, 5m, 0m, 5m), (b.Payment, "googlepay", 5m, 0.40m, 4.60m));
+    var cards = await rig.CreateSource(BackToCard, 10m);
+    await Balance(rig, 0m, 10m, 0m, "tab 10: wallet Balance is zero");
+    await rig.ApproveOk(cards.Id);
+    var read = await rig.Read(cards.Id);
+    read.Legs.Select(l => l.Net).Should().Equal([5m, 4.60m], "tab 11: two customer card refund lines");
+    read.Legs.Should().OnlyContain(l => l.Status == WithdrawalLegStatus.Processing);
+    rig.Gateway.RefundCalls.Select(r => (r.PaymentIntentId, r.Amount)).Should().Equal((a.Intent!, 5m), (b.Intent!, 4.60m));
+    await Balance(rig, 0m, 10m, 0m, "tab 11: refunds remain in flight");
+
+    await using (var db = pg.Context())
+    {
+      var repo = new DiscountRepository(db, NullLogger<DiscountRepository>.Instance);
+      (await repo.Delete(discount)).Get().Should().NotBeNull();
+      (await repo.Get(discount)).Get().Should().BeNull("tab 12: Test2 is gone");
+    }
+    await rig.Settle(cards.Id, 1);
+    await rig.Settle(cards.Id, 2);
+    await Balance(rig, 0m, 0m, 0m, "eventually all refunds settle");
+    (await Ledger(rig.Wallet)).Should().Be((10.56m, 0.44m, 2, 2));
+    (rig.Gateway.RefundCalls.Sum(x => x.Amount) + rig.Gateway.PayoutCalls.Sum(x => x.Amount)).Should().Be(10.56m);
+  }
+
+  [LocalPostgresFact]
+  public async Task Owner_step_by_step_tab_card_5_Google_Pay_5_split_8_cancel_reject_PayNow_1_final_2_returns_10_56()
+  {
+    var rig = await FourPercentRig();
+    await Balance(rig, 0m, 0m, 0m, "tab 1: empty wallet");
+    var a = await rig.Card(5m, fingerprint: "fp_card_a");
+    await Balance(rig, 5m, 0m, 0m, "tab 2: card A");
+    var b = await rig.Card(5m, method: "googlepay", last4: "2267", fingerprint: "tok_gpay_1");
+    await Balance(rig, 10m, 0m, 0m, "tab 3: Google Pay");
+    await Choices(rig, 10m, 0m, [(CardA, 5m), (GPayVisa, 5m)], "tab 4: two choices, PayNow zero");
+    var splitQuote = await Quote(rig, BackToCard, 8m);
+    Totals(splitQuote, 8m, 0.32m, 7.68m);
+    splitQuote.PayNowLeg.Should().BeNull();
+    splitQuote.CardLegs.Select(l => (l.PaymentId, l.Via, l.Gross, l.Fee, l.Net)).Should().Equal(
+      (a.Payment, (string?)null, 5m, 0m, 5m), (b.Payment, "googlepay", 3m, 0.32m, 2.68m));
+    var split = await rig.CreateSource(BackToCard, 8m);
+    await Balance(rig, 2m, 8m, 0m, "tab 4: split requested");
+    await rig.ApproveOk(split.Id);
+    var read = await rig.Read(split.Id);
+    read.Legs.Select(l => l.Net).Should().Equal([5m, 2.68m], "tab 5: two customer card refund lines");
+    read.Legs.Should().OnlyContain(l => l.Status == WithdrawalLegStatus.Processing);
+    rig.Gateway.RefundCalls.Select(r => (r.PaymentIntentId, r.Amount)).Should().Equal((a.Intent!, 5m), (b.Intent!, 2.68m));
+    await Balance(rig, 2m, 8m, 0m, "tab 5: carry on while the refunds are in flight");
+
+    // Do NOT settle the first withdrawal: this is what the owner really sees on staging.
+    await Choices(rig, 2m, 0m, [(GPayVisa, 2m)], "tab 6: remainder can still be withdrawn");
+    var remainderQuote = await Quote(rig, BackToCard, 2m);
+    Totals(remainderQuote, 2m, 0.08m, 1.92m);
+    remainderQuote.PayNowLeg.Should().BeNull();
+    remainderQuote.CardLegs.Select(l => (l.PaymentId, l.Via, l.Gross, l.Fee, l.Net)).Should().Equal((b.Payment, "googlepay", 2m, 0.08m, 1.92m));
+    var cancel = await rig.CreateSource(BackToCard, 2m);
+    await Balance(rig, 0m, 10m, 0m, "tab 6: request reserves the S$2");
+    (await rig.Do(s => s.Cancel(cancel.Id, rig.User, "test"))).Status.Status.Should().Be(WithdrawStatus.Cancel);
+    await Balance(rig, 2m, 8m, 0m, "tab 6: cancellation returns S$2 without a fee");
+    await Choices(rig, 2m, 0m, [(GPayVisa, 2m)], "tab 7: same remainder restored");
+    Totals(await Quote(rig, BackToCard, 2m), 2m, 0.08m, 1.92m);
+    var reject = await rig.CreateSource(BackToCard, 2m);
+    await Balance(rig, 0m, 10m, 0m, "tab 7: request reserves the S$2 again");
+    (await rig.Do(s => s.Reject(reject.Id, rig.User, "test"))).Status.Status.Should().Be(WithdrawStatus.Rejected);
+    await Balance(rig, 2m, 8m, 0m, "tab 7: rejection returns S$2 without a fee");
+    rig.Gateway.RefundCalls.Should().HaveCount(2, "cancel and reject send no refund");
+    (await Ledger(rig.Wallet)).Should().Be((0m, 0m, 0, 0), "no fees are booked until settlement");
+
+    var p = await rig.PayNow(1m);
+    await Balance(rig, 3m, 8m, 0m, "tab 8: PayNow top-up");
+    await Choices(rig, 2m, 1m, [(GPayVisa, 2m)], "tab 9: PayNow choice is exactly S$1");
+    var payQuote = await Quote(rig, PayNow, 1m);
+    Totals(payQuote, 1m, 0.04m, 0.96m);
+    payQuote.CardLegs.Should().BeEmpty();
+    (payQuote.PayNowLeg!.Gross, payQuote.PayNowLeg.Fee, payQuote.PayNowLeg.Net).Should().Be((1m, 0.04m, 0.96m));
+    payQuote.PayNowLeg.Parts.Select(x => (x.LotId, x.Amount)).Should().Equal((p.Lot, 1m));
+    var pay = await rig.CreateSource(PayNow, 1m);
+    await Balance(rig, 2m, 9m, 0m, "tab 9: PayNow requested");
+    await rig.ApproveOk(pay.Id);
+    rig.Gateway.PayoutCalls.Should().ContainSingle().Which.Amount.Should().Be(0.96m);
+    await rig.Settle(pay.Id, 1);
+    (await rig.Read(pay.Id)).Status.Status.Should().Be(WithdrawStatus.Completed);
+    await Balance(rig, 2m, 8m, 0m, "tab 10: PayNow paid");
+
+    await Choices(rig, 2m, 0m, [(GPayVisa, 2m)], "tab 11: last S$2 remains Google Pay money");
+    var lastQuote = await Quote(rig, BackToCard, 2m);
+    Totals(lastQuote, 2m, 0.08m, 1.92m);
+    lastQuote.CardLegs.Select(l => (l.PaymentId, l.Via, l.Gross, l.Fee, l.Net)).Should().Equal((b.Payment, "googlepay", 2m, 0.08m, 1.92m));
+    var last = await rig.CreateSource(BackToCard, 2m);
+    await Balance(rig, 0m, 10m, 0m, "tab 11: wallet Balance is zero");
+    await rig.ApproveOk(last.Id);
+    read = await rig.Read(last.Id);
+    read.Legs.Should().ContainSingle().Which.Net.Should().Be(1.92m, "tab 12: one customer card refund line");
+    read.Legs.Should().OnlyContain(l => l.Status == WithdrawalLegStatus.Processing);
+    rig.Gateway.RefundCalls.Select(r => (r.PaymentIntentId, r.Amount)).Should().Equal((a.Intent!, 5m), (b.Intent!, 2.68m), (b.Intent!, 1.92m));
+    await Balance(rig, 0m, 10m, 0m, "tab 12: card refunds still in flight");
+    await using (var db = pg.Context())
+    {
+      var audit = await db.AdminAuditEvents.Where(e => e.WalletId == rig.Wallet).ToListAsync();
+      audit.Where(e => e.Type == AdminAuditTypes.WithdrawalApprove).Should().HaveCount(3, "tab 13: three approvals");
+      audit.Where(e => e.Type == AdminAuditTypes.WithdrawalReject).Should().ContainSingle();
+      audit.Should().OnlyContain(e => e.OccurredAt != default, "each audit event has a time");
+    }
+    await rig.Settle(split.Id, 1);
+    await rig.Settle(split.Id, 2);
+    await rig.Settle(last.Id, 1);
+    await Balance(rig, 0m, 0m, 0m, "eventually all refunds settle");
+    (await Ledger(rig.Wallet)).Should().Be((10.56m, 0.44m, 3, 3));
+    (rig.Gateway.RefundCalls.Sum(x => x.Amount) + rig.Gateway.PayoutCalls.Sum(x => x.Amount)).Should().Be(10.56m);
   }
 
   [LocalPostgresFact]

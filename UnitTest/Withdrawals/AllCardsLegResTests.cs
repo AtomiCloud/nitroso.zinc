@@ -49,3 +49,14 @@ public class AllCardsLegResTests
     (res.Via, res.TopUpAt, res.PaymentRef).Should().Be(((string?)null, (DateTime?)null, (string?)null));
   }
 }
+
+public class WalletCardLabelTests
+{
+  [Theory]
+  [InlineData("visa", "2267", "googlepay", "Visa via Google Pay")]
+  [InlineData("mastercard", "1111", "applepay", "Mastercard via Apple Pay")]
+  [InlineData(null, "2267", "googlepay", "Google Pay")]
+  [InlineData("visa", "0008", null, "Visa •••• 0008")]
+  public void Emails_and_ledger_name_a_wallet_payment_by_its_wallet_never_its_device_last4(string? brand, string? last4, string? via, string expected) =>
+    Domain.Withdrawal.WithdrawalCompletedEmailModel.CardLabel(brand, last4, via).Should().Be(expected);
+}

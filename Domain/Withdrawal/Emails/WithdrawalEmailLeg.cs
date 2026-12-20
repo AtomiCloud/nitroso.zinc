@@ -31,6 +31,8 @@ public record WithdrawalEmailLeg
   // card legs only; free text from the payment gateway, sanitised on render
   public string? CardBrand { get; init; }
   public string? CardLast4 { get; init; }
+  // the phone wallet ("googlepay" / "applepay") of the refunded payment; null for a plain card
+  public string? CardVia { get; init; }
 
   // PayNow legs only: stored phone (+65-91234567) is masked on render. When
   // null the withdrawal record's PayeeName / PayNowNumber are used.

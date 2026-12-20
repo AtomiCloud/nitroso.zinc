@@ -152,7 +152,7 @@ public class WithdrawalEmailService(
       var vars = new Dictionary<string, object?>(this.Common(withdrawal))
       {
         ["returnedAmount"] = WithdrawalCompletedEmailModel.Money(leg.Gross - leg.FeeRetained),
-        ["cardLabel"] = WithdrawalCompletedEmailModel.CardLabel(leg.Card?.Brand, leg.Card?.Last4),
+        ["cardLabel"] = WithdrawalCompletedEmailModel.CardLabel(leg.Card?.Brand, leg.Card?.Last4, leg.CardVia),
       };
       var html = await renderer.RenderEmail(CardRefundFailedTemplate, vars);
       if (html.IsFailure()) return html.FailureOrDefault()!;

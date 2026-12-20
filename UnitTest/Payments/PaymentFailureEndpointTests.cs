@@ -1,6 +1,6 @@
 using System.Security.Claims;
 using System.Text.Json;
-using App.Modules.Common;
+using App.Modules.Payments;
 using App.Modules.Payments.API.V1;
 using App.StartUp.Options;
 using App.StartUp.Services.Auth;
@@ -19,7 +19,7 @@ namespace UnitTest.Payments;
 public class PaymentFailureEndpointTests
 {
   private static readonly Guid Id = Guid.NewGuid();
-  private static Payment Stored(string status = "REQUIRES_PAYMENT_METHOD", decimal captured = 0m) => new()
+  internal static Payment Stored(string status = "REQUIRES_PAYMENT_METHOD", decimal captured = 0m) => new()
   {
     Principal = new()
     {
@@ -32,25 +32,21 @@ public class PaymentFailureEndpointTests
     Transaction = null,
   };
 
-  private sealed class Reader : IPaymentIntentReader
+  internal sealed class Reader : IDepositFailureDiagnosis
   {
     public int Calls;
     public bool Fail;
     public bool Missing;
-    public async Task<Result<GatewayIntentState?>> Read(string intentId, CancellationToken ct = default)
+    public Task<PaymentFailureRes> Read(Guid paymentId, string intentId, string callerId, CancellationToken ct = default)
     {
       intentId.Should().Be("int_own");
       Calls++;
-      (await GatewayCallMeter.Current!.TryCall(ct)).Should().BeTrue("the endpoint uses the shared budget");
-      if (Fail) return new HttpRequestException("PRIVATE RAW PROVIDER ERROR");
-      if (Missing) return (GatewayIntentState?)null;
-      return new GatewayIntentState { IntentId = intentId, Status = "REQUIRES_PAYMENT_METHOD", CapturedAmount = 0,
-        FailureReason = DepositFailureReason.RiskBlocked, NothingCharged = true };
+      return Task.FromResult(Fail || Missing ? DepositFailureCache.Unknown : new PaymentFailureRes("RiskBlocked", true));
     }
   }
 
-  private static PaymentFailureController Controller(Payment? payment, Reader reader, string sub = "user-A", string role = "customer") =>
-    new(new Payments(payment), reader, new AutoReconcileKit.Budget(), new AutoReconcileKit.Monitor<AppOption>(new()), new Auth(role))
+  private static PaymentFailureController Controller(Payment? payment, Reader reader, string sub = "user-A", string role = "customer", CreditEvidence? evidence = null) =>
+    new(new Payments(payment), reader, evidence ?? new CreditEvidence(), new Auth(role))
     {
       ControllerContext = new() { HttpContext = new DefaultHttpContext
       {
@@ -123,7 +119,26 @@ public class PaymentFailureEndpointTests
     ((OkObjectResult)result.Result!).Value.Should().Be(new PaymentFailureRes("Unknown", false));
   }
 
-  private sealed class Payments(Payment? payment) : IPaymentService
+  [Fact]
+  public async Task Immutable_credit_marker_prevents_diagnosis_even_without_a_ledger_row()
+  {
+    var reader = new Reader();
+    var result = await Controller(Stored(), reader, evidence: new CreditEvidence { Credited = true }).Failure(Id, default);
+    ((OkObjectResult)result.Result!).Value.Should().Be(DepositFailureCache.Unknown);
+    reader.Calls.Should().Be(0);
+  }
+
+  [Fact]
+  public async Task Credit_committed_during_lookup_overrides_the_cached_no_charge_answer()
+  {
+    var evidence = new CreditEvidence();
+    evidence.Findings.Enqueue(false);
+    evidence.Findings.Enqueue(true);
+    var result = await Controller(Stored(), new Reader(), evidence: evidence).Failure(Id, default);
+    ((OkObjectResult)result.Result!).Value.Should().Be(DepositFailureCache.Unknown);
+  }
+
+  internal sealed class Payments(Payment? payment) : IPaymentService
   {
     public Task<Result<(PaymentPrincipal, PaymentSecret)>> Create(Guid walletId, decimal amount, string currency, Guid id) => throw new NotSupportedException();
     public Task<Result<IEnumerable<PaymentPrincipal>>> Search(PaymentSearch search) => throw new NotSupportedException();
@@ -138,11 +153,18 @@ public class PaymentFailureEndpointTests
     public Task<Result<Unit?>> DeleteByRef(string reference) => throw new NotSupportedException();
   }
 
-  private sealed class Auth(string role) : IAuthHelper
+  internal sealed class Auth(string role) : IAuthHelper
   {
     public IEnumerable<string> FieldToScope(ClaimsPrincipal? user, string field) => [role];
     public bool HasAll(ClaimsPrincipal? user, string field, params string[] scopes) => scopes.All(x => x == role);
     public bool HasAny(ClaimsPrincipal? user, string field, params string[] scopes) => scopes.Any(x => x == role);
     public ILogger<IAuthHelper> Logger => NullLogger<IAuthHelper>.Instance;
   }
+  internal sealed class CreditEvidence : IPaymentCreditEvidence
+  {
+    public bool Credited;
+    public Queue<bool> Findings { get; } = new();
+    public Task<bool> HasCredit(Guid paymentId, CancellationToken ct = default) => Task.FromResult(Findings.Count > 0 ? Findings.Dequeue() : Credited);
+  }
+
 }

@@ -29,14 +29,7 @@ public record GatewayIntentState
 
   // when the gateway captured the money (SUCCEEDED only; null = unknown): dates a late credit
   public DateTime? PaidAt { get; init; }
-
-  // Customer-safe diagnosis only; no raw gateway text or payment-method data.
-  public DepositFailureReason FailureReason { get; init; } = DepositFailureReason.Unknown;
-
-  public bool NothingCharged { get; init; }
 }
-
-public enum DepositFailureReason { Unknown, RiskBlocked, BankDeclined, AuthenticationFailed, Cancelled }
 
 public interface IPaymentIntentReader
 {

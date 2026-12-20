@@ -1,9 +1,6 @@
 using System.Text.Json;
-using App.Modules.Common;
 using App.Modules.Payments.Airwallex;
-using CSharp_Result;
 using Domain.Payment;
-using Microsoft.Extensions.Logging.Abstractions;
 
 namespace UnitTest.Payments;
 
@@ -23,111 +20,99 @@ public class DepositFailureTests
   [InlineData("authorization_failed", null, DepositFailureReason.Unknown)]
   [InlineData("capture_failed", null, DepositFailureReason.Unknown)]
   [InlineData(null, "some future code", DepositFailureReason.Unknown)]
-  public void Maps_only_known_codes(string? failure, string? detail, DepositFailureReason expected)
+  public void Maps_only_known_codes_but_latest_attempt_alone_cannot_prove_no_charge(string? failure, string? detail, DepositFailureReason expected)
   {
     var intent = Failed();
     intent.LatestPaymentAttempt!.FailureCode = failure;
     intent.LatestPaymentAttempt.FailureDetails = new() { Code = detail };
     AirwallexDepositFailure.Reason(intent).Should().Be(expected);
-    AirwallexDepositFailure.NothingCharged(intent).Should().BeTrue();
+    AirwallexDepositFailure.NothingCharged(intent).Should().BeFalse("full history is required even for a recognized failure");
   }
 
   [Theory]
+  [InlineData("fraud_rejected")]
+  [InlineData("authentication_failed")]
+  [InlineData("authorization_failed")]
+  public void All_attempts_explicitly_failed_before_authorization_proves_zero_capture(string failure)
+  {
+    var intent = Failed();
+    intent.LatestPaymentAttempt!.FailureCode = failure;
+    AirwallexDepositFailure.NothingCharged(intent, [intent.LatestPaymentAttempt]).Should().BeTrue();
+  }
+
+  [Theory]
+  [InlineData("AUTHORIZED")]
+  [InlineData("CAPTURE_REQUESTED")]
+  [InlineData("SETTLED")]
+  [InlineData("PAID")]
+  [InlineData("PENDING_AUTHORIZATION")]
+  [InlineData("AUTHENTICATION_REDIRECTED")]
+  [InlineData("RECEIVED")]
   [InlineData("CANCELLED")]
   [InlineData("EXPIRED")]
-  public void Cancelled_without_an_attempt(string status)
+  [InlineData("UNKNOWN")]
+  public void Earlier_capture_hold_pending_or_uncertain_attempt_blocks_the_claim_even_for_a_cancelled_intent(string status)
   {
-    var intent = new AirwallexPaymentIntentRes { Status = status, CapturedAmount = 0m };
-    AirwallexDepositFailure.Reason(intent).Should().Be(DepositFailureReason.Cancelled);
-    AirwallexDepositFailure.NothingCharged(intent).Should().BeTrue();
+    var intent = Failed();
+    intent.Status = "CANCELLED";
+    AirwallexDepositFailure.NothingCharged(intent,
+      [new() { Id = "older", Status = status }, intent.LatestPaymentAttempt!]).Should().BeFalse();
+  }
+
+  [Fact]
+  public void Capture_failure_cannot_promise_no_authorisation_hold()
+  {
+    var intent = Failed();
+    intent.LatestPaymentAttempt!.FailureCode = "capture_failed";
+    AirwallexDepositFailure.NothingCharged(intent, [intent.LatestPaymentAttempt]).Should().BeFalse();
+  }
+
+  [Fact]
+  public void Authorization_code_on_a_later_failed_attempt_is_still_a_possible_hold()
+  {
+    var intent = Failed();
+    intent.LatestPaymentAttempt!.AuthorizationCode = "authorized";
+    AirwallexDepositFailure.NothingCharged(intent, [intent.LatestPaymentAttempt]).Should().BeFalse();
   }
 
   [Theory]
-  [InlineData("SUCCEEDED", "FAILED", 0)]
-  [InlineData("REQUIRES_PAYMENT_METHOD", "PAID", 0)]
-  [InlineData("REQUIRES_PAYMENT_METHOD", "SETTLED", 0)]
-  [InlineData("REQUIRES_PAYMENT_METHOD", "FAILED", 1)]
-  public void Money_evidence_overrides_old_failure_codes(string status, string attemptStatus, decimal captured)
+  [InlineData("SUCCEEDED", 0)]
+  [InlineData("PENDING_REVIEW", 0)]
+  [InlineData("REQUIRES_CAPTURE", 0)]
+  [InlineData("REQUIRES_PAYMENT_METHOD", 1)]
+  public void Intent_success_capture_or_authorization_overrides_failure_codes(string status, decimal captured)
   {
     var intent = Failed();
     intent.Status = status;
     intent.CapturedAmount = captured;
-    intent.LatestPaymentAttempt!.Status = attemptStatus;
-    AirwallexDepositFailure.NothingCharged(intent).Should().BeFalse();
+    AirwallexDepositFailure.NothingCharged(intent, [intent.LatestPaymentAttempt!]).Should().BeFalse();
     AirwallexDepositFailure.Reason(intent).Should().Be(DepositFailureReason.Unknown);
   }
 
   [Fact]
-  public void Missing_capture_or_inflight_attempt_is_not_a_no_charge_promise()
+  public void Missing_capture_history_latest_attempt_or_ambiguous_ids_are_not_proof()
   {
     var missing = JsonSerializer.Deserialize<AirwallexPaymentIntentRes>("""
-      {"status":"REQUIRES_PAYMENT_METHOD","latest_payment_attempt":{"status":"FAILED","failure_code":"fraud_rejected",
-       "failure_details":{"code":"risk_declined","message":"RAW PRIVATE TEXT","details":{"card":"PRIVATE"}}}}
+      {"id":"int_own","status":"REQUIRES_PAYMENT_METHOD","latest_payment_attempt":{"id":"att_1","status":"FAILED","failure_code":"fraud_rejected"}}
       """)!;
-    AirwallexDepositFailure.Reason(missing).Should().Be(DepositFailureReason.RiskBlocked);
-    AirwallexDepositFailure.NothingCharged(missing).Should().BeFalse();
-    var waiting = Failed();
-    waiting.LatestPaymentAttempt!.Status = "AUTHORIZED";
-    AirwallexDepositFailure.NothingCharged(waiting).Should().BeFalse();
+    AirwallexDepositFailure.NothingCharged(missing, [missing.LatestPaymentAttempt!]).Should().BeFalse();
+    var intent = Failed();
+    AirwallexDepositFailure.NothingCharged(intent, []).Should().BeFalse();
+    AirwallexDepositFailure.NothingCharged(intent, [intent.LatestPaymentAttempt!, intent.LatestPaymentAttempt!]).Should().BeFalse();
+    AirwallexDepositFailure.NothingCharged(intent, [new() { Status = "FAILED", FailureCode = "fraud_rejected" }]).Should().BeFalse();
   }
 
   [Fact]
-  public async Task Existing_reader_gets_the_real_staging_shape_and_returns_only_safe_diagnosis()
+  public void Cancelled_with_a_complete_empty_history_has_no_attempt_or_authorization()
   {
-    var handler = new Handler();
-    var client = new AirWallexClient(new Factory(handler), new Auth(), NullLogger<AirWallexClient>.Instance);
-    var result = await new AirwallexPaymentIntentReader(client).Read("int_own");
-    result.IsSuccess().Should().BeTrue();
-    result.Get()!.FailureReason.Should().Be(DepositFailureReason.RiskBlocked);
-    result.Get()!.NothingCharged.Should().BeTrue();
-    handler.Calls.Should().Be(1);
-  }
-
-  private sealed class Handler : HttpMessageHandler
-  {
-    public int Calls;
-    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
-    {
-      Calls++;
-      request.Method.Should().Be(HttpMethod.Get);
-      request.RequestUri!.AbsolutePath.Should().Be("/api/v1/pa/payment_intents/int_own");
-      return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
-      {
-        Content = new StringContent("""
-          {"id":"int_own","status":"REQUIRES_PAYMENT_METHOD","captured_amount":0,
-           "latest_payment_attempt":{"status":"FAILED","failure_code":"fraud_rejected",
-             "failure_details":{"code":"risk_declined","message":"PRIVATE PROVIDER TEXT","details":{"card":"PRIVATE"}}}}
-          """),
-      });
-    }
-  }
-
-  private sealed class Factory(HttpMessageHandler handler) : IHttpClientFactory
-  {
-    public HttpClient CreateClient(string name) => new(new AirwallexCallMeterHandler { InnerHandler = handler }, false)
-      { BaseAddress = new Uri("https://gateway.test/") };
-  }
-
-  [Fact]
-  public async Task An_exhausted_shared_budget_sends_no_provider_request()
-  {
-    var handler = new Handler();
-    var client = new AirWallexClient(new Factory(handler), new Auth(), NullLogger<AirWallexClient>.Instance);
-    var budget = new UnitTest.Withdrawals.AutoReconcileKit.Budget { Left = 0 };
-    using var meter = GatewayCallMeter.Begin(new GatewayCallMeter(budget, 20, TimeSpan.FromSeconds(60)));
-    var result = await new AirwallexPaymentIntentReader(client).Read("int_own");
-    result.IsFailure().Should().BeTrue();
-    handler.Calls.Should().Be(0);
-  }
-
-  private sealed class Auth : IGatewayAuthenticator
-  {
-    public Task<Result<string>> GetToken() => Task.FromResult("test-token".ToResult());
+    var intent = new AirwallexPaymentIntentRes { Status = "CANCELLED", CapturedAmount = 0m };
+    AirwallexDepositFailure.NothingCharged(intent, []).Should().BeTrue();
+    AirwallexDepositFailure.NothingCharged(intent).Should().BeFalse();
   }
 
   private static AirwallexPaymentIntentRes Failed() => new()
   {
-    Id = "int_test", Status = "REQUIRES_PAYMENT_METHOD", CapturedAmount = 0m,
-    LatestPaymentAttempt = new() { Status = "FAILED", FailureCode = "fraud_rejected" },
+    Id = "int_own", Status = "REQUIRES_PAYMENT_METHOD", CapturedAmount = 0m,
+    LatestPaymentAttempt = new() { Id = "att_1", Status = "FAILED", FailureCode = "fraud_rejected" },
   };
 }

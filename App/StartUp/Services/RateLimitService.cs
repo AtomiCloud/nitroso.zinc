@@ -14,6 +14,9 @@ public static class RateLimitPolicies
 
   // quote / pieces / sources / refundable pool (they may sync the gateway)
   public const string Read = "customer-read";
+
+  // Diagnosis is optional and must not crowd out money operations (two requests/user/minute/pod).
+  public const string DepositDiagnosis = "deposit-diagnosis";
 }
 
 public static class RateLimitService
@@ -32,6 +35,13 @@ public static class RateLimitService
         RateLimitPolicies.Read,
         ctx => Partition(ctx, RateLimitPolicies.Read, l => l.ReadRequestsPerMinute)
       );
+      o.AddPolicy(RateLimitPolicies.DepositDiagnosis, ctx =>
+        RateLimitPartition.GetFixedWindowLimiter(
+          $"deposit-diagnosis:{ctx.User.Identity?.Name ?? ctx.Connection.RemoteIpAddress?.ToString() ?? "anonymous"}",
+          _ => new FixedWindowRateLimiterOptions
+          {
+            PermitLimit = 2, Window = TimeSpan.FromMinutes(1), QueueLimit = 0, AutoReplenishment = true,
+          }));
       o.OnRejected = async (context, ct) =>
       {
         if (context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retry))

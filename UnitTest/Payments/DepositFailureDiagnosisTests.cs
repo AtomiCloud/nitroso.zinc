@@ -1,0 +1,142 @@
+using System.Net;
+using App.Modules.Payments;
+using App.Modules.Payments.API.V1;
+using App.Modules.Withdrawals.Data;
+using Microsoft.Extensions.Caching.Memory;
+
+namespace UnitTest.Payments;
+
+public class DepositFailureDiagnosisTests
+{
+  [Fact]
+  public async Task Earlier_paid_attempt_in_a_cancelled_intent_is_found_even_when_latest_attempt_failed()
+  {
+    var rig = new DepositDiagnosisTestRig();
+    rig.Gateway.Body = path => path.Contains("payment_attempts")
+      ? """{"has_more":false,"items":[{"id":"old","status":"PAID","captured_amount":30},{"id":"att_1","status":"FAILED","failure_code":"fraud_rejected"}]}"""
+      : DepositDiagnosisTestRig.Handler.Intent.Replace("REQUIRES_PAYMENT_METHOD", "CANCELLED");
+    (await rig.Diagnosis.Read(rig.Id, "int_own", rig.Caller)).NothingCharged.Should().BeFalse();
+    rig.Gateway.Requests.Should().HaveCount(2);
+  }
+
+  [Fact]
+  public async Task The_same_user_gets_only_two_provider_calls_across_instances_and_payments()
+  {
+    var budget = new DepositDiagnosisTestRig.Budget();
+    var a = new DepositDiagnosisTestRig(budget);
+    var b = new DepositDiagnosisTestRig(budget);
+    var c = new DepositDiagnosisTestRig(budget);
+    (await a.Diagnosis.Read(a.Id, "int_own", "same-user")).NothingCharged.Should().BeTrue();
+    (await b.Diagnosis.Read(b.Id, "int_own", "same-user")).Should().Be(DepositFailureCache.Unknown);
+    b.Gateway.Requests.Should().BeEmpty();
+    (await c.Diagnosis.Read(c.Id, "int_own", "another-user")).NothingCharged.Should().BeTrue();
+    budget.Takes.Should().Be(4);
+  }
+  [Fact]
+  public async Task Reads_complete_history_then_caches_the_safe_answer_for_ten_minutes()
+  {
+    var rig = new DepositDiagnosisTestRig();
+    (await rig.Diagnosis.Read(rig.Id, "int_own", rig.Caller)).Should().Be(new PaymentFailureRes("RiskBlocked", true));
+    rig.Gateway.Requests.Should().HaveCount(2);
+    (await rig.Diagnosis.Read(rig.Id, "int_own", rig.Caller)).NothingCharged.Should().BeFalse("a cached retryable intent is not fresh evidence against a later retry");
+    rig.Gateway.Requests.Should().HaveCount(2, "reloads use the per-payment cache");
+    rig.Time.Now += TimeSpan.FromMinutes(11);
+    rig.OwnBudget.Reset();
+    await rig.Diagnosis.Read(rig.Id, "int_own", rig.Caller);
+    rig.Gateway.Requests.Should().HaveCount(4);
+  }
+
+  [Fact]
+  public async Task A_long_paginated_history_exceeding_the_user_budget_is_unverified()
+  {
+    var rig = new DepositDiagnosisTestRig();
+    rig.Gateway.Body = path => !path.Contains("payment_attempts")
+      ? DepositDiagnosisTestRig.Handler.Intent.Replace("REQUIRES_PAYMENT_METHOD", "CANCELLED")
+      : path.Contains("page_num=0")
+        ? DepositDiagnosisTestRig.Handler.Attempts.Replace("\"has_more\":false", "\"has_more\":true")
+        : """{"has_more":false,"items":[{"id":"att_old","status":"PAID","captured_amount":30}]}""";
+    (await rig.Diagnosis.Read(rig.Id, "int_own", rig.Caller)).NothingCharged.Should().BeFalse();
+    rig.Gateway.Requests.Should().HaveCount(2);
+    rig.Gateway.Requests.Last().Should().Contain("page_num=0");
+  }
+
+  [Theory]
+  [InlineData("{}")]
+  [InlineData("{\"has_more\":false}")]
+  [InlineData("{\"items\":[]}")]
+  [InlineData("{\"has_more\":true,\"items\":[]}")]
+  public async Task Incomplete_or_malformed_attempt_list_cannot_prove_no_charge(string list)
+  {
+    var rig = new DepositDiagnosisTestRig();
+    rig.Gateway.Body = path => path.Contains("payment_attempts") ? list : DepositDiagnosisTestRig.Handler.Intent;
+    (await rig.Diagnosis.Read(rig.Id, "int_own", rig.Caller)).Should().Be(DepositFailureCache.Unknown);
+  }
+
+  [Fact]
+  public async Task A_capture_failure_after_authorization_is_not_a_no_charge_promise()
+  {
+    var rig = new DepositDiagnosisTestRig();
+    rig.Gateway.Body = path => (path.Contains("payment_attempts") ? DepositDiagnosisTestRig.Handler.Attempts : DepositDiagnosisTestRig.Handler.Intent)
+      .Replace("fraud_rejected", "capture_failed");
+    (await rig.Diagnosis.Read(rig.Id, "int_own", rig.Caller)).NothingCharged.Should().BeFalse();
+  }
+
+  [Fact]
+  public async Task Separate_instances_share_at_most_five_provider_calls_and_never_use_the_worker_key()
+  {
+    var budget = new DepositDiagnosisTestRig.Budget();
+    var rigs = Enumerable.Range(0, 4).Select(_ => new DepositDiagnosisTestRig(budget)).ToArray();
+    foreach (var rig in rigs) await rig.Diagnosis.Read(rig.Id, "int_own", rig.Caller);
+    rigs.Sum(r => r.Gateway.Requests.Count).Should().Be(5);
+    rigs.Last().Gateway.Requests.Should().BeEmpty("an exhausted budget sends no Airwallex request");
+    budget.Takes.Should().Be(5);
+    PostgresDepositDiagnosisBudget.BudgetKey.Should().NotBe(PostgresGatewayCallBudget.WorkerKey);
+  }
+
+  [Fact]
+  public async Task Budget_refusal_and_provider_errors_are_cached_and_unverified()
+  {
+    foreach (var exhausted in new[] { true, false })
+    {
+      var rig = new DepositDiagnosisTestRig();
+      if (exhausted) rig.OwnBudget.Left = 0;
+      else rig.Gateway.Status = HttpStatusCode.BadGateway;
+      (await rig.Diagnosis.Read(rig.Id, "int_own", rig.Caller)).Should().Be(DepositFailureCache.Unknown);
+      await rig.Diagnosis.Read(rig.Id, "int_own", rig.Caller);
+      rig.Gateway.Requests.Should().HaveCount(exhausted ? 0 : 1);
+    }
+  }
+
+  [Fact]
+  public async Task Rate_limit_pauses_only_the_diagnosis_budget()
+  {
+    var rig = new DepositDiagnosisTestRig();
+    rig.Gateway.Status = HttpStatusCode.TooManyRequests;
+    (await rig.Diagnosis.Read(rig.Id, "int_own", rig.Caller)).Should().Be(DepositFailureCache.Unknown);
+    rig.OwnBudget.Paused.Should().BeTrue();
+  }
+
+  [Fact]
+  public async Task Shared_cache_coalesces_concurrent_diagnosis_for_one_payment()
+  {
+    var cache = new DepositFailureCache(new MemoryCache(new MemoryCacheOptions()));
+    var budget = new DepositDiagnosisTestRig.Budget();
+    var a = new DepositDiagnosisTestRig(budget, cache);
+    var b = new DepositDiagnosisTestRig(budget, cache);
+    var results = await Task.WhenAll(a.Diagnosis.Read(a.Id, "int_own", a.Caller), b.Diagnosis.Read(a.Id, "int_own", b.Caller));
+    results.Should().OnlyContain(r => r.Reason == "RiskBlocked");
+    (a.Gateway.Requests.Count + b.Gateway.Requests.Count).Should().Be(2);
+  }
+
+  [Fact]
+  public async Task Verified_terminal_cancellation_is_cached_longer_than_retryable_failures()
+  {
+    var rig = new DepositDiagnosisTestRig();
+    rig.Gateway.Body = path => path.Contains("payment_attempts") ? """{"has_more":false,"items":[]}"""
+      : """{"id":"int_own","status":"CANCELLED","captured_amount":0}""";
+    (await rig.Diagnosis.Read(rig.Id, "int_own", rig.Caller)).Should().Be(new PaymentFailureRes("Cancelled", true));
+    rig.Time.Now += TimeSpan.FromMinutes(20);
+    await rig.Diagnosis.Read(rig.Id, "int_own", rig.Caller);
+    rig.Gateway.Requests.Should().HaveCount(2);
+  }
+}

@@ -173,6 +173,10 @@ public record AirwallexPaymentMethodRes
 
 public record AirwallexPaymentAttemptRes
 {
+  // Presence is evidence of a past authorization even if the attempt later failed/cancelled.
+  [JsonPropertyName("authorization_code")]
+  public string? AuthorizationCode { get; set; }
+
   [JsonPropertyName("failure_code")]
   public string? FailureCode { get; set; }
 
@@ -201,8 +205,13 @@ public record AirwallexPaymentAttemptRes
 
 public record AirwallexPaymentAttemptListRes
 {
+  private bool? hasMore;
+
   [JsonPropertyName("has_more")]
-  public bool HasMore { get; set; }
+  public bool HasMore { get => this.hasMore ?? false; set => this.hasMore = value; }
+
+  [JsonIgnore]
+  public bool HasMoreKnown => this.hasMore.HasValue;
 
   [JsonPropertyName("items")]
   public AirwallexPaymentAttemptRes[]? Items { get; set; }

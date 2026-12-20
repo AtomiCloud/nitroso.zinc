@@ -32,8 +32,6 @@ public class AirwallexPaymentIntentReader(AirWallexClient client) : IPaymentInte
         Currency = intent.Currency,
         Method = AirwallexMethodExtractor.FromAttempt(intent.LatestPaymentAttempt),
         PaidAt = AirwallexPaidAt.FromIntent(intent),
-        FailureReason = AirwallexDepositFailure.Reason(intent),
-        NothingCharged = AirwallexDepositFailure.NothingCharged(intent),
       };
     }
     catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)

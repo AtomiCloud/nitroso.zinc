@@ -1,4 +1,3 @@
-using Microsoft.Extensions.Options;
 using App.StartUp.Options.Auth;
 using App.StartUp.Options.Logging;
 using App.StartUp.Options.Metrics;
@@ -6,6 +5,7 @@ using App.StartUp.Options.Swagger;
 using App.StartUp.Options.Traces;
 using App.StartUp.Registry;
 using App.Utility;
+using Microsoft.Extensions.Options;
 
 namespace App.StartUp.Options;
 
@@ -152,6 +152,12 @@ public static class OptionsExtensions
             http.Value.TryGetValue(App.StartUp.Registry.HttpClients.Airwallex, out var c) ? c.BaseAddress : null
           ),
         AirwallexEnvironmentGuard.Message
+      )
+      // whole cents, and a top-up of that size must pass PrecisionScale(5, 2) (max 999.99):
+      // a 3-decimal minimum would make argon (rounds to cents) and zinc disagree
+      .Validate(
+        payment => PaymentOption.IsValidMinDeposit(payment.MinDepositAmount),
+        "Payment:MinDepositAmount must be whole cents between 0.01 and 999.99"
       );
 
     // Register Terminator Options

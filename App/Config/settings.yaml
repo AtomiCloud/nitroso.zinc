@@ -205,6 +205,8 @@ HttpClient:
 Payment:
   Airwallex:
     BaseAddress: https://api.airwallex.com
+  # smallest top-up a customer can create (SGD); staging lowers it in radon values.<landscape>.yaml
+  MinDepositAmount: 5.00
 
 Terminator:
   QueueName: terminator

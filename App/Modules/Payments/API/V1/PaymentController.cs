@@ -122,6 +122,12 @@ public class PaymentController(
     );
   }
 
+  // The top-up limits in effect (Payment:MinDepositAmount; default 5.00, staging lowers it),
+  // read by the Top up sheet so its instant check and chips agree with CreatePayment's validator.
+  [Authorize, EnableRateLimiting(RateLimitPolicies.Read), HttpGet("limits")]
+  public ActionResult<PaymentLimitsRes> Limits() =>
+    this.Ok(new PaymentLimitsRes(createPaymentReqValidator.MinDeposit, "SGD"));
+
   // A payment intent credits the wallet it is created on, so it is bound to the JWT subject:
   // the userId must BE the caller (no staff delegation — nothing needs it; the UI only ever
   // tops up the caller's own wallet) and the wallet must belong to them. A null userId can no

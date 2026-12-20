@@ -83,3 +83,7 @@ public record CapturedPaymentRes(
   DateTime CreatedAt,
   string Status
 );
+
+// GET Payment/limits: the top-up limits in effect (Payment:MinDepositAmount, SGD), so the
+// Top up sheet need not hard-code them. Any signed-in caller may read it.
+public record PaymentLimitsRes(decimal MinDepositAmount, string Currency);

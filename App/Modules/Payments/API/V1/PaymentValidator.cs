@@ -1,5 +1,8 @@
+using System.Globalization;
+using App.StartUp.Options;
 using App.Utility;
 using FluentValidation;
+using Microsoft.Extensions.Options;
 
 namespace App.Modules.Payments.API.V1;
 
@@ -39,10 +42,22 @@ public class GatewayFeeSyncQueryReqValidator : AbstractValidator<GatewayFeeSyncQ
 
 public class CreatePaymentReqValidator : AbstractValidator<CreatePaymentReq>
 {
-  public CreatePaymentReqValidator()
+  // without options (tests, old call sites): the historical S$5.00 minimum
+  public CreatePaymentReqValidator() : this(new PaymentOption().MinDepositAmount) { }
+
+  // DI picks this one: Payment:MinDepositAmount (default 5.00; staging lowers it)
+  public CreatePaymentReqValidator(IOptions<PaymentOption> options) : this(options.Value.MinDepositAmount) { }
+
+  private CreatePaymentReqValidator(decimal minDeposit)
   {
+    this.MinDeposit = minDeposit;
     this.RuleFor(x => x.Currency).NotNull().ValidEnum(["SGD"]);
 
-    this.RuleFor(x => x.Amount).NotNull().GreaterThanOrEqualTo(5).PrecisionScale(5, 2, true);
+    this.RuleFor(x => x.Amount).NotNull()
+      .GreaterThanOrEqualTo(minDeposit)
+      .WithMessage($"Top up must be at least S${minDeposit.ToString("0.00", CultureInfo.InvariantCulture)}")
+      .PrecisionScale(5, 2, true);
   }
+
+  public decimal MinDeposit { get; }
 }

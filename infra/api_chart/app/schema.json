@@ -1324,7 +1324,7 @@
         "MinDepositAmount": {
           "type": "number",
           "format": "decimal",
-          "maximum": 1000.0,
+          "maximum": 999.99,
           "minimum": 0.01
         }
       },

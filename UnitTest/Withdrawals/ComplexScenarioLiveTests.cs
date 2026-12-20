@@ -197,6 +197,104 @@ public class ComplexScenarioLiveTests(WalletPiecesLivePostgres postgres)
     (await kit.Lots(rig.Wallet)).Should().OnlyContain(l => l.Usable == 0 && l.WithdrawReserve == 0 && l.BookingReserve == 0);
   }
 
+
+  // The same complex test at the CHEAP staging amounts (Payment:MinDepositAmount 1.00 on
+  // pichu/pikachu, so live tests cost cents). Same shape and same lessons, every withdrawal
+  // >= the S$1 minimum:
+  //
+  //   1. top up S$1 by plain card A        5. withdraw S$2    (PayNow: "Back to card" holds only S$1)
+  //   2. top up S$2 by Google Pay (card B) 6. cancel the booking (its S$2 goes back to the SAME pieces)
+  //   3. top up S$2 by PayNow              7. withdraw S$2    (Back to card: A 1.00 + B 1.00)
+  //   4. book a S$2 trip (oldest first)    8. withdraw S$1    (Back to card: the rest of B)
+  [LocalPostgresFact]
+  public async Task Cheap_staging_card_A_1_Google_Pay_2_PayNow_2_book_2_withdraw_2_cancel_withdraw_2_then_1_pays_back_4_80_for_0_20_fees()
+  {
+    var rig = await FourPercentRig();
+
+    // ---- 1-3. top-ups S$1 / S$2 / S$2, in this order (oldest first matters below)
+    var a = await rig.Card(1m, method: "card", brand: "visa", last4: "4242", fingerprint: "fp_card_a");
+    await Balance(rig, 1m, 0m, 0m, "1. after card A");
+    var b = await rig.Card(2m, method: "googlepay", brand: "visa", last4: "2267", fingerprint: "tok_gpay_1");
+    await Balance(rig, 3m, 0m, 0m, "2. after Google Pay");
+    var p = await rig.PayNow(2m);
+    await Balance(rig, 5m, 0m, 0m, "3. after PayNow");
+    await Choices(rig, backToCard: 3m, payNow: 2m, [(CardA, 1m), (GPayVisa, 2m)], "3. choices");
+
+    // ---- 4. book S$2: oldest money first = all of card A, then S$1 of Google Pay; PayNow untouched
+    var booking = await Book(rig, 2m);
+    await Balance(rig, 3m, 0m, 2m, "4. after booking");
+    var lots = (await kit.Lots(rig.Wallet)).ToDictionary(l => l.Id);
+    (lots[a.Lot].Usable, lots[a.Lot].BookingReserve).Should().Be((0m, 1m));
+    (lots[b.Lot].Usable, lots[b.Lot].BookingReserve).Should().Be((1m, 1m));
+    (lots[p.Lot].Usable, lots[p.Lot].BookingReserve).Should().Be((2m, 0m));
+    await Choices(rig, backToCard: 1m, payNow: 2m, [(GPayVisa, 1m)], "4. choices");
+
+    // ---- 5. withdraw S$2: "Back to card" holds only S$1, so the owner picks PayNow (all of it)
+    var tooMuch = await rig.TryCreateSource(BackToCard, 2m);
+    ((WithdrawalPiecesException)tooMuch.FailureOrDefault()!).Code.Should().Be(PiecesProblem.AmountExceedsAvailable);
+    var q5 = await Quote(rig, PayNow, 2m);
+    q5.CardLegs.Should().BeEmpty();
+    (q5.PayNowLeg!.Gross, q5.PayNowLeg.Fee, q5.PayNowLeg.Net).Should().Be((2m, 0.08m, 1.92m));
+    q5.PayNowLeg.Parts.Select(x => (x.LotId, x.Amount, x.Reason)).Should().Equal((p.Lot, 2m, PieceReason.PayNowDeposit));
+    (q5.TotalGross, q5.TotalFee, q5.TotalNet).Should().Be((2m, 0.08m, 1.92m));
+    var w5 = await rig.CreateSource(PayNow, 2m);
+    await Balance(rig, 1m, 2m, 2m, "5. withdraw 2 created (Held until paid)");
+    await rig.ApproveOk(w5.Id);
+    rig.Gateway.PayoutCalls.Should().ContainSingle().Which.Amount.Should().Be(1.92m, "PayNow pays out the net");
+    rig.Gateway.RefundCalls.Should().BeEmpty();
+    await Balance(rig, 1m, 2m, 2m, "5. approved, payout in flight: still Held");
+    await rig.Settle(w5.Id, 1);
+    (await rig.Read(w5.Id)).Status.Status.Should().Be(WithdrawStatus.Completed);
+    await Balance(rig, 1m, 0m, 2m, "5. PayNow paid");
+    await Choices(rig, backToCard: 1m, payNow: 0m, [(GPayVisa, 1m)], "5. choices");
+
+    // ---- 6. cancel the booking: the S$2 goes back to the SAME pieces it came from, still card money
+    await CancelBooking(rig, booking);
+    await Balance(rig, 3m, 0m, 0m, "6. after cancel");
+    lots = (await kit.Lots(rig.Wallet)).ToDictionary(l => l.Id);
+    (lots[a.Lot].Usable, lots[b.Lot].Usable, lots[p.Lot].Usable).Should().Be((1m, 2m, 0m));
+    await Choices(rig, backToCard: 3m, payNow: 0m, [(CardA, 1m), (GPayVisa, 2m)], "6. choices");
+
+    // ---- 7. withdraw S$2 "Back to card": card A first (oldest) 1.00, then Google Pay 1.00; the
+    // 4% fee (0.08) comes off the newest leg (Google Pay), so card A gets its full 1.00 back
+    var q2a = await Quote(rig, BackToCard, 2m);
+    q2a.PayNowLeg.Should().BeNull();
+    q2a.CardLegs.Select(l => (l.PaymentId, l.Via, l.Gross, l.Fee, l.Net)).Should().Equal(
+      (a.Payment, (string?)null, 1m, 0m, 1m), (b.Payment, "googlepay", 1m, 0.08m, 0.92m));
+    (q2a.TotalGross, q2a.TotalFee, q2a.TotalNet).Should().Be((2m, 0.08m, 1.92m));
+    var w2a = await rig.CreateSource(BackToCard, 2m);
+    await Balance(rig, 1m, 2m, 0m, "7. withdraw 2 created");
+    await rig.ApproveOk(w2a.Id);
+    rig.Gateway.RefundCalls.Select(r => (r.PaymentIntentId, r.Amount)).Should().Equal(
+      [(a.Intent!, 1m), (b.Intent!, 0.92m)], "each card leg refunds its OWN payment");
+    await Balance(rig, 1m, 2m, 0m, "7. approved, refunds in flight: still Held");
+    await rig.Settle(w2a.Id, 1);
+    await Balance(rig, 1m, 2m, 0m, "7. one refund settled: Held until both are");
+    await rig.Settle(w2a.Id, 2);
+    (await rig.Read(w2a.Id)).Status.Status.Should().Be(WithdrawStatus.Completed);
+    await Balance(rig, 1m, 0m, 0m, "7. both refunds settled");
+    // Google Pay's intent took 2.00 and refunded 0.92: 1.08 room is left for its last S$1
+    await Choices(rig, backToCard: 1m, payNow: 0m, [(GPayVisa, 1m)], "7. choices");
+
+    // ---- 8. withdraw S$1 "Back to card": the whole rest, exactly the S$1 minimum
+    var q1 = await Quote(rig, BackToCard, 1m);
+    q1.CardLegs.Select(l => (l.PaymentId, l.Gross, l.Fee, l.Net)).Should().Equal((b.Payment, 1m, 0.04m, 0.96m));
+    var w1 = await rig.CreateSource(BackToCard, 1m);
+    await Balance(rig, 0m, 1m, 0m, "8. withdraw 1 created");
+    await rig.ApproveOk(w1.Id);
+    rig.Gateway.RefundCalls.Skip(2).Select(r => (r.PaymentIntentId, r.Amount)).Should().Equal((b.Intent!, 0.96m));
+    await rig.Settle(w1.Id, 1);
+    await Balance(rig, 0m, 0m, 0m, "8. done: wallet empty");
+
+    // ---- totals: S$5 in; S$4.80 back to the customer, S$0.20 withdrawal fees kept
+    rig.Gateway.PayoutCalls.Sum(x => x.Amount).Should().Be(1.92m);
+    rig.Gateway.RefundCalls.Where(r => r.PaymentIntentId == a.Intent).Sum(r => r.Amount).Should().Be(1.00m);
+    rig.Gateway.RefundCalls.Where(r => r.PaymentIntentId == b.Intent).Sum(r => r.Amount).Should().Be(1.88m);
+    rig.Gateway.RefundCalls.Should().HaveCount(3, "three card refunds: each costs a fixed gateway fee on live Airwallex");
+    var (net, fee, completes, fees) = await Ledger(rig.Wallet);
+    (net, fee, completes, fees).Should().Be((4.80m, 0.20m, 3, 3));
+    (await kit.Lots(rig.Wallet)).Should().OnlyContain(l => l.Usable == 0 && l.WithdrawReserve == 0 && l.BookingReserve == 0);
+  }
   [LocalPostgresFact]
   public async Task Held_does_not_block_the_next_steps_while_card_refunds_are_still_in_flight()
   {

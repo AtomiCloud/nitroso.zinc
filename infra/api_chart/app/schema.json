@@ -1320,6 +1320,12 @@
       "properties": {
         "Airwallex": {
           "$ref": "#/definitions/Payment/definitions/AirwallexOption"
+        },
+        "MinDepositAmount": {
+          "type": "number",
+          "format": "decimal",
+          "maximum": 1000.0,
+          "minimum": 0.01
         }
       },
       "definitions": {

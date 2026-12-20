@@ -7,6 +7,14 @@ public class PaymentOption
   public const string Key = "Payment";
 
   public AirwallexOption Airwallex { get; set; } = new();
+
+  // The smallest top-up (payment intent) a customer can create, in SGD. Default 5.00 keeps
+  // production as it always was; staging lowers it (radon values.<landscape>.yaml) so live
+  // tests on the shared Airwallex account cost cents. Must stay at or above what Airwallex
+  // itself accepts for every method on the hosted page (cards, Google/Apple Pay, PayNow).
+  // Exposed read-only to clients by GET Payment/limits so the Top up sheet agrees with it.
+  [Range(0.01, 1000)]
+  public decimal MinDepositAmount { get; set; } = 5.00m;
 }
 
 public class AirwallexOption

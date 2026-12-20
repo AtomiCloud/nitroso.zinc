@@ -20,6 +20,9 @@ public record PiecePayment
   // the gateway's card fingerprint (one card source per fingerprint)
   public string? CardFingerprint { get; init; }
 
+  // Payments.Method (card / googlepay / ...): wallet payments group by (method, brand)
+  public string? Method { get; init; }
+
   // EVERY refund fragment zinc ever made on this payment, any status. Active
   // ones (not Failed) claim refund room; a Failed one is a definitively failed
   // card refund on this intent (Z6's legs will add theirs).

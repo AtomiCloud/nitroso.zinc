@@ -94,6 +94,7 @@ public class WithdrawalPiecesRepository(MainDbContext db, ILogger<WithdrawalPiec
         CardBrand = p.CardBrand,
         CardLast4 = p.CardLast4,
         CardFingerprint = p.CardFingerprint,
+        Method = p.Method,
         Fragments = fragmentsByPayment[p.Id].ToArray(),
       }),
     };

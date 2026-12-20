@@ -206,13 +206,13 @@ internal sealed class LegWorld
 
   // ----- funding
 
-  public LegWorld Card(int n, decimal amount, int ageDays = 1, string? fingerprint = null, string brand = "visa", string last4 = "4242")
+  public LegWorld Card(int n, decimal amount, int ageDays = 1, string? fingerprint = null, string brand = "visa", string last4 = "4242", string method = "card")
   {
     var payment = Id(1000 + n);
     State = LotEngine.Deposit(State, Id(n), Now.AddDays(-ageDays), amount, LotSource.Card, payment).Get().State;
     Payments[payment] = new PiecePayment {
       PaymentId = payment, IntentId = $"int_{n}", Gateway = "Airwallex", Status = "SUCCEEDED",
-      CapturedAmount = amount, CardBrand = brand, CardLast4 = last4, CardFingerprint = fingerprint, Fragments = [],
+      CapturedAmount = amount, CardBrand = brand, CardLast4 = last4, CardFingerprint = fingerprint, Method = method, Fragments = [],
     };
     return this;
   }

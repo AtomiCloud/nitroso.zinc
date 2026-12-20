@@ -54,7 +54,8 @@ public record WithdrawalQuoteReq
 }
 
 // contract v2.0: source echo on quotes and withdrawals
-public record WithdrawalSourceRes(string Key, string Kind, PieceCardRes? Card);
+// via (additive): the phone wallet a wallet:<method>:<brand> source groups ("googlepay" / "applepay"), else null
+public record WithdrawalSourceRes(string Key, string Kind, PieceCardRes? Card, string? Via = null);
 
 public record WithdrawalSourceRowRes(
   string Key,
@@ -66,7 +67,12 @@ public record WithdrawalSourceRowRes(
   IReadOnlyList<string>? Reasons,
   // card sources only (null for PayNow): earliest / latest top-up among the pieces still holding money
   DateTime? FirstTopUpAt = null,
-  DateTime? LastTopUpAt = null
+  DateTime? LastTopUpAt = null,
+  // card sources only (additive): the phone wallet the source groups ("googlepay" / "applepay"; null
+  // for a plain card), how many top-ups hold its money, and where money goes after availableUntil
+  string? Via = null,
+  int? TopUpCount = null,
+  string? AfterAvailableUntil = null
 );
 
 public record WithdrawalSourcesRes(
@@ -131,7 +137,8 @@ public static class WithdrawalPiecesMapper
   public static string ToRes(this WithdrawalSourceKind kind) => kind == WithdrawalSourceKind.Card ? "card" : "paynow";
 
   public static WithdrawalSourceRes? ToRes(this WithdrawalSource? s) =>
-    s == null ? null : new(s.Key, s.Kind.ToRes(), s.Kind == WithdrawalSourceKind.Card ? (s.Card ?? new PieceCard(null, null)).ToRes() : null);
+    s == null ? null : new(s.Key, s.Kind.ToRes(), s.Kind == WithdrawalSourceKind.Card ? (s.Card ?? new PieceCard(null, null)).ToRes() : null,
+      s.Kind == WithdrawalSourceKind.Card ? WithdrawalSources.WalletVia(s.Key) : null);
 
   public static WithdrawalSourcesRes ToRes(this WithdrawalSourcesView v) =>
     new(
@@ -147,7 +154,10 @@ public static class WithdrawalPiecesMapper
         r.Kind == WithdrawalSourceKind.Card ? Utc(r.AvailableUntil) : null,
         r.Kind == WithdrawalSourceKind.PayNow ? r.Reasons : null,
         r.Kind == WithdrawalSourceKind.Card ? Utc(r.FirstTopUpAt) : null,
-        r.Kind == WithdrawalSourceKind.Card ? Utc(r.LastTopUpAt) : null
+        r.Kind == WithdrawalSourceKind.Card ? Utc(r.LastTopUpAt) : null,
+        r.Kind == WithdrawalSourceKind.Card ? r.Via : null,
+        r.Kind == WithdrawalSourceKind.Card ? r.TopUpCount : null,
+        r.Kind == WithdrawalSourceKind.Card ? r.AfterAvailableUntil : null
       )).ToArray()
     );
 

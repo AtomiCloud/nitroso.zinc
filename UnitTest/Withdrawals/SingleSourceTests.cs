@@ -142,6 +142,105 @@ public class SingleSourceTests
     WithdrawalSources.CardKey("  fp_Z ", "visa", "4242", "int_9").Should().Be("card:fp_Z");
   }
 
+  // ----- wallet (Google Pay / Apple Pay) sources
+  // A phone wallet hands the gateway a fresh device token per payment (own last4 + fingerprint),
+  // so three Google Pay top-ups with one real Visa looked like three cards. They are ONE source
+  // now; every leg still refunds its own payment intent.
+
+  private const string GPayVisa = "wallet:googlepay:visa";
+
+  [Fact]
+  public async Task Three_Google_Pay_visa_top_ups_are_one_source_and_withdraw_across_their_own_payments()
+  {
+    var w = new LegWorld(x => x
+      .Card(1, 5m, ageDays: 3, fingerprint: "tok_A", last4: "2267", method: "googlepay")
+      .Card(2, 5m, ageDays: 2, fingerprint: "tok_B", last4: "1041", method: "googlepay")
+      .Card(3, 5m, ageDays: 1, fingerprint: "tok_C", last4: "2246", method: "googlepay"));
+    var sources = (await w.Sources()).Sources;
+    sources.Select(s => (s.Key, s.Available)).Should().Equal((GPayVisa, 15m), ("paynow", 0m));
+    var box = sources[0];
+    box.Card.Should().Be(new PieceCard("visa", null), "a device token's last4 is not the card's");
+    (box.Via, box.TopUpCount, box.AfterAvailableUntil).Should().Be(("googlepay", 3, "paynow"));
+    (box.FirstTopUpAt, box.LastTopUpAt).Should().Be((Now.AddDays(-3), Now.AddDays(-1)));
+    box.AvailableUntil.Should().Be(Now.AddDays(-3).AddDays(177), "the earliest refund deadline");
+    sources[1].Via.Should().BeNull();
+
+    var quote = (await w.TryQuoteSource(GPayVisa, 12m)).Get();
+    quote.Source.Should().Be(new WithdrawalSource(GPayVisa, WithdrawalSourceKind.Card, new PieceCard("visa", null)));
+    quote.PayNowLeg.Should().BeNull();
+    quote.CardLegs.Select(l => (l.LotId, l.Gross)).Should().Equal((Id(1), 5m), (Id(2), 5m), (Id(3), 2m));
+    quote.CardLegs.Sum(l => l.Gross).Should().Be(12m);
+    quote.CardLegs.Sum(l => l.Fee).Should().Be(quote.TotalFee);
+    (quote.TotalGross, quote.TotalFee, quote.TotalNet).Should().Be((12m, 0.30m, 11.70m)); // 2.5%, unchanged
+
+    var p = await w.CreateSource(GPayVisa, 12m);
+    p.Source!.Key.Should().Be(GPayVisa);
+    p.Legs.Should().HaveCount(3).And.OnlyContain(l => l.Rail == WithdrawalLegRail.Card);
+    (p.Legs.Sum(l => l.Gross), p.Legs.Sum(l => l.Fee), p.Legs.Sum(l => l.Net)).Should().Be((12m, 0.30m, 11.70m));
+    await w.Ok(w.Approve(p.Id));
+    // each refund goes to ITS OWN payment intent (the card that funded that top-up)
+    w.Gateway.RefundCalls.Select(r => r.PaymentIntentId).Should().Equal("int_1", "int_2", "int_3");
+    w.Gateway.RefundCalls.Sum(r => r.Amount).Should().Be(11.70m);
+    Wallet(w).Should().Be((3m, 12m));
+    Exact(w);
+  }
+
+  [Fact]
+  public async Task Plain_cards_with_different_fingerprints_stay_separate_sources()
+  {
+    var w = new LegWorld(x => x.Card(1, 5m, ageDays: 3, fingerprint: "fp_A").Card(2, 7m, ageDays: 2, fingerprint: "fp_B"));
+    var sources = (await w.Sources()).Sources;
+    sources.Select(s => (s.Key, s.Available, s.Via, s.TopUpCount)).Should().Equal(
+      ("card:fp_A", 5m, null, 1), ("card:fp_B", 7m, null, 1), ("paynow", 0m, null, 0));
+    sources[0].Card.Should().Be(new PieceCard("visa", "4242"));
+    Code(await w.TryQuoteSource("card:fp_A", 6m)).Should().Be("amount_exceeds_available");
+  }
+
+  [Fact]
+  public async Task Google_Pay_mastercard_and_visa_are_two_sources_and_a_plain_card_is_its_own()
+  {
+    var w = new LegWorld(x => x
+      .Card(1, 5m, ageDays: 4, fingerprint: "tok_A", brand: "mastercard", last4: "1111", method: "googlepay")
+      .Card(2, 6m, ageDays: 3, fingerprint: "tok_B", last4: "2267", method: "googlepay")
+      .Card(3, 7m, ageDays: 2, fingerprint: "tok_C", last4: "1041", method: "googlepay")
+      .Card(4, 8m, ageDays: 1, fingerprint: "fp_real", last4: "0008"));
+    var sources = (await w.Sources()).Sources;
+    sources.Select(s => (s.Key, s.Available, s.TopUpCount)).Should().Equal(
+      ("wallet:googlepay:mastercard", 5m, 1), (GPayVisa, 13m, 2), ("card:fp_real", 8m, 1), ("paynow", 0m, 0));
+    sources[2].Card.Should().Be(new PieceCard("visa", "0008"));
+  }
+
+  [Fact]
+  public async Task Wallet_source_refund_deadline_is_the_earliest_of_its_top_ups()
+  {
+    var w = new LegWorld(x => x
+      .Card(1, 5m, ageDays: 1, fingerprint: "tok_A", method: "googlepay")
+      .Card(2, 5m, ageDays: 40, fingerprint: "tok_B", method: "googlepay")
+      .Card(3, 5m, ageDays: 9, fingerprint: "tok_C", method: "googlepay"));
+    var box = (await w.Sources()).Sources[0];
+    box.AvailableUntil.Should().Be(Now.AddDays(-40).AddDays(177));
+    (box.FirstTopUpAt, box.LastTopUpAt).Should().Be((Now.AddDays(-40), Now.AddDays(-1)));
+  }
+
+  [Fact]
+  public void Card_keys_group_wallets_by_method_and_brand_only()
+  {
+    WithdrawalSources.CardKey("tok_1", "Visa", "2267", "int_1", "googlepay").Should().Be(GPayVisa);
+    WithdrawalSources.CardKey("tok_2", "visa", "1041", "int_2", " GooglePay ").Should().Be(GPayVisa);
+    WithdrawalSources.CardKey("tok_3", "visa", "1041", "int_3", "applepay").Should().Be("wallet:applepay:visa");
+    WithdrawalSources.CardKey(null, null, null, "int_4", "googlepay").Should().Be("wallet:googlepay");
+    WithdrawalSources.CardKey("fp_A", "visa", "4242", "int_5", "card").Should().Be("card:fp_A");
+    WithdrawalSources.CardKey("fp_A", "visa", "4242", "int_5").Should().Be("card:fp_A");
+    WithdrawalSources.WalletVia(GPayVisa).Should().Be("googlepay");
+    WithdrawalSources.WalletVia("wallet:googlepay").Should().Be("googlepay");
+    WithdrawalSources.WalletVia("card:fp_A").Should().BeNull();
+    // the source echo on quotes / withdrawals carries via (additive) for a wallet source only
+    App.Modules.Withdrawals.API.V1.WithdrawalPiecesMapper.ToRes(new WithdrawalSource(GPayVisa, WithdrawalSourceKind.Card, new PieceCard("visa", null)))!
+      .Via.Should().Be("googlepay");
+    App.Modules.Withdrawals.API.V1.WithdrawalPiecesMapper.ToRes(new WithdrawalSource("card:fp_A", WithdrawalSourceKind.Card, new PieceCard("visa", "4242")))!
+      .Via.Should().BeNull();
+  }
+
   [Fact]
   public async Task PayNow_only_wallet_withdraws_as_exactly_one_PayNow_leg_and_needs_details()
   {

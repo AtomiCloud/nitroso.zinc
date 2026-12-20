@@ -292,7 +292,7 @@ public class WithdrawalPiecesService(
         PiecePayment? payment = l.PaymentId is Guid id && snapshot.Payments.TryGetValue(id, out var p) ? p : null;
         var card = new PieceCard(payment?.CardBrand, payment?.CardLast4);
         var sourceKey = payment is { Gateway: Airwallex }
-          ? WithdrawalSources.CardKey(payment.CardFingerprint, payment.CardBrand, payment.CardLast4, payment.IntentId)
+          ? WithdrawalSources.CardKey(payment.CardFingerprint, payment.CardBrand, payment.CardLast4, payment.IntentId, payment.Method)
           : null;
         if (l.Usable <= 0m)
           return new PieceInput { Lot = l, Card = card, RefundRoom = 0m, Verified = true, CardSourceKey = sourceKey };

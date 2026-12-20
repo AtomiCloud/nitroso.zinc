@@ -39,6 +39,9 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
     public WithdrawalSettingsRecord? Settings { get; set; } = new() { CardRefundEnabled = true, PayNowMode = PayNowMode.Enabled, SweepEnabled = false };
     public Func<Task>? BeforeSettings { get; set; }
     public Func<MainDbContext, IWithdrawalLegEffects>? EffectsFactory { get; set; }
+    // the fee queue the pieces service reads: null = a fixed 2.5% fake; a real FeeRepository makes the
+    // test read the fee exactly as the app does (the newest effective "Fees" row)
+    public Func<MainDbContext, IFeeRepository>? FeesFactory { get; set; }
     // who the admin audit trail sees as the caller (every live rig writes the real trail)
     public UnitTest.Admin.TestAuditActor Actor { get; } = new();
 
@@ -79,7 +82,7 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
         },
       };
       var settings = new HookSettings(this);
-      var fees = new App.Modules.Withdrawals.FeeCalculator(new FakeFees(PieceFixtures.TwoAndHalf));
+      var fees = new App.Modules.Withdrawals.FeeCalculator(FeesFactory?.Invoke(db) ?? new FakeFees(PieceFixtures.TwoAndHalf));
       var losses = new App.Modules.Payments.Data.FundingLossRepository(db, NullLogger<App.Modules.Payments.Data.FundingLossRepository>.Instance);
       var pieces = new WithdrawalPiecesService(piecesRepo, sync, settings, fees, Config, fundingLoss: losses);
       var manager = new App.Modules.System.TransactionManager(NullLogger<App.Modules.System.TransactionManager>.Instance,

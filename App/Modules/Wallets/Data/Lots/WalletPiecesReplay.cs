@@ -85,8 +85,10 @@ internal static class WalletPiecesReplay
     // same fee, created before the charge, not yet paired: the one whose prioritized time is nearest
     // the charge when that is unique, else the oldest (charges pair with their bookings in order).
     // A wrong pairing between two such bookings can only move which piece a fee refund returns to,
-    // never an amount: the wallet must still match to the cent.
+    // never an amount: the wallet must still match to the cent. A pairing made by order alone is never
+    // persisted as lineage (guessedCharges).
     var chargeBookings = new Dictionary<Guid, Guid>();
+    var guessedCharges = new HashSet<Guid>();
     if (facts != null)
     {
       var claimed = new HashSet<Guid>();
@@ -100,7 +102,9 @@ internal static class WalletPiecesReplay
         if (candidates.Length == 0) continue;
         TimeSpan Gap(ReplayBookingRow b) => (b.PrioritizedAt!.Value - charge.CreatedAt).Duration();
         var timed = candidates.Where(b => b.PrioritizedAt != null && Gap(b) <= LedgerReplay.FinishTolerance).OrderBy(Gap).ToArray();
-        var pick = timed.Length == 1 || (timed.Length > 1 && Gap(timed[0]) < Gap(timed[1])) ? timed[0] : candidates[0];
+        var exact = timed.Length == 1 || (timed.Length > 1 && Gap(timed[0]) < Gap(timed[1]));
+        var pick = exact ? timed[0] : candidates[0];
+        if (!exact && candidates.Length > 1) guessedCharges.Add(charge.Id);
         claimed.Add(pick.Id);
         chargeBookings[charge.Id] = pick.Id;
       }
@@ -137,7 +141,7 @@ internal static class WalletPiecesReplay
       t.WithdrawalId = row.WithdrawalId;
       return row;
     }).ToArray();
-    var replay = LedgerReplay.Replay(id, rows, payments, facts);
+    var replay = LedgerReplay.Replay(id, rows, payments, facts, guessedCharges);
     return new(replay, ledger, bookings, nullMethodDeposits, metadataIssues);
   }
 }

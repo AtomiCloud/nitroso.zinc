@@ -133,6 +133,72 @@ public class LedgerReplayBookingFactsTests
   }
 
   [Fact]
+  public void A_completion_goes_to_the_booking_it_really_closed_even_when_a_neighbour_completed_seconds_later()
+  {
+    // review: R1 completes B (later terminated), R2 completes A 90 s later; A's end time is within 2 min of R1
+    var f = new LedgerReplayTests.Ledger(210);
+    f.Deposit(40, "card");
+    Guid a = Guid.NewGuid(), b = Guid.NewGuid();
+    At(f, Booked(f, f.Add(TransactionType.BookingRequest, 9), a), 1);
+    At(f, Booked(f, f.Add(TransactionType.BookingRequest, 9), b), 2);
+    var r1 = At(f, f.Add(TransactionType.BookingComplete, 9), 10);
+    var i = f.Rows.IndexOf(f.Add(TransactionType.BookingComplete, 9));
+    var r2 = f.Rows[i] = f.Rows[i] with { CreatedAt = r1.CreatedAt.AddSeconds(90) };
+    var term = At(f, f.Add(TransactionType.BookingTerminated, 4.5m), 60);
+    var after = Replay(f, new()
+    {
+      [a] = new(BookStatus.Completed, r2.CreatedAt.AddMilliseconds(50), KeyA),
+      [b] = new(BookStatus.Terminated, term.CreatedAt.AddMilliseconds(50), KeyA),
+    });
+    Blocked(after).Should().BeFalse(string.Join("; ", after.Issues.Select(x => x.Reason)));
+    after.Links.Single(l => l.TransactionId == r1.Id).BookingId.Should().Be(b, "A's own completion row is R2");
+    after.Links.Single(l => l.TransactionId == r2.Id).BookingId.Should().Be(a);
+    after.Links.Single(l => l.TransactionId == term.Id).BookingId.Should().Be(b);
+  }
+
+  [Fact]
+  public void Same_outcome_bookings_holding_different_kinds_of_money_are_not_interchangeable()
+  {
+    // review: seat A paid with promo credit, seat B by card; both cancelled, no end times. Returning B's
+    // card piece for A's cancel could turn promo into withdrawable cash: refused, not FIFO.
+    var f = new LedgerReplayTests.Ledger(211);
+    f.Add(TransactionType.Promotional, 5);
+    f.Deposit(5, "card");
+    Guid a = Guid.NewGuid(), b = Guid.NewGuid();
+    Booked(f, f.Add(TransactionType.BookingRequest, 5), a);
+    Booked(f, f.Add(TransactionType.BookingRequest, 5), b);
+    f.Add(TransactionType.BookingCancel, 5);
+    f.Add(TransactionType.BookingCancel, 5);
+    Blocked(Replay(f, new() { [a] = new(BookStatus.Cancelled, null, KeyA), [b] = new(BookStatus.Cancelled, null, KeyA) }))
+      .Should().BeTrue();
+  }
+
+  [Fact]
+  public void A_priority_fee_refund_with_an_order_paired_charge_replays_but_persists_no_link()
+  {
+    var f = new LedgerReplayTests.Ledger(212);
+    f.Deposit(20, "card");
+    Guid a = Guid.NewGuid(), b = Guid.NewGuid();
+    Booked(f, f.Add(TransactionType.BookingRequest, 5), a);
+    var chargeA = f.Add(TransactionType.PriorityFee, 1);
+    Booked(f, f.Add(TransactionType.BookingRequest, 5), b);
+    var chargeB = f.Add(TransactionType.PriorityFee, 1);
+    f.Add(TransactionType.BookingRefund, 5);
+    var feeBack = f.Add(TransactionType.PriorityFee, 1, inflow: true);
+    // the App layer pairs charge -> booking (here by order) and says which pairings are guesses
+    var ia = f.Rows.IndexOf(chargeA); f.Rows[ia] = chargeA with { BookingId = a };
+    var ib = f.Rows.IndexOf(chargeB); f.Rows[ib] = chargeB with { BookingId = b };
+    var facts = new Dictionary<Guid, BookingFacts> { [a] = new(BookStatus.Refunded, null, KeyA), [b] = new(BookStatus.Pending, null, KeyA) };
+    Blocked(Replay(f, null)).Should().BeTrue();
+    var guessed = LedgerReplay.Replay(f.WalletId, f.Rows, f.Payments, facts, new HashSet<Guid> { chargeA.Id, chargeB.Id });
+    Blocked(guessed).Should().BeFalse(string.Join("; ", guessed.Issues.Select(x => x.Reason)));
+    LotEngine.Matches(guessed.State, f.Balance).Should().BeTrue();
+    guessed.Links.Should().NotContain(l => l.TransactionId == feeBack.Id, "an order-only pairing is never persisted");
+    var exact = LedgerReplay.Replay(f.WalletId, f.Rows, f.Payments, facts);
+    exact.Links.Single(l => l.TransactionId == feeBack.Id).ReversesTransactionId.Should().Be(chargeA.Id);
+  }
+
+  [Fact]
   public void A_duplicate_passport_refund_links_to_the_duplicate_booking()
   {
     var f = new LedgerReplayTests.Ledger(205);

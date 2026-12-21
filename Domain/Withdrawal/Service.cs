@@ -243,7 +243,7 @@ public class WithdrawalService(
   }
 
   private static WithdrawalPiecesException FlowUpgraded() =>
-    new("withdrawal_flow_upgraded", 400, "Choose the pieces to withdraw and request a quote.");
+    new("withdrawal_flow_upgraded", 400, "Choose where the money should go and request a quote.");
 
   // A legacy reserve has no per-piece provenance: LegacyPromoRule keeps every
   // legacy withdrawal reserve of the wallet inside its non-promotional money.

@@ -48,8 +48,9 @@ public static class LedgerReplay
   // Callers supply ledger order (CreatedAt, Id for the database backfill).
   // Explicit identities win; legacy descriptions match key + amount, then amount.
   public static ReplayReport Replay(Guid walletId, IEnumerable<LedgerRow> rows, IReadOnlyDictionary<Guid, PaymentSource> payments,
-    IReadOnlyDictionary<Guid, BookingFacts>? facts = null)
+    IReadOnlyDictionary<Guid, BookingFacts>? facts = null, IReadOnlySet<Guid>? inferredBookingRows = null)
   {
+    var all = rows.ToArray();
     var state = new LotState(walletId);
     var movements = ImmutableArray.CreateBuilder<LotMovement>();
     var issues = ImmutableArray.CreateBuilder<ReplayIssue>();
@@ -68,17 +69,58 @@ public static class LedgerReplay
     }
     BookingFacts? FactsOf(Open o) =>
       facts != null && o.Row.BookingId is Guid b && facts.TryGetValue(b, out var f) ? f : null;
-    bool SameKey(Open o, string? key) => key != null && (o.Key == key || FactsOf(o)?.Key == key);
-    // D1: settle a legacy close row (no BookingId, no ReversesTransactionId) among several open
-    // candidates with the Bookings table. Only when EVERY candidate's booking is known:
-    //   1. keep the bookings whose final status can follow this row (outcomes); a booking whose final
-    //      status IS this row's event (final) and whose end time is known must have ended with this row;
-    //      any booking that ended well before this row cannot be closed by it;
-    //   2. one left: that is the booking; several: the one whose end time is nearest this row, when
-    //      unique;
-    //   3. still several but all on the same train, amount and final status: interchangeable, FIFO.
-    // Anything else returns null and the caller keeps today's refusal. The wallet must still match to
-    // the cent afterwards: this only decides labels, never amounts.
+    // D1: each booking's OWN final row. A booking's final close row (Complete for Completed, Refund for
+    // Refunded, Cancel, Duplicate, Terminated) and its Bookings.CompletedAt are written by one request:
+    // the legacy row of that type, same train and amount, nearest its end time (within the tolerance).
+    var ownRow = new Dictionary<Guid, Guid>();
+    var claims = new Dictionary<Guid, int>();
+    if (facts != null)
+    {
+      var requests = all.Where(r => r.Type == TransactionType.BookingRequest && r.BookingId != null)
+        .GroupBy(r => r.BookingId!.Value).ToDictionary(g => g.Key, g => g.First());
+      foreach (var (booking, f) in facts)
+      {
+        TransactionType? type = f.Status switch
+        {
+          BookStatus.Completed => TransactionType.BookingComplete,
+          BookStatus.Refunded => TransactionType.BookingRefund,
+          BookStatus.Cancelled => TransactionType.BookingCancel,
+          BookStatus.Duplicate => TransactionType.BookingDuplicate,
+          BookStatus.Terminated => TransactionType.BookingTerminated,
+          _ => null,
+        };
+        if (type == null || f.FinishedAt is not DateTime at || !requests.TryGetValue(booking, out var request)) continue;
+        var requestKey = KeyOf(request.Description);
+        var own = all.Where(r => r.Type == type && r.BookingId == null && r.ReversesTransactionId == null
+            && (type == TransactionType.BookingTerminated || r.Amount == request.Amount)
+            && KeyOf(r.Description) is string k && (k == requestKey || k == f.Key)
+            && (r.CreatedAt - at).Duration() <= FinishTolerance)
+          .OrderBy(r => (r.CreatedAt - at).Duration()).FirstOrDefault();
+        if (own == null) continue;
+        ownRow[booking] = own.Id;
+        claims[own.Id] = claims.GetValueOrDefault(own.Id) + 1;
+      }
+    }
+    // what a candidate holds, by piece source: two candidates are only interchangeable when returning
+    // either one's pieces would give the same kinds of money back
+    string Holding(Open o)
+    {
+      var slices = state.Bookings.TryGetValue(o.Id, out var b) ? b
+        : state.PriorityFees.TryGetValue(o.Id, out var p) ? p
+        : state.CollectedBookings.TryGetValue(o.Id, out var c) ? c : [];
+      return string.Join(",", slices.GroupBy(x => state.Lots.FirstOrDefault(l => l.Id == x.LotId)?.Source)
+        .OrderBy(g => g.Key).Select(g => $"{g.Key}:{g.Sum(x => x.Amount)}"));
+    }
+    // D1: settle a legacy close row (no BookingId, no ReversesTransactionId) among open candidates with
+    // the Bookings table. Only when EVERY candidate's booking is known:
+    //   1. keep the bookings whose final status can follow this row (outcomes). A booking whose final
+    //      status IS this kind of row (final) and whose end time is known must have ended with THIS row
+    //      (its own row, above). Any other booking that ended well before this row cannot be closed by it;
+    //   2. the one candidate whose own row this is, or the only one left;
+    //   3. several, all on the same train with the same amount, final status and kinds of pieces held:
+    //      interchangeable, FIFO.
+    // Anything else returns null and the caller keeps today's refusal. Amounts are equal by construction
+    // and the wallet must still match to the cent afterwards: this only decides labels.
     (Open Match, string Reason)? Settle(Open[] candidates, LedgerRow row, BookStatus[] outcomes, BookStatus[] final)
     {
       if (facts == null || candidates.Length == 0 || candidates.Any(o => FactsOf(o) == null)) return null;
@@ -86,22 +128,20 @@ public static class LedgerReplay
       {
         var f = FactsOf(o)!;
         if (!outcomes.Contains(f.Status)) return false;
-        if (f.FinishedAt is not DateTime at) return true;
-        if (at < row.CreatedAt - FinishTolerance) return false;
-        return !final.Contains(f.Status) || (at - row.CreatedAt).Duration() <= FinishTolerance;
+        if (final.Contains(f.Status) && f.FinishedAt != null)
+          return ownRow.TryGetValue(o.Row.BookingId!.Value, out var own) && own == row.Id;
+        return f.FinishedAt is not DateTime at || at >= row.CreatedAt - FinishTolerance;
       }).ToArray();
       if (compatible.Length == 0) return null;
+      var owners = compatible.Where(o => ownRow.TryGetValue(o.Row.BookingId!.Value, out var own) && own == row.Id).ToArray();
+      if (owners.Length == 1 && claims.GetValueOrDefault(row.Id) == 1) return (owners[0], OutcomeReason);
       if (compatible.Length == 1) return (compatible[0], OutcomeReason);
-      // bookings that ended with this row (within the tolerance): the nearest end time, when unique
-      TimeSpan Gap(Open o) => (FactsOf(o)!.FinishedAt!.Value - row.CreatedAt).Duration();
-      var timed = compatible.Where(o => final.Contains(FactsOf(o)!.Status) && FactsOf(o)!.FinishedAt != null)
-        .OrderBy(Gap).ToArray();
-      if (timed.Length == 1 || (timed.Length > 1 && Gap(timed[0]) < Gap(timed[1])))
-        return (timed[0], OutcomeReason);
       var first = compatible[0];
       var firstFacts = FactsOf(first)!;
+      var firstHolding = Holding(first);
       if (compatible.All(o => FactsOf(o)!.Status == firstFacts.Status && o.Row.Amount == first.Row.Amount
-          && (FactsOf(o)!.Key ?? o.Key) == (firstFacts.Key ?? first.Key) && (FactsOf(o)!.Key ?? o.Key) != null))
+          && (FactsOf(o)!.Key ?? o.Key) == (firstFacts.Key ?? first.Key) && (FactsOf(o)!.Key ?? o.Key) != null
+          && Holding(o) == firstHolding))
         return (first, InterchangeableReason);
       return null;
     }
@@ -113,7 +153,7 @@ public static class LedgerReplay
       if (row.BookingId != null)
         return list.FirstOrDefault(o => o.Row.BookingId == row.BookingId && (!amount || o.Row.Amount == row.Amount));
       var key = KeyOf(row.Description);
-      var candidates = list.Where(o => SameKey(o, key) && (!amount || o.Row.Amount == row.Amount)).ToArray();
+      var candidates = list.Where(o => key != null && o.Key == key && (!amount || o.Row.Amount == row.Amount)).ToArray();
       if (candidates.Length > 1 && outcomes != null && Settle(candidates, row, outcomes, final ?? outcomes) is var (settled, why))
       {
         issues.Add(new(row.Id, why));
@@ -126,6 +166,14 @@ public static class LedgerReplay
         issues.Add(new(row.Id, "Ambiguous booking key and amount; audit FIFO match used without persisting lineage"));
       }
       if (candidates.Length > 0) return list.First(o => o.Id == candidates[0].Id);
+      // no request row's text matches: the booking's own train (Bookings table) may, e.g. a request written
+      // in an older text format. Only an exact settle is accepted here (never the FIFO tie-break).
+      var byBooking = list.Where(o => key != null && FactsOf(o)?.Key == key && (!amount || o.Row.Amount == row.Amount)).ToArray();
+      if (byBooking.Length > 0 && outcomes != null && Settle(byBooking, row, outcomes, final ?? outcomes) is (var booked, OutcomeReason))
+      {
+        issues.Add(new(row.Id, OutcomeReason));
+        return booked;
+      }
       var fallbacks = amount ? list.Where(o => o.Row.Amount == row.Amount).ToArray() : [];
       // a close row whose train text matches no open request (or has none): the Bookings table can still
       // name its booking, but only an outcome-unique match (never the FIFO tie-break: no shared train)
@@ -148,7 +196,7 @@ public static class LedgerReplay
       issues.Add(new(row.Id, reason));
       return LotEngine.Deposit(state, row.Id, row.CreatedAt, row.Amount, LotSource.Unknown);
     }
-    foreach (var row in rows)
+    foreach (var row in all)
     {
       // PostgreSQL stores eight decimal places. Historical positive requests
       // below that precision can be zero rows with no movement to replay.
@@ -210,8 +258,8 @@ public static class LedgerReplay
         case TransactionType.BookingTerminated:
           matched = row.ReversesTransactionId != null || row.BookingId != null
             ? Find(collected, row, false)
-            : collected.LastOrDefault(o => SameKey(o, key));
-          var terminable = collected.Where(o => SameKey(o, key)).ToArray();
+            : collected.LastOrDefault(o => key != null && o.Key == key);
+          var terminable = collected.Where(o => key != null && o.Key == key).ToArray();
           if (row.ReversesTransactionId == null && row.BookingId == null && terminable.Length > 1
             && Settle(terminable, row, [BookStatus.Terminated], [BookStatus.Terminated]) is var (ended, endedWhy))
           {
@@ -250,7 +298,10 @@ public static class LedgerReplay
           else
           {
             // a priority fee goes back only with its booking's refund, cancel or duplicate
-            matched = Find(priority, row, outcomes: [BookStatus.Refunded, BookStatus.Cancelled, BookStatus.Duplicate]);
+            matched = Find(priority, row, outcomes: [BookStatus.Refunded, BookStatus.Cancelled, BookStatus.Duplicate], final: []);
+            // a charge whose booking was only paired by order (no prioritized time): replay it, but do not
+            // persist that guess as lineage (the movements still say which pieces came back)
+            if (matched != null && inferredBookingRows?.Contains(matched.Row.Id) == true) authoritative = false;
             change = matched == null ? Unknown(row, "Unmatched priority reversal credited as Unknown") : LotEngine.RefundPriorityFee(state, row.Id, matched.Id);
             if (matched != null) priority.Remove(matched);
           }

@@ -94,4 +94,34 @@ public class PiecesD1FallbackLiveTests(WalletPiecesLivePostgres postgres) : ICla
     // the good wallet was not touched by the refused call
     (await check.Wallets.AsNoTracking().SingleAsync(w => w.Id == good.L.WalletId)).WithdrawReserve.Should().Be(0);
   }
+
+  [LocalPostgresFact]
+  public async Task A_wallet_whose_pieces_add_up_but_cannot_be_hydrated_also_falls_back()
+  {
+    await using var seed = postgres.Context();
+    var (L, Kept, Cancelled, Cancel) = await D1Seed.TwoSeatsOneCancelled(seed, 403);
+    var user = $"d1-{L.WalletId:N}";
+    var applied = await new WalletPiecesBackfill(seed).Run(new() { DryRun = false, WalletIds = [L.WalletId] });
+    applied.Get().Wallets.Single().Status.Should().Be("applied");
+    // an old writer moved money out and back with no piece movements: the sums still match the wallet,
+    // but EnsureLots refuses it ("money movements without pieces"), and a pieces withdrawal is exact
+    // (its refusal rolls back): without the fallback this customer would be stuck
+    foreach (var (from, to) in new[] { ("Usable", "BunnyBooker"), ("BunnyBooker", "Usable") })
+      seed.Transactions.Add(new()
+      {
+        Id = Guid.NewGuid(), WalletId = L.WalletId, CreatedAt = DateTime.UtcNow, Amount = 1,
+        TransactionType = (short)TransactionType.Transfer, From = from, To = to, Description = "synthetic",
+      });
+    await seed.SaveChangesAsync();
+
+    await using (var db = postgres.Context())
+      (await new WalletPiecesFallback(db).LegacyWithdrawalAllowed(L.WalletId)).Get().Should().BeTrue();
+    await using (var db = postgres.Context())
+    {
+      var created = await Service(db, new LegGateway()).Create(user, PayNow(5));
+      created.IsSuccess().Should().BeTrue(created.FailureOrDefault()?.ToString());
+    }
+    await using var check = postgres.Context();
+    (await check.Wallets.AsNoTracking().SingleAsync(x => x.Id == L.WalletId)).PiecesBroken.Should().BeTrue();
+  }
 }

@@ -66,7 +66,8 @@ public class WalletPiecesConversionCount(MainDbContext db)
         var r = report;
         foreach (var id in slice)
         {
-          var wallet = wallets[id];
+          // a copy is static; on a live database a wallet deleted since the id list is skipped
+          if (!wallets.TryGetValue(id, out var wallet)) continue;
           var money = wallet.Usable + wallet.BookingReserve + wallet.WithdrawReserve;
           if (withLots.Contains(id))
           {

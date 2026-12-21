@@ -480,7 +480,10 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
       var balance = new WalletRecord { Usable = wallet.Usable, BookingReserve = wallet.BookingReserve, WithdrawReserve = wallet.WithdrawReserve };
       var fromPieces = false;
       var loaded = await App.Modules.Wallets.Data.Lots.WalletPiecesReplay.Load(db, walletId);
-      if (loaded.Replay.Succeeded && loaded.Replay.Issues.IsEmpty && loaded.MetadataIssues.Count == 0
+      // D1's two informational reasons (a legacy close row linked by its booking's outcome, or matched
+      // among interchangeable bookings holding the same kinds of pieces) do not weaken the lineage
+      if (loaded.Replay.Succeeded && loaded.MetadataIssues.Count == 0
+          && loaded.Replay.Issues.All(i => i.Reason is Domain.Wallet.Lots.LedgerReplay.OutcomeReason or Domain.Wallet.Lots.LedgerReplay.InterchangeableReason)
           && loaded.Replay.State.Lots.All(l => l.Source != Domain.Wallet.Lots.LotSource.Unknown)
           && Domain.Wallet.Lots.LotEngine.Matches(loaded.Replay.State, balance))
       {

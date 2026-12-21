@@ -163,7 +163,7 @@ public class PiecesD1BackfillLiveTests(WalletPiecesLivePostgres postgres) : ICla
     async Task<Guid?> BookingOf(Guid tx) => (await db.Transactions.AsNoTracking().SingleAsync(t => t.Id == tx)).BookingId;
     (await BookingOf(Cancel.Id)).Should().Be(Cancelled);
     (await BookingOf(refund.Id)).Should().Be(refunded);
-    (await BookingOf(feeBack.Id)).Should().Be(refunded, "the fee refund goes with its refunded booking");
+    (await BookingOf(feeBack.Id)).Should().BeNull("its charge was paired with a booking by order alone (no prioritized time): replayed, not persisted");
     (await BookingOf(complete.Id)).Should().Be(completed);
     (await BookingOf(dupRow.Id)).Should().Be(dup);
     (await BookingOf(okRow.Id)).Should().Be(ok);

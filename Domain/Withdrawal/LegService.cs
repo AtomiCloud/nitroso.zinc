@@ -83,7 +83,8 @@ public partial class WithdrawalLegService(
   Domain.Payment.IFundingLossRepository? fundingLoss = null,
   ILateSettlementWatch? lateWatch = null,
   Domain.Payment.GatewayCallPacer? pacer = null,
-  Domain.Audit.IAdminAuditLog? audit = null
+  Domain.Audit.IAdminAuditLog? audit = null,
+  IWalletPiecesSettler? piecesSettler = null
 ) : IWithdrawalLegService
 {
   private DateTime Now => (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime;
@@ -144,6 +145,29 @@ public partial class WithdrawalLegService(
     var payNowSource = sourceKey == WithdrawalSource.PayNowKey;
     if (request.SingleSource && !payNowSource)
       request = request with { PayNowFullName = null, PayNowPhone = null };
+    return SettleRefused(userId, CreateMoney(userId, request, sourceKey, ct), ct);
+  }
+
+  // D1 review #1: an exact pieces reserve on a wallet EnsureLots refuses (sums match, but e.g. ledger rows
+  // without movements) answers 409 pieces_unavailable, and its rollback undoes the PiecesBroken that
+  // EnsureLots set. Settle the wallet in its own committed transaction instead: once it is broken for
+  // good the 409 carries legacyWithdrawal: true and the classic form (WalletPiecesFallback) accepts it.
+  private async Task<Result<CreatedPiecesWithdrawal>> SettleRefused(string userId,
+    Task<Result<CreatedPiecesWithdrawal>> create, CancellationToken ct)
+  {
+    var result = await create;
+    if (piecesSettler == null
+        || result.FailureOrDefault() is not WithdrawalPiecesException { Code: PiecesProblem.PiecesUnavailable, LegacyWithdrawal: not true })
+      return result;
+    var settled = await piecesSettler.Settle(userId, ct);
+    return settled.IsSuccess() && settled.Get() == PiecesSettled.Broken
+      ? PiecesFallbackProblem.LegacyWithdrawal()
+      : result;
+  }
+
+  private Task<Result<CreatedPiecesWithdrawal>> CreateMoney(string userId, CreatePiecesWithdrawal request, string? sourceKey,
+    CancellationToken ct)
+  {
     return Money<CreatedPiecesWithdrawal>(async () =>
     {
       var locked = await legsRepo.LockWallet(userId).NullToError(userId);

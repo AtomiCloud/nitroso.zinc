@@ -1,6 +1,6 @@
-using App.StartUp.Services;
 using System.Net.Mime;
 using App.StartUp.Registry;
+using App.StartUp.Services;
 using App.Utility;
 using CSharp_Result;
 using Domain;
@@ -50,11 +50,10 @@ public partial class WithdrawalController
     }
     else
     {
-      if (config.Enabled)
-        created = new WithdrawalPiecesException("withdrawal_flow_upgraded", 400, "Choose where the money should go and request a quote.");
-      else
-        created = await createWithdrawalReqValidator.ValidateAsyncResult(req, "Invalid CreateWithdrawalReq")
-          .ThenAwait(r => service.Create(user, r.ToDomain(), this.RefundWindowDays));
+      // with pieces ON the service refuses the classic body (withdrawal_flow_upgraded) unless the
+      // wallet's pieces cannot be built exactly (D1 legacy fallback)
+      created = await createWithdrawalReqValidator.ValidateAsyncResult(req, "Invalid CreateWithdrawalReq")
+        .ThenAwait(r => service.Create(user, r.ToDomain(), this.RefundWindowDays));
     }
     var response = await FullLegResponse(created);
     if (response.IsFailure()) return this.ReturnResult(response);

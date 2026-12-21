@@ -153,3 +153,40 @@ public interface IWithdrawalPiecesService
     bool exhaustive = false
   );
 }
+
+// D1: with pieces ON, a wallet whose pieces cannot be built exactly (the legacy replay refuses it, or
+// they are marked broken / do not add up) keeps the classic withdrawal form, so no customer is ever
+// locked out of their money. Read-only.
+public interface IWalletPiecesFallback
+{
+  Task<Result<bool>> LegacyWithdrawalAllowed(Guid walletId, CancellationToken ct = default);
+}
+
+// D1 review: what IWalletPiecesSettler left the wallet as.
+public enum PiecesSettled
+{
+  Off, // wallet pieces are disabled: nothing was done
+  NoWallet,
+  Ready, // the wallet's pieces are usable (activated now, or already)
+  Broken, // PiecesBroken is set and committed: the wallet keeps the classic withdrawal form
+}
+
+// D1 review: brings ONE wallet's pieces to a settled state in its own committed transaction, exactly
+// as a money operation's lazy activation (EnsureLots) would: a wallet whose legacy replay converts is
+// activated, one EnsureLots refuses is marked PiecesBroken for good. An exact pieces withdrawal cannot
+// do it itself: its refusal rolls back the whole transaction, PiecesBroken included.
+public interface IWalletPiecesSettler
+{
+  Task<Result<PiecesSettled>> Settle(string userId, CancellationToken ct = default);
+}
+
+public static class PiecesFallbackProblem
+{
+  // 409 pieces_unavailable with legacyWithdrawal: true: argon shows the classic withdrawal form
+  public static Domain.Exceptions.WithdrawalPiecesException LegacyWithdrawal() => new(
+    PiecesProblem.PiecesUnavailable,
+    409,
+    "Your wallet uses the classic withdrawal form for now: choose a card refund or PayNow and an amount.",
+    legacyWithdrawal: true
+  );
+}

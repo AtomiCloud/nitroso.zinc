@@ -29,8 +29,13 @@ public static class WithdrawalQuoter
   //  Promo            -> blocked (promo)
   //  PayNow           -> PayNow  (paynow_deposit)
   //  AdminCredit      -> PayNow  (admin_credit)
-  //  Unknown          -> blocked (unknown_source): unclassified funding is never
-  //                      cash until its payment method is known
+  //  Unknown          -> blocked (unknown_source) while younger than
+  //                      CardRailWindow: unclassified funding may be card money
+  //                      that must go back to its card. Once it is at least
+  //                      CardRailWindow old -> PayNow (unknown_source): at that
+  //                      age a card piece would go PayNow too, so the missing
+  //                      method no longer changes the rail (payments whose
+  //                      gateway intent is gone can never be classified)
   //  Card             -> card for min(available, refundRoom). The card rail is
   //                      closed, and that covered part goes PayNow instead,
   //                      when, in this order of precedence, card refunds are
@@ -73,6 +78,12 @@ public static class WithdrawalQuoter
         : priorCardLegFailed
           ? PieceReason.CardRefundFailed
           : null;
+
+  // Unknown-source money is paid out by PayNow once its card refund window would be closed: from then on
+  // even card money takes PayNow, so it can no longer be card money that must go back to a card. The one
+  // place the rule lives; leg execution (approve / re-drive) judges a pending PayNow slice with it too.
+  public static bool UnknownSourceIsPayNow(DateTime createdAt, TimeSpan cardRailWindow, DateTime now) =>
+    now >= createdAt + cardRailWindow;
 
   public static WithdrawablePiece Piece(PieceInput input, PieceSettings settings, DateTime now)
   {
@@ -137,7 +148,11 @@ public static class WithdrawalQuoter
           blockedReason = blocked > 0 ? PieceReason.FundingReversed : null;
         }
         break;
-      default: // Unknown, and anything a future source adds: not cash until classified
+      case LotSource.Unknown when UnknownSourceIsPayNow(lot.CreatedAt, settings.CardRailWindow, now):
+        payNow = available;
+        payNowReason = PieceReason.UnknownSource;
+        break;
+      default: // Unknown younger than the card window, and anything a future source adds: not cash until classified
         blocked = available;
         blockedReason = available > 0 ? PieceReason.UnknownSource : null;
         break;

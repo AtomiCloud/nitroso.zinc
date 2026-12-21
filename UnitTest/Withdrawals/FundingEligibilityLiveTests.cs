@@ -338,4 +338,104 @@ public class FundingEligibilityLiveTests(WalletPiecesLivePostgres postgres)
     var conflicted = await Piece(rig, fund.Lot);
     (conflicted.Source, conflicted.PayNowAmount, conflicted.BlockedReason).Should().Be((LotSource.Unknown, 0m, PieceReason.UnknownSource));
   }
+
+  // ------------------------------------------------------------------ #6 an intent the gateway lost
+
+  // Backdates a lot (the pieces carry their own CreatedAt; the ledger keeps its own)
+  private async Task Age(Guid lot, int days)
+  {
+    await using var raw = pg.Context();
+    await raw.Database.ExecuteSqlInterpolatedAsync(
+      $"UPDATE \"WalletLots\" SET \"CreatedAt\" = {DateTime.UtcNow.AddDays(-days)} WHERE \"Id\" = {lot}");
+  }
+
+  [LocalPostgresFact]
+  public async Task F6_live_unknown_funding_past_the_card_window_is_listed_quoted_created_and_paid_by_paynow()
+  {
+    // Night 2 rehearsal: top-ups whose Airwallex intent answers 404 stay Method NULL for good (Unknown pieces)
+    var rig = await NewRig();
+    var lost = await UnknownCard(rig, 40m);
+    var payNow = await rig.PayNow(10m);
+    await Age(lost.Lot, 200);
+    rig.Unread.Add(lost.Intent!); // the gateway cannot answer for this intent (404): nothing may depend on it
+
+    var piece = await Piece(rig, lost.Lot);
+    (piece.Source, piece.PayNowAmount, piece.PayNowReason, piece.BlockedAmount).Should().Be((LotSource.Unknown, 40m, PieceReason.UnknownSource, 0m));
+    var view = await rig.Sources();
+    var row = view.Sources.Single(s => s.Key == WithdrawalSource.PayNowKey);
+    (row.Available, row.Reasons).Should().BeEquivalentTo((50m, new[] { PieceReason.PayNowDeposit, PieceReason.UnknownSource }));
+    view.AllCards!.Available.Should().Be(0m);
+
+    var p = await rig.CreateSource(WithdrawalSource.PayNowKey, 50m);
+    var leg = (await rig.Read(p.Id)).Legs.Single();
+    leg.Rail.Should().Be(WithdrawalLegRail.PayNow);
+    leg.Slices.Select(s => (s.LotId, s.Source)).Should().BeEquivalentTo(new[] { (lost.Lot, LotSource.Unknown), (payNow.Lot, LotSource.PayNow) });
+
+    await rig.ApproveOk(p.Id);
+    rig.Gateway.PayoutCalls.Should().ContainSingle();
+    (await rig.Read(p.Id)).Legs.Single().RailChangedReason.Should().BeNull();
+    rig.Gateway.RefundCalls.Should().BeEmpty();
+    await kit.AssertInvariant(rig.Wallet);
+  }
+
+  [LocalPostgresFact]
+  public async Task F6_live_young_unknown_funding_is_still_refused_and_card_promo_paynow_keep_their_rails()
+  {
+    var rig = await NewRig();
+    var young = await UnknownCard(rig, 30m);
+    await Age(young.Lot, 176); // one day short of the card window (177 days): could still be card money
+    var card = await rig.Card(20m);
+    var payNow = await rig.PayNow(10m);
+    var promo = await kit.Deposit(rig.Wallet, 5m, LotSource.Promo);
+    var oldCard = await rig.Card(7m);
+    await Age(oldCard.Lot, 200);
+
+    var y = await Piece(rig, young.Lot);
+    (y.PayNowAmount, y.BlockedAmount, y.BlockedReason).Should().Be((0m, 30m, PieceReason.UnknownSource));
+    (await Piece(rig, card.Lot)).Should().Match<WithdrawablePiece>(x => x.CardAmount == 20m && x.PayNowAmount == 0m);
+    (await Piece(rig, payNow.Lot)).Should().Match<WithdrawablePiece>(x => x.PayNowAmount == 10m && x.PayNowReason == PieceReason.PayNowDeposit);
+    (await Piece(rig, promo.Lot)).Should().Match<WithdrawablePiece>(x => x.BlockedAmount == 5m && x.BlockedReason == PieceReason.Promo);
+    (await Piece(rig, oldCard.Lot)).Should().Match<WithdrawablePiece>(x => x.PayNowAmount == 7m && x.PayNowReason == PieceReason.TooOld);
+    (await rig.Sources()).Sources.Single(s => s.Key == WithdrawalSource.PayNowKey).Available.Should().Be(17m);
+
+    var (_, pieces, db) = rig.Build();
+    await using (db)
+      (await pieces.Quote(rig.User, [new QuotePick(young.Lot, 30m)], true)).FailureOrDefault()
+        .Should().BeOfType<Domain.Exceptions.WithdrawalPiecesException>().Which.Code.Should().Be(PiecesProblem.PieceNotWithdrawable);
+
+    // a PayNow leg reserved while the lot looked like PayNow money; its payment then turns out to be a card
+    // payment: the stored class contradicts the method, so the lot reads as Unknown, and it is young: refused
+    var p = await rig.Create((payNow, 10m));
+    await using (var raw = pg.Context())
+      await raw.Payments.Where(x => x.Id == payNow.Payment).ExecuteUpdateAsync(s => s.SetProperty(x => x.Method, "card"));
+    Code(await rig.Approve(p.Id)).Should().Be("leg_rail_changed");
+    (await rig.Read(p.Id)).Legs.Single().RailChangedReason.Should().Be(PieceReason.UnknownSource);
+    rig.Gateway.PayoutCalls.Should().BeEmpty();
+    await kit.AssertInvariant(rig.Wallet);
+  }
+
+  [LocalPostgresFact]
+  public async Task F6_live_the_backfill_never_relabels_a_lot_a_withdrawal_already_holds()
+  {
+    // an old Unknown piece is withdrawn by PayNow; a later backfill run then finds its method after all
+    var rig = await NewRig();
+    var lost = await UnknownCard(rig, 40m);
+    await Age(lost.Lot, 200);
+    rig.Unread.Add(lost.Intent!);
+    var p = await rig.Create((lost, 40m));
+    (await rig.Read(p.Id)).Legs.Single().Slices.Single().Source.Should().Be(LotSource.Unknown);
+
+    await using (var db = pg.Context())
+      (await Payments(db).WriteMethodIfNull(lost.Payment!.Value, lost.Intent!, Visa)).Get().Written.Should().BeTrue();
+    await using (var db = pg.Context())
+      (await db.WalletLots.Where(l => l.Id == lost.Lot).Select(l => l.Source).SingleAsync())
+        .Should().Be((short)LotSource.Unknown, "the withdrawal's slices recorded Unknown and must keep matching the stored lot");
+
+    // reads follow the method: the leg is judged as an old card piece (PayNow, its intent must back it)
+    rig.Unread.Clear();
+    await rig.ApproveOk(p.Id);
+    rig.Gateway.PayoutCalls.Should().ContainSingle();
+    rig.Gateway.RefundCalls.Should().BeEmpty();
+    await kit.AssertInvariant(rig.Wallet);
+  }
 }

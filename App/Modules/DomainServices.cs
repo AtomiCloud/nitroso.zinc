@@ -243,6 +243,12 @@ public static class DomainServices
     s.AddScoped<IWithdrawalPiecesConfig, WithdrawalPiecesConfig>();
     // D1: the classic withdrawal stays open for a wallet whose pieces cannot be built exactly
     s.AddScoped<IWalletPiecesFallback, App.Modules.Wallets.Data.Lots.WalletPiecesFallback>();
+    // D1 review: settles a wallet's pieces (activate, or mark broken for good) on its own DbContext and
+    // transaction, so a refused exact pieces withdrawal cannot roll the broken mark back
+    s.AddScoped<IWalletPiecesSettler>(sp => new App.Modules.Wallets.Data.Lots.WalletPiecesSettler(
+      () => ActivatorUtilities.CreateInstance<App.StartUp.Database.MainDbContext>(sp),
+      sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<App.StartUp.Options.AppOption>>(),
+      sp.GetRequiredService<ILogger<App.Modules.Wallets.Data.Lots.WalletPiecesSettler>>()));
     s.AddScoped<IWithdrawalPiecesService, WithdrawalPiecesService>().AutoTrace<IWithdrawalPiecesService>();
     s.AddScoped<IWithdrawalLegRepository, WithdrawalLegRepository>();
     s.AddScoped<IWithdrawalLegService, WithdrawalLegService>().AutoTrace<IWithdrawalLegService>();

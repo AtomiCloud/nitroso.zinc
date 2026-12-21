@@ -16,8 +16,10 @@ namespace App.Modules.Withdrawals.Data;
 // caller already runs inside a transaction (Z6 create holds the wallet lock in
 // one) that transaction's snapshot is reused: no nested transaction is started,
 // and none is committed here.
-// Takes no lock and writes nothing (the money paths own FOR UPDATE).
-public class WithdrawalPiecesRepository(MainDbContext db, ILogger<WithdrawalPiecesRepository> logger)
+// Takes no lock and writes nothing itself (the money paths own FOR UPDATE); outside a caller's
+// transaction it first lets IWalletPiecesSettler settle the wallet in its own transaction (Prepare).
+public class WithdrawalPiecesRepository(MainDbContext db, ILogger<WithdrawalPiecesRepository> logger,
+  IWalletPiecesSettler? settler = null)
   : IWithdrawalPiecesRepository
 {
   // Review #6: a lot's classification follows its deposit payment's CURRENT method. A lot credited while
@@ -36,9 +38,31 @@ public class WithdrawalPiecesRepository(MainDbContext db, ILogger<WithdrawalPiec
       : lot.Source;
   }
 
+  // D1 review #1/#2, before the snapshot is taken (never inside a caller's transaction):
+  //   - unusable: the wallet is not broken yet, but WalletPiecesFallback (which mirrors every refusal
+  //     WalletPiecesWriter.EnsureLots makes) says its pieces cannot be built exactly;
+  //   - with a settler wired, such a wallet is marked PiecesBroken for good, and a wallet that was never
+  //     activated is activated now when its replay converts (else marked broken), in the settler's own
+  //     committed transaction. Without this, an exact pieces withdrawal refused such a wallet and its
+  //     rollback undid PiecesBroken, so the customer had no form that worked.
+  private async Task<bool> Prepare(string userId, CancellationToken ct)
+  {
+    var wallet = await db.Wallets.AsNoTracking().Where(w => w.UserId == userId)
+      .Select(w => new { w.Id, w.PiecesBroken, w.PiecesVersion }).FirstOrDefaultAsync(ct);
+    if (wallet == null || wallet.PiecesBroken) return false;
+    var allowed = await new WalletPiecesFallback(db).LegacyWithdrawalAllowed(wallet.Id, ct);
+    var unusable = allowed.IsSuccess() && allowed.Get();
+    // a settle failure is logged by the settler; the snapshot below still answers from what is committed
+    if (settler != null && (unusable || wallet.PiecesVersion == 0))
+      await settler.Settle(userId, ct);
+    return unusable;
+  }
+
   public async Task<Result<PiecesSnapshot?>> Load(string userId, CancellationToken ct = default)
   {
     var ambient = db.Database.CurrentTransaction != null || global::System.Transactions.Transaction.Current != null;
+    // D1 review #1/#2: outside a money transaction, settle the wallet first (see Prepare)
+    var unusable = !ambient && await Prepare(userId, ct);
     await using var tx = ambient
       ? null
       : await db.Database.BeginTransactionAsync(global::System.Data.IsolationLevel.RepeatableRead, ct);
@@ -56,18 +80,18 @@ public class WithdrawalPiecesRepository(MainDbContext db, ILogger<WithdrawalPiec
       // D1: a wallet whose pieces cannot be built exactly keeps the classic withdrawal form
       var fallback = await new WalletPiecesFallback(db).LegacyWithdrawalAllowed(wallet.Id, ct);
       if (fallback.IsSuccess() && fallback.Get())
-        return new WithdrawalPiecesException(
-          PiecesProblem.PiecesUnavailable,
-          409,
-          "Your wallet uses the classic withdrawal form for now: choose a card refund or PayNow and an amount.",
-          legacyWithdrawal: true
-        );
+        return PiecesFallbackProblem.LegacyWithdrawal();
       return new WithdrawalPiecesException(
         PiecesProblem.PiecesUnavailable,
         409,
         "Your wallet pieces are not ready yet. Please contact support."
       );
     }
+    // the sums match, but EnsureLots would refuse the wallet (ledger rows without movements, a hydration
+    // failure, unsafe v0 lineage) and settling it did not commit: every pieces withdrawal would be refused,
+    // so this customer is sent to the classic form, which WalletPiecesFallback accepts
+    if (unusable)
+      return PiecesFallbackProblem.LegacyWithdrawal();
 
     var paymentIds = lots.Where(l => l.PaymentId != null).Select(l => l.PaymentId!.Value).Distinct().ToArray();
     // only THIS wallet's payments: a lot pointing at someone else's payment

@@ -44,6 +44,11 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
     public Func<MainDbContext, IFeeRepository>? FeesFactory { get; set; }
     // who the admin audit trail sees as the caller (every live rig writes the real trail)
     public UnitTest.Admin.TestAuditActor Actor { get; } = new();
+    // D1 review: wire IWalletPiecesSettler into the pieces repository and the create (as DI does)
+    public bool UseSettler { get; set; }
+    public App.Modules.Wallets.Data.Lots.WalletPiecesSettler NewSettler() => new(() => t.pg.Context(),
+      Microsoft.Extensions.Options.Options.Create(new App.StartUp.Options.AppOption { WalletPiecesEnabled = true }),
+      NullLogger<App.Modules.Wallets.Data.Lots.WalletPiecesSettler>.Instance);
 
     public async Task<LegLiveKit.Fund> Card(decimal amount, string method = "card", string brand = "visa", string last4 = "4242",
       string? fingerprint = null)
@@ -68,7 +73,8 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
     public (IWithdrawalLegService Svc, IWithdrawalPiecesService Pieces, MainDbContext Db) Build()
     {
       var db = t.pg.Context();
-      var piecesRepo = new WithdrawalPiecesRepository(db, NullLogger<WithdrawalPiecesRepository>.Instance);
+      var settler = UseSettler ? NewSettler() : null;
+      var piecesRepo = new WithdrawalPiecesRepository(db, NullLogger<WithdrawalPiecesRepository>.Instance, settler);
       var sync = new FakePiecesSync {
         Answer = intents => new PiecesSyncResult {
           SyncedAt = DateTime.UtcNow, Verified = Verified,
@@ -92,7 +98,7 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
         Gateway, Gateway, Gateway, new LegSettings(Settings),
         new WithdrawalRepository(db, NullLogger<WithdrawalRepository>.Instance), effects: EffectsFactory?.Invoke(db), payoutLock: new WithdrawalPayoutDeliveryRepository(db),
         lateWatch: new LateSettlementWatchRepository(db, NullLogger<LateSettlementWatchRepository>.Instance), fundingLoss: losses,
-        audit: UnitTest.Admin.AdminAuditKit.Log(db, Actor));
+        audit: UnitTest.Admin.AdminAuditKit.Log(db, Actor), piecesSettler: settler);
       return (svc, pieces, db);
     }
     public bool Verified { get; set; } = true;

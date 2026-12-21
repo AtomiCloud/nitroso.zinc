@@ -24,7 +24,7 @@ public class PiecesD1FallbackLiveTests(WalletPiecesLivePostgres postgres) : ICla
 {
   private static IOptions<AppOption> On => Options.Create(new AppOption { WalletPiecesEnabled = true });
 
-  private static WithdrawalService Service(MainDbContext db, LegGateway gateway, bool fallback = true) => new(
+  internal static WithdrawalService Service(MainDbContext db, LegGateway gateway, bool fallback = true) => new(
     new WithdrawalRepository(db, NullLogger<WithdrawalRepository>.Instance),
     new WalletRepository(db, NullLogger<WalletRepository>.Instance, On),
     new App.Modules.Transactions.Data.TransactionRepository(db, NullLogger<App.Modules.Transactions.Data.TransactionRepository>.Instance),
@@ -37,7 +37,7 @@ public class PiecesD1FallbackLiveTests(WalletPiecesLivePostgres postgres) : ICla
     audit: AdminAuditKit.Log(db, new TestAuditActor { Id = "customer", Kind = AdminAuditActorKinds.User }),
     piecesFallback: fallback ? new WalletPiecesFallback(db) : null);
 
-  private static WithdrawalRecord PayNow(decimal amount) =>
+  internal static WithdrawalRecord PayNow(decimal amount) =>
     new() { Amount = amount, Method = WithdrawalMethod.PayNow, PayNowNumber = "+65-91234567", PayeeName = "Jane Tan" };
 
   [LocalPostgresFact]

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # D1: READ-ONLY wallet-pieces conversion count, before vs after the Bookings-table linking.
 # Counts and money totals only (no ids, names or ledger text). Every read is in a READ ONLY
-# transaction that is rolled back. Point it at a COPY (a Neon branch), never at prod.
+# transaction that is rolled back, on a session opened with default_transaction_read_only=on.
+# Point it at a COPY (a Neon branch), never at prod.
 #
 # Usage (from the repo root):
 #   ZINC_PIECES_COUNT_PG='Host=<host>;Port=5432;Database=<db>;Username=<user>;Password=<pw>' \
@@ -11,7 +12,8 @@
 set -euo pipefail
 if [ -z "${ZINC_PIECES_COUNT_PG:-}" ]; then
   : "${PGHOST:?set ZINC_PIECES_COUNT_PG, or PGHOST/PGDATABASE/PGUSER/PGPASSWORD}" "${PGDATABASE:?}" "${PGUSER:?}" "${PGPASSWORD:?}"
-  export ZINC_PIECES_COUNT_PG="Host=${PGHOST};Port=${PGPORT:-5432};Database=${PGDATABASE};Username=${PGUSER};Password=${PGPASSWORD}"
+  # the command builds the connection string from the PG* variables itself (any password characters)
+  export ZINC_PIECES_COUNT_PG=pgenv
 fi
 out="${1:-pieces-conversion-count.json}"
 ZINC_PIECES_COUNT_OUT="$(realpath -m "$out")"

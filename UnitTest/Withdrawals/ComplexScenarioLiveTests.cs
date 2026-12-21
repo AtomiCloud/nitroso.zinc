@@ -118,7 +118,7 @@ public class ComplexScenarioLiveTests(WalletPiecesLivePostgres postgres)
   // Reconstruct the owner's staging pricing in the isolated DB. Percentage discounts all
   // apply to the S$10 subtotal, rather than to the result of the previous discount.
   // Target every row to this synthetic user so other scenarios cannot inherit it.
-  private async Task<(Guid Discount, decimal Price)> DiscountedTrip(Rig rig)
+  private async Task<(Guid Discount, decimal Price)> DiscountedTrip(Rig rig, bool includeFriendDiscounts = true)
   {
     await using var db = pg.Context();
     var costs = new CostRepository(db, NullLogger<CostRepository>.Instance);
@@ -130,11 +130,12 @@ public class ComplexScenarioLiveTests(WalletPiecesLivePostgres postgres)
       Matches = [new DiscountMatch { Type = DiscountMatchType.UserId, Value = rig.User }],
     };
     var testDiscount = Guid.Empty;
-    foreach (var (name, type, amount) in new[]
-             {
-               ("Old Friend", DiscountType.Flat, 1m), ("New Friend", DiscountType.Flat, 0.50m),
-               ("Premium", DiscountType.Percentage, 0.01m), ("Test2", DiscountType.Percentage, 0.64m),
-             })
+    var records = new[]
+    {
+      ("Old Friend", DiscountType.Flat, 1m), ("New Friend", DiscountType.Flat, 0.50m),
+      ("Premium", DiscountType.Percentage, 0.01m), ("Test2", DiscountType.Percentage, 0.64m),
+    }.Where(d => includeFriendDiscounts || d.Item2 == DiscountType.Percentage).ToArray();
+    foreach (var (name, type, amount) in records)
     {
       var added = await discounts.Create(new DiscountRecord { Name = name, Description = "test", Type = type, Amount = amount }, target);
       added.IsSuccess().Should().BeTrue();
@@ -149,12 +150,8 @@ public class ComplexScenarioLiveTests(WalletPiecesLivePostgres postgres)
     });
     price.IsSuccess().Should().BeTrue();
     var cost = price.Get();
-    (cost.Cost, cost.Subtotal, cost.Final).Should().Be((10m, 10m, 2m));
-    cost.Discounts.Select(d => (d.Name, d.Type, d.Amount)).Should().BeEquivalentTo(new[]
-    {
-      ("Old Friend", DiscountType.Flat, 1m), ("New Friend", DiscountType.Flat, 0.50m),
-      ("Premium", DiscountType.Percentage, 0.01m), ("Test2", DiscountType.Percentage, 0.64m),
-    });
+    (cost.Cost, cost.Subtotal, cost.Final).Should().Be((10m, 10m, includeFriendDiscounts ? 2m : 3.50m));
+    cost.Discounts.Select(d => (d.Name, d.Type, d.Amount)).Should().BeEquivalentTo(records);
     return (testDiscount, cost.Final);
   }
 
@@ -165,7 +162,7 @@ public class ComplexScenarioLiveTests(WalletPiecesLivePostgres postgres)
   }
 
   [LocalPostgresFact]
-  public async Task Owner_continue_from_9_card_5_Google_Pay_2_PayNow_2_book_cancel_returns_8_64_with_old_25_still_held()
+  public async Task Owner_continue_from_9_card_5_Google_Pay_2_PayNow_2_book_3_50_cancel_returns_8_64_with_old_25_still_held()
   {
     var rig = await FourPercentRig();
     // Historical money is already on its way out, unrelated to the owner's current S$9.
@@ -182,16 +179,17 @@ public class ComplexScenarioLiveTests(WalletPiecesLivePostgres postgres)
     await Balance(rig, 9m, 25m, 0m, "tab 1: current Balance excludes the old S$25");
     await Choices(rig, 7m, 2m, [(CardA, 5m), (GPayVisa, 2m)], "tab 1: current funding only");
 
-    var (discount, price) = await DiscountedTrip(rig);
-    price.Should().Be(2m, "tab 2: the targeted 64% discount stacks against the S$10 subtotal");
+    // The owner's live quote only applies Premium and Test2, not Old/New Friend.
+    var (discount, price) = await DiscountedTrip(rig, includeFriendDiscounts: false);
+    price.Should().Be(3.50m, "tab 2: S$10 minus 1% Premium minus 64% Test2");
     await Balance(rig, 9m, 25m, 0m, "tab 2: creating the discount changes no wallet money");
     var booking = await Book(rig, price);
-    await Balance(rig, 7m, 25m, 2m, "tab 3: book S$2 from the oldest usable card lot");
+    await Balance(rig, 5.50m, 25m, 3.50m, "tab 3: book S$3.50 from the oldest usable card lot");
     var lots = (await kit.Lots(rig.Wallet)).ToDictionary(l => l.Id);
-    (lots[a.Lot].Usable, lots[a.Lot].BookingReserve).Should().Be((3m, 2m));
+    (lots[a.Lot].Usable, lots[a.Lot].BookingReserve).Should().Be((1.50m, 3.50m));
     (lots[b.Lot].Usable, lots[b.Lot].BookingReserve).Should().Be((2m, 0m));
     (lots[p.Lot].Usable, lots[p.Lot].BookingReserve).Should().Be((2m, 0m));
-    await Choices(rig, 5m, 2m, [(CardA, 3m), (GPayVisa, 2m)], "tab 4: PayNow offers exactly S$2");
+    await Choices(rig, 3.50m, 2m, [(CardA, 1.50m), (GPayVisa, 2m)], "tab 4: PayNow offers exactly S$2");
 
     var payQuote = await Quote(rig, PayNow, 2m);
     Totals(payQuote, 2m, 0.08m, 1.92m);
@@ -199,14 +197,14 @@ public class ComplexScenarioLiveTests(WalletPiecesLivePostgres postgres)
     (payQuote.PayNowLeg!.Gross, payQuote.PayNowLeg.Fee, payQuote.PayNowLeg.Net).Should().Be((2m, 0.08m, 1.92m));
     payQuote.PayNowLeg.Parts.Select(x => (x.LotId, x.Amount)).Should().Equal((p.Lot, 2m));
     var pay = await rig.CreateSource(PayNow, 2m);
-    await Balance(rig, 5m, 27m, 2m, "tab 4: PayNow requested");
+    await Balance(rig, 3.50m, 27m, 3.50m, "tab 4: PayNow requested");
     await rig.ApproveOk(pay.Id);
     rig.Gateway.PayoutCalls.Skip(1).Should().ContainSingle().Which.Amount.Should().Be(1.92m, "tab 5: only the new PayNow payout");
     rig.Gateway.RefundCalls.Should().BeEmpty();
-    await Balance(rig, 5m, 27m, 2m, "tab 5: new payout in flight");
+    await Balance(rig, 3.50m, 27m, 3.50m, "tab 5: new payout in flight");
     await rig.Settle(pay.Id, 1);
     (await rig.Read(pay.Id)).Status.Status.Should().Be(WithdrawStatus.Completed);
-    await Balance(rig, 5m, 25m, 2m, "tab 5: new PayNow paid, historical withdrawal still held");
+    await Balance(rig, 3.50m, 25m, 3.50m, "tab 5: new PayNow paid, historical withdrawal still held");
 
     await CancelBooking(rig, booking);
     await Balance(rig, 7m, 25m, 0m, "tab 6: booking money restored to card A");

@@ -41,10 +41,14 @@ public class WithdrawalPiecesRepository(MainDbContext db, ILogger<WithdrawalPiec
   // D1 review #1/#2, before the snapshot is taken (never inside a caller's transaction):
   //   - unusable: the wallet is not broken yet, but WalletPiecesFallback (which mirrors every refusal
   //     WalletPiecesWriter.EnsureLots makes) says its pieces cannot be built exactly;
-  //   - with a settler wired, such a wallet is marked PiecesBroken for good, and a wallet that was never
-  //     activated is activated now when its replay converts (else marked broken), in the settler's own
-  //     committed transaction. Without this, an exact pieces withdrawal refused such a wallet and its
-  //     rollback undid PiecesBroken, so the customer had no form that worked.
+  //   - with a settler wired, in the settler's own committed transaction:
+  //     - an ACTIVATED wallet EnsureLots refuses is marked PiecesBroken for good. Without this, an exact
+  //       pieces withdrawal refused it and its rollback undid PiecesBroken: no form worked;
+  //     - a wallet never activated whose replay converts is activated now (its first visit).
+  //     A never-activated wallet the replay refuses is NOT marked from a read: that refusal can rest on
+  //     booking / withdrawal state that is not final yet. It gets the classic form (the fallback agrees)
+  //     and stays eligible for activation later.
+  //   - a settle that commits a healthy wallet wins over the earlier read (a concurrent write fixed it).
   private async Task<bool> Prepare(string userId, CancellationToken ct)
   {
     var wallet = await db.Wallets.AsNoTracking().Where(w => w.UserId == userId)
@@ -52,10 +56,11 @@ public class WithdrawalPiecesRepository(MainDbContext db, ILogger<WithdrawalPiec
     if (wallet == null || wallet.PiecesBroken) return false;
     var allowed = await new WalletPiecesFallback(db).LegacyWithdrawalAllowed(wallet.Id, ct);
     var unusable = allowed.IsSuccess() && allowed.Get();
+    var settle = wallet.PiecesVersion == 0 ? !unusable : unusable;
+    if (settler == null || !settle) return unusable;
     // a settle failure is logged by the settler; the snapshot below still answers from what is committed
-    if (settler != null && (unusable || wallet.PiecesVersion == 0))
-      await settler.Settle(userId, ct);
-    return unusable;
+    var settled = await settler.Settle(userId, ct);
+    return !(settled.IsSuccess() && settled.Get() == PiecesSettled.Ready) && unusable;
   }
 
   public async Task<Result<PiecesSnapshot?>> Load(string userId, CancellationToken ct = default)

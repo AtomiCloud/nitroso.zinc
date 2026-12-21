@@ -200,6 +200,27 @@ public class PiecesD1LockoutLiveTests(WalletPiecesLivePostgres postgres)
   }
 
   [LocalPostgresFact]
+  public async Task A_never_activated_wallet_the_replay_refuses_is_flagged_but_not_marked_broken_by_a_read()
+  {
+    // its bookings are missing, so the two same-train seats stay ambiguous: the replay refuses it. That
+    // refusal can rest on booking state that is not final yet, so a read must not mark it for good
+    LedgerReplayTests.Ledger l;
+    await using (var seed = pg.Context())
+      (l, _, _, _) = await D1Seed.TwoSeatsOneCancelled(seed, 406, withBookings: false);
+    var user = $"d1-{l.WalletId:N}";
+    var rig = new Rig(this, l.WalletId, user) { UseSettler = true };
+    await using (var db = pg.Context())
+    {
+      var loaded = await new WithdrawalPiecesRepository(db, NullLogger<WithdrawalPiecesRepository>.Instance, rig.NewSettler()).Load(user);
+      Problem(loaded).LegacyWithdrawal.Should().BeTrue("the classic form is offered");
+    }
+    var wallet = await WalletRow(l.WalletId);
+    (wallet.PiecesBroken, wallet.PiecesVersion).Should().Be((false, 0), "still eligible for activation later");
+    var classic = await CreateClassic(rig, 5);
+    classic.IsSuccess().Should().BeTrue(classic.FailureOrDefault()?.ToString());
+  }
+
+  [LocalPostgresFact]
   public async Task A_pieces_and_a_classic_withdrawal_racing_on_one_wallet_never_both_take_money()
   {
     for (var round = 0; round < 3; round++)

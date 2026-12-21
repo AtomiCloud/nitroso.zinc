@@ -22,12 +22,15 @@ public static class TransactionMapper
       ReversesTransactionId = principal.ReversesTransactionId,
     };
 
-  public static TransactionPrincipal ToPrincipal(this TransactionData data) =>
+  public static TransactionPrincipal ToPrincipal(this TransactionData data, TransactionSource? source = null) =>
     new()
     {
       Id = data.Id,
       CreatedAt = data.CreatedAt,
       Record = data.ToRecord(),
+      // Only the repository read projection can supply ownership-checked
+      // source metadata. Raw ledger foreign keys are not sufficient proof.
+      Source = source,
     };
 
   public static Transaction ToDomain(this TransactionData data) =>

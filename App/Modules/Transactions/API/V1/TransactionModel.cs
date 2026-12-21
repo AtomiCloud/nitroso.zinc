@@ -25,7 +25,12 @@ public record TransactionPrincipalRes(
   string TransactionType,
   decimal Amount,
   string From,
-  string To
+  string To,
+  string? SourceKind = null,
+  Guid? SourceId = null,
+  string? PaymentMethod = null,
+  string? CardBrand = null,
+  string? CardLast4 = null
 );
 
 public record TransactionRes(TransactionPrincipalRes Principal, WalletPrincipalRes Wallet);

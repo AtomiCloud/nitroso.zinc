@@ -40,7 +40,12 @@ public static class TransactionMapper
       transaction.Record.Type.ToRes(),
       transaction.Record.Amount,
       transaction.Record.From,
-      transaction.Record.To
+      transaction.Record.To,
+      transaction.Source?.Kind,
+      transaction.Source?.Id,
+      transaction.Source?.PaymentMethod,
+      transaction.Source?.CardBrand,
+      transaction.Source?.CardLast4
     );
 
   public static TransactionRes ToRes(this Transaction transaction) =>

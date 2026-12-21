@@ -6,7 +6,8 @@ with env;
     inherit shellHook;
   };
   ci = pkgs.mkShell {
-    buildInputs = system ++ main ++ lint;
+    # LocalPostgresFact starts a private Unix-socket-only database in CI.
+    buildInputs = system ++ main ++ lint ++ [ pkgs.postgresql_17 ];
     inherit shellHook;
   };
   releaser = pkgs.mkShell {

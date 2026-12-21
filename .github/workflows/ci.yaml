@@ -107,7 +107,9 @@ jobs:
 
   publish:
     name: Publish Helm
-    needs: build
+    needs:
+      - build
+      - transaction-sources
     runs-on: ubuntu-22.04
     steps:
       # Setup
@@ -134,6 +136,7 @@ jobs:
     name: Semantic Release
     needs:
       - build
+      - transaction-sources
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-22.04
     steps:

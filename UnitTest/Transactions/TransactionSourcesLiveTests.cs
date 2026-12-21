@@ -9,6 +9,7 @@ using App.Modules.Withdrawals.Data;
 using App.StartUp.Database;
 using CSharp_Result;
 using Domain.Transaction;
+using FluentAssertions.Execution;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -249,6 +250,58 @@ public class TransactionSourcesLiveTests(WalletPiecesLivePostgres postgres)
     Passenger = new() { FullName = "Synthetic", PassportNumber = "synthetic", Gender = 0,
       PassportExpiry = new(2030, 1, 1) },
   };
+
+  [LocalPostgresFact]
+  public async Task Mixed_links_choose_the_movement_types_source_and_only_payments_have_card_metadata()
+  {
+    await using var db = postgres.Context();
+    var (wallet, owner) = await NewWallet(db);
+    var anchor = Row(wallet, TransactionType.BookingRequest);
+    db.Transactions.Add(anchor);
+    var booking = Booking(owner, anchor.Id);
+    db.Bookings.Add(booking);
+    var withdrawal = new WithdrawalData { Id = Guid.NewGuid(), WalletId = wallet, CreatedAt = DateTime.UtcNow };
+    db.Withdrawals.Add(withdrawal);
+    await db.SaveChangesAsync();
+    var mixed = new[]
+    {
+      (TransactionType.Deposit, "Payment"),
+      (TransactionType.BookingRefund, "Booking"),
+      (TransactionType.WithdrawRequest, "Withdrawal"),
+    }.Select(x =>
+    {
+      var payment = new PaymentData
+      {
+        Id = Guid.NewGuid(), WalletId = wallet, CreatedAt = DateTime.UtcNow,
+        LastUpdated = DateTime.UtcNow, ExternalReference = "synthetic", Gateway = "synthetic",
+        Currency = "SGD", Status = "SUCCEEDED", AdditionalData = JsonDocument.Parse("{}"),
+        Statuses = new() { Statuses = [] }, Method = "googlepay", CardBrand = "visa", CardLast4 = "2246",
+      };
+      db.Payments.Add(payment);
+      var row = Row(wallet, x.Item1);
+      row.PaymentId = payment.Id;
+      row.BookingId = booking.Id;
+      row.WithdrawalId = withdrawal.Id;
+      db.Transactions.Add(row);
+      return (Row: row, Kind: x.Item2, Source: x.Item2 == "Payment" ? payment.Id
+        : x.Item2 == "Booking" ? booking.Id : withdrawal.Id);
+    }).ToArray();
+    await db.SaveChangesAsync();
+    db.ChangeTracker.Clear();
+    var repo = new TransactionRepository(db, NullLogger<TransactionRepository>.Instance);
+    var results = (await repo.Search(new() { userId = owner, WalletId = wallet, Limit = 20 }))
+      .SuccessOrDefault().Select(x => x.ToRes()).ToArray();
+    using var assertions = new AssertionScope();
+    foreach (var (row, kind, source) in mixed)
+    {
+      var expected = new TransactionPrincipalRes(row.Id, row.CreatedAt, row.Name, row.Description,
+        ((TransactionType)row.TransactionType).ToRes(), row.Amount, row.From, row.To, kind, source,
+        kind == "Payment" ? "googlepay" : null, kind == "Payment" ? "visa" : null,
+        kind == "Payment" ? "2246" : null);
+      results.Single(x => x.Id == row.Id).Should().Be(expected);
+      (await repo.Get(row.Id, owner)).SuccessOrDefault()!.Principal.ToRes().Should().Be(expected);
+    }
+  }
 
   private static TransactionData Row(Guid wallet, TransactionType type) => new()
   {

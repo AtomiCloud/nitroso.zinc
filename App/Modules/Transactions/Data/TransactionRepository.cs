@@ -110,16 +110,21 @@ public class TransactionRepository(MainDbContext db, ILogger<TransactionReposito
   private static TransactionPrincipal ReadPrincipal(SourceRow row)
   {
     var tx = row.Transaction;
-    // A malformed explicit link must not fall through to a different source.
-    if ((tx.PaymentId != null && row.PaymentId == null)
-        || (tx.WithdrawalId != null && row.WithdrawalId == null)
-        || (tx.BookingId != null && row.BookingId == null))
-      return tx.ToPrincipal();
-    var id = row.WithdrawalId ?? row.BookingId ?? row.PaymentId;
-    var kind = row.WithdrawalId != null ? "Withdrawal" : row.BookingId != null ? "Booking" : "Payment";
-    return tx.ToPrincipal(id is { } sourceId
-      ? new TransactionSource(kind, sourceId, row.PaymentMethod, row.CardBrand, row.CardLast4)
-      : null);
+    // A movement's type determines its source, even if historical data has
+    // several links. Never fall through to an unrelated entity/card label.
+    TransactionSource? source = (TransactionType)tx.TransactionType switch
+    {
+      TransactionType.Deposit or TransactionType.DepositFee when row.PaymentId is { } payment =>
+        new("Payment", payment, row.PaymentMethod, row.CardBrand, row.CardLast4),
+      TransactionType.BookingRequest or TransactionType.BookingComplete or TransactionType.BookingRefund
+        or TransactionType.BookingCancel or TransactionType.BookingTerminated or TransactionType.BookingDuplicate
+        or TransactionType.PriorityFee when row.BookingId is { } booking => new("Booking", booking),
+      TransactionType.WithdrawRequest or TransactionType.WithdrawComplete or TransactionType.WithdrawRejected
+        or TransactionType.WithdrawCancelled or TransactionType.WithdrawFee or TransactionType.WithdrawReturned
+        when row.WithdrawalId is { } withdrawal => new("Withdrawal", withdrawal),
+      _ => null,
+    };
+    return tx.ToPrincipal(source);
   }
 
   private sealed class SourceRow

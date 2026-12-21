@@ -18,7 +18,7 @@ public class TransactionRepository(MainDbContext db, ILogger<TransactionReposito
       var tz = TimeZoneInfo.FindSystemTimeZoneById("Asia/Singapore");
       logger.LogInformation("Searching for Transaction with '{@Search}'", search.ToJson());
 
-      var query = db.Transactions.AsQueryable();
+      var query = db.Transactions.AsNoTracking();
       if (!string.IsNullOrWhiteSpace(search.Search))
         query = query.Where(x => EF.Functions.ILike(x.Name, $"%{search.Search}%"));
       if (search.Id is not null)
@@ -26,7 +26,7 @@ public class TransactionRepository(MainDbContext db, ILogger<TransactionReposito
       if (search.TransactionType is not null)
         query = query.Where(x => (int)search.TransactionType == x.TransactionType);
       if (!string.IsNullOrWhiteSpace(search.userId))
-        query = query.Include(x => x.Wallet).Where(x => x.Wallet.UserId == search.userId);
+        query = query.Where(x => x.Wallet.UserId == search.userId);
       if (search.WalletId is not null)
         query = query.Where(x => x.WalletId == search.WalletId);
       if (search.Before is not null)
@@ -43,11 +43,26 @@ public class TransactionRepository(MainDbContext db, ILogger<TransactionReposito
 
       var result = await query
         .OrderByDescending(x => x.CreatedAt)
+        .ThenByDescending(x => x.Id)
         .Skip(search.Skip)
         .Take(search.Limit)
+        // Project just the display metadata: EF joins Payments in this query,
+        // without loading its gateway payload or issuing a query per row.
+        .Select(x => new
+        {
+          Transaction = x,
+          PaymentMethod = x.Payment == null ? null : x.Payment.Method,
+          CardBrand = x.Payment == null ? null : x.Payment.CardBrand,
+          CardLast4 = x.Payment == null ? null : x.Payment.CardLast4,
+          // Older booking requests predate Transactions.BookingId, but still
+          // have the unique Bookings.TransactionId link. Never guess by text.
+          BookingId = x.BookingId ?? db.Bookings.Where(b => b.TransactionId == x.Id)
+            .Select(b => (Guid?)b.Id).FirstOrDefault(),
+        })
         .ToArrayAsync();
 
-      return result.Select(x => x.ToPrincipal()).ToResult();
+      return result.Select(x => x.Transaction.ToPrincipal(
+        x.PaymentMethod, x.CardBrand, x.CardLast4, x.BookingId)).ToResult();
     }
     catch (Exception e)
     {
@@ -66,10 +81,19 @@ public class TransactionRepository(MainDbContext db, ILogger<TransactionReposito
         userId ?? "null"
       );
       var wallet = await db
-        .Transactions.Include(x => x.Wallet)
+        .Transactions.AsNoTracking().Include(x => x.Wallet).Include(x => x.Payment)
         .Where(x => x.Id == id && (userId == null || x.Wallet.UserId == userId))
+        .Select(x => new
+        {
+          Transaction = x,
+          BookingId = x.BookingId ?? db.Bookings.Where(b => b.TransactionId == x.Id)
+            .Select(b => (Guid?)b.Id).FirstOrDefault(),
+        })
         .FirstOrDefaultAsync();
-      return wallet?.ToDomain();
+      return wallet == null ? null : wallet.Transaction.ToDomain() with
+      {
+        Principal = wallet.Transaction.ToPrincipal(bookingId: wallet.BookingId),
+      };
     }
     catch (Exception e)
     {

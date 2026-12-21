@@ -22,12 +22,22 @@ public static class TransactionMapper
       ReversesTransactionId = principal.ReversesTransactionId,
     };
 
-  public static TransactionPrincipal ToPrincipal(this TransactionData data) =>
+  public static TransactionPrincipal ToPrincipal(this TransactionData data,
+    string? paymentMethod = null, string? cardBrand = null, string? cardLast4 = null,
+    Guid? bookingId = null) =>
     new()
     {
       Id = data.Id,
       CreatedAt = data.CreatedAt,
       Record = data.ToRecord(),
+      Source = data.WithdrawalId is { } withdrawal
+        ? new("Withdrawal", withdrawal)
+        : (data.BookingId ?? bookingId) is { } booking
+          ? new("Booking", booking)
+          : data.PaymentId is { } payment
+            ? new("Payment", payment, paymentMethod ?? data.Payment?.Method,
+              cardBrand ?? data.Payment?.CardBrand, cardLast4 ?? data.Payment?.CardLast4)
+            : null,
     };
 
   public static Transaction ToDomain(this TransactionData data) =>

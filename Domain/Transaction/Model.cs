@@ -116,7 +116,19 @@ public record TransactionPrincipal
   public required Guid Id { get; init; }
   public required DateTime CreatedAt { get; init; }
   public required TransactionRecord Record { get; init; }
+
+  // Read metadata only. Kind identifies the linked entity; Record.Type
+  // continues to describe the movement (including refunds and fees).
+  public TransactionSource? Source { get; init; }
 }
+
+public record TransactionSource(
+  string Kind,
+  Guid Id,
+  string? PaymentMethod = null,
+  string? CardBrand = null,
+  string? CardLast4 = null
+);
 
 public record TransactionRecord
 {

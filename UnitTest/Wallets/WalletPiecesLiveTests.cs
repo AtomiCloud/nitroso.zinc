@@ -1424,7 +1424,10 @@ public sealed class WalletPiecesLivePostgres : IAsyncLifetime
   private readonly string root = Path.Combine(Path.GetTempPath(), $"zinc-live-{Guid.NewGuid():N}");
   private bool started;
 
-  public MainDbContext Context() => new(new LocalOptions(root), NullLoggerFactory.Instance);
+  public MainDbContext Context() => Context(NullLoggerFactory.Instance);
+
+  public MainDbContext Context(Microsoft.Extensions.Logging.ILoggerFactory loggerFactory) =>
+    new(new LocalOptions(root), loggerFactory);
 
   public async Task InitializeAsync()
   {

@@ -551,10 +551,15 @@ public class PaymentRepository(MainDbContext db, ILogger<PaymentRepository> logg
              WHERE ""Id"" = (SELECT ""WalletId"" FROM ""Payments"" WHERE ""Id"" = {paymentId})",
           ct
         );
+        // An Unknown lot past the card window may already sit in a withdrawal (its slices record Source
+        // Unknown and must keep matching the stored lot, or every later save of that withdrawal is refused).
+        // Such a lot keeps its stored class: every read follows the payment's method anyway
+        // (WithdrawalPiecesRepository.EffectiveSource), so the leg is still judged by the new method.
         var relabelled = source == unknown ? 0
           : await db.Database.ExecuteSqlInterpolatedAsync(
-            $@"UPDATE ""WalletLots"" SET ""Source"" = {source}
-               WHERE ""PaymentId"" = {paymentId} AND ""Source"" = {unknown}",
+            $@"UPDATE ""WalletLots"" l SET ""Source"" = {source}
+               WHERE l.""PaymentId"" = {paymentId} AND l.""Source"" = {unknown}
+                 AND NOT EXISTS (SELECT 1 FROM ""WithdrawalLegSlices"" s WHERE s.""LotId"" = l.""Id"")",
             ct
           );
         // the admin repair (payments/methods/backfill apply) relabels the deposit's money: audited here

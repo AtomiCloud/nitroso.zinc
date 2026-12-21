@@ -1,4 +1,5 @@
 using App.Modules.Wallets.Data;
+using App.Modules.Wallets.Data.Lots;
 using App.StartUp.Database;
 using CSharp_Result;
 using Domain.Wallet;
@@ -298,11 +299,16 @@ public class WithdrawalLegRepository(MainDbContext db, ILogger<WithdrawalLegRepo
       throw new InvalidOperationException("Every withdrawal slice must reference a lot in the same wallet.");
     var paymentIds = lots.Values.Where(l => l.PaymentId != null).Select(l => l.PaymentId!.Value).Distinct().ToArray();
     var payments = await db.Payments.AsNoTracking().Where(p => paymentIds.Contains(p.Id) && p.WalletId == walletId).ToDictionaryAsync(p => p.Id);
+    var methods = payments.Values.ToDictionary(p => p.Id, p => p.Method);
     foreach (var slice in principal.Legs.SelectMany(l => l.Slices))
     {
       var lot = lots[slice.LotId];
       var intent = lot.PaymentId is Guid payment && payments.TryGetValue(payment, out var stored) ? stored.ExternalReference : null;
-      if (slice.Source != (Domain.Wallet.Lots.LotSource)lot.Source || slice.PaymentId != lot.PaymentId
+      // a slice records the lot's class as the pieces snapshot read it: the stored class, or the class its
+      // payment's method gives it (WithdrawalPiecesRepository.EffectiveSource). A lot the methods backfill left
+      // Unknown because a withdrawal already held it then reads as its method's class for every later slice.
+      var effective = WithdrawalPiecesRepository.EffectiveSource(lot.ToDomain(), methods);
+      if (slice.Source != (Domain.Wallet.Lots.LotSource)lot.Source && slice.Source != effective || slice.PaymentId != lot.PaymentId
         || slice.PieceCreatedAt != lot.CreatedAt || slice.PaymentIntentId != intent
         || lot.PaymentId != null && !payments.ContainsKey(lot.PaymentId.Value))
         throw new InvalidOperationException("Withdrawal slice provenance must match its persisted funding lot and payment.");

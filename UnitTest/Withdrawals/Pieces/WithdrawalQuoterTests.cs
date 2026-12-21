@@ -75,6 +75,56 @@ public class WithdrawalQuoterTests
   }
 
   [Fact]
+  public void Unknown_source_turns_paynow_at_the_same_age_a_card_piece_does()
+  {
+    // payments whose gateway intent is gone (Airwallex 404) can never be classified: once even card money
+    // would leave by PayNow, the unknown method no longer matters (nobody is locked out of their money)
+    var pieces = Build(null,
+      Plain(1, LotSource.Unknown, 10m, createdAt: Now.AddDays(-176.9)),
+      Plain(2, LotSource.Unknown, 10m, createdAt: Now.AddDays(-177)),
+      Plain(3, LotSource.Unknown, 10m, createdAt: Now.AddDays(-400)),
+      Card(4, 10m, 10m, createdAt: Now.AddDays(-177)));
+    pieces.Select(p => (p.LotId, p.CardAmount, p.PayNowAmount, p.PayNowReason, p.BlockedAmount, p.BlockedReason)).Should().Equal(
+      (Id(3), 0m, 10m, "unknown_source", 0m, null),
+      (Id(2), 0m, 10m, "unknown_source", 0m, null),
+      (Id(4), 0m, 10m, "too_old", 0m, null),
+      (Id(1), 0m, 0m, null, 10m, "unknown_source")); // younger: may be card money that must go back to its card
+    pieces.Where(p => p.Source == LotSource.Unknown).Should().OnlyContain(p => p.Card == null && p.CardRailUntil == null && p.PaymentId == null);
+  }
+
+  [Fact]
+  public void Unknown_source_age_follows_the_config_and_the_paynow_switch()
+  {
+    var s = new PieceSettings { CardRefundMaxAgeDays = 30, CardRefundSafetyDays = 5 };
+    Build(s, Plain(1, LotSource.Unknown, 10m, createdAt: Now.AddDays(-24.9))).Single().BlockedReason.Should().Be("unknown_source");
+    Build(s, Plain(2, LotSource.Unknown, 10m, createdAt: Now.AddDays(-25))).Single().PayNowAmount.Should().Be(10m);
+
+    var off = Build(Defaults with { PayNowMode = PayNowMode.Disabled }, Plain(3, LotSource.Unknown, 10m, createdAt: Now.AddDays(-200))).Single();
+    (off.PayNowAmount, off.BlockedAmount, off.BlockedReason).Should().Be((0m, 10m, "paynow_disabled"));
+  }
+
+  [Fact]
+  public void An_old_unknown_piece_quotes_a_paynow_leg_and_shows_in_the_paynow_source()
+  {
+    var pieces = Build(null, Plain(1, LotSource.Unknown, 40m, createdAt: Now.AddDays(-200)), Plain(2, LotSource.PayNow, 10m));
+    var quote = WithdrawalQuoter.Quote(Input(pieces, Fee(40m), new QuotePick(Id(1), 40m))).Get();
+    quote.CardLegs.Should().BeEmpty();
+    quote.PayNowLeg!.Parts.Should().Equal(new QuotePayNowPart(Id(1), 40m, "unknown_source"));
+    quote.NeedsPayNowDetails.Should().BeTrue();
+
+    var payNow = WithdrawalSources.Rows(pieces).Single(r => r.Kind == WithdrawalSourceKind.PayNow);
+    (payNow.Available, payNow.Reasons).Should().BeEquivalentTo((50m, new[] { "paynow_deposit", "unknown_source" }));
+    WithdrawalSources.Allocate(pieces, WithdrawalSource.PayNowKey, 50m).Get().Picks.Select(p => p.LotId).Should().Equal(Id(1), Id(2));
+  }
+
+  [Fact]
+  public void A_young_unknown_piece_still_cannot_be_quoted()
+  {
+    var pieces = Build(null, Plain(1, LotSource.Unknown, 40m));
+    Problem(WithdrawalQuoter.Quote(Input(pieces, Fee(40m), new QuotePick(Id(1), 40m)))).Code.Should().Be(PiecesProblem.PieceNotWithdrawable);
+  }
+
+  [Fact]
   public void Refund_room_smaller_than_available_splits_the_piece()
   {
     var p = Build(null, Card(1, 30m, room: 12.5m)).Single();

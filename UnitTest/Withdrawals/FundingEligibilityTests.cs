@@ -271,6 +271,48 @@ public class FundingEligibilityTests
   }
 
   [Fact]
+  public async Task F6_unknown_funding_past_the_card_window_is_paid_by_paynow()
+  {
+    // the Night 2 rehearsal: 728 top-ups whose Airwallex intent answers 404 stay Method NULL for good
+    var w = new LegWorld(x => x.Other(1, LotSource.Unknown, 40m, ageDays: 200));
+    var piece = await Piece(w, 1);
+    (piece.PayNowAmount, piece.PayNowReason, piece.BlockedAmount).Should().Be((40m, PieceReason.UnknownSource, 0m));
+
+    var p = await w.Create(LegWorld.Picks((1, 40m)));
+    p.Legs.Single().Rail.Should().Be(WithdrawalLegRail.PayNow);
+    p.Legs.Single().Slices.Single().Source.Should().Be(LotSource.Unknown);
+    (await w.Approve(p.Id)).IsSuccess().Should().BeTrue();
+    w.Gateway.PayoutCalls.Should().HaveCount(1);
+    w.Now_(p.Id).Legs.Single().RailChangedReason.Should().BeNull();
+  }
+
+  [Fact]
+  public async Task F6_a_young_unknown_lot_is_still_refused_at_the_window_edge()
+  {
+    // one day short of the card window (177 days with the defaults): could still be card money
+    var w = new LegWorld(x => x.Other(1, LotSource.Unknown, 40m, ageDays: 176));
+    var piece = await Piece(w, 1);
+    (piece.PayNowAmount, piece.BlockedAmount, piece.BlockedReason).Should().Be((0m, 40m, PieceReason.UnknownSource));
+    Code(await w.Pieces.Quote(LegWorld.UserId, LegWorld.Picks((1, 40m)), true)).Should().Be(PiecesProblem.PieceNotWithdrawable);
+  }
+
+  [Fact]
+  public async Task F6_approve_pays_a_pending_paynow_leg_whose_old_lot_turned_unknown()
+  {
+    // reserved as PayNow money; the lot is then found to be of unknown origin, but it is past the card window
+    var w = new LegWorld(x => x.PayNow(1, 40m, ageDays: 200));
+    var p = await w.Create(LegWorld.Picks((1, 40m)));
+    w.State = w.State with { Lots = w.State.Lots.Select(l => l with { Source = LotSource.Unknown }).ToImmutableArray() };
+    w.Store[p.Id] = w.Store[p.Id] with {
+      Legs = w.Store[p.Id].Legs.Select(l => l with { Slices = l.Slices.Select(s => s with { Source = LotSource.Unknown }).ToArray() }).ToArray(),
+    };
+
+    (await w.Approve(p.Id)).IsSuccess().Should().BeTrue();
+    w.Gateway.PayoutCalls.Should().HaveCount(1);
+    w.Now_(p.Id).Legs.Single().RailChangedReason.Should().BeNull();
+  }
+
+  [Fact]
   public async Task F6_a_card_lot_with_no_gateway_payment_is_not_cash()
   {
     var w = new LegWorld(x => x.Card(1, 40m));

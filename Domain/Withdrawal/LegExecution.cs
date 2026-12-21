@@ -204,7 +204,9 @@ public partial class WithdrawalLegService
   // unverified refuses it (sync_unverified). Per slice, by the lot's CURRENT source:
   //   PayNow / AdminCredit  fine
   //   Promo                 promo (never cash)
-  //   Unknown / other       unknown_source (not cash until classified)
+  //   Unknown               fine once at least the card window old (WithdrawalQuoter.UnknownSourceIsPayNow,
+  //                         the quote's rule); younger: unknown_source (not cash until classified)
+  //   other                 unknown_source (not cash until classified)
   //   Card                  no gateway payment: funding_unverified; no fresh verified fact: unverified;
   //                         the card rail is open again (refunds enabled, young enough, no failed refund):
   //                         card_rail_available (re-quote); the intent no longer backs the slice after the
@@ -224,6 +226,7 @@ public partial class WithdrawalLegService
         case LotSource.PayNow or LotSource.AdminCredit: continue;
         case LotSource.Card: break;
         case LotSource.Promo: return (true, PieceReason.Promo);
+        case LotSource.Unknown when WithdrawalQuoter.UnknownSourceIsPayNow(lot?.CreatedAt ?? slice.PieceCreatedAt, window, now): continue;
         default: return (true, PieceReason.UnknownSource);
       }
       var paymentId = lot?.PaymentId ?? slice.PaymentId;

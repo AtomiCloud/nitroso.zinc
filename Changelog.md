@@ -1,3 +1,16 @@
+## [1.104.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.103.0...v1.104.0) (2026-12-21)
+
+
+### ✨ Features ✨
+
+* **transactions:** expose source and payment display metadata ([fa617f0](https://github.com/AtomiCloud/nitroso.zinc/commit/fa617f0ffa7ad99103a12727e0f4e922d401e0be))
+
+
+### 🐛 Bug Fixes 🐛
+
+* **transactions:** choose coherent sources and gate releases on tests ([3e22d8f](https://github.com/AtomiCloud/nitroso.zinc/commit/3e22d8ff3e27e5b96954a1888e521b97dc44fee6))
+* **transactions:** validate source ownership and narrow read columns ([656c25c](https://github.com/AtomiCloud/nitroso.zinc/commit/656c25c3faf83d83b3849884366c14f79742a867))
+
 ## [1.103.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.102.1...v1.103.0) (2026-12-21)
 
 

@@ -165,6 +165,84 @@ public class ComplexScenarioLiveTests(WalletPiecesLivePostgres postgres)
   }
 
   [LocalPostgresFact]
+  public async Task Owner_continue_from_9_card_5_Google_Pay_2_PayNow_2_book_cancel_returns_8_64_with_old_25_still_held()
+  {
+    var rig = await FourPercentRig();
+    // Historical money is already on its way out, unrelated to the owner's current S$9.
+    // Leave it in flight throughout, proving it never becomes spendable or joins a new quote.
+    await rig.PayNow(25m);
+    var old = await rig.CreateSource(PayNow, 25m);
+    await rig.ApproveOk(old.Id);
+    rig.Gateway.PayoutCalls.Should().HaveCount(1);
+
+    // The three payments already succeeded before the continuation script starts.
+    var a = await rig.Card(5m, fingerprint: "fp_card_a");
+    var b = await rig.Card(2m, method: "googlepay", last4: "2267", fingerprint: "tok_gpay_1");
+    var p = await rig.PayNow(2m);
+    await Balance(rig, 9m, 25m, 0m, "tab 1: current Balance excludes the old S$25");
+    await Choices(rig, 7m, 2m, [(CardA, 5m), (GPayVisa, 2m)], "tab 1: current funding only");
+
+    var (discount, price) = await DiscountedTrip(rig);
+    price.Should().Be(2m, "tab 2: the targeted 64% discount stacks against the S$10 subtotal");
+    await Balance(rig, 9m, 25m, 0m, "tab 2: creating the discount changes no wallet money");
+    var booking = await Book(rig, price);
+    await Balance(rig, 7m, 25m, 2m, "tab 3: book S$2 from the oldest usable card lot");
+    var lots = (await kit.Lots(rig.Wallet)).ToDictionary(l => l.Id);
+    (lots[a.Lot].Usable, lots[a.Lot].BookingReserve).Should().Be((3m, 2m));
+    (lots[b.Lot].Usable, lots[b.Lot].BookingReserve).Should().Be((2m, 0m));
+    (lots[p.Lot].Usable, lots[p.Lot].BookingReserve).Should().Be((2m, 0m));
+    await Choices(rig, 5m, 2m, [(CardA, 3m), (GPayVisa, 2m)], "tab 4: PayNow offers exactly S$2");
+
+    var payQuote = await Quote(rig, PayNow, 2m);
+    Totals(payQuote, 2m, 0.08m, 1.92m);
+    payQuote.CardLegs.Should().BeEmpty();
+    (payQuote.PayNowLeg!.Gross, payQuote.PayNowLeg.Fee, payQuote.PayNowLeg.Net).Should().Be((2m, 0.08m, 1.92m));
+    payQuote.PayNowLeg.Parts.Select(x => (x.LotId, x.Amount)).Should().Equal((p.Lot, 2m));
+    var pay = await rig.CreateSource(PayNow, 2m);
+    await Balance(rig, 5m, 27m, 2m, "tab 4: PayNow requested");
+    await rig.ApproveOk(pay.Id);
+    rig.Gateway.PayoutCalls.Skip(1).Should().ContainSingle().Which.Amount.Should().Be(1.92m, "tab 5: only the new PayNow payout");
+    rig.Gateway.RefundCalls.Should().BeEmpty();
+    await Balance(rig, 5m, 27m, 2m, "tab 5: new payout in flight");
+    await rig.Settle(pay.Id, 1);
+    (await rig.Read(pay.Id)).Status.Status.Should().Be(WithdrawStatus.Completed);
+    await Balance(rig, 5m, 25m, 2m, "tab 5: new PayNow paid, historical withdrawal still held");
+
+    await CancelBooking(rig, booking);
+    await Balance(rig, 7m, 25m, 0m, "tab 6: booking money restored to card A");
+    lots = (await kit.Lots(rig.Wallet)).ToDictionary(l => l.Id);
+    (lots[a.Lot].Usable, lots[b.Lot].Usable, lots[p.Lot].Usable).Should().Be((5m, 2m, 0m));
+    await Choices(rig, 7m, 0m, [(CardA, 5m), (GPayVisa, 2m)], "tab 7: withdraw the whole current card balance");
+    var cardQuote = await Quote(rig, BackToCard, 7m);
+    Totals(cardQuote, 7m, 0.28m, 6.72m);
+    cardQuote.PayNowLeg.Should().BeNull();
+    cardQuote.CardLegs.Select(l => (l.PaymentId, l.Via, l.Gross, l.Fee, l.Net)).Should().Equal(
+      (a.Payment, (string?)null, 5m, 0m, 5m), (b.Payment, "googlepay", 2m, 0.28m, 1.72m));
+    var cards = await rig.CreateSource(BackToCard, 7m);
+    await Balance(rig, 0m, 32m, 0m, "tab 7: current Balance is zero");
+    await rig.ApproveOk(cards.Id);
+    var read = await rig.Read(cards.Id);
+    read.Legs.Select(l => l.Net).Should().Equal([5m, 1.72m], "tab 8: two customer card refunds");
+    read.Legs.Should().OnlyContain(l => l.Status == WithdrawalLegStatus.Processing);
+    rig.Gateway.RefundCalls.Select(r => (r.PaymentIntentId, r.Amount)).Should().Equal((a.Intent!, 5m), (b.Intent!, 1.72m));
+    await Balance(rig, 0m, 32m, 0m, "tab 8: new card refunds can stay in flight");
+
+    await using (var db = pg.Context())
+    {
+      var repo = new DiscountRepository(db, NullLogger<DiscountRepository>.Instance);
+      (await repo.Delete(discount)).Get().Should().NotBeNull();
+      (await repo.Get(discount)).Get().Should().BeNull("tab 9: Test2 is gone");
+    }
+    await Balance(rig, 0m, 32m, 0m, "tab 9: end of the continuation script");
+    await rig.Settle(cards.Id, 1);
+    await rig.Settle(cards.Id, 2);
+    await Balance(rig, 0m, 25m, 0m, "eventually only the unrelated old withdrawal remains held");
+    (await rig.Read(old.Id)).Status.Status.Should().Be(WithdrawStatus.Processing);
+    (await Ledger(rig.Wallet)).Should().Be((8.64m, 0.36m, 2, 2), "newly settled money only");
+    (rig.Gateway.RefundCalls.Sum(x => x.Amount) + rig.Gateway.PayoutCalls.Skip(1).Sum(x => x.Amount)).Should().Be(8.64m);
+  }
+
+  [LocalPostgresFact]
   public async Task Owner_complex_tab_card_5_Google_Pay_5_PayNow_1_discounted_book_2_cancel_returns_10_56_for_0_44_fees()
   {
     var rig = await FourPercentRig();

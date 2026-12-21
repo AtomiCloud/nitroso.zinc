@@ -27,6 +27,10 @@ public class RolePolicyMatrixTests
   [
     // admin audit trail
     "GET api/v1/admin/audit",
+    // the cash float and its exclusion list
+    "GET api/v1/admin/cash-float",
+    "POST api/v1/admin/cash-float/exclusions",
+    "DELETE api/v1/admin/cash-float/exclusions/{userId}",
     // P&L / profit
     "GET api/v1/Booking/analysis/profit",
     "GET api/v1/Booking/analysis/pnl",

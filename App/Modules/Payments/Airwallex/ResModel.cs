@@ -441,3 +441,19 @@ public record AirwallexIssuingTransactionListRes
   [JsonPropertyName("items")]
   public AirwallexIssuingTransactionRes[]? Items { get; set; }
 }
+
+// GET /api/v1/balances/current: one row per currency held on the account
+public record AirwallexBalanceRes
+{
+  [JsonPropertyName("currency")]
+  public string Currency { get; set; } = null!;
+
+  [JsonPropertyName("available_amount")]
+  public decimal AvailableAmount { get; set; }
+
+  [JsonPropertyName("pending_amount")]
+  public decimal PendingAmount { get; set; }
+
+  [JsonPropertyName("total_amount")]
+  public decimal TotalAmount { get; set; }
+}

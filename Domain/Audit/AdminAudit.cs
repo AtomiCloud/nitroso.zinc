@@ -86,6 +86,10 @@ public static class AdminAuditTypes
   // (6) staff role management inside zinc (!A174): an owner granting / revoking admin or owner
   public const string RoleGrant = "role.grant";
   public const string RoleRevoke = "role.revoke";
+
+  // (7) the owner choosing which wallets the cash float leaves out
+  public const string CashFloatExclude = "cash_float.exclude";
+  public const string CashFloatInclude = "cash_float.include";
 }
 
 public static class AdminAuditDirections

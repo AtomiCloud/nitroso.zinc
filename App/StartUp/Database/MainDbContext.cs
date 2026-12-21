@@ -126,6 +126,9 @@ public class MainDbContext(
 
   public DbSet<RoleSightingData> RoleSightings { get; set; }
 
+  // wallets the owner leaves out of the cash float page
+  public DbSet<App.Modules.CashFloat.Data.CashFloatExclusionData> CashFloatExclusions { get; set; }
+
   private static readonly string[] J2WTiming =
   [
     "05:00:00",
@@ -193,6 +196,8 @@ public class MainDbContext(
     var sighting = modelBuilder.Entity<RoleSightingData>();
     sighting.HasIndex(x => new { x.UserId, x.Role }).IsUnique();
     sighting.ToTable(t => t.HasCheckConstraint("CK_RoleSightings_Role", "\"Role\" IN ('admin', 'owner')"));
+
+    modelBuilder.Entity<App.Modules.CashFloat.Data.CashFloatExclusionData>().HasKey(x => x.UserId);
 
     var fundingLoss = modelBuilder.Entity<FundingLossData>();
     fundingLoss.HasIndex(x => new { x.Kind, x.GatewayObjectId }).IsUnique();

@@ -79,6 +79,7 @@ public class AtomiControllerBase(IAuthHelper h) : ControllerBase
           wpe.LegacyWithdrawal)
       ),
       Domain.Roles.RoleGrantException rge => this.Error((HttpStatusCode)rge.Status, new RoleGrantProblem(rge.Code, rge.Message)),
+      Domain.CashFloat.CashFloatException cfe => this.Error((HttpStatusCode)cfe.Status, new RoleGrantProblem(cfe.Code, cfe.Message)),
       PayeeNameException pne => this.Error(HttpStatusCode.BadRequest, new PayeeNameProblem(pne.Code, pne.Message)),
       PayNowApprovalRequiresAdminException pra => this.Error(HttpStatusCode.Forbidden, new PayNowRequiresAdmin(pra.Message)),
       InvalidWithdrawalOperationException iwoe => this.Error(

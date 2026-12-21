@@ -1000,4 +1000,41 @@ public class AirWallexClient(
         }
       });
   }
+
+  // The account's current balance per currency (read-only; one call, no paging).
+  // https://www.airwallex.com/docs/api/balances/current_balances/retrieve
+  public Task<Result<AirwallexBalanceRes[]>> GetCurrentBalances()
+  {
+    return authenticator
+      .GetToken()
+      .ThenAwait(async token =>
+      {
+        try
+        {
+          var request = new HttpRequestMessage
+          {
+            Method = HttpMethod.Get,
+            RequestUri = new Uri("api/v1/balances/current", UriKind.Relative),
+            Headers = { Authorization = new AuthenticationHeaderValue("Bearer", token) },
+          };
+          using var response = await this.HttpClient.SendAsync(request);
+          var body = await response.Content.ReadAsStringAsync();
+          if (!response.IsSuccessStatusCode)
+          {
+            logger.LogError(
+              "Failed to read Airwallex balances, Status: {Status}, Response: {Body}",
+              (int)response.StatusCode,
+              Truncate(body)
+            );
+            return (Result<AirwallexBalanceRes[]>)GatewayFailure("Airwallex balances read", response);
+          }
+          return (Result<AirwallexBalanceRes[]>)(body.ToObj<AirwallexBalanceRes[]>() ?? []);
+        }
+        catch (Exception e)
+        {
+          logger.LogError(e, "Failed to read Airwallex balances (transport error)");
+          return (Result<AirwallexBalanceRes[]>)e;
+        }
+      });
+  }
 }

@@ -222,6 +222,11 @@ public static class DomainServices
     s.AddHttpClient(App.StartUp.Registry.HttpClients.Airwallex)
       .AddHttpMessageHandler<App.Modules.Payments.Airwallex.AirwallexCallMeterHandler>();
     s.AddScoped<IPaymentIntentReader, App.Modules.Payments.Airwallex.AirwallexPaymentIntentReader>();
+    // Optional customer diagnosis has its OWN global budget; never inject the reconcile budget here.
+    s.AddScoped<App.Modules.Payments.IDepositDiagnosisBudget, App.Modules.Payments.PostgresDepositDiagnosisBudget>();
+    s.AddScoped<App.Modules.Payments.IPaymentCreditEvidence, App.Modules.Payments.PaymentCreditEvidence>();
+    s.AddSingleton<App.Modules.Payments.DepositFailureCache>();
+    s.AddScoped<App.Modules.Payments.IDepositFailureDiagnosis, App.Modules.Payments.Airwallex.AirwallexDepositFailureDiagnosis>();
     s.AddScoped<IPaymentReconcileService, PaymentReconcileService>().AutoTrace<IPaymentReconcileService>();
     s.AddHostedService<ReconcileWorker>();
 

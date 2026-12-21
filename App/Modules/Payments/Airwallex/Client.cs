@@ -589,6 +589,8 @@ public class AirWallexClient(
             }
 
             var list = body.ToObj<AirwallexPaymentAttemptListRes>();
+            if (!list.HasMoreKnown || list.Items is null)
+              return (Result<AirwallexPaymentAttemptRes[]>)new HttpRequestException("Airwallex attempt listing was incomplete");
             items.AddRange(list.Items ?? []);
             if (!list.HasMore)
               return (Result<AirwallexPaymentAttemptRes[]>)items.ToArray();

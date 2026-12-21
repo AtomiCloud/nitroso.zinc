@@ -52,7 +52,7 @@ public class AutoReconcileBudgetData
 // IGatewayCallBudget on Postgres. Every statement runs on its OWN connection that never enlists in an
 // ambient transaction (a budget take must stand even if the action around it rolls back), on the
 // database clock, as one atomic upsert.
-public class PostgresGatewayCallBudget(MainDbContext db) : IGatewayCallBudget
+public class PostgresGatewayCallBudget(MainDbContext db, string key = "airwallex:auto-reconcile") : IGatewayCallBudget
 {
   public const string WorkerKey = "airwallex:auto-reconcile";
 
@@ -73,7 +73,7 @@ public class PostgresGatewayCallBudget(MainDbContext db) : IGatewayCallBudget
         AND LEAST(@cap, b."Tokens" + EXTRACT(EPOCH FROM (now() - b."UpdatedAt")) * @cap / 60.0) >= 1
       RETURNING 1
       """, conn);
-    cmd.Parameters.AddWithValue("key", WorkerKey);
+    cmd.Parameters.AddWithValue("key", key);
     cmd.Parameters.AddWithValue("cap", (double)Math.Max(1, perMinute));
     return await cmd.ExecuteScalarAsync(ct) is not null;
   }
@@ -90,7 +90,7 @@ public class PostgresGatewayCallBudget(MainDbContext db) : IGatewayCallBudget
         "Tokens" = 0,
         "UpdatedAt" = GREATEST(COALESCE(b."PausedUntil", now()), now() + @wait)
       """, conn);
-    cmd.Parameters.AddWithValue("key", WorkerKey);
+    cmd.Parameters.AddWithValue("key", key);
     cmd.Parameters.AddWithValue("wait", duration < TimeSpan.Zero ? TimeSpan.Zero : duration);
     await cmd.ExecuteNonQueryAsync(ct);
   }
@@ -101,7 +101,7 @@ public class PostgresGatewayCallBudget(MainDbContext db) : IGatewayCallBudget
     await conn.OpenAsync(ct);
     await using var cmd = new Npgsql.NpgsqlCommand(
       """SELECT "PausedUntil" FROM "AutoReconcileBudgets" WHERE "Key" = @key AND "PausedUntil" > now()""", conn);
-    cmd.Parameters.AddWithValue("key", WorkerKey);
+    cmd.Parameters.AddWithValue("key", key);
     return await cmd.ExecuteScalarAsync(ct) is DateTime until ? DateTime.SpecifyKind(until, DateTimeKind.Utc) : null;
   }
 }

@@ -173,6 +173,16 @@ public record AirwallexPaymentMethodRes
 
 public record AirwallexPaymentAttemptRes
 {
+  // Presence is evidence of a past authorization even if the attempt later failed/cancelled.
+  [JsonPropertyName("authorization_code")]
+  public string? AuthorizationCode { get; set; }
+
+  [JsonPropertyName("failure_code")]
+  public string? FailureCode { get; set; }
+
+  [JsonPropertyName("failure_details")]
+  public AirwallexPaymentFailureDetails? FailureDetails { get; set; }
+
   [JsonPropertyName("id")]
   public string Id { get; set; } = null!;
 
@@ -195,8 +205,13 @@ public record AirwallexPaymentAttemptRes
 
 public record AirwallexPaymentAttemptListRes
 {
+  private bool? hasMore;
+
   [JsonPropertyName("has_more")]
-  public bool HasMore { get; set; }
+  public bool HasMore { get => this.hasMore ?? false; set => this.hasMore = value; }
+
+  [JsonIgnore]
+  public bool HasMoreKnown => this.hasMore.HasValue;
 
   [JsonPropertyName("items")]
   public AirwallexPaymentAttemptRes[]? Items { get; set; }
@@ -204,6 +219,8 @@ public record AirwallexPaymentAttemptListRes
 
 public record AirwallexPaymentIntentRes
 {
+  private decimal? capturedAmount;
+
   [JsonPropertyName("id")]
   public string Id { get; set; } = null!;
 
@@ -211,7 +228,10 @@ public record AirwallexPaymentIntentRes
   public string? Status { get; set; }
 
   [JsonPropertyName("captured_amount")]
-  public decimal CapturedAmount { get; set; }
+  public decimal CapturedAmount { get => this.capturedAmount ?? 0m; set => this.capturedAmount = value; }
+
+  [JsonIgnore]
+  public bool HasCapturedAmount => this.capturedAmount.HasValue;
 
   [JsonPropertyName("amount")]
   public decimal? Amount { get; set; }

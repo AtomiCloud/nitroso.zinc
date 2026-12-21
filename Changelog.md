@@ -1,3 +1,10 @@
+## [1.105.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.105.0...v1.105.1) (2026-12-21)
+
+
+### 🐛 Bug Fixes 🐛
+
+* **booking:** refuse Refund and Cancel of a Pending booking that already has a bought ticket ([f08bf70](https://github.com/AtomiCloud/nitroso.zinc/commit/f08bf70098a54af3d1e66266d0512e5f72e4e2aa))
+
 ## [1.105.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.104.0...v1.105.0) (2026-12-21)
 
 

@@ -422,7 +422,7 @@ public class FundingEligibilityLiveTests(WalletPiecesLivePostgres postgres)
     var lost = await UnknownCard(rig, 40m);
     await Age(lost.Lot, 200);
     rig.Unread.Add(lost.Intent!);
-    var p = await rig.Create((lost, 40m));
+    var p = await rig.Create((lost, 20m)); // half of it: the rest stays on the piece
     (await rig.Read(p.Id)).Legs.Single().Slices.Single().Source.Should().Be(LotSource.Unknown);
 
     await using (var db = pg.Context())
@@ -431,10 +431,18 @@ public class FundingEligibilityLiveTests(WalletPiecesLivePostgres postgres)
       (await db.WalletLots.Where(l => l.Id == lost.Lot).Select(l => l.Source).SingleAsync())
         .Should().Be((short)LotSource.Unknown, "the withdrawal's slices recorded Unknown and must keep matching the stored lot");
 
-    // reads follow the method: the leg is judged as an old card piece (PayNow, its intent must back it)
+    // reads follow the method: the rest of the piece reads as an old card piece (PayNow, its intent must back
+    // it) and can still be reserved, although its new slice's class differs from the stored lot's
     rig.Unread.Clear();
+    var rest = await Piece(rig, lost.Lot);
+    (rest.Source, rest.PayNowAmount, rest.PayNowReason).Should().Be((LotSource.Card, 20m, PieceReason.TooOld));
+    var second = await rig.Create((lost, 20m));
+    (await rig.Read(second.Id)).Legs.Single().Slices.Single().Source.Should().Be(LotSource.Card);
+
+    // both legs are judged as old card money and paid
     await rig.ApproveOk(p.Id);
-    rig.Gateway.PayoutCalls.Should().ContainSingle();
+    await rig.ApproveOk(second.Id);
+    rig.Gateway.PayoutCalls.Should().HaveCount(2);
     rig.Gateway.RefundCalls.Should().BeEmpty();
     await kit.AssertInvariant(rig.Wallet);
   }

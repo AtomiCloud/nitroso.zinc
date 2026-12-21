@@ -1,3 +1,11 @@
+## [1.105.2](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.105.1...v1.105.2) (2026-12-21)
+
+
+### 🐛 Bug Fixes 🐛
+
+* accept a slice that matches its lot's effective class ([2fbaf1b](https://github.com/AtomiCloud/nitroso.zinc/commit/2fbaf1bc76174b6b32e329c1f8a9a6d1cd2344e5))
+* let old unknown-source pieces leave by PayNow ([401d91f](https://github.com/AtomiCloud/nitroso.zinc/commit/401d91f121d89e9abd62a4399754558269967beb))
+
 ## [1.105.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.105.0...v1.105.1) (2026-12-21)
 
 

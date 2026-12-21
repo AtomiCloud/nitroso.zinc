@@ -231,6 +231,20 @@ public class LedgerReplayBookingFactsTests
   }
 
   [Fact]
+  public void A_cancel_on_another_train_is_never_linked_by_outcome_and_amount_alone()
+  {
+    // review: the cancel names train Z; the only same-amount open booking is on train A and Cancelled
+    var f = new LedgerReplayTests.Ledger(213);
+    f.Deposit(10, "card");
+    var a = Guid.NewGuid();
+    Booked(f, f.Add(TransactionType.BookingRequest, 4), a);
+    f.Add(TransactionType.BookingCancel, 4, key: "Z");
+    var r = Replay(f, new() { [a] = new(BookStatus.Cancelled, null, KeyA) });
+    Blocked(r).Should().BeTrue("an amount-only match stays refused");
+    r.Links.Should().BeEmpty();
+  }
+
+  [Fact]
   public void Unclear_cases_are_still_refused()
   {
     var f = new LedgerReplayTests.Ledger(207);

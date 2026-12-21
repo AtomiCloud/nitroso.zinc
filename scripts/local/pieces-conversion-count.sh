@@ -16,6 +16,8 @@ fi
 out="${1:-pieces-conversion-count.json}"
 ZINC_PIECES_COUNT_OUT="$(realpath -m "$out")"
 export ZINC_PIECES_COUNT_OUT
+# never report a stale file from an earlier run (e.g. if the filter matched no test)
+rm -f "$ZINC_PIECES_COUNT_OUT"
 dotnet test UnitTest/UnitTest.csproj \
   --filter "FullyQualifiedName=UnitTest.Wallets.PiecesConversionCountCommand.Count" \
   --logger "console;verbosity=normal"

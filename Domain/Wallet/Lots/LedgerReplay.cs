@@ -174,14 +174,9 @@ public static class LedgerReplay
         issues.Add(new(row.Id, OutcomeReason));
         return booked;
       }
+      // an amount-only match (no train agrees) is never settled by outcome: it could name a booking on
+      // another train. It stays the refused "Amount-only" case below.
       var fallbacks = amount ? list.Where(o => o.Row.Amount == row.Amount).ToArray() : [];
-      // a close row whose train text matches no open request (or has none): the Bookings table can still
-      // name its booking, but only an outcome-unique match (never the FIFO tie-break: no shared train)
-      if (fallbacks.Length > 0 && outcomes != null && Settle(fallbacks, row, outcomes, final ?? outcomes) is (var byOutcome, OutcomeReason))
-      {
-        issues.Add(new(row.Id, OutcomeReason));
-        return byOutcome;
-      }
       var fallback = fallbacks.FirstOrDefault();
       if (fallback != null)
       {

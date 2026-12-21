@@ -26,7 +26,8 @@ public class WithdrawalService(
   Domain.Payment.IFundingLossRepository? fundingLoss = null,
   Domain.Audit.IAdminAuditLog? audit = null,
   ICardRefundRefusalRepository? refusals = null,
-  IWithdrawalCardRefusalNotifier? refusalNotifier = null
+  IWithdrawalCardRefusalNotifier? refusalNotifier = null,
+  Domain.Withdrawal.Pieces.IWalletPiecesFallback? piecesFallback = null
 ) : IWithdrawalService
 {
   // Review #3: a wallet with an unresolved refund / dispute zinc did not make on its deposits is frozen: no
@@ -106,9 +107,12 @@ public class WithdrawalService(
     int refundWindowDays = DefaultRefundWindowDays
   )
   {
-    if (piecesConfig?.Enabled == true || record.Method == WithdrawalMethod.Pieces)
-      return Task.FromResult<Result<WithdrawalPrincipal>>(new WithdrawalPiecesException(
-        "withdrawal_flow_upgraded", 400, "Choose the pieces to withdraw and request a quote."));
+    // D1: with pieces ON the classic form is refused, except for a wallet whose pieces cannot be built
+    // exactly (IWalletPiecesFallback, checked below once the wallet is loaded): that customer keeps
+    // withdrawing the old way and the withdrawal is flagged for admins (audit withdrawal.pieces_fallback)
+    var piecesOn = piecesConfig?.Enabled == true;
+    if (record.Method == WithdrawalMethod.Pieces || (piecesOn && piecesFallback == null))
+      return Task.FromResult<Result<WithdrawalPrincipal>>(FlowUpgraded());
     // whole cents, > 0, not absurdly large (abuse review #16): refused BEFORE anything is read or
     // reserved. The minimum withdrawal (#10) is checked below, once the wallet is loaded, because
     // the whole usable balance may be withdrawn even when it is under the minimum
@@ -141,6 +145,13 @@ public class WithdrawalService(
         walletRepo
           .GetByUserId(userId)
           .NullToError(userId)
+          .ThenAwait(async Task<Result<WalletAggregate>> (w) =>
+          {
+            if (!piecesOn) return w;
+            var allowed = await piecesFallback!.LegacyWithdrawalAllowed(w.Principal.Id);
+            if (allowed.IsFailure()) return allowed.FailureOrDefault()!;
+            return allowed.Get() ? w : FlowUpgraded();
+          })
           // at least the minimum withdrawal (abuse review #10), unless this is the wallet's WHOLE
           // usable balance (a leftover under the minimum is never stranded). Still BEFORE the
           // reserve moves, so a refused request locks nothing
@@ -210,6 +221,15 @@ public class WithdrawalService(
                   StaffOnly = true, SelfServiceUserId = w.Principal.UserId,
                   Details = new Dictionary<string, string?> { ["method"] = record.Method.ToString(), ["flow"] = WithdrawalFlow.Legacy.ToString() },
                   Beneficiaries = record.Method == WithdrawalMethod.PayNow ? [new PayNowBeneficiary(record.PayeeName, record.PayNowNumber)] : [],
+                }))
+                // D1: a classic withdrawal made while pieces are ON (the wallet's pieces could not be built):
+                // always recorded, whoever made it, so admins see every fallback in the audit trail
+                .ThenAwait(p => !piecesOn ? Task.FromResult<Result<WithdrawalPrincipal>>(p) : audit.Pass(p, new AdminAuditEntry
+                {
+                  Type = AdminAuditTypes.WithdrawalPiecesFallback, Outcome = "created", WithdrawalId = withdrawalId,
+                  WalletId = w.Principal.Id, UserId = w.Principal.UserId, Amount = record.Amount, LedgerTransactionId = t.Id,
+                  Direction = AdminAuditDirections.None,
+                  Details = new Dictionary<string, string?> { ["method"] = record.Method.ToString(), ["flow"] = WithdrawalFlow.Legacy.ToString() },
                 })))
               .ThenAwait(async Task<Result<WithdrawalPrincipal>> (created) =>
               {
@@ -221,6 +241,9 @@ public class WithdrawalService(
           })
     );
   }
+
+  private static WithdrawalPiecesException FlowUpgraded() =>
+    new("withdrawal_flow_upgraded", 400, "Choose the pieces to withdraw and request a quote.");
 
   // A legacy reserve has no per-piece provenance: LegacyPromoRule keeps every
   // legacy withdrawal reserve of the wallet inside its non-promotional money.
@@ -1510,10 +1533,9 @@ public class WithdrawalService(
     IEnumerable<WithdrawalRefundFragment> fragments, Guid id, int attempt)
   {
     var prefix = $"{id}-{attempt}-";
-    return fragments
+    return [.. fragments
       .Where(f => f.RequestId.StartsWith(prefix, StringComparison.Ordinal))
-      .OrderBy(f => f.RequestId, StringComparer.Ordinal)
-      .ToList();
+      .OrderBy(f => f.RequestId, StringComparer.Ordinal)];
   }
 
   // A refusal is only ever a fresh gateway GET of that exact refund answering

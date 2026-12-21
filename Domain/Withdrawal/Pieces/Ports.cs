@@ -153,3 +153,11 @@ public interface IWithdrawalPiecesService
     bool exhaustive = false
   );
 }
+
+// D1: with pieces ON, a wallet whose pieces cannot be built exactly (the legacy replay refuses it, or
+// they are marked broken / do not add up) keeps the classic withdrawal form, so no customer is ever
+// locked out of their money. Read-only.
+public interface IWalletPiecesFallback
+{
+  Task<Result<bool>> LegacyWithdrawalAllowed(Guid walletId, CancellationToken ct = default);
+}

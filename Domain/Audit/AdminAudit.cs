@@ -35,6 +35,9 @@ public static class AdminAuditTypes
   // webhook, else the admin / tin whose reconcile proved it), and each proven refusal recorded (auto or owner)
   public const string WithdrawalRefundRejectedByCard = "withdrawal.refund_rejected_by_card";
   public const string WithdrawalCardRefundRefusal = "withdrawal.card_refund_refusal";
+  // D1: a classic withdrawal created while pieces are ON, because the wallet's pieces could not be built
+  // exactly (the customer is never locked out). Recorded for every actor, the customer included.
+  public const string WithdrawalPiecesFallback = "withdrawal.pieces_fallback";
 
   // (3) fees, withdrawal settings, funding losses and admin payment repairs
   public const string FeeAdd = "fee.add";

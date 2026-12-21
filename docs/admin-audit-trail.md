@@ -49,6 +49,7 @@ immutable row in `AdminAuditEvents`. Read access is owner-only (!A174).
 | `POST withdrawals/reconcile-refunds` (apply; each attached fragment)                   | `withdrawal.refund_reconcile_attach`                   |
 | Legacy card refund refused: auto-return (webhook = system, reconcile = admin / tin)    | `withdrawal.refund_rejected_by_card` (credit)          |
 | Each proven card refusal (auto-return, or `POST admin/card-refund-refusals`)           | `withdrawal.card_refund_refusal`                       |
+| `POST withdrawals` classic body, pieces ON, pieces not buildable (any actor)           | `withdrawal.pieces_fallback`                           |
 | `POST Fee/{type}`                                                                      | `fee.add`                                              |
 | `DELETE Fee/{id}`                                                                      | `fee.cancel`                                           |
 | `POST withdrawals/settings`                                                            | `withdrawal_settings.create`                           |

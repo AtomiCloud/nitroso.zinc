@@ -53,6 +53,15 @@ public class WithdrawalPiecesRepository(MainDbContext db, ILogger<WithdrawalPiec
     if (wallet.PiecesBroken || !LotEngine.Matches(state, wallet.ToRecord()))
     {
       logger.LogWarning("Pieces of wallet {WalletId} are broken or do not match the wallet numbers", wallet.Id);
+      // D1: a wallet whose pieces cannot be built exactly keeps the classic withdrawal form
+      var fallback = await new WalletPiecesFallback(db).LegacyWithdrawalAllowed(wallet.Id, ct);
+      if (fallback.IsSuccess() && fallback.Get())
+        return new WithdrawalPiecesException(
+          PiecesProblem.PiecesUnavailable,
+          409,
+          "Your wallet uses the classic withdrawal form for now: choose a card refund or PayNow and an amount.",
+          legacyWithdrawal: true
+        );
       return new WithdrawalPiecesException(
         PiecesProblem.PiecesUnavailable,
         409,

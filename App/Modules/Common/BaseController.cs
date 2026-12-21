@@ -75,7 +75,8 @@ public class AtomiControllerBase(IAuthHelper h) : ControllerBase
         (HttpStatusCode)wpe.Status,
         new WithdrawalPiecesProblem(wpe.Code, wpe.Message,
           wpe.Quote == null ? null : App.Modules.Withdrawals.API.V1.WithdrawalPiecesMapper.ToRes(wpe.Quote), wpe.WithdrawalId,
-          wpe.Available == null ? null : App.Modules.Withdrawals.API.V1.WithdrawalPiecesMapper.Money(wpe.Available.Value))
+          wpe.Available == null ? null : App.Modules.Withdrawals.API.V1.WithdrawalPiecesMapper.Money(wpe.Available.Value),
+          wpe.LegacyWithdrawal)
       ),
       Domain.Roles.RoleGrantException rge => this.Error((HttpStatusCode)rge.Status, new RoleGrantProblem(rge.Code, rge.Message)),
       PayeeNameException pne => this.Error(HttpStatusCode.BadRequest, new PayeeNameProblem(pne.Code, pne.Message)),

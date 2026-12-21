@@ -1,7 +1,7 @@
 using App.Modules.Bookings;
-using App.Modules.Common;
 using App.Modules.Bookings.API.V1;
 using App.Modules.Bookings.Data;
+using App.Modules.Common;
 using App.Modules.Costs.Data;
 using App.Modules.Discounts.Data;
 using App.Modules.Invoices.Data;
@@ -241,6 +241,8 @@ public static class DomainServices
     s.AddScoped<IWithdrawalPiecesRepository, WithdrawalPiecesRepository>();
     s.AddScoped<IWithdrawalPiecesSync, WithdrawalPiecesSync>();
     s.AddScoped<IWithdrawalPiecesConfig, WithdrawalPiecesConfig>();
+    // D1: the classic withdrawal stays open for a wallet whose pieces cannot be built exactly
+    s.AddScoped<IWalletPiecesFallback, App.Modules.Wallets.Data.Lots.WalletPiecesFallback>();
     s.AddScoped<IWithdrawalPiecesService, WithdrawalPiecesService>().AutoTrace<IWithdrawalPiecesService>();
     s.AddScoped<IWithdrawalLegRepository, WithdrawalLegRepository>();
     s.AddScoped<IWithdrawalLegService, WithdrawalLegService>().AutoTrace<IWithdrawalLegService>();

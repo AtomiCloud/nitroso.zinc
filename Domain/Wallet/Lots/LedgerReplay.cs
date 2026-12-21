@@ -2,6 +2,7 @@ using System.Collections.Immutable;
 using System.Globalization;
 using System.Text.RegularExpressions;
 using CSharp_Result;
+using Domain.Booking;
 using Domain.Transaction;
 
 namespace Domain.Wallet.Lots;
@@ -20,6 +21,11 @@ public record PaymentSource(LotSource Source, string? CardIntent = null)
   }, intent);
 }
 public record ReplayIssue(Guid TransactionId, string Reason);
+// What the Bookings table says about one booking (D1): its final status, when it reached it
+// (Bookings.CompletedAt: stamped by every end state, cleared by a revert) and its train key in the
+// same "direction|date|time" shape as LedgerReplay.KeyOf. Lets the replay tell apart historical close
+// rows that carry no BookingId.
+public record BookingFacts(BookStatus Status, DateTime? FinishedAt, string? Key);
 public record ReplayLink(Guid TransactionId, Guid? BookingId, Guid? ReversesTransactionId);
 public record ReplayReport(LotState State, ImmutableArray<LotMovement> Movements,
   ImmutableArray<ReplayIssue> Issues, ImmutableArray<ReplayLink> Links, bool Succeeded);
@@ -27,6 +33,10 @@ public record ReplayReport(LotState State, ImmutableArray<LotMovement> Movements
 public static class LedgerReplay
 {
   private record Open(LedgerRow Row, string? Key, Guid Id, Guid? SettlementId = null, bool LineageKnown = true);
+  // A booking's own close row and its CompletedAt are written by one request: seconds apart at most.
+  public static readonly TimeSpan FinishTolerance = TimeSpan.FromMinutes(2);
+  public const string InterchangeableReason = "Interchangeable legacy bookings (same train, amount and outcome); FIFO match";
+  public const string OutcomeReason = "Legacy close row linked by its booking's recorded outcome";
   private static readonly Regex BookingKey = new(@"direction '([^']+)' on (.+?) at (\d{1,2}:\d{2}(?: [AP]M)?)", RegexOptions.CultureInvariant);
   private static readonly Regex WithdrawalAmount = new(@"withdrawal request of SGD ([0-9]+(?:\.[0-9]+)?)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
   public static string? KeyOf(string description)
@@ -37,7 +47,8 @@ public static class LedgerReplay
 
   // Callers supply ledger order (CreatedAt, Id for the database backfill).
   // Explicit identities win; legacy descriptions match key + amount, then amount.
-  public static ReplayReport Replay(Guid walletId, IEnumerable<LedgerRow> rows, IReadOnlyDictionary<Guid, PaymentSource> payments)
+  public static ReplayReport Replay(Guid walletId, IEnumerable<LedgerRow> rows, IReadOnlyDictionary<Guid, PaymentSource> payments,
+    IReadOnlyDictionary<Guid, BookingFacts>? facts = null)
   {
     var state = new LotState(walletId);
     var movements = ImmutableArray.CreateBuilder<LotMovement>();
@@ -55,7 +66,46 @@ public static class LedgerReplay
       for (var i = 0; i < list.Count; i++)
         if (ids.Contains(list[i].Id)) list[i] = list[i] with { LineageKnown = false };
     }
-    Open? Find(List<Open> list, LedgerRow row, bool amount = true)
+    BookingFacts? FactsOf(Open o) =>
+      facts != null && o.Row.BookingId is Guid b && facts.TryGetValue(b, out var f) ? f : null;
+    bool SameKey(Open o, string? key) => key != null && (o.Key == key || FactsOf(o)?.Key == key);
+    // D1: settle a legacy close row (no BookingId, no ReversesTransactionId) among several open
+    // candidates with the Bookings table. Only when EVERY candidate's booking is known:
+    //   1. keep the bookings whose final status can follow this row (outcomes); a booking whose final
+    //      status IS this row's event (final) and whose end time is known must have ended with this row;
+    //      any booking that ended well before this row cannot be closed by it;
+    //   2. one left: that is the booking; several: the one whose end time is nearest this row, when
+    //      unique;
+    //   3. still several but all on the same train, amount and final status: interchangeable, FIFO.
+    // Anything else returns null and the caller keeps today's refusal. The wallet must still match to
+    // the cent afterwards: this only decides labels, never amounts.
+    (Open Match, string Reason)? Settle(Open[] candidates, LedgerRow row, BookStatus[] outcomes, BookStatus[] final)
+    {
+      if (facts == null || candidates.Length == 0 || candidates.Any(o => FactsOf(o) == null)) return null;
+      var compatible = candidates.Where(o =>
+      {
+        var f = FactsOf(o)!;
+        if (!outcomes.Contains(f.Status)) return false;
+        if (f.FinishedAt is not DateTime at) return true;
+        if (at < row.CreatedAt - FinishTolerance) return false;
+        return !final.Contains(f.Status) || (at - row.CreatedAt).Duration() <= FinishTolerance;
+      }).ToArray();
+      if (compatible.Length == 0) return null;
+      if (compatible.Length == 1) return (compatible[0], OutcomeReason);
+      // bookings that ended with this row (within the tolerance): the nearest end time, when unique
+      TimeSpan Gap(Open o) => (FactsOf(o)!.FinishedAt!.Value - row.CreatedAt).Duration();
+      var timed = compatible.Where(o => final.Contains(FactsOf(o)!.Status) && FactsOf(o)!.FinishedAt != null)
+        .OrderBy(Gap).ToArray();
+      if (timed.Length == 1 || (timed.Length > 1 && Gap(timed[0]) < Gap(timed[1])))
+        return (timed[0], OutcomeReason);
+      var first = compatible[0];
+      var firstFacts = FactsOf(first)!;
+      if (compatible.All(o => FactsOf(o)!.Status == firstFacts.Status && o.Row.Amount == first.Row.Amount
+          && (FactsOf(o)!.Key ?? o.Key) == (firstFacts.Key ?? first.Key) && (FactsOf(o)!.Key ?? o.Key) != null))
+        return (first, InterchangeableReason);
+      return null;
+    }
+    Open? Find(List<Open> list, LedgerRow row, bool amount = true, BookStatus[]? outcomes = null, BookStatus[]? final = null)
     {
       if (row.ReversesTransactionId != null)
         return list.FirstOrDefault(o => (o.Row.Id == row.ReversesTransactionId || o.SettlementId == row.ReversesTransactionId)
@@ -63,7 +113,12 @@ public static class LedgerReplay
       if (row.BookingId != null)
         return list.FirstOrDefault(o => o.Row.BookingId == row.BookingId && (!amount || o.Row.Amount == row.Amount));
       var key = KeyOf(row.Description);
-      var candidates = list.Where(o => key != null && o.Key == key && (!amount || o.Row.Amount == row.Amount)).ToArray();
+      var candidates = list.Where(o => SameKey(o, key) && (!amount || o.Row.Amount == row.Amount)).ToArray();
+      if (candidates.Length > 1 && outcomes != null && Settle(candidates, row, outcomes, final ?? outcomes) is var (settled, why))
+      {
+        issues.Add(new(row.Id, why));
+        return settled;
+      }
       if (candidates.Length > 1)
       {
         authoritative = false;
@@ -72,6 +127,13 @@ public static class LedgerReplay
       }
       if (candidates.Length > 0) return list.First(o => o.Id == candidates[0].Id);
       var fallbacks = amount ? list.Where(o => o.Row.Amount == row.Amount).ToArray() : [];
+      // a close row whose train text matches no open request (or has none): the Bookings table can still
+      // name its booking, but only an outcome-unique match (never the FIFO tie-break: no shared train)
+      if (fallbacks.Length > 0 && outcomes != null && Settle(fallbacks, row, outcomes, final ?? outcomes) is (var byOutcome, OutcomeReason))
+      {
+        issues.Add(new(row.Id, OutcomeReason));
+        return byOutcome;
+      }
       var fallback = fallbacks.FirstOrDefault();
       if (fallback != null)
       {
@@ -121,7 +183,13 @@ public static class LedgerReplay
         case TransactionType.BookingRefund:
         case TransactionType.BookingCancel:
         case TransactionType.BookingDuplicate:
-          matched = Find(bookings, row);
+          matched = row.Type switch
+          {
+            TransactionType.BookingComplete => Find(bookings, row, outcomes: [BookStatus.Completed, BookStatus.Terminated], final: [BookStatus.Completed]),
+            TransactionType.BookingRefund => Find(bookings, row, outcomes: [BookStatus.Refunded]),
+            TransactionType.BookingCancel => Find(bookings, row, outcomes: [BookStatus.Cancelled]),
+            _ => Find(bookings, row, outcomes: [BookStatus.Duplicate]),
+          };
           if (matched == null)
           {
             if (row.Type == TransactionType.BookingComplete)
@@ -142,12 +210,19 @@ public static class LedgerReplay
         case TransactionType.BookingTerminated:
           matched = row.ReversesTransactionId != null || row.BookingId != null
             ? Find(collected, row, false)
-            : collected.LastOrDefault(o => key != null && o.Key == key);
-          if (row.ReversesTransactionId == null && row.BookingId == null
-            && collected.Count(o => key != null && o.Key == key) > 1)
+            : collected.LastOrDefault(o => SameKey(o, key));
+          var terminable = collected.Where(o => SameKey(o, key)).ToArray();
+          if (row.ReversesTransactionId == null && row.BookingId == null && terminable.Length > 1
+            && Settle(terminable, row, [BookStatus.Terminated], [BookStatus.Terminated]) is var (ended, endedWhy))
+          {
+            matched = ended;
+            issues.Add(new(row.Id, endedWhy));
+          }
+          else if (row.ReversesTransactionId == null && row.BookingId == null
+            && terminable.Length > 1)
           {
             authoritative = false;
-            Taint(collected, collected.Where(o => key != null && o.Key == key));
+            Taint(collected, terminable);
             matched = matched! with { LineageKnown = false };
             issues.Add(new(row.Id, "Ambiguous termination; audit newest booking match used without persisting lineage"));
           }
@@ -174,7 +249,8 @@ public static class LedgerReplay
           }
           else
           {
-            matched = Find(priority, row);
+            // a priority fee goes back only with its booking's refund, cancel or duplicate
+            matched = Find(priority, row, outcomes: [BookStatus.Refunded, BookStatus.Cancelled, BookStatus.Duplicate]);
             change = matched == null ? Unknown(row, "Unmatched priority reversal credited as Unknown") : LotEngine.RefundPriorityFee(state, row.Id, matched.Id);
             if (matched != null) priority.Remove(matched);
           }

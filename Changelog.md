@@ -1,3 +1,11 @@
+## [1.103.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.102.1...v1.103.0) (2026-12-21)
+
+
+### 🧪 Tests 🧪
+
+* **withdrawals:** match the owner's S$3.50 trip quote ([6649ba9](https://github.com/AtomiCloud/nitroso.zinc/commit/6649ba9ae0bf92b1621cb13ea1ffd1c65a42791c))
+* **withdrawals:** prove continuation from S$9 balance ([7515dcb](https://github.com/AtomiCloud/nitroso.zinc/commit/7515dcb647ebdca9ae2f49063f527e263eaa14cf))
+
 ## [1.102.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.102.0...v1.102.1) (2026-12-21)
 
 

@@ -38,6 +38,9 @@ public record WalletPiecesConversionReport
   // after D1: wallets that convert only thanks to an interchangeable (FIFO) or outcome-linked match
   public ConversionBucket ConvertibleViaInterchangeable { get; init; } = new();
   public ConversionBucket ConvertibleViaOutcome { get; init; } = new();
+  // after D1: refused-for-lineage wallets grouped by the shape of their first ambiguous row (counts and
+  // enum words only), to see whether any remaining group could be settled safely
+  public SortedDictionary<string, ConversionBucket> RefusedShapes { get; init; } = new(StringComparer.Ordinal);
 }
 
 // D1: how many wallets the pieces backfill would activate, before vs after the Bookings-table linking.
@@ -88,6 +91,13 @@ public class WalletPiecesConversionCount(MainDbContext db)
             r = r with { ConvertibleViaInterchangeable = r.ConvertibleViaInterchangeable.Add(money) };
           else if (after == null && afterLoaded.Replay.Issues.Any(i => i.Reason == LedgerReplay.OutcomeReason))
             r = r with { ConvertibleViaOutcome = r.ConvertibleViaOutcome.Add(money) };
+          if (after != null && afterLoaded.Replay.Issues.FirstOrDefault(i => i.Reason.StartsWith(LedgerReplay.ShapePrefix, StringComparison.Ordinal)) is { } shape)
+          {
+            var shapes = new SortedDictionary<string, ConversionBucket>(r.RefusedShapes, StringComparer.Ordinal);
+            var key = shape.Reason[LedgerReplay.ShapePrefix.Length..];
+            shapes[key] = (shapes.TryGetValue(key, out var b) ? b : new ConversionBucket()).Add(money);
+            r = r with { RefusedShapes = shapes };
+          }
         }
         return r;
       }, ct);

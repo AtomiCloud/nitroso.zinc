@@ -29,4 +29,4 @@ jq '{wallets: .report.wallets, alreadyHasLots: .report.alreadyHasLots,
   before: {convertible: .report.before.convertible, refused: .report.before.refused},
   after: {convertible: .report.after.convertible, refused: .report.after.refused},
   newlyConvertible: .report.newlyConvertible, newlyRefused: .report.newlyRefused,
-  afterRefusedByReason: .report.after.refusedByReason, seconds}' "$ZINC_PIECES_COUNT_OUT"
+  afterRefusedByReason: .report.after.refusedByReason, refusedShapes: .report.refusedShapes, seconds}' "$ZINC_PIECES_COUNT_OUT"

@@ -37,6 +37,9 @@ public static class LedgerReplay
   public static readonly TimeSpan FinishTolerance = TimeSpan.FromMinutes(2);
   public const string InterchangeableReason = "Interchangeable legacy bookings (same train, amount and outcome); FIFO match";
   public const string OutcomeReason = "Legacy close row linked by its booking's recorded outcome";
+  // diagnostic only (never blocks, never persisted): why a legacy close row stayed ambiguous, as counts
+  // and enum words, no ids or amounts. The read-only conversion count groups refused wallets by it.
+  public const string ShapePrefix = "Shape: ";
   private static readonly Regex BookingKey = new(@"direction '([^']+)' on (.+?) at (\d{1,2}:\d{2}(?: [AP]M)?)", RegexOptions.CultureInvariant);
   private static readonly Regex WithdrawalAmount = new(@"withdrawal request of SGD ([0-9]+(?:\.[0-9]+)?)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
   public static string? KeyOf(string description)
@@ -111,6 +114,17 @@ public static class LedgerReplay
       return string.Join(",", slices.GroupBy(x => state.Lots.FirstOrDefault(l => l.Id == x.LotId)?.Source)
         .OrderBy(g => g.Key).Select(g => $"{g.Key}:{g.Sum(x => x.Amount)}"));
     }
+    void Shape(Open[] candidates, LedgerRow row, BookStatus[]? outcomes)
+    {
+      if (facts == null) return;
+      var n = candidates.Length > 4 ? "5+" : candidates.Length.ToString(CultureInfo.InvariantCulture);
+      var statuses = string.Join("+", candidates.Select(o => FactsOf(o)?.Status.ToString() ?? "NoBooking").Distinct().Order(StringComparer.Ordinal));
+      var ended = candidates.All(o => FactsOf(o)?.FinishedAt != null) ? "all" : candidates.Any(o => FactsOf(o)?.FinishedAt != null) ? "some" : "none";
+      var compatible = outcomes == null ? "-" : Math.Min(candidates.Count(o => FactsOf(o) is { } f && outcomes.Contains(f.Status)), 5).ToString(CultureInfo.InvariantCulture);
+      var owners = Math.Min(candidates.Count(o => o.Row.BookingId is Guid b && ownRow.TryGetValue(b, out var own) && own == row.Id), 5);
+      var holdings = candidates.Select(Holding).Distinct().Count() == 1 ? "same" : "different";
+      issues.Add(new(row.Id, $"{ShapePrefix}{row.Type}; candidates {n}; statuses {statuses}; ended {ended}; compatible {compatible}; own row {owners}; holdings {holdings}"));
+    }
     // D1: settle a legacy close row (no BookingId, no ReversesTransactionId) among open candidates with
     // the Bookings table. Only when EVERY candidate's booking is known:
     //   1. keep the bookings whose final status can follow this row (outcomes). A booking whose final
@@ -161,6 +175,7 @@ public static class LedgerReplay
       }
       if (candidates.Length > 1)
       {
+        Shape(candidates, row, outcomes);
         authoritative = false;
         Taint(list, candidates);
         issues.Add(new(row.Id, "Ambiguous booking key and amount; audit FIFO match used without persisting lineage"));
@@ -180,6 +195,7 @@ public static class LedgerReplay
       var fallback = fallbacks.FirstOrDefault();
       if (fallback != null)
       {
+        Shape(fallbacks, row, outcomes);
         authoritative = false;
         Taint(list, fallbacks);
         issues.Add(new(row.Id, "Amount-only legacy match; transaction lineage not persisted"));
@@ -264,6 +280,7 @@ public static class LedgerReplay
           else if (row.ReversesTransactionId == null && row.BookingId == null
             && terminable.Length > 1)
           {
+            Shape(terminable, row, [BookStatus.Terminated]);
             authoritative = false;
             Taint(collected, terminable);
             matched = matched! with { LineageKnown = false };

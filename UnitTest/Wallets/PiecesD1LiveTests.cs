@@ -142,6 +142,9 @@ public class PiecesD1BackfillLiveTests(WalletPiecesLivePostgres postgres) : ICla
     count.ConvertibleViaInterchangeable.Wallets.Should().Be(1);
     count.After.RefusedByReason.Keys.Should().BeEquivalentTo(
       ["mismatch: usable", "lineage: Ambiguous booking key and amount"]);
+    // the lineage-refused wallet (W6) is grouped by its shape: counts and enum words only
+    count.RefusedShapes.Should().ContainSingle().Which.Key.Should().Be(
+      "BookingCancel; candidates 2; statuses NoBooking; ended none; compatible 0; own row 0; holdings different");
     count.After.RefusedByReason["mismatch: usable"].Money.Should().Be(w5.L.Balance.Usable + 0.01m + w5.L.Balance.BookingReserve);
     (await db.WalletLots.CountAsync()).Should().Be(0);
     (await db.Transactions.CountAsync(t => t.BookingId != null || t.ReversesTransactionId != null || t.WithdrawalId != null)).Should().Be(0);

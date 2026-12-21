@@ -1,3 +1,19 @@
+## [1.105.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.104.0...v1.105.0) (2026-12-21)
+
+
+### ✨ Features ✨
+
+* **wallets:** group refused wallets by ambiguity shape in the count ([deccf02](https://github.com/AtomiCloud/nitroso.zinc/commit/deccf022f63462995aaf02bde73f3a052e6cdb22))
+
+
+### 🐛 Bug Fixes 🐛
+
+* **wallets:** let a read settle only what it can settle for good ([0fccfa8](https://github.com/AtomiCloud/nitroso.zinc/commit/0fccfa8e1b6066cb20434dc04b030d19c857317d))
+* **wallets:** link legacy close rows to bookings so pieces convert ([71f1bb5](https://github.com/AtomiCloud/nitroso.zinc/commit/71f1bb5e8828220d31d0b4ed49d3f86db3b1850f))
+* **wallets:** never lock a customer out of both withdrawal forms ([d4f1dfe](https://github.com/AtomiCloud/nitroso.zinc/commit/d4f1dfeab78d3e653733a9327d4be74128c86d2c)), closes [#1](https://github.com/AtomiCloud/nitroso.zinc/issues/1) [#2](https://github.com/AtomiCloud/nitroso.zinc/issues/2)
+* **wallets:** never settle an amount-only match by outcome ([a012fc9](https://github.com/AtomiCloud/nitroso.zinc/commit/a012fc9834cf67b12b1cd75bdfe535e16252cb4a))
+* **wallets:** tighten D1 matching and the fallback after review ([ab54870](https://github.com/AtomiCloud/nitroso.zinc/commit/ab54870d9af2db12fdb08aa23acec191fe984023))
+
 ## [1.104.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.103.0...v1.104.0) (2026-12-21)
 
 

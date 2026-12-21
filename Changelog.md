@@ -1,3 +1,12 @@
+## [1.102.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.102.0...v1.102.1) (2026-12-21)
+
+
+### 🐛 Bug Fixes 🐛
+
+* **payments:** explain failed top-ups safely ([a7d5989](https://github.com/AtomiCloud/nitroso.zinc/commit/a7d598933b084e5b933576a03b8165ec4fbd45af))
+* **payments:** keep cached diagnoses unverified ([f9e0511](https://github.com/AtomiCloud/nitroso.zinc/commit/f9e051138d8cdd1fad0889dc9ba89c41b8816a4b))
+* **payments:** prove no-charge claims and isolate diagnosis ([4516aa2](https://github.com/AtomiCloud/nitroso.zinc/commit/4516aa28b131ef4428ecfd895ee764e012a81e53))
+
 ## [1.102.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.101.0...v1.102.0) (2026-12-20)
 
 

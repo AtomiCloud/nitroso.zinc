@@ -907,7 +907,7 @@ public class BookingService(
               b =>
               {
                 if (
-                  b.Principal.Status.Status == BookStatus.Pending
+                  (b.Principal.Status.Status == BookStatus.Pending && !HasTicket(b.Principal))
                   || (
                     b.Principal.Status.Status == BookStatus.RequireManualIntervention
                     && b.Principal.Complete.BookingNumber == null
@@ -1168,6 +1168,12 @@ public class BookingService(
       .Then(x => x.Principal, Errors.MapNone);
   }
 
+  // a bought ticket (KTMB booking or ticket number) means the company already
+  // paid for it, so its reserve must never be returned to the wallet
+  private static bool HasTicket(BookingPrincipal p) =>
+    !string.IsNullOrWhiteSpace(p.Complete.BookingNumber)
+    || !string.IsNullOrWhiteSpace(p.Complete.TicketNumber);
+
   // When the system cancels the tickets after failed
   public Task<Result<BookingPrincipal>> Refund(Guid id)
   {
@@ -1184,10 +1190,12 @@ public class BookingService(
               DoType.MapErrors,
               b =>
               {
-                if (b.Principal.Status.Status == BookStatus.Pending)
+                if (b.Principal.Status.Status == BookStatus.Pending && !HasTicket(b.Principal))
                   return Task.FromResult((Result<int>)0);
                 var r = new InvalidBookingOperationException(
-                  "Refund require booking to be in 'Pending' Status",
+                  b.Principal.Status.Status == BookStatus.Pending
+                    ? "Refund refused: the booking already has a bought ticket (booking/ticket number set)"
+                    : "Refund require booking to be in 'Pending' Status",
                   b.Principal.Status.Status,
                   BookingOperations.Refund
                 );

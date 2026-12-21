@@ -1,3 +1,4 @@
+using App.Modules.Wallets.Data;
 using App.StartUp.Database;
 using App.Utility;
 using CSharp_Result;
@@ -41,28 +42,14 @@ public class TransactionRepository(MainDbContext db, ILogger<TransactionReposito
         query = query.Where(x => x.CreatedAt >= a);
       }
 
-      var result = await query
+      var page = query
         .OrderByDescending(x => x.CreatedAt)
         .ThenByDescending(x => x.Id)
         .Skip(search.Skip)
-        .Take(search.Limit)
-        // Project just the display metadata: EF joins Payments in this query,
-        // without loading its gateway payload or issuing a query per row.
-        .Select(x => new
-        {
-          Transaction = x,
-          PaymentMethod = x.Payment == null ? null : x.Payment.Method,
-          CardBrand = x.Payment == null ? null : x.Payment.CardBrand,
-          CardLast4 = x.Payment == null ? null : x.Payment.CardLast4,
-          // Older booking requests predate Transactions.BookingId, but still
-          // have the unique Bookings.TransactionId link. Never guess by text.
-          BookingId = x.BookingId ?? db.Bookings.Where(b => b.TransactionId == x.Id)
-            .Select(b => (Guid?)b.Id).FirstOrDefault(),
-        })
-        .ToArrayAsync();
+        .Take(search.Limit);
+      var result = await ReadSources(page).ToArrayAsync();
 
-      return result.Select(x => x.Transaction.ToPrincipal(
-        x.PaymentMethod, x.CardBrand, x.CardLast4, x.BookingId)).ToResult();
+      return result.Select(ReadPrincipal).ToResult();
     }
     catch (Exception e)
     {
@@ -80,19 +67,13 @@ public class TransactionRepository(MainDbContext db, ILogger<TransactionReposito
         id,
         userId ?? "null"
       );
-      var wallet = await db
-        .Transactions.AsNoTracking().Include(x => x.Wallet).Include(x => x.Payment)
-        .Where(x => x.Id == id && (userId == null || x.Wallet.UserId == userId))
-        .Select(x => new
-        {
-          Transaction = x,
-          BookingId = x.BookingId ?? db.Bookings.Where(b => b.TransactionId == x.Id)
-            .Select(b => (Guid?)b.Id).FirstOrDefault(),
-        })
-        .FirstOrDefaultAsync();
-      return wallet == null ? null : wallet.Transaction.ToDomain() with
+      var row = await ReadSources(db.Transactions.AsNoTracking()
+        .Where(x => x.Id == id && (userId == null || x.Wallet.UserId == userId))).FirstOrDefaultAsync();
+      return row == null ? null : new Transaction
       {
-        Principal = wallet.Transaction.ToPrincipal(bookingId: wallet.BookingId),
+        Principal = ReadPrincipal(row),
+        Wallet = row.Wallet.ToPrincipal(),
+        Payment = null,
       };
     }
     catch (Exception e)
@@ -100,6 +81,57 @@ public class TransactionRepository(MainDbContext db, ILogger<TransactionReposito
       logger.LogError(e, "Failed retrieving Wallet with Id: {Id}", id);
       throw;
     }
+  }
+
+  // Shared by list and detail: only select payment display columns, never the
+  // gateway payload, status history or fingerprint. All links are checked
+  // against the ledger's wallet/owner, including malformed historical links.
+  private IQueryable<SourceRow> ReadSources(IQueryable<TransactionData> query) =>
+    query.Select(x => new SourceRow
+    {
+      Transaction = x,
+      Wallet = x.Wallet,
+      PaymentId = x.Payment != null && x.Payment.WalletId == x.WalletId ? x.PaymentId : null,
+      PaymentMethod = x.Payment != null && x.Payment.WalletId == x.WalletId ? x.Payment.Method : null,
+      CardBrand = x.Payment != null && x.Payment.WalletId == x.WalletId ? x.Payment.CardBrand : null,
+      CardLast4 = x.Payment != null && x.Payment.WalletId == x.WalletId ? x.Payment.CardLast4 : null,
+      WithdrawalId = db.Withdrawals.Where(w => w.Id == x.WithdrawalId && w.WalletId == x.WalletId)
+        .Select(w => (Guid?)w.Id).FirstOrDefault(),
+      BookingId = x.BookingId != null
+        ? x.Booking != null && x.Booking.UserId == x.Wallet.UserId ? x.BookingId : null
+        // The reverse link is non-unique. Only one same-owner match is
+        // authoritative; never pick an arbitrary booking or infer from text.
+        : db.Bookings.Count(b => b.TransactionId == x.Id && b.UserId == x.Wallet.UserId) == 1
+          ? db.Bookings.Where(b => b.TransactionId == x.Id && b.UserId == x.Wallet.UserId)
+            .Select(b => (Guid?)b.Id).FirstOrDefault()
+          : null,
+    });
+
+  private static TransactionPrincipal ReadPrincipal(SourceRow row)
+  {
+    var tx = row.Transaction;
+    // A malformed explicit link must not fall through to a different source.
+    if ((tx.PaymentId != null && row.PaymentId == null)
+        || (tx.WithdrawalId != null && row.WithdrawalId == null)
+        || (tx.BookingId != null && row.BookingId == null))
+      return tx.ToPrincipal();
+    var id = row.WithdrawalId ?? row.BookingId ?? row.PaymentId;
+    var kind = row.WithdrawalId != null ? "Withdrawal" : row.BookingId != null ? "Booking" : "Payment";
+    return tx.ToPrincipal(id is { } sourceId
+      ? new TransactionSource(kind, sourceId, row.PaymentMethod, row.CardBrand, row.CardLast4)
+      : null);
+  }
+
+  private sealed class SourceRow
+  {
+    public required TransactionData Transaction { get; init; }
+    public required WalletData Wallet { get; init; }
+    public Guid? PaymentId { get; init; }
+    public Guid? WithdrawalId { get; init; }
+    public Guid? BookingId { get; init; }
+    public string? PaymentMethod { get; init; }
+    public string? CardBrand { get; init; }
+    public string? CardLast4 { get; init; }
   }
 
   public async Task<Result<Guid?>> ResolvePriorityFeeCharge(Guid walletId, Guid bookingId, decimal amount)

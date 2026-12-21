@@ -22,6 +22,17 @@ env:
   HELM_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
 
 jobs:
+  transaction-sources:
+    name: Transaction source tests (PostgreSQL 17)
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: AtomiCloud/actions.setup-nix@v2.6.0
+        with:
+          namespacelabs: 'false'
+      - name: Run isolated transaction source tests
+        run: nix develop .#ci -c scripts/ci/test-transaction-sources.sh
   #  precommit:
   #    name: Pre-commit Check
   #    runs-on:

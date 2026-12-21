@@ -16,9 +16,13 @@ internal sealed class DepositDiagnosisTestRig
     public int Left = 5;
     public int Takes;
     public bool Paused;
+    public int UserLookups;
     private readonly ConcurrentDictionary<string, UserBudget> users = new();
-    public IGatewayCallBudget ForUser(string callerId) =>
-      new DepositDiagnosisCallBudget(this, users.GetOrAdd(callerId, _ => new UserBudget()));
+    public IGatewayCallBudget ForUser(string callerId)
+    {
+      UserLookups++;
+      return new DepositDiagnosisCallBudget(this, users.GetOrAdd(callerId, _ => new UserBudget()));
+    }
     public void Reset() { Left = 5; users.Clear(); }
 
     private sealed class UserBudget : IGatewayCallBudget
@@ -57,6 +61,7 @@ internal sealed class DepositDiagnosisTestRig
     public List<string> Requests { get; } = [];
     public HttpStatusCode Status = HttpStatusCode.OK;
     public Func<string, string>? Body;
+    public Func<string, Task>? Before;
     public static string Intent => """
       {"id":"int_own","status":"REQUIRES_PAYMENT_METHOD","captured_amount":0,
        "latest_payment_attempt":{"id":"att_1","status":"FAILED","failure_code":"fraud_rejected","failure_details":{"code":"risk_declined","message":"RAW PRIVATE TEXT"}}}
@@ -64,15 +69,16 @@ internal sealed class DepositDiagnosisTestRig
     public static string Attempts => """
       {"has_more":false,"items":[{"id":"att_1","status":"FAILED","failure_code":"fraud_rejected"}]}
       """;
-    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {
-      request.Method.Should().Be(HttpMethod.Get);
       var path = request.RequestUri!.PathAndQuery;
+      request.Method.Should().Be(path.Contains("authentication/login") ? HttpMethod.Post : HttpMethod.Get);
       lock (Requests) Requests.Add(path);
-      return Task.FromResult(new HttpResponseMessage(Status)
+      if (Before is not null) await Before(path).WaitAsync(ct);
+      return new HttpResponseMessage(Status)
       {
         Content = new StringContent(Body?.Invoke(path) ?? (path.Contains("payment_attempts") ? Attempts : Intent)),
-      });
+      };
     }
   }
 
@@ -81,9 +87,21 @@ internal sealed class DepositDiagnosisTestRig
     public HttpClient CreateClient(string name) => new(new AirwallexCallMeterHandler { InnerHandler = handler }, false)
       { BaseAddress = new Uri("https://gateway.test/") };
   }
-  private sealed class Auth : IGatewayAuthenticator
+  private sealed class Auth(Factory factory, bool cold) : IGatewayAuthenticator
   {
-    public Task<Result<string>> GetToken() => Task.FromResult("fake-token".ToResult());
+    private bool ready = !cold;
+    public async Task<Result<string>> GetToken()
+    {
+      if (!ready)
+      {
+        // The real authenticator shares the named client/meter. Cold authentication consumes a call.
+        using var response = await factory.CreateClient("airwallex").SendAsync(
+          new HttpRequestMessage(HttpMethod.Post, "api/v1/authentication/login"));
+        response.EnsureSuccessStatusCode();
+        ready = true;
+      }
+      return "fake-token".ToResult();
+    }
   }
 
   public Handler Gateway { get; } = new();
@@ -92,11 +110,12 @@ internal sealed class DepositDiagnosisTestRig
   public AirwallexDepositFailureDiagnosis Diagnosis { get; }
   public Guid Id { get; } = Guid.NewGuid();
   public string Caller { get; } = Guid.NewGuid().ToString();
-  public DepositDiagnosisTestRig(Budget? budget = null, DepositFailureCache? cache = null, Clock? clock = null)
+  public DepositDiagnosisTestRig(Budget? budget = null, DepositFailureCache? cache = null, Clock? clock = null, bool coldToken = false)
   {
     OwnBudget = budget ?? new();
     Time = clock ?? new();
     cache ??= new DepositFailureCache(new MemoryCache(new MemoryCacheOptions()), Time);
-    Diagnosis = new(new AirWallexClient(new Factory(Gateway), new Auth(), NullLogger<AirWallexClient>.Instance), OwnBudget, cache);
+    var factory = new Factory(Gateway);
+    Diagnosis = new(new AirWallexClient(factory, new Auth(factory, coldToken), NullLogger<AirWallexClient>.Instance), OwnBudget, cache);
   }
 }

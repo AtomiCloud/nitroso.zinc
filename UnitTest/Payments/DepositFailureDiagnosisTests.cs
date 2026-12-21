@@ -129,6 +129,30 @@ public class DepositFailureDiagnosisTests
   }
 
   [Fact]
+  public async Task A_request_joining_an_inflight_cache_entry_is_unverified_too()
+  {
+    var cache = new DepositFailureCache(new MemoryCache(new MemoryCacheOptions()));
+    var budget = new DepositDiagnosisTestRig.Budget();
+    var a = new DepositDiagnosisTestRig(budget, cache);
+    var b = new DepositDiagnosisTestRig(budget, cache);
+    var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    a.Gateway.Before = async path =>
+    {
+      if (!path.Contains("payment_intents")) return;
+      entered.TrySetResult();
+      await release.Task;
+    };
+    var fresh = a.Diagnosis.Read(a.Id, "int_own", a.Caller);
+    await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+    var joined = b.Diagnosis.Read(a.Id, "int_own", b.Caller);
+    release.TrySetResult();
+    (await fresh).NothingCharged.Should().BeTrue();
+    (await joined).NothingCharged.Should().BeFalse("every cache hit includes coalesced in-flight requests");
+    b.Gateway.Requests.Should().BeEmpty();
+  }
+
+  [Fact]
   public async Task Verified_terminal_cancellation_is_cached_longer_than_retryable_failures()
   {
     var rig = new DepositDiagnosisTestRig();
@@ -136,7 +160,48 @@ public class DepositFailureDiagnosisTests
       : """{"id":"int_own","status":"CANCELLED","captured_amount":0}""";
     (await rig.Diagnosis.Read(rig.Id, "int_own", rig.Caller)).Should().Be(new PaymentFailureRes("Cancelled", true));
     rig.Time.Now += TimeSpan.FromMinutes(20);
-    await rig.Diagnosis.Read(rig.Id, "int_own", rig.Caller);
+    (await rig.Diagnosis.Read(rig.Id, "int_own", rig.Caller)).NothingCharged.Should().BeFalse("a terminal cache hit is still not fresh proof");
     rig.Gateway.Requests.Should().HaveCount(2);
+  }
+
+  [Theory]
+  [InlineData(true)]
+  [InlineData(false)]
+  public async Task Budget_and_provider_failures_expire_after_thirty_seconds(bool exhausted)
+  {
+    var rig = new DepositDiagnosisTestRig();
+    if (exhausted) rig.OwnBudget.Left = 0;
+    else rig.Gateway.Status = HttpStatusCode.BadGateway;
+    (await rig.Diagnosis.Read(rig.Id, "int_own", rig.Caller)).Should().Be(DepositFailureCache.Unknown);
+    var before = rig.Gateway.Requests.Count;
+    rig.Time.Now += TimeSpan.FromSeconds(29);
+    await rig.Diagnosis.Read(rig.Id, "int_own", rig.Caller);
+    rig.Gateway.Requests.Should().HaveCount(before);
+    rig.Time.Now += TimeSpan.FromSeconds(2);
+    rig.OwnBudget.Reset();
+    rig.Gateway.Status = HttpStatusCode.OK;
+    (await rig.Diagnosis.Read(rig.Id, "int_own", rig.Caller)).NothingCharged.Should().BeTrue();
+    rig.Gateway.Requests.Should().HaveCount(before + 2);
+  }
+
+  [Fact]
+  public async Task Cold_authentication_uses_the_user_budget_but_does_not_cache_uncertainty_for_ten_minutes()
+  {
+    var rig = new DepositDiagnosisTestRig(coldToken: true);
+    (await rig.Diagnosis.Read(rig.Id, "int_own", rig.Caller)).Should().Be(DepositFailureCache.Unknown);
+    rig.Gateway.Requests.Should().HaveCount(2);
+    rig.Gateway.Requests.First().Should().Contain("authentication/login");
+    rig.OwnBudget.UserLookups.Should().Be(1);
+    rig.Time.Now += TimeSpan.FromSeconds(29);
+    await rig.Diagnosis.Read(rig.Id, "int_own", rig.Caller);
+    rig.OwnBudget.UserLookups.Should().Be(1);
+    rig.Time.Now += TimeSpan.FromSeconds(2);
+    (await rig.Diagnosis.Read(rig.Id, "int_own", rig.Caller)).NothingCharged.Should().BeFalse();
+    rig.OwnBudget.UserLookups.Should().Be(2, "the transient cache expires at thirty seconds");
+    rig.Time.Now += TimeSpan.FromSeconds(31);
+    rig.OwnBudget.Reset(); // over a minute has passed: both user permits have refilled
+    (await rig.Diagnosis.Read(rig.Id, "int_own", rig.Caller)).NothingCharged.Should().BeTrue();
+    rig.Gateway.Requests.Should().HaveCount(4);
+    rig.Gateway.Requests.Count(p => p.Contains("authentication/login")).Should().Be(1);
   }
 }

@@ -14,6 +14,9 @@ public interface IDepositFailureDiagnosis
   Task<PaymentFailureRes> Read(Guid paymentId, string intentId, string callerId, CancellationToken ct = default);
 }
 
+// Transport/budget uncertainty gets a short cache lifetime without exposing internal state on the wire.
+public record DepositFailureLookup(PaymentFailureRes Response, bool Transient = false);
+
 public interface IPaymentCreditEvidence
 {
   Task<bool> HasCredit(Guid paymentId, CancellationToken ct = default);
@@ -70,11 +73,13 @@ public sealed class DepositFailureCache(IMemoryCache cache, TimeProvider? clock 
   private readonly TimeProvider time = clock ?? TimeProvider.System;
   private sealed record Entry(Lazy<Task<PaymentFailureRes>> Value, DateTimeOffset Until);
   public static readonly PaymentFailureRes Unknown = new("Unknown", false);
+  public static readonly DepositFailureLookup Unverified = new(Unknown, Transient: true);
 
-  public async Task<PaymentFailureRes> Get(Guid id, Func<Task<PaymentFailureRes>> load, CancellationToken ct)
+  public async Task<PaymentFailureRes> Get(Guid id, Func<Task<DepositFailureLookup>> load, CancellationToken ct)
   {
     var key = $"deposit-diagnosis:{id}";
     Entry entry;
+    var cacheHit = false;
     lock (this.gate)
     {
       if (!cache.TryGetValue(key, out Entry? current) || current!.Until <= this.time.GetUtcNow())
@@ -85,19 +90,24 @@ public sealed class DepositFailureCache(IMemoryCache cache, TimeProvider? clock 
         current = created;
         cache.Set(key, current, TimeSpan.FromMinutes(10));
       }
+      else cacheHit = true;
       entry = current;
     }
-    return await entry.Value.Value.WaitAsync(ct);
+    var result = await entry.Value.Value.WaitAsync(ct);
+    // Joining an in-flight lookup is also a cache hit: only its initiating request gets fresh proof.
+    return cacheHit ? result with { NothingCharged = false } : result;
   }
 
-  private async Task<PaymentFailureRes> LoadAndStore(string key, Entry entry, Func<Task<PaymentFailureRes>> load)
+  private async Task<PaymentFailureRes> LoadAndStore(string key, Entry entry, Func<Task<DepositFailureLookup>> load)
   {
-    var result = await load();
+    var lookup = await load();
+    var result = lookup.Response;
     var terminal = result is { Reason: "Cancelled", NothingCharged: true };
-    var duration = terminal ? TimeSpan.FromHours(1) : TimeSpan.FromMinutes(10);
-    // A retryable intent could have been paid since our read. Cached category evidence is useful,
-    // but only the fresh read can make the no-charge claim; Argon treats cache hits as unconfirmed.
-    var cached = terminal ? result : result with { NothingCharged = false };
+    var duration = lookup.Transient ? TimeSpan.FromSeconds(30)
+      : terminal ? TimeSpan.FromHours(1) : TimeSpan.FromMinutes(10);
+    // Category evidence can be retained, but EVERY cache hit is unverified, including cancellation.
+    // Only a fresh complete-history read can make the no-charge claim.
+    var cached = result with { NothingCharged = false };
     lock (this.gate)
     {
       if (cache.TryGetValue(key, out Entry? current) && ReferenceEquals(current, entry))

@@ -303,7 +303,9 @@ public class WithdrawalRemakeLiveTests(WalletPiecesLivePostgres postgres)
     env.Mail.Messages.Should().ContainSingle().Which.To.Should().Be($"{env.Rig.User}@example.com");
     var vars = env.Mail.Rendered.Single();
     vars.Template.Should().Be("withdrawal-remade");
-    vars.Json.Should().Contain("Visa •••• 4242").And.Contain("Mastercard •••• 5555").And.Contain("\"fee\":\"2.50\"").And.Contain("\"hasRemainder\":false");
+    vars.Json.Should().Contain("Visa •••• 4242").And.Contain("Mastercard •••• 5555").And.Contain("\"fee\":\"2.50\"").And.Contain("\"hasRemainder\":false")
+      .And.Contain("\"walletOnly\":false").And.Contain($"\"newWithdrawalId\":\"{made.Id}\"").And.Contain("Your withdrawal was upgraded");
+    env.Mail.Messages.Single().Subject.Should().Be("BunnyBooker - Your withdrawal was upgraded");
     // the notice goes out even though the customer opted out of email notifications (it is about their money)
   }
 
@@ -330,7 +332,9 @@ public class WithdrawalRemakeLiveTests(WalletPiecesLivePostgres postgres)
     await P1(env);
     (await Audits(env.Wallet)).Select(x => x.Type).Should().Equal(AdminAuditTypes.WithdrawalCancel);
     env.Mail.Messages.Should().ContainSingle();
-    env.Mail.Rendered.Single().Json.Should().Contain("\"hasCardLegs\":false").And.Contain("\"hasRemainder\":true").And.Contain("\"remainder\":\"50.00\"");
+    env.Mail.Rendered.Single().Json.Should().Contain("\"hasCardLegs\":false").And.Contain("\"hasRemainder\":true").And.Contain("\"remainder\":\"50.00\"")
+      .And.Contain("\"walletOnly\":true").And.Contain("\"newWithdrawalId\":null");
+    env.Mail.Messages.Single().Subject.Should().Be("BunnyBooker - Your withdrawal was cancelled and the money is back in your wallet");
   }
 
   [LocalPostgresFact]

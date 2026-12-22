@@ -157,13 +157,17 @@ public class WithdrawalEmailService(
         ["hasRemainder"] = model.HasRemainder,
         ["remainder"] = model.Remainder,
         ["refundTime"] = RemadeEmailModel.CardRefundTime,
+        ["walletOnly"] = model.WalletOnly,
+        ["title"] = model.Title,
+        ["firstLine"] = model.FirstLine,
+        ["newWithdrawalId"] = model.NewWithdrawalId,
       };
       var html = await renderer.RenderEmail(RemadeTemplate, vars);
       if (html.IsFailure()) return html.FailureOrDefault()!;
       var message = new SmtpEmailMessage
       {
         To = original.User.Record.Email!,
-        Subject = "BunnyBooker - Your withdrawal was upgraded",
+        Subject = model.Subject,
         Body = html.SuccessOrDefault(),
         IsHtml = true,
         MessageId = $"<withdrawal-remade-{original.Principal.Id}@bunnybooker.com>",

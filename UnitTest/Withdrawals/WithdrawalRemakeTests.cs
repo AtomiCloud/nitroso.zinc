@@ -126,34 +126,72 @@ public class WithdrawalRemakeTests
   [Fact]
   public void Notice_text_golden_card_legs_fee_and_money_that_stayed()
   {
-    var m = RemadeEmailModel.From(100m, [Leg(40m, 1m), Leg(20m, 0.5m, "mastercard", "5555")], 40m);
+    var m = RemadeEmailModel.From(100m, [Leg(40m, 1m), Leg(20m, 0.5m, "mastercard", "5555")], 40m, NewId);
     m.Lines().Should().Equal(
-      "We've upgraded your withdrawal of SGD 100.00.",
+      "We've upgraded your withdrawal of SGD 100.00. Part of it goes back to your card and the rest is back in your wallet.",
       "You do not need to do anything for the card part.",
       "SGD 39.00 goes back to Visa •••• 4242. (SGD 40.00 less a SGD 1.00 fee)",
       "SGD 19.50 goes back to Mastercard •••• 5555. (SGD 20.00 less a SGD 0.50 fee)",
       "Card refunds can take up to 10 days.",
-      "SGD 40.00 is back in your wallet: add your PayNow name and mobile number to withdraw it.");
+      "SGD 40.00 is back in your wallet: add your PayNow name and mobile number to withdraw it.",
+      $"New withdrawal ID: {NewId}");
     m.Fee.Should().Be("1.50");
   }
 
   [Fact]
   public void Notice_text_golden_without_a_fee_and_wallet_only()
   {
-    RemadeEmailModel.From(25m, [Leg(25m, 0m, via: "googlepay")], 0m).Lines().Should().Equal(
+    RemadeEmailModel.From(25m, [Leg(25m, 0m, via: "googlepay")], 0m, NewId).Lines().Should().Equal(
       "We've upgraded your withdrawal of SGD 25.00.",
       "You do not need to do anything for the card part.",
       "SGD 25.00 goes back to Visa via Google Pay.",
-      "Card refunds can take up to 10 days.");
-    RemadeEmailModel.From(25m, [], 25m).Lines().Should().Equal(
-      "We've upgraded your withdrawal of SGD 25.00.",
-      "SGD 25.00 is back in your wallet: add your PayNow name and mobile number to withdraw it.");
+      "Card refunds can take up to 10 days.",
+      $"New withdrawal ID: {NewId}");
+    RemadeEmailModel.From(25m, [], 25m, null).Lines().Should().Equal(
+      "We cancelled your withdrawal of SGD 25.00 and put the money back in your wallet. To get it out by PayNow, add your PayNow details and request a withdrawal again.",
+      "Add your PayNow name and mobile number, then request a withdrawal again.");
+  }
+
+  private static readonly Guid NewId = Guid.Parse("11111111-2222-3333-4444-555555555555");
+
+  // the three variants: subject, first line and which ids the customer is given (the subject and first line
+  // are what the customer reads first; the wallet_only one must not say "upgraded")
+  [Fact]
+  public void A_card_only_notice_is_an_upgrade_and_names_the_new_withdrawal()
+  {
+    var m = RemadeEmailModel.From(100m, [Leg(100m, 2m)], 0m, NewId);
+    m.Subject.Should().Be("BunnyBooker - Your withdrawal was upgraded");
+    m.FirstLine.Should().Be("We've upgraded your withdrawal of SGD 100.00.");
+    m.WalletOnly.Should().BeFalse();
+    m.NewWithdrawalId.Should().Be(NewId);
+    m.Lines().Should().Contain($"New withdrawal ID: {NewId}");
+  }
+
+  [Fact]
+  public void A_split_notice_is_an_upgrade_says_part_goes_to_the_card_and_names_the_new_withdrawal()
+  {
+    var m = RemadeEmailModel.From(100m, [Leg(60m, 1m)], 40m, NewId);
+    m.Subject.Should().Be("BunnyBooker - Your withdrawal was upgraded");
+    m.FirstLine.Should().Be("We've upgraded your withdrawal of SGD 100.00. Part of it goes back to your card and the rest is back in your wallet.");
+    m.WalletOnly.Should().BeFalse();
+    m.Lines().Should().Contain($"New withdrawal ID: {NewId}");
+  }
+
+  [Fact]
+  public void A_wallet_only_notice_says_cancelled_not_upgraded_and_has_no_new_withdrawal()
+  {
+    var m = RemadeEmailModel.From(50m, [], 50m, null);
+    m.Subject.Should().Be("BunnyBooker - Your withdrawal was cancelled and the money is back in your wallet");
+    m.FirstLine.Should().Be("We cancelled your withdrawal of SGD 50.00 and put the money back in your wallet. To get it out by PayNow, add your PayNow details and request a withdrawal again.");
+    m.WalletOnly.Should().BeTrue();
+    m.NewWithdrawalId.Should().BeNull();
+    m.Lines().Should().NotContain(l => l.Contains("upgraded") || l.StartsWith("New withdrawal ID"));
   }
 
   [Fact]
   public void A_leg_the_fee_swallowed_is_not_listed_but_its_fee_is_counted()
   {
-    var m = RemadeEmailModel.From(10m, [Leg(0.5m, 0.5m, absorbed: true), Leg(9.5m, 0m)], 0m);
+    var m = RemadeEmailModel.From(10m, [Leg(0.5m, 0.5m, absorbed: true), Leg(9.5m, 0m)], 0m, NewId);
     m.CardLegs.Should().ContainSingle().Which.Net.Should().Be("9.50");
     m.Fee.Should().Be("0.50");
   }
@@ -645,7 +683,12 @@ public class WithdrawalRemakeTests
     h.Store[A].Principal.Status.Status.Should().Be(WithdrawStatus.Cancel);
     h.Store[A].Principal.Complete!.Note.Should().Be("Remade as a new withdrawal");
     h.Notices.Should().Equal(A);
-    h.Models.Single().Lines()[0].Should().Be("We've upgraded your withdrawal of SGD 100.00.");
+    var model = h.Models.Single();
+    model.Subject.Should().Be("BunnyBooker - Your withdrawal was upgraded");
+    model.FirstLine.Should().Be("We've upgraded your withdrawal of SGD 100.00.");
+    model.Lines()[0].Should().Be("We've upgraded your withdrawal of SGD 100.00.");
+    // the new Pending withdrawal the customer sees in the app, not only the cancelled one
+    model.NewWithdrawalId.Should().Be(h.Created.Values.Single().Principal.Id);
   }
 
   [Fact]
@@ -657,7 +700,11 @@ public class WithdrawalRemakeTests
     e.Outcome.Should().Be(RemakeOutcome.RemadeCardOnly);
     e.Plan!.Remainder.Should().Be(40);
     h.Creates.Single().Request.Amount.Should().Be(60).And.BeLessThanOrEqualTo(100);
-    h.Models.Single().Lines().Should().Contain("SGD 40.00 is back in your wallet: add your PayNow name and mobile number to withdraw it.");
+    var model = h.Models.Single();
+    model.Lines().Should().Contain("SGD 40.00 is back in your wallet: add your PayNow name and mobile number to withdraw it.");
+    model.Subject.Should().Be("BunnyBooker - Your withdrawal was upgraded");
+    model.FirstLine.Should().Be("We've upgraded your withdrawal of SGD 100.00. Part of it goes back to your card and the rest is back in your wallet.");
+    model.NewWithdrawalId.Should().Be(e.NewWithdrawalId).And.NotBeNull();
   }
 
   [Fact]
@@ -671,8 +718,11 @@ public class WithdrawalRemakeTests
     h.Creates.Should().BeEmpty();
     h.Store[A].Principal.Status.Status.Should().Be(WithdrawStatus.Cancel);
     h.Notices.Should().Equal(A);
-    h.Models.Single().Lines().Should().Equal("We've upgraded your withdrawal of SGD 50.00.",
-      "SGD 50.00 is back in your wallet: add your PayNow name and mobile number to withdraw it.");
+    var model = h.Models.Single();
+    model.Subject.Should().Be("BunnyBooker - Your withdrawal was cancelled and the money is back in your wallet");
+    model.FirstLine.Should().Be("We cancelled your withdrawal of SGD 50.00 and put the money back in your wallet. To get it out by PayNow, add your PayNow details and request a withdrawal again.");
+    model.NewWithdrawalId.Should().BeNull();
+    model.Lines().Should().Equal(model.FirstLine, "Add your PayNow name and mobile number, then request a withdrawal again.");
   }
 
   [Fact]
@@ -835,6 +885,8 @@ public class RemadeTemplateFactAttribute : FactAttribute
 // The real template, rendered with the real engine, says what RemadeEmailModel.Lines() says.
 public class WithdrawalRemadeEmailRenderTests
 {
+  private static readonly Guid NewId = Guid.Parse("11111111-2222-3333-4444-555555555555");
+
   private static async Task<(string Html, string Text)> Render(RemadeEmailModel model)
   {
     var html = (await new App.StartUp.Email.EmailRenderer(Microsoft.Extensions.Logging.Abstractions.NullLogger<App.StartUp.Email.EmailRenderer>.Instance).RenderEmail(
@@ -848,6 +900,8 @@ public class WithdrawalRemadeEmailRenderTests
         ["cardLegs"] = model.CardLegs.Select(c => new { label = c.Label, net = c.Net, gross = c.Gross, fee = c.Fee, hasFee = c.HasFee }).ToArray(),
         ["hasFee"] = model.HasFee, ["fee"] = model.Fee, ["hasRemainder"] = model.HasRemainder, ["remainder"] = model.Remainder,
         ["refundTime"] = RemadeEmailModel.CardRefundTime,
+        ["walletOnly"] = model.WalletOnly, ["title"] = model.Title, ["firstLine"] = model.FirstLine,
+        ["newWithdrawalId"] = model.NewWithdrawalId,
       })).SuccessOrDefault()!;
     var text = System.Text.RegularExpressions.Regex.Replace(
       System.Net.WebUtility.HtmlDecode(System.Text.RegularExpressions.Regex.Replace(html, "<[^>]+>", " ")), @"\s+", " ");
@@ -860,8 +914,8 @@ public class WithdrawalRemadeEmailRenderTests
   public async Task Card_legs_fee_and_money_in_the_wallet_are_all_in_the_email_with_a_button_to_withdrawals()
   {
     var (html, text) = await Render(RemadeEmailModel.From(100m,
-      [new RemakeLeg("visa", "4242", null, 40m, 1m, 39m, T0, false), new RemakeLeg("mastercard", "5555", null, 20m, 0.5m, 19.5m, T0, false)], 40m));
-    text.Should().Contain("We've upgraded your withdrawal of SGD 100.00")
+      [new RemakeLeg("visa", "4242", null, 40m, 1m, 39m, T0, false), new RemakeLeg("mastercard", "5555", null, 20m, 0.5m, 19.5m, T0, false)], 40m, NewId));
+    text.Should().Contain("We've upgraded your withdrawal of SGD 100.00. Part of it goes back to your card and the rest is back in your wallet.")
       .And.Contain("You do not need to do anything for the card part.")
       .And.Contain("SGD 39.00 goes back to Visa •••• 4242")
       .And.Contain("(SGD 40.00 less a SGD 1.00 withdrawal fee)")
@@ -869,20 +923,27 @@ public class WithdrawalRemadeEmailRenderTests
       .And.Contain("Withdrawal fee in total: SGD 1.50")
       .And.Contain("Card refunds can take up to 10 days.")
       .And.Contain("SGD 40.00 is back in your wallet: add your PayNow name and mobile number to withdraw it.")
-      .And.Contain("019e0ece-1e86-4e51-8910-21083da4b09a");
-    html.Should().Contain("https://bunnybooker.example/withdrawals\"");
+      .And.Contain("Cancelled withdrawal ID: 019e0ece-1e86-4e51-8910-21083da4b09a")
+      .And.Contain($"New withdrawal ID: {NewId}").And.Contain("We've upgraded your withdrawal, jane");
+    html.Should().Contain("<title>Your withdrawal was upgraded</title>").And.Contain("https://bunnybooker.example/withdrawals\"");
     html.Should().NotContain("{{");
   }
 
   [RemadeTemplateFact]
   public async Task A_wallet_only_notice_has_no_card_lines_and_a_card_only_notice_has_no_wallet_line()
   {
-    var (_, walletOnly) = await Render(RemadeEmailModel.From(25m, [], 25m));
-    walletOnly.Should().Contain("We've upgraded your withdrawal of SGD 25.00")
-      .And.Contain("SGD 25.00 is back in your wallet: add your PayNow name and mobile number to withdraw it.")
+    var (walletHtml, walletOnly) = await Render(RemadeEmailModel.From(25m, [], 25m, null));
+    walletOnly.Should().Contain("We cancelled your withdrawal, jane")
+      .And.Contain("We cancelled your withdrawal of SGD 25.00 and put the money back in your wallet. To get it out by PayNow, add your PayNow details and request a withdrawal again.")
+      .And.Contain("Add your PayNow name and mobile number, then request a withdrawal again.")
+      .And.Contain("Cancelled withdrawal ID: 019e0ece-1e86-4e51-8910-21083da4b09a")
+      .And.NotContain("upgraded").And.NotContain("New withdrawal ID")
       .And.NotContain("goes back to").And.NotContain("Card refunds can take").And.NotContain("do not need to do anything");
-    var (html, cardOnly) = await Render(RemadeEmailModel.From(25m, [new RemakeLeg("visa", "4242", "googlepay", 25m, 0m, 25m, T0, false)], 0m));
+    walletHtml.Should().Contain("<title>Your withdrawal was cancelled and the money is back in your wallet</title>")
+      .And.Contain("https://bunnybooker.example/withdrawals\"").And.NotContain("{{");
+    var (html, cardOnly) = await Render(RemadeEmailModel.From(25m, [new RemakeLeg("visa", "4242", "googlepay", 25m, 0m, 25m, T0, false)], 0m, NewId));
     cardOnly.Should().Contain("SGD 25.00 goes back to Visa via Google Pay").And.Contain("Card refunds can take up to 10 days.")
+      .And.Contain($"New withdrawal ID: {NewId}")
       .And.NotContain("is back in your wallet").And.NotContain("withdrawal fee");
     html.Should().NotContain("/withdrawals\"");
     html.Should().NotContain("{{");

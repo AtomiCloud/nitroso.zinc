@@ -464,19 +464,19 @@ public class WithdrawalUpgradeCancelTests
       await db.SaveChangesAsync();
 
       var claims = new WithdrawalEmailClaimRepository(db);
-      (await claims.Claim(completed, WithdrawalEmailKind.Completed)).Should().BeTrue();
-      (await claims.Claim(completed, WithdrawalEmailKind.Completed)).Should().BeFalse("replays never double-claim");
+      (await claims.Claim(completed, WithdrawalEmailKind.Completed) != null).Should().BeTrue();
+      (await claims.Claim(completed, WithdrawalEmailKind.Completed) != null).Should().BeFalse("replays never double-claim");
       await db.Withdrawals.Where(x => x.Id == manual).ExecuteUpdateAsync(s => s.SetProperty(x => x.ManualReason, "leg_failed"));
-      (await claims.Claim(manual, WithdrawalEmailKind.PayNowDetailsRequired)).Should().BeFalse("another manual reason must not send a stale details notice");
+      (await claims.Claim(manual, WithdrawalEmailKind.PayNowDetailsRequired) != null).Should().BeFalse("another manual reason must not send a stale details notice");
       await db.Withdrawals.Where(x => x.Id == manual).ExecuteUpdateAsync(s => s.SetProperty(x => x.ManualReason, "paynow_details_required"));
-      (await claims.Claim(manual, WithdrawalEmailKind.PayNowDetailsRequired)).Should().BeTrue();
-      (await claims.Claim(manual, WithdrawalEmailKind.PayNowDetailsRequired)).Should().BeFalse();
-      (await claims.Claim(cancelled, WithdrawalEmailKind.CancelledUpgrade)).Should().BeTrue();
-      (await claims.Claim(cancelled, WithdrawalEmailKind.CancelledUpgrade)).Should().BeFalse();
+      (await claims.Claim(manual, WithdrawalEmailKind.PayNowDetailsRequired) != null).Should().BeTrue();
+      (await claims.Claim(manual, WithdrawalEmailKind.PayNowDetailsRequired) != null).Should().BeFalse();
+      (await claims.Claim(cancelled, WithdrawalEmailKind.CancelledUpgrade) != null).Should().BeTrue();
+      (await claims.Claim(cancelled, WithdrawalEmailKind.CancelledUpgrade) != null).Should().BeFalse();
       // wrong status: nothing is claimed
-      (await claims.Claim(pending, WithdrawalEmailKind.Completed)).Should().BeFalse();
-      (await claims.Claim(pending, WithdrawalEmailKind.CancelledUpgrade)).Should().BeFalse();
-      (await claims.Claim(pending, WithdrawalEmailKind.PayNowDetailsRequired)).Should().BeFalse();
+      (await claims.Claim(pending, WithdrawalEmailKind.Completed) != null).Should().BeFalse();
+      (await claims.Claim(pending, WithdrawalEmailKind.CancelledUpgrade) != null).Should().BeFalse();
+      (await claims.Claim(pending, WithdrawalEmailKind.PayNowDetailsRequired) != null).Should().BeFalse();
       // concurrent claimers: exactly one wins
       var raced = Guid.NewGuid();
       db.Withdrawals.Add(new WithdrawalData { Id = raced, CreatedAt = DateTime.UtcNow, Status = (byte)WithdrawStatus.Cancel, Amount = 1, WalletId = wallet });
@@ -484,7 +484,7 @@ public class WithdrawalUpgradeCancelTests
       var wins = await Task.WhenAll(Enumerable.Range(0, 8).Select(async _ =>
       {
         await using var other = new MainDbContext(new LocalOptions(root), NullLoggerFactory.Instance);
-        return await new WithdrawalEmailClaimRepository(other).Claim(raced, WithdrawalEmailKind.CancelledUpgrade);
+        return await new WithdrawalEmailClaimRepository(other).Claim(raced, WithdrawalEmailKind.CancelledUpgrade) != null;
       }));
       wins.Count(x => x).Should().Be(1);
       // the claims are independent columns

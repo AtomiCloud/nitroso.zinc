@@ -9,5 +9,6 @@ public interface IWithdrawalLegEffects
 
 public interface IWithdrawalLegNotifications
 {
-  Task TryNotify(Withdrawal withdrawal, IReadOnlyDictionary<Guid, byte[]> receipts);
+  // `only`: send just that one email (a retry of a recorded failure never sends its siblings)
+  Task TryNotify(Withdrawal withdrawal, IReadOnlyDictionary<Guid, byte[]> receipts, WithdrawalEmailKey? only = null);
 }

@@ -189,11 +189,12 @@ public class PayNowReceiptTests
       if (Withdrawal.Principal.Status.Status != WithdrawStatus.Completed || Withdrawal.Principal.Payout!.PostSettlementFailure) return Task.FromResult(false);
       Withdrawal = Withdrawal with { Principal = Withdrawal.Principal with { PayoutReceipt = key } }; return Task.FromResult(true); }
     public Task<IReadOnlyList<SettledCardRefund>> SettledCardRefunds(Guid id, int attempt) => Task.FromResult<IReadOnlyList<SettledCardRefund>>([]);
-    public Task<bool> ClaimEmail(Guid id, string transferId)
+    public Task<DateTime?> ClaimEmail(Guid id, string transferId)
     {
-      if (Withdrawal.Principal.Status.Status != WithdrawStatus.Completed || Withdrawal.Principal.Payout!.PostSettlementFailure || Withdrawal.Principal.Payout.ConfirmationNumber != transferId || Withdrawal.Principal.PayoutEmailClaimedAt != null) return Task.FromResult(false);
-      Withdrawal = Withdrawal with { Principal = Withdrawal.Principal with { PayoutEmailClaimedAt = DateTime.UtcNow } };
-      return Task.FromResult(true);
+      if (Withdrawal.Principal.Status.Status != WithdrawStatus.Completed || Withdrawal.Principal.Payout!.PostSettlementFailure || Withdrawal.Principal.Payout.ConfirmationNumber != transferId || Withdrawal.Principal.PayoutEmailClaimedAt != null) return Task.FromResult<DateTime?>(null);
+      var now = DateTime.UtcNow;
+      Withdrawal = Withdrawal with { Principal = Withdrawal.Principal with { PayoutEmailClaimedAt = now } };
+      return Task.FromResult<DateTime?>(now);
     }
   }
   private sealed class Pdf : IPayNowPayoutReceipt

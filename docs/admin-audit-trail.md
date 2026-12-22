@@ -27,56 +27,58 @@ immutable row in `AdminAuditEvents`. Read access is owner-only (!A174).
 
 ## Audited actions
 
-| Endpoint                                                                               | Event type                                             |
-| -------------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| `POST Admin/inflow/{userId}`                                                           | `wallet.admin_inflow` (credit, ledger id)              |
-| `POST Admin/outflow/{userId}`                                                          | `wallet.admin_outflow` (debit, ledger id)              |
-| `POST Admin/promo/{userId}`                                                            | `wallet.promo` (credit, ledger id)                     |
-| `POST withdrawals/{userId}` (legacy; an admin creating for another user)               | `withdrawal.create_for_user`                           |
-| `POST withdrawals/{id}/approve` (legacy and pieces; admin or tin)                      | `withdrawal.approve` (`approved` / `redrive`)          |
-| `POST withdrawals/{id}/reject`                                                         | `withdrawal.reject`                                    |
-| `POST withdrawals/{userId}/{id}/cancel`, `POST withdrawals/{id}/cancel` (admin caller) | `withdrawal.cancel`                                    |
-| `POST admin/withdrawals/cancel-for-upgrade` (each cancelled withdrawal)                | `withdrawal.cancel`                                    |
-| `POST admin/withdrawals/remake-as-pieces` (each cancelled legacy withdrawal)           | `withdrawal.cancel`                                    |
-| `POST admin/withdrawals/remake-as-pieces` (the new card withdrawal)                    | `withdrawal.create_for_user` (legs `n gross fee net`)  |
-| `POST withdrawals/{id}/complete` (manual, receipt)                                     | `withdrawal.manual_complete` (debit)                   |
-| `POST withdrawals/{id}/complete-payout` (legacy)                                       | `withdrawal.force_complete_payout` (debit)             |
-| `POST withdrawals/{id}/requeue`                                                        | `withdrawal.requeue`                                   |
-| `PUT withdrawals/{id}/paynow-details` (admin caller)                                   | `withdrawal.paynow_details` (new beneficiary hash)     |
-| `POST withdrawals/{id}/legs/{legId}/switch-to-paynow`                                  | `withdrawal.leg.switch_to_paynow`                      |
-| `POST withdrawals/{id}/legs/{legId}/mark-paid`                                         | `withdrawal.leg.mark_paid` (debit)                     |
-| `POST withdrawals/{id}/legs/{legId}/claim-manual`                                      | `withdrawal.leg.claim_manual`                          |
-| `POST withdrawals/{id}/legs/{legId}/release-manual`                                    | `withdrawal.leg.release_manual`                        |
-| `POST withdrawals/{id}/legs/{legId}/resolve-late-settlement`                           | `withdrawal.leg.resolve_late_settlement`               |
-| `POST withdrawals/reconcile-refunds` (apply; each attached fragment)                   | `withdrawal.refund_reconcile_attach`                   |
-| Legacy card refund refused: auto-return (webhook = system, reconcile = admin / tin)    | `withdrawal.refund_rejected_by_card` (credit)          |
-| Each proven card refusal (auto-return, or `POST admin/card-refund-refusals`)           | `withdrawal.card_refund_refusal`                       |
-| `POST withdrawals` classic body, pieces ON, pieces not buildable (any actor)           | `withdrawal.pieces_fallback`                           |
-| `POST Fee/{type}`                                                                      | `fee.add`                                              |
-| `DELETE Fee/{id}`                                                                      | `fee.cancel`                                           |
-| `POST withdrawals/settings`                                                            | `withdrawal_settings.create`                           |
-| `POST admin/funding-losses/{id}/resolve`                                               | `funding_loss.resolve`                                 |
-| `POST Admin/payments/resync` (apply; each restored payment)                            | `payment.resync_restore`                               |
-| `POST Admin/payments/methods/backfill` (apply; each written payment)                   | `payment.method_backfill`                              |
-| `POST admin/wallet-pieces/backfill` (apply; each activated wallet)                     | `wallet.pieces_backfill`                               |
-| `POST Booking/refund/{id}` (admin or tin)                                              | `booking.refund` (credit, ledger id)                   |
-| `POST Booking/complete/{id}` (admin or tin: collects the reserve)                      | `booking.complete` (debit, ledger id)                  |
-| `POST Booking/complete-no-collect/{id}`                                                | `booking.complete_no_collect` (no money, reserve held) |
-| `POST Booking/revert/{id}` (admin or tin, `force` in details)                          | `booking.revert` (status only, no money)               |
-| `POST Booking/duplicate/{id}` (admin or tin: full refund)                              | `booking.duplicate` (credit, ledger id)                |
-| `POST Booking/recovery-expire` (each booking it ends)                                  | `booking.recovery_expire` (credit, ledger id)          |
-| `POST Booking/cancel/{id}` (admin for another user)                                    | `booking.cancel` (credit, ledger id)                   |
-| `POST Booking/terminate/{id}` (admin for another user)                                 | `booking.terminate` (credit refund + fee, ledger id)   |
-| `POST Booking/{userId}/purchase` (admin for another user)                              | `booking.purchase` (debit: reserve, ledger id)         |
-| `POST Booking/{id}/prioritize` (admin for another user)                                | `booking.prioritize` (debit fee, or `granted_free`)    |
-| `POST Cost`                                                                            | `pricing.cost.create` (amount = new base cost)         |
-| `POST Cost/policies`, `PUT Cost/policies/{id}`, `DELETE Cost/policies/{id}`            | `pricing.cost_policy.create / update / delete`         |
-| `POST Discount`, `PUT Discount/{id}`, `DELETE Discount/{id}`                           | `pricing.discount.create / update / delete`            |
-| `POST Booking/priority/settings`                                                       | `pricing.priority_settings.set`                        |
-| `POST Booking/priority/access/{userId}`, `DELETE Booking/priority/access/{userId}`     | `pricing.priority_access.add / remove`                 |
-| `POST Booking/ktmb-cost`                                                               | `pricing.ktmb_cost.set`                                |
-| `POST Booking/ktmb-fx`                                                                 | `pricing.ktmb_fx.set`                                  |
-| `POST User/{id}/roles/{role}`, `DELETE User/{id}/roles/{role}` (admin-granted roles)   | `pricing.extra_role.grant / remove`                    |
+| Endpoint                                                                                                       | Event type                                                                                 |
+| -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `POST Admin/inflow/{userId}`                                                                                   | `wallet.admin_inflow` (credit, ledger id)                                                  |
+| `POST Admin/outflow/{userId}`                                                                                  | `wallet.admin_outflow` (debit, ledger id)                                                  |
+| `POST Admin/promo/{userId}`                                                                                    | `wallet.promo` (credit, ledger id)                                                         |
+| `POST withdrawals/{userId}` (legacy; an admin creating for another user)                                       | `withdrawal.create_for_user`                                                               |
+| `POST withdrawals/{id}/approve` (legacy and pieces; admin or tin)                                              | `withdrawal.approve` (`approved` / `redrive`)                                              |
+| `POST withdrawals/{id}/reject`                                                                                 | `withdrawal.reject`                                                                        |
+| `POST withdrawals/{userId}/{id}/cancel`, `POST withdrawals/{id}/cancel` (admin caller)                         | `withdrawal.cancel`                                                                        |
+| `POST admin/withdrawals/cancel-for-upgrade` (each cancelled withdrawal)                                        | `withdrawal.cancel`                                                                        |
+| `POST admin/withdrawals/remake-as-pieces` (each cancelled legacy withdrawal)                                   | `withdrawal.cancel`                                                                        |
+| `POST admin/withdrawals/remake-as-pieces` (the new card withdrawal)                                            | `withdrawal.create_for_user` (legs `n gross fee net`)                                      |
+| `POST withdrawals/{id}/complete` (manual, receipt)                                                             | `withdrawal.manual_complete` (debit)                                                       |
+| `POST withdrawals/{id}/complete-payout` (legacy)                                                               | `withdrawal.force_complete_payout` (debit)                                                 |
+| `POST withdrawals/{id}/requeue`                                                                                | `withdrawal.requeue`                                                                       |
+| `PUT withdrawals/{id}/paynow-details` (admin caller)                                                           | `withdrawal.paynow_details` (new beneficiary hash)                                         |
+| `POST withdrawals/{id}/legs/{legId}/switch-to-paynow`                                                          | `withdrawal.leg.switch_to_paynow`                                                          |
+| `POST withdrawals/{id}/legs/{legId}/mark-paid`                                                                 | `withdrawal.leg.mark_paid` (debit)                                                         |
+| `POST withdrawals/{id}/legs/{legId}/claim-manual`                                                              | `withdrawal.leg.claim_manual`                                                              |
+| `POST withdrawals/{id}/legs/{legId}/release-manual`                                                            | `withdrawal.leg.release_manual`                                                            |
+| `POST withdrawals/{id}/legs/{legId}/resolve-late-settlement`                                                   | `withdrawal.leg.resolve_late_settlement`                                                   |
+| `POST withdrawals/reconcile-refunds` (apply; each attached fragment)                                           | `withdrawal.refund_reconcile_attach`                                                       |
+| System: a withdrawal money email whose send outcome is unknown (never resent)                                  | `withdrawal.email_uncertain` (`details`: kind, attempts, first_failed_at, last_error type) |
+| System: a withdrawal money email that failed every retry in 3 days, or a migration-tool email that failed once | `withdrawal.email_gave_up` (same details)                                                  |
+| Legacy card refund refused: auto-return (webhook = system, reconcile = admin / tin)                            | `withdrawal.refund_rejected_by_card` (credit)                                              |
+| Each proven card refusal (auto-return, or `POST admin/card-refund-refusals`)                                   | `withdrawal.card_refund_refusal`                                                           |
+| `POST withdrawals` classic body, pieces ON, pieces not buildable (any actor)                                   | `withdrawal.pieces_fallback`                                                               |
+| `POST Fee/{type}`                                                                                              | `fee.add`                                                                                  |
+| `DELETE Fee/{id}`                                                                                              | `fee.cancel`                                                                               |
+| `POST withdrawals/settings`                                                                                    | `withdrawal_settings.create`                                                               |
+| `POST admin/funding-losses/{id}/resolve`                                                                       | `funding_loss.resolve`                                                                     |
+| `POST Admin/payments/resync` (apply; each restored payment)                                                    | `payment.resync_restore`                                                                   |
+| `POST Admin/payments/methods/backfill` (apply; each written payment)                                           | `payment.method_backfill`                                                                  |
+| `POST admin/wallet-pieces/backfill` (apply; each activated wallet)                                             | `wallet.pieces_backfill`                                                                   |
+| `POST Booking/refund/{id}` (admin or tin)                                                                      | `booking.refund` (credit, ledger id)                                                       |
+| `POST Booking/complete/{id}` (admin or tin: collects the reserve)                                              | `booking.complete` (debit, ledger id)                                                      |
+| `POST Booking/complete-no-collect/{id}`                                                                        | `booking.complete_no_collect` (no money, reserve held)                                     |
+| `POST Booking/revert/{id}` (admin or tin, `force` in details)                                                  | `booking.revert` (status only, no money)                                                   |
+| `POST Booking/duplicate/{id}` (admin or tin: full refund)                                                      | `booking.duplicate` (credit, ledger id)                                                    |
+| `POST Booking/recovery-expire` (each booking it ends)                                                          | `booking.recovery_expire` (credit, ledger id)                                              |
+| `POST Booking/cancel/{id}` (admin for another user)                                                            | `booking.cancel` (credit, ledger id)                                                       |
+| `POST Booking/terminate/{id}` (admin for another user)                                                         | `booking.terminate` (credit refund + fee, ledger id)                                       |
+| `POST Booking/{userId}/purchase` (admin for another user)                                                      | `booking.purchase` (debit: reserve, ledger id)                                             |
+| `POST Booking/{id}/prioritize` (admin for another user)                                                        | `booking.prioritize` (debit fee, or `granted_free`)                                        |
+| `POST Cost`                                                                                                    | `pricing.cost.create` (amount = new base cost)                                             |
+| `POST Cost/policies`, `PUT Cost/policies/{id}`, `DELETE Cost/policies/{id}`                                    | `pricing.cost_policy.create / update / delete`                                             |
+| `POST Discount`, `PUT Discount/{id}`, `DELETE Discount/{id}`                                                   | `pricing.discount.create / update / delete`                                                |
+| `POST Booking/priority/settings`                                                                               | `pricing.priority_settings.set`                                                            |
+| `POST Booking/priority/access/{userId}`, `DELETE Booking/priority/access/{userId}`                             | `pricing.priority_access.add / remove`                                                     |
+| `POST Booking/ktmb-cost`                                                                                       | `pricing.ktmb_cost.set`                                                                    |
+| `POST Booking/ktmb-fx`                                                                                         | `pricing.ktmb_fx.set`                                                                      |
+| `POST User/{id}/roles/{role}`, `DELETE User/{id}/roles/{role}` (admin-granted roles)                           | `pricing.extra_role.grant / remove`                                                        |
 
 Booking rows carry `walletId`, `userId`, `subjectKind = Booking` + `subjectId` (the booking), the booking amount, and
 `ledgerTransactionId` of the ledger row the action wrote. `details` has the booking slot (direction, date, time), the
@@ -160,6 +162,15 @@ Response (`AdminAuditPageRes`):
 ## Related withdrawal and API follow-ups
 
 - **Approve detail.** `withdrawal.approve` rows carry `legDetail` (brand, payment id, top-up time, amounts per leg; never the card last4 or the payee): see [withdrawal-refund-visibility.md](withdrawal-refund-visibility.md).
+
+- **Withdrawal money emails (see [withdrawal-emails.md](withdrawal-emails.md)).** `withdrawal.email_uncertain` and
+  `withdrawal.email_gave_up` are written by the system (no request) in the same transaction as the flag. They hold the
+  withdrawal id, the leg id (per-leg email), the email kind, the attempt count, the first-failure time and the TYPE of the
+  last error: never an address, a name, a message or a card detail.
+- **`remake-as-pieces` sends no email by default.** The request flag `notifyCustomers` (default `false`) must be `true` for
+  the "your withdrawal was upgraded" notice to go out (owner rule 2026-12-22: no customer email from a migration unless the
+  owner approved the email and its wording). With `false` nothing is emailed and no claim is burned, so a later approved
+  run can still send it. The entry's `email` and `emailError` stay empty. The notice is never retried by a background job.
 
 - **Manual complete emails the customer (legacy card refund).** `POST withdrawals/{id}/complete` on a legacy
   `CardRefund` withdrawal (parked or pending) stamps `CardRefundEmailDueAt` in the completing transaction, exactly like

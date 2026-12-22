@@ -21,7 +21,7 @@ public class WithdrawalLegEffects(
       "Withdrawal leg receipt/email delivery failed for {WithdrawalId}; money remains committed", withdrawalId);
   }
 
-  public async Task<Result<Unit>> Regenerate(Guid id)
+  public async Task<Result<Unit>> Regenerate(Guid id, WithdrawalEmailKey? only = null)
   {
     try
     {
@@ -60,7 +60,7 @@ public class WithdrawalLegEffects(
         .All(l => receipts.ContainsKey(l.Id));
       if (notifications != null && !principal.Legs.Any(l => l.PostSettlementFailure || l.Payout?.PostSettlementFailure == true)
         && (principal.Status.Status != WithdrawStatus.Completed || allReceipts))
-        await notifications.TryNotify(fresh.Get(), receipts);
+        await notifications.TryNotify(fresh.Get(), receipts, only);
       return firstFailure == null ? new Unit() : firstFailure;
     }
     catch (Exception error) { return error; }

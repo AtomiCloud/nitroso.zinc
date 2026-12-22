@@ -43,6 +43,9 @@ public class MainDbContext(
   // last-run timestamps of the background jobs (one row per job key)
   public DbSet<BackgroundJobRunData> BackgroundJobRuns { get; set; }
 
+  // per-email delivery bookkeeping of the withdrawal money emails (retry after a definite failure, flag the uncertain)
+  public DbSet<App.Modules.Withdrawals.Data.WithdrawalEmailDeliveryData> WithdrawalEmailDeliveries { get; set; }
+
   // the automatic reconcile worker's per-withdrawal backoff (see ReconcileWorker)
   public DbSet<App.Modules.Withdrawals.Data.AutoReconcileBackoffData> AutoReconcileBackoffs { get; set; }
 
@@ -180,6 +183,8 @@ public class MainDbContext(
   {
     // rows already watched when the give-up clock was added start it at the migration, never at year 1
     modelBuilder.Entity<App.Modules.Withdrawals.Data.AutoReconcileBackoffData>().Property(x => x.FirstMissAt).HasDefaultValueSql("now()");
+    // the retry worker scans due rows by state and time
+    modelBuilder.Entity<App.Modules.Withdrawals.Data.WithdrawalEmailDeliveryData>().HasIndex(x => new { x.State, x.NextAttemptAt });
     var audit = modelBuilder.Entity<App.Modules.Admin.Data.AdminAuditEventData>();
     audit.HasIndex(x => x.Seq).IsUnique();
     audit.HasIndex(x => new { x.WalletId, x.Seq });

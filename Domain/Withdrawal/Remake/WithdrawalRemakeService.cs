@@ -57,7 +57,10 @@ public interface IWithdrawalRemakeService
     IReadOnlyCollection<Guid> withdrawalIds,
     bool dryRun,
     string? confirm,
-    CancellationToken ct = default
+    CancellationToken ct = default,
+    // Owner rule (2026-12-22): no customer email from a migration unless the owner approved it. false (the default)
+    // sends NO notice; only an explicit true sends the "upgraded" email (once, behind its claim). Never retried by a job.
+    bool notifyCustomers = false
   );
 }
 
@@ -107,9 +110,11 @@ public class WithdrawalRemakeService(
     IReadOnlyCollection<Guid> withdrawalIds,
     bool dryRun,
     string? confirm,
-    CancellationToken ct = default
+    CancellationToken ct = default,
+    bool notifyCustomers = false
   )
   {
+    this.notify = notifyCustomers;
     var ids = withdrawalIds.Distinct().OrderBy(x => x).ToArray();
     if (ids.Length == 0) return new InvalidResyncRequestException("withdrawalIds must not be empty");
     if (ids.Length > MaxIds) return new InvalidResyncRequestException($"at most {MaxIds} withdrawalIds per request");
@@ -418,8 +423,12 @@ public class WithdrawalRemakeService(
     return await this.Notify(entry, p, actual);
   }
 
+  // set by Run for the whole (sequential) apply: whether this run may email the customers
+  private bool notify;
+
   private async Task<RemakeEntry> Notify(RemakeEntry entry, Plan p, RemakePlan actual)
   {
+    if (!this.notify) return entry;
     try
     {
       return await scope.Run(async unit =>

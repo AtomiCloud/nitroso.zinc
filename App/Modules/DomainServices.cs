@@ -168,7 +168,11 @@ public static class DomainServices
     s.AddScoped<IWithdrawalPayoutLock>(sp => sp.GetRequiredService<WithdrawalPayoutDeliveryRepository>());
     s.AddSingleton<IPayNowPayoutReceipt, PayNowPayoutReceipt>();
     s.AddScoped<WithdrawalCompletedEmail>();
-    s.AddScoped<IWithdrawalEmailClaimRepository, WithdrawalEmailClaimRepository>();
+    s.AddScoped<WithdrawalEmailClaimRepository>();
+    s.AddScoped<IWithdrawalEmailClaimRepository>(sp => sp.GetRequiredService<WithdrawalEmailClaimRepository>());
+    s.AddScoped<IWithdrawalEmailDeliveryStore>(sp => sp.GetRequiredService<WithdrawalEmailClaimRepository>());
+    s.AddScoped<IWithdrawalEmailRetrier, WithdrawalEmailRetrier>();
+    s.AddScoped<IWithdrawalRedelivery, WithdrawalRedelivery>();
     s.AddScoped<IWithdrawalEmailService, WithdrawalEmailService>();
     s.AddSingleton<IUpgradeCancelGate, UpgradeCancelGate>();
     s.AddSingleton<IWithdrawalFlowProbe, WithdrawalPiecesFlowProbe>();
@@ -237,6 +241,7 @@ public static class DomainServices
     s.AddScoped<App.Modules.Payments.IDepositFailureDiagnosis, App.Modules.Payments.Airwallex.AirwallexDepositFailureDiagnosis>();
     s.AddScoped<IPaymentReconcileService, PaymentReconcileService>().AutoTrace<IPaymentReconcileService>();
     s.AddHostedService<ReconcileWorker>();
+    s.AddHostedService<WithdrawalEmailRetryWorker>();
 
     // Admin-triggered historic-refund reconciliation. Deliberately NOT a
     // hosted service: the matching is inferential, so a human reads the

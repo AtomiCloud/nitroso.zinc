@@ -406,7 +406,7 @@ public partial class WithdrawalController(
     [FromServices] IWithdrawalPiecesConfig config
   )
   {
-    var x = await service.GetCurrentSettings().Then(s => s.ToRes() with { MinWithdrawalAmount = WithdrawalPiecesMapper.Money(config.MinWithdrawalAmount) }, Errors.MapNone);
+    var x = await service.GetCurrentSettings().Then(s => s.ToRes() with { MinWithdrawalAmount = WithdrawalPiecesMapper.Money(config.MinWithdrawalAmount), PayByHandEnabled = config.PayByHandEnabled }, Errors.MapNone);
     return this.ReturnResult(x);
   }
 
@@ -420,7 +420,7 @@ public partial class WithdrawalController(
     var x = await setWithdrawalSettingsReqValidator
       .ValidateAsyncResult(req, "Invalid SetWithdrawalSettingsReq")
       .ThenAwait(r => service.CreateSettings(r.ToDomain()))
-      .Then(s => s.Record.ToRes() with { MinWithdrawalAmount = WithdrawalPiecesMapper.Money(config.MinWithdrawalAmount) }, Errors.MapNone);
+      .Then(s => s.Record.ToRes() with { MinWithdrawalAmount = WithdrawalPiecesMapper.Money(config.MinWithdrawalAmount), PayByHandEnabled = config.PayByHandEnabled }, Errors.MapNone);
     return this.ReturnResult(x);
   }
 

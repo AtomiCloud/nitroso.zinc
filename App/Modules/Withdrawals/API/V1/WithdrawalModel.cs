@@ -252,5 +252,7 @@ public record WithdrawalSettingsRes(
   bool SweepEnabled,
   // Withdrawal:MinWithdrawalAmount (SGD): the smallest withdrawal request the server accepts, so a client
   // need not hard-code it. Added after the first release: older clients ignore it.
-  decimal? MinWithdrawalAmount = null
+  decimal? MinWithdrawalAmount = null,
+  // App:PayByHand:Enabled (default false): whether an admin may pay a part of a new withdrawal by hand now
+  bool? PayByHandEnabled = null
 );

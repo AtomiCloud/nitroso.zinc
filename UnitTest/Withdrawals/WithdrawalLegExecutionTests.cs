@@ -367,19 +367,19 @@ public class WithdrawalLegExecutionTests
     var refundId = w.Now_(p.Id).Legs.Single().Refund!.AirwallexRefundId!;
 
     // the gateway still says in flight (or says nothing): the admin cannot declare it paid
-    Code(await w.Svc.MarkPaid(p.Id, legId, "admin", new MemoryStream([1]))).Should().Be("leg_not_failed");
+    Code(await w.Svc.MarkPaid(p.Id, legId, "admin", new MemoryStream([1]), HandPayments.CashOut)).Should().Be("leg_not_failed");
     w.Gateway.Saved.Should().Be(0);
     w.Count(TransactionType.WithdrawComplete).Should().Be(0);
 
     w.Gateway.RefundStatuses[refundId] = new RefundStatus {
       Outcome = PayoutOutcome.Failed, ConfirmationNumber = refundId, AcquirerReferenceNumber = null, GatewayStatus = "FAILED",
     };
-    var paid = await w.Ok(w.Svc.MarkPaid(p.Id, legId, "admin", new MemoryStream([1])));
+    var paid = await w.Ok(w.Svc.MarkPaid(p.Id, legId, "admin", new MemoryStream([1]), HandPayments.CashOut));
     paid.Status.Status.Should().Be(WithdrawStatus.Completed);
     w.Sum(TransactionType.WithdrawComplete).Should().Be(29.25m);
     w.Sum(TransactionType.WithdrawFee).Should().Be(0.75m);
     w.Lots().Should().OnlyContain(l => l.Reserve == 0);
-    Code(await w.Svc.MarkPaid(p.Id, legId, "admin", new MemoryStream([1]))).Should().Be("leg_not_failed");
+    Code(await w.Svc.MarkPaid(p.Id, legId, "admin", new MemoryStream([1]), HandPayments.CashOut)).Should().Be("leg_not_failed");
     w.Count(TransactionType.WithdrawComplete).Should().Be(1);
   }
 
@@ -451,7 +451,7 @@ public class WithdrawalLegExecutionTests
     var legId = Guid.NewGuid();
 
     foreach (var result in new[] {
-      await w.Svc.SwitchToPayNow(p.Id, legId), await w.Svc.MarkPaid(p.Id, legId, "admin", new MemoryStream([1])),
+      await w.Svc.SwitchToPayNow(p.Id, legId), await w.Svc.MarkPaid(p.Id, legId, "admin", new MemoryStream([1]), HandPayments.CashOut),
       await w.Approve(p.Id), await w.Svc.Sync(p.Id),
     })
       result.IsFailure().Should().BeTrue();

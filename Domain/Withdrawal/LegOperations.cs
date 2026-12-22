@@ -193,15 +193,27 @@ public partial class WithdrawalLegService
         ? Problem("hand_hold_held", 409, "Another admin holds this part to pay it by hand. Only that admin (or an owner) can release it first.")
         : null;
 
-  public async Task<Result<WithdrawalPrincipal>> MarkPaid(Guid id, Guid legId, string completerId, Stream receipt)
+  // A CARD part marked paid is card money paid out as cash: OWNER only + the acknowledgement + a typed reason (cashOut), audited,
+  // and recorded like a hand cash-out (HandPaidVia set, so the part shows "Paid by hand"). A PayNow part needs none of it.
+  // A part held for a hand payment is paid through that flow, never here.
+  public async Task<Result<WithdrawalPrincipal>> MarkPaid(Guid id, Guid legId, string completerId, Stream receipt, HandPayment? cashOut = null)
   {
     var peek = await withdrawals.Get(id, null).NullToError(id.ToString());
     if (peek.IsFailure()) return peek.FailureOrDefault();
     var before = peek.Get().Principal.Legs.SingleOrDefault(l => l.Id == legId);
     if (before?.DefinitivelyFailed != true)
       return Problem("leg_not_failed", 409, "Manual payment requires a definitively failed leg.");
+    if (before.HandHeld) return HeldForHandPay();
     if (ClaimRequired(peek.Get().Principal, before) && !before.ManualClaimed) return ManualClaimRequired();
     if (ClaimHeldByAnother(before, completerId) is { } heldEarly) return heldEarly;
+    var cashVia = HandPaidVia.Normalise(cashOut?.PaidVia);
+    var note = cashOut?.Note?.Trim();
+    if (before.Rail == WithdrawalLegRail.Card)
+    {
+      if (CashOutRefusal(cashOut?.IsOwner == true, cashOut?.AcknowledgeCardCashOut == true, note) is { } notAllowed) return notAllowed;
+      if (cashVia is not (HandPaidVia.PayNow or HandPaidVia.Bank))
+        return Problem("paid_via_invalid", 400, "A card part paid out as cash is paid by paynow or bank.");
+    }
     var proof = await ProveFailure(before);
     if (proof.IsFailure()) return proof.FailureOrDefault();
     return await AfterCommit(await Money<WithdrawalPrincipal>(async () => {
@@ -212,6 +224,7 @@ public partial class WithdrawalLegService
       if (p.Flow != WithdrawalFlow.Pieces || p.ReserveCollectedAt != null || leg?.DefinitivelyFailed != true
         || !SameFailedAttempt(before, leg))
         return Problem("leg_not_failed", 409, "Manual payment requires a definitively failed leg.");
+      if (leg.HandHeld) return HeldForHandPay();
       // re-decided under the wallet + withdrawal lock, where the automatic return also decides
       if (ClaimRequired(p, leg) && !leg.ManualClaimed) return ManualClaimRequired();
       if (ClaimHeldByAnother(leg, completerId) is { } held) return held;
@@ -219,11 +232,24 @@ public partial class WithdrawalLegService
       if (saved.IsFailure()) return saved.FailureOrDefault();
       return await Audited(await SaveAndRollup(w, p.Legs.Select(l => l.Id != legId ? l : l with {
         Status = WithdrawalLegStatus.Completed, CompletedAt = Now, Receipt = saved.Get(), CompleterId = completerId, HandHoldBy = null, HandHoldAt = null,
-      }).ToArray()), LegEntry(w, leg, AdminAuditTypes.WithdrawalLegMarkPaid, "paid") with
+        HandPaidVia = leg.Rail == WithdrawalLegRail.Card ? cashVia : null,
+      }).ToArray()), CashOutEntry(LegEntry(w, leg, AdminAuditTypes.WithdrawalLegMarkPaid, "paid"), leg, cashVia, note) with
       {
         Direction = AdminAuditDirections.Debit, Beneficiaries = LegBeneficiary(p, leg),
       });
     }));
+  }
+
+  private static WithdrawalPiecesException HeldForHandPay() => Problem("hand_hold_held", 409,
+    "This part is held for payment by hand: pay it with Pay by hand, or release the hold first.");
+
+  // a card part marked paid is a cash-out of card money: say who acknowledged it, how it was paid, and why
+  private static AdminAuditEntry CashOutEntry(AdminAuditEntry entry, WithdrawalLeg leg, string? via, string? note)
+  {
+    if (leg.Rail != WithdrawalLegRail.Card) return entry;
+    var details = entry.Details.ToDictionary(x => x.Key, x => x.Value);
+    details["paidVia"] = via; details["cardCashOutAcknowledged"] = "true"; details["actorRole"] = "owner";
+    return entry with { Reason = note, Details = details };
   }
 
   // Review #3: a card leg whose card rail closed only because its intent no longer backs it (no_refund_room:

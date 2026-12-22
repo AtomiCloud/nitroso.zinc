@@ -118,7 +118,7 @@ public class PiecesManualLateLiveTests(WalletPiecesLivePostgres postgres)
 
     // the manual payment is now allowed and settles the reserve exactly once
     rig.Gateway.RefundStatusAnswer = null;
-    var paid = await rig.Run(s => s.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([7])));
+    var paid = await rig.Run(s => s.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([7]), HandPayments.CashOut));
     paid.IsSuccess().Should().BeTrue(paid.FailureOrDefault()?.ToString());
     var done = await rig.Read(p.Id);
     (done.Status.Status, done.Legs.Single().Status, done.ReserveCollectedAt != null).Should().Be((WithdrawStatus.Completed, WithdrawalLegStatus.Completed, true));
@@ -287,7 +287,7 @@ public class PiecesManualLateLiveTests(WalletPiecesLivePostgres postgres)
         .RecentlyReturnedWithdrawalIds(DateTime.UtcNow.AddDays(-14), 100)).Get().Should().NotContain(p.Id, "nothing is paid or returned yet");
     }
     await rig.Do(s => s.ClaimManualResolution(p.Id, leg.Id, "admin-1", "bank transfer"));
-    await rig.Do(s => s.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([9])));
+    await rig.Do(s => s.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([9]), HandPayments.CashOut));
     (await rig.Read(p.Id)).Status.Status.Should().Be(WithdrawStatus.Completed);
     await using (var db = pg.Context())
     {
@@ -362,7 +362,7 @@ public class PiecesManualLateLiveTests(WalletPiecesLivePostgres postgres)
     // the other admin cannot release it for them either; the holder can mark it paid
     Code(await rig.Run(s => s.ReleaseManualResolution(p.Id, leg.Id, "admin-2"))).Should().Be("manual_claim_held");
     rig.Actor.Id = "admin-1";
-    var paid = await rig.Run(s => s.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([7])));
+    var paid = await rig.Run(s => s.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([7]), HandPayments.CashOut));
     paid.IsSuccess().Should().BeTrue(paid.FailureOrDefault()?.ToString());
     (await rig.Read(p.Id)).Status.Status.Should().Be(WithdrawStatus.Completed);
     (await Wallet(rig.Wallet)).Should().Be((0m, 0m));

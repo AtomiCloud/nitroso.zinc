@@ -258,7 +258,8 @@ public class WithdrawalPiecesApiTests
     var res = await controller.GetSettings(new FakePiecesConfig { Enabled = true, MinWithdrawalAmount = (decimal)min });
 
     var json = Json(OkValue(res));
-    Keys(json).Should().Equal("cardRefundEnabled", "payNowMode", "sweepEnabled", "minWithdrawalAmount");
+    Keys(json).Should().Equal("cardRefundEnabled", "payNowMode", "sweepEnabled", "minWithdrawalAmount", "payByHandEnabled");
+    json.GetProperty("payByHandEnabled").GetBoolean().Should().BeTrue("the fake config has the switch on; the real default is false");
     json.GetProperty("minWithdrawalAmount").GetDecimal().Should().Be(decimal.Parse(wire, System.Globalization.CultureInfo.InvariantCulture));
     // the old fields are unchanged for clients that do not read the new one
     (json.GetProperty("cardRefundEnabled").GetBoolean(), json.GetProperty("payNowMode").GetString(), json.GetProperty("sweepEnabled").GetBoolean())

@@ -4,6 +4,8 @@ App:
   Landscape: pichu
   EnableSwagger: true
   GenerateConfig: false
+  PayByHand:
+    Enabled: false
 Swagger:
   Title: Pichu Nitroso Zinc API
 Domain:

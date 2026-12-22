@@ -4,6 +4,8 @@ App:
   Landscape: pikachu
   EnableSwagger: true
   GenerateConfig: false
+  PayByHand:
+    Enabled: false
 Swagger:
   Title: Pikachu Nitroso Zinc API
 Domain:

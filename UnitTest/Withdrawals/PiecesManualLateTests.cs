@@ -69,7 +69,7 @@ public class PiecesManualLateTests
     w.Count(TransactionType.WithdrawReturned).Should().Be(0);
     w.State.Balance.WithdrawReserve.Should().Be(30m);
 
-    var paid = await w.Ok(w.Svc.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([1])));
+    var paid = await w.Ok(w.Svc.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([1]), HandPayments.CashOut));
     paid.Status.Status.Should().Be(WithdrawStatus.Completed);
     w.Now_(p.Id).Legs.Single().Status.Should().Be(WithdrawalLegStatus.Completed);
     w.Count(TransactionType.WithdrawReturned).Should().Be(0);
@@ -258,7 +258,7 @@ public class PiecesManualLateTests
     var (w, p, leg) = await FailedUnproven(payNowFunds: true);
     w.Gateway.ConfirmFailedRefund(RefundOf(leg));
     await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "bank transfer"));
-    (await w.Ok(w.Svc.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([1])))).Status.Status.Should().Be(WithdrawStatus.Completed);
+    (await w.Ok(w.Svc.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([1]), HandPayments.CashOut))).Status.Status.Should().Be(WithdrawStatus.Completed);
     // days later the card refund SETTLES after all: the customer was paid twice
     w.Gateway.RefundStatuses[RefundOf(leg)] = SettledAnswer(RefundOf(leg));
 

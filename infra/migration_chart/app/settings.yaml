@@ -60,6 +60,11 @@ App:
   # The durable retry of the withdrawal money emails (WithdrawalEmailRetryWorker): one pod sends the emails that
   # are due after a definite SMTP failure. The schedule is fixed: 1 min, 5 min, 30 min, 2 h, 6 h, then every 12 h
   # for 3 days, then an audit row (withdrawal.email_gave_up) and an error log.
+  # Pay a part of a new withdrawal by hand (hold + receipt). OFF by default in every landscape: it is switched on in a
+  # separate change once every zinc pod is new (Terminating ones too) and argon is live. Before a rollback turn it
+  # off and release or finish every hold.
+  PayByHand:
+    Enabled: false
   EmailRetry:
     Enabled: true
     IntervalSeconds: 60

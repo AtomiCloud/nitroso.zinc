@@ -557,3 +557,12 @@ internal sealed class FakeFundingLosses : IFundingLossRepository
   public Task<Result<IReadOnlyList<FundingLoss>>> List(bool unresolvedOnly, int limit, CancellationToken ct = default) => throw new NotSupportedException();
   public Task<Result<FundingLoss?>> Resolve(Guid id, string resolverId, string note, CancellationToken ct = default) => throw new NotSupportedException();
 }
+
+// an owner paying card money out as cash (the only way a card part is marked paid the old way)
+internal static class HandPayments
+{
+  public static readonly Domain.Withdrawal.HandPayment CashOut = new()
+  {
+    PaidVia = "paynow", Note = "customer card is closed", AcknowledgeCardCashOut = true, IsOwner = true,
+  };
+}

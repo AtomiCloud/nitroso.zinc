@@ -138,7 +138,7 @@ public class AdminAuditLegTests
     w.Audit.Entries.Where(x => x.Type != AdminAuditTypes.WithdrawalApprove).Should().BeEmpty();
 
     await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "card closed, paying by bank"));
-    await w.Ok(w.Svc.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([1])));
+    await w.Ok(w.Svc.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([1]), HandPayments.CashOut));
 
     var claim = w.Audit.Of(AdminAuditTypes.WithdrawalLegClaimManual).Should().ContainSingle().Subject;
     (claim.LegId, claim.Reason, claim.Amount).Should().Be((leg.Id, "card closed, paying by bank", leg.Gross));

@@ -93,12 +93,16 @@ public partial class WithdrawalController
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/mark-paid")]
   [Consumes(MediaTypeNames.Multipart.FormData)]
   public async Task<ActionResult<WithdrawalRes>> MarkLegPaid(Guid id, Guid legId, IFormFile file,
+    [FromForm] string? paidVia, [FromForm] string? note, [FromForm] bool acknowledgeCardCashOut,
     [FromServices] IWithdrawalLegService legs)
   {
     using var stream = new MemoryStream();
     await file.CopyToAsync(stream);
     stream.Position = 0;
-    return this.ReturnResult(await FullLegResponse(await legs.MarkPaid(id, legId, this.Sub()!, stream)));
+    // a CARD part is card money paid out as cash: owner only + acknowledgement + reason (paidVia paynow | bank); the role is read
+    // from the claims, never the body. A PayNow part ignores all three.
+    var cashOut = new HandPayment { PaidVia = paidVia ?? string.Empty, Note = note, AcknowledgeCardCashOut = acknowledgeCardCashOut, IsOwner = IsOwner };
+    return this.ReturnResult(await FullLegResponse(await legs.MarkPaid(id, legId, this.Sub()!, stream, cashOut)));
   }
 
   // An admin paid ONE pending part outside Airwallex and uploads its receipt (multipart: file, paidVia, note,
@@ -123,8 +127,8 @@ public partial class WithdrawalController
   // Step 1 of paying a part by hand, BEFORE paying anything: zinc reads Airwallex once for a stuck / failed part and then
   // holds the part for this admin (Approve, cancel, reject, the automatic return and other admins are refused meanwhile).
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/pay-by-hand/start")]
-  public async Task<ActionResult<WithdrawalRes>> StartLegPayByHand(Guid id, Guid legId, [FromServices] IWithdrawalLegService legs) =>
-    this.ReturnResult(await FullLegResponse(await legs.StartHandPay(id, legId, this.Sub() ?? string.Empty)));
+  public async Task<ActionResult<WithdrawalRes>> StartLegPayByHand(Guid id, Guid legId, [FromServices] IWithdrawalLegService legs, [FromQuery] string? paidVia = null) =>
+    this.ReturnResult(await FullLegResponse(await legs.StartHandPay(id, legId, this.Sub() ?? string.Empty, paidVia)));
 
   // Gives the part back: the holder, or an owner (audited). Approve may send it again; a cancel / reject is possible.
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/pay-by-hand/release")]

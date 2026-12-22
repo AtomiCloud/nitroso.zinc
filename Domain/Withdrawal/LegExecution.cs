@@ -905,6 +905,13 @@ public partial class WithdrawalLegService
       if (step.IsFailure() && !(step.FailureOrDefault() is StalePayoutEventException)) return step;
       if (step.IsSuccess()) last = step;
     }
+    // a refund an admin made by hand and attached to a part: its FAILED webhook may have been missed (GET only, bounded)
+    if (!ended && w0.Principal.Legs.Any(l => l.HandPaidVia == HandPaidVia.CardManualRefund))
+    {
+      var step = await ReconcileHandRefunds(id);
+      if (step.IsFailure() && !(step.FailureOrDefault() is StalePayoutEventException)) return step;
+      if (step.IsSuccess() && step.Get() != null) last = step.Get()!;
+    }
     if (last.IsSuccess() && ReferenceEquals(last.Get(), w0.Principal))
     {
       var reread = await withdrawals.Get(id, null).NullToError(id.ToString());

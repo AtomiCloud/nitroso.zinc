@@ -487,7 +487,7 @@ public partial class AirwallexWebhookService(
     if (parsed.Outcome == TransferOutcome.Failed)
     {
       // the refund the admin made by hand did not reach the card: the leg must not read "paid" for good
-      if (legService != null && Guid.TryParseExact(own.RequestId[WithdrawalLegService.HandFragmentPrefix.Length..], "N", out var legId))
+      if (legService != null && WithdrawalLegService.HandLegId(own.RequestId) is { } legId)
       {
         var parked = await legService.FailHandRefund(own.WithdrawalId, legId, parsed.RefundId, RefundEventStatus(evt));
         if (parked.IsFailure() && parked.FailureOrDefault() is not StalePayoutEventException)

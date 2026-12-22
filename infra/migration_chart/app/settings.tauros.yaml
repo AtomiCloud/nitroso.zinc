@@ -4,6 +4,8 @@ App:
   Landscape: tauros
   EnableSwagger: true
   GenerateConfig: false
+  PayByHand:
+    Enabled: false
 Swagger:
   Title: Tauros Nitroso Zinc API
 # OTEL

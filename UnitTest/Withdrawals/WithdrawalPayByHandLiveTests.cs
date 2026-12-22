@@ -41,6 +41,13 @@ public class WithdrawalPayByHandLiveTests(WalletPiecesLivePostgres postgres)
     return await rig.Run(s => { rig.Actor.Id = admin; return s.StartHandPay(id, legId, admin); });
   }
 
+  private static async Task<Result<WithdrawalPrincipal>> StartVia(Rig rig, Guid id, Guid legId, string via, string admin = "admin-1")
+  {
+    using var own = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeOption.Suppress,
+      System.Transactions.TransactionScopeAsyncFlowOption.Enabled);
+    return await rig.Run(s => { rig.Actor.Id = admin; return s.StartHandPay(id, legId, admin, via); });
+  }
+
   // step 2 (the receipt)
   private static async Task<Result<WithdrawalPrincipal>> Submit(Rig rig, Guid id, Guid legId, HandPayment pay, string admin = "admin-1")
   {
@@ -256,21 +263,23 @@ public class WithdrawalPayByHandLiveTests(WalletPiecesLivePostgres postgres)
   [LocalPostgresFact]
   public async Task A_withdrawal_whose_other_part_was_already_sent_refuses_the_pending_one()
   {
-    // defence in depth: a Pending part next to a part Approve touched (not reachable through the service today)
+    // defence in depth: a Pending part whose OWN row says Approve touched it (an attempt) is refused, whatever its siblings did
     var (rig, p, card, paynow, _) = await Mixed();
     await using (var db = pg.Context())
-      await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE \"WithdrawalLegs\" SET \"Attempt\" = 1 WHERE \"Id\" = {card.Id}");
+      await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE \"WithdrawalLegs\" SET \"Attempt\" = 1 WHERE \"Id\" = {paynow.Id}");
     Code(await Hand(rig, p.Id, paynow.Id, Pay("paynow"))).Should().Be("approve_started");
     (await rig.Read(p.Id)).Legs.Single(l => l.Id == paynow.Id).Status.Should().Be(WithdrawalLegStatus.Pending);
+    // ... but a sibling's attempt does not make an untouched part unpayable (RR3)
+    (await Start(rig, p.Id, card.Id)).IsSuccess().Should().BeTrue();
   }
 
   [LocalPostgresFact]
-  public async Task A_withdrawal_that_is_not_pending_refuses_a_hand_payment()
+  public async Task An_ended_withdrawal_refuses_a_hand_payment()
   {
     var (rig, p, _, paynow, _) = await Mixed();
     await using (var db = pg.Context())
       await db.Database.ExecuteSqlInterpolatedAsync(
-        $"UPDATE \"Withdrawals\" SET \"Status\" = {(short)WithdrawStatus.RequireManualIntervention} WHERE \"Id\" = {p.Id}");
+        $"UPDATE \"Withdrawals\" SET \"Status\" = {(short)WithdrawStatus.Rejected} WHERE \"Id\" = {p.Id}");
     Code(await Hand(rig, p.Id, paynow.Id, Pay("paynow"))).Should().Be("withdrawal_not_pending");
   }
 
@@ -1068,8 +1077,10 @@ public class WithdrawalPayByHandLiveTests(WalletPiecesLivePostgres postgres)
 
     var leg = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id);
     (leg.Status, leg.HandHoldBy).Should().Be((WithdrawalLegStatus.Failed, "admin-1"));
-    // the holder's own old mark-paid still works and clears the hold
-    (await rig.Run(s => s.MarkPaid(p.Id, card.Id, "admin-1", new MemoryStream([1])))).IsSuccess().Should().BeTrue();
+    // RR5: not even the holder marks a HELD part paid the old way (it is paid through Pay by hand, or released first)
+    Code(await rig.Run(s => s.MarkPaid(p.Id, card.Id, "admin-1", new MemoryStream([1]), Pay("paynow", "customer card is closed", true, owner: true)))).Should().Be("hand_hold_held");
+    (await Release(rig, p.Id, card.Id, "admin-1")).IsSuccess().Should().BeTrue();
+    (await rig.Run(s => s.MarkPaid(p.Id, card.Id, "owner-1", new MemoryStream([1]), Pay("paynow", "customer card is closed", true, owner: true)))).IsSuccess().Should().BeTrue();
     (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).HandHoldBy.Should().BeNull();
   }
 
@@ -1128,5 +1139,252 @@ public class WithdrawalPayByHandLiveTests(WalletPiecesLivePostgres postgres)
     rig.Gateway.PayoutCalls.Should().ContainSingle();
     rig.Gateway.RefundCalls.Should().BeEmpty();
     (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).Should().Match<WithdrawalLeg>(l => l.HandHeld && l.Status == WithdrawalLegStatus.Pending);
+  }
+
+  // ---------------------------------------------------------------- round 3
+
+  [LocalPostgresFact]
+  public async Task RR1_start_refuses_a_paynow_part_and_a_card_cash_out_on_a_frozen_wallet_but_not_a_card_refund()
+  {
+    var (rig, p, card, paynow, fund) = await Mixed();
+    (await Webhook(rig, RefundEvent("refund.settled", "rfd_rr1_other", fund.Intent!, "SETTLED", 5m))).IsSuccess().Should().BeTrue();
+
+    Code(await Start(rig, p.Id, paynow.Id)).Should().Be(PieceReason.FundingFrozen, "no money leaves a frozen wallet, said BEFORE the admin pays");
+    Code(await StartVia(rig, p.Id, card.Id, "paynow")).Should().Be(PieceReason.FundingFrozen);
+    (await StartVia(rig, p.Id, card.Id, "card_manual_refund")).IsSuccess().Should().BeTrue("a card refund made on the dashboard moves no new money");
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == paynow.Id).HandHeld.Should().BeFalse();
+  }
+
+  [LocalPostgresFact]
+  public async Task RR2_a_hand_refund_that_fails_while_another_part_is_open_makes_the_part_payable_again()
+  {
+    var (rig, p, card, paynow, fund) = await Mixed();
+    rig.Gateway.RefundStatuses["rfd_rr2"] = Refund("rfd_rr2", fund.Intent, card.Net, PayoutOutcome.InFlight, "ACCEPTED", null);
+    (await Hand(rig, p.Id, card.Id, Pay("card_manual_refund", refund: "rfd_rr2"))).IsSuccess().Should().BeTrue();
+    (await rig.Read(p.Id)).Status.Status.Should().Be(WithdrawStatus.Pending, "the PayNow part is still waiting");
+
+    (await Webhook(rig, RefundEvent("refund.failed", "rfd_rr2", fund.Intent!, "FAILED", card.Net))).IsSuccess().Should().BeTrue();
+
+    var read = await rig.Read(p.Id);
+    var reopened = read.Legs.Single(l => l.Id == card.Id);
+    (reopened.Status, reopened.HandPaidVia, reopened.Receipt, reopened.PostSettlementFailure, reopened.HandHeld).Should().Be((WithdrawalLegStatus.Pending, null, null, false, false));
+    (read.Status.Status, read.ManualReason).Should().Be((WithdrawStatus.Pending, null), "not parked: nothing is lost while the withdrawal is open");
+    await using (var db = pg.Context())
+      (await db.WithdrawalRefunds.Where(r => r.AirwallexRefundId == "rfd_rr2").Select(r => r.Status).SingleAsync()).Should().Be((byte)RefundFragmentStatus.Failed);
+    // every part can still be paid, the dead refund id cannot be used again
+    rig.Gateway.RefundStatuses["rfd_rr2b"] = Refund("rfd_rr2b", fund.Intent, card.Net);
+    (await Hand(rig, p.Id, card.Id, Pay("card_manual_refund", refund: "rfd_rr2b"))).IsSuccess().Should().BeTrue();
+    (await Hand(rig, p.Id, paynow.Id, Pay("paynow"))).IsSuccess().Should().BeTrue();
+    (await rig.Read(p.Id)).Status.Status.Should().Be(WithdrawStatus.Completed);
+    await kit.AssertInvariant(rig.Wallet);
+  }
+
+  [LocalPostgresFact]
+  public async Task RR2_a_failed_hand_refund_of_an_attempted_part_puts_it_back_to_Failed_with_its_own_failed_attempt()
+  {
+    var (rig, p, card, paynow, fund) = await Mixed();
+    await rig.ApproveOk(p.Id);
+    var leg = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id); var original = LegGateway.RefundId(leg.GetRequestId());
+    rig.Later(Day); rig.Gateway.ConfirmFailedRefund(original);
+    rig.Gateway.RefundStatuses["rfd_rr2c"] = Refund("rfd_rr2c", fund.Intent, card.Net, PayoutOutcome.InFlight, "ACCEPTED", null);
+    (await Hand(rig, p.Id, card.Id, Pay("card_manual_refund", refund: "rfd_rr2c"))).IsSuccess().Should().BeTrue();
+
+    (await Webhook(rig, RefundEvent("refund.failed", "rfd_rr2c", fund.Intent!, "FAILED", card.Net))).IsSuccess().Should().BeTrue();
+
+    var back = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id);
+    (back.Status, back.HandPaidVia, back.DefinitivelyFailed, back.PostSettlementFailure).Should().Be((WithdrawalLegStatus.Failed, null, true, false));
+    (await Start(rig, p.Id, card.Id)).IsSuccess().Should().BeTrue("an admin can hold it again");
+  }
+
+  [LocalPostgresFact]
+  public async Task RR3_a_part_released_after_Approve_sent_the_other_one_can_still_be_paid_by_hand_even_when_the_card_rail_closed()
+  {
+    var rig = await NewRig(); await rig.Card(30); await rig.Card(20);
+    var p = await rig.CreateSource(Visa, 50); var a = p.Legs[0]; var b = p.Legs[1];
+    (await Start(rig, p.Id, a.Id)).IsSuccess().Should().BeTrue();
+    await rig.ApproveOk(p.Id);                                  // sends B only: A is held
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == a.Id).Status.Should().Be(WithdrawalLegStatus.Pending);
+    (await Release(rig, p.Id, a.Id, "other", owner: true)).IsSuccess().Should().BeTrue();
+    rig.Settings = new WithdrawalSettingsRecord { CardRefundEnabled = false, PayNowMode = PayNowMode.Enabled, SweepEnabled = false };
+    Code(await rig.Approve(p.Id)).Should().Be("leg_rail_changed", "Approve can no longer send it: the dead end the review found");
+
+    rig.Gateway.RefundStatuses["rfd_rr3"] = Refund("rfd_rr3", a.Slices[0].PaymentIntentId, a.Net);
+    var ok = await Hand(rig, p.Id, a.Id, Pay("card_manual_refund", refund: "rfd_rr3"));
+
+    ok.IsSuccess().Should().BeTrue(ok.FailureOrDefault()?.ToString());
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == a.Id).HandPaidVia.Should().Be("card_manual_refund");
+  }
+
+  [LocalPostgresFact]
+  public async Task RR4_a_stuck_part_the_gateway_proves_failed_is_written_Failed_before_the_hold_so_a_late_settle_raises_the_incident()
+  {
+    var (rig, p, card, _, fund) = await Mixed();
+    await rig.ApproveOk(p.Id);
+    var leg = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id); var original = LegGateway.RefundId(leg.GetRequestId());
+    rig.Later(Day); rig.Gateway.ConfirmFailedRefund(original);
+    (await Start(rig, p.Id, card.Id)).IsSuccess().Should().BeTrue();
+
+    var held = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id);
+    (held.Status, held.HandHeld, held.Refund!.Status, held.DefinitivelyFailed).Should().Be((WithdrawalLegStatus.Failed, true, RefundFragmentStatus.Failed, true));
+
+    // the admin pays by hand; the original refund settles anyway before the receipt is uploaded
+    rig.Gateway.RefundStatuses[original] = Refund(original, fund.Intent, card.Net);
+    await rig.Run(s => s.ObserveRefund(p.Id, card.LegNo, leg.Attempt, original, PayoutOutcome.Settled, "SETTLED", "ARN-LATE"));
+
+    var after = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id);
+    (after.LateSettlementOpen, after.PostSettlementFailure || after.Status == WithdrawalLegStatus.Failed).Should().Be((true, true), "a double payment is flagged, not silent");
+  }
+
+  [LocalPostgresFact]
+  public async Task RR5_mark_paid_of_a_card_part_is_owner_only_with_an_acknowledgement_and_a_reason_and_shows_Paid_by_hand()
+  {
+    var (rig, p, card, _, _) = await Mixed();
+    await rig.ApproveOk(p.Id); await rig.FailCard(p.Id, card.LegNo);
+
+    Code(await rig.Run(s => s.MarkPaid(p.Id, card.Id, "admin-1", new MemoryStream([1])))).Should().Be("card_cash_out_owner_only");
+    Code(await rig.Run(s => s.MarkPaid(p.Id, card.Id, "admin-1", new MemoryStream([1]), Pay("paynow", "customer card is closed", true)))).Should().Be("card_cash_out_owner_only");
+    Code(await rig.Run(s => s.MarkPaid(p.Id, card.Id, "owner-1", new MemoryStream([1]), Pay("paynow", "customer card is closed", false, owner: true)))).Should().Be("card_cash_out_ack_required");
+    Code(await rig.Run(s => s.MarkPaid(p.Id, card.Id, "owner-1", new MemoryStream([1]), Pay("paynow", "short", true, owner: true)))).Should().Be("card_cash_out_note_required");
+    Code(await rig.Run(s => s.MarkPaid(p.Id, card.Id, "owner-1", new MemoryStream([1]), Pay("card_manual_refund", "customer card is closed", true, owner: true)))).Should().Be("paid_via_invalid");
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).Status.Should().Be(WithdrawalLegStatus.Failed);
+    rig.Gateway.Saved.Should().Be(0, "nothing is stored for a refused cash-out");
+
+    var ok = await rig.Run(s => s.MarkPaid(p.Id, card.Id, "owner-1", new MemoryStream([1]), Pay("bank", "customer card is closed", true, owner: true)));
+
+    ok.IsSuccess().Should().BeTrue(ok.FailureOrDefault()?.ToString());
+    var done = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id);
+    (done.Status, done.HandPaidVia, done.HandPaid).Should().Be((WithdrawalLegStatus.Completed, "bank", true));
+    var row = (await Audit(p.Id, AdminAuditTypes.WithdrawalLegMarkPaid)).Single();
+    (row.Reason, Details(row)["cardCashOutAcknowledged"], Details(row)["paidVia"]).Should().Be(("customer card is closed", "true", "bank"));
+  }
+
+  [LocalPostgresFact]
+  public async Task RR5_the_single_source_claim_then_mark_paid_path_is_owner_only_too()
+  {
+    var rig = await NewRig(); await rig.Card(30);
+    var p = await rig.CreateSource(Visa, 30); await rig.ApproveOk(p.Id);
+    await rig.FailCard(p.Id, 1, proven: false);
+    var leg = (await rig.Read(p.Id)).Legs.Single();
+    rig.Gateway.ConfirmFailedRefund(LegGateway.RefundId(leg.GetRequestId()));
+    (await rig.Run(s => s.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying it by hand"))).IsSuccess().Should().BeTrue();
+
+    Code(await rig.Run(s => s.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([1])))).Should().Be("card_cash_out_owner_only");
+  }
+
+  [LocalPostgresFact]
+  public async Task RR5_the_owner_who_claimed_a_single_source_card_part_pays_it_out_and_it_shows_Paid_by_hand()
+  {
+    var rig = await NewRig(); await rig.Card(30);
+    var p = await rig.CreateSource(Visa, 30); await rig.ApproveOk(p.Id);
+    await rig.FailCard(p.Id, 1, proven: false);
+    var leg = (await rig.Read(p.Id)).Legs.Single();
+    rig.Gateway.ConfirmFailedRefund(LegGateway.RefundId(leg.GetRequestId()));
+    (await rig.Run(s => s.ClaimManualResolution(p.Id, leg.Id, "owner-1", "paying it by hand"))).IsSuccess().Should().BeTrue();
+
+    (await rig.Run(s => s.MarkPaid(p.Id, leg.Id, "owner-1", new MemoryStream([1]), Pay("paynow", "customer card is closed", true, owner: true)))).IsSuccess().Should().BeTrue();
+
+    var done = (await rig.Read(p.Id)).Legs.Single();
+    (done.Status, done.HandPaidVia, done.HandPaid).Should().Be((WithdrawalLegStatus.Completed, "paynow", true));
+  }
+
+  [LocalPostgresFact]
+  public async Task RR5_a_paynow_part_funded_by_card_money_that_Approve_refuses_is_a_cash_out_owner_only()
+  {
+    var rig = await NewRig(); var c = await rig.Card(30);
+    rig.Settings = new WithdrawalSettingsRecord { CardRefundEnabled = false, PayNowMode = PayNowMode.Enabled, SweepEnabled = false };
+    var p = (await rig.TryCreate(null, (c, 30))).Get(); var leg = p.Legs.Single();
+    leg.Rail.Should().Be(WithdrawalLegRail.PayNow);
+    rig.Settings = new WithdrawalSettingsRecord { CardRefundEnabled = true, PayNowMode = PayNowMode.Enabled, SweepEnabled = false };
+    Code(await rig.Approve(p.Id)).Should().Be("leg_rail_changed");
+    (await rig.Read(p.Id)).Legs.Single().RailChanged.Should().BeTrue();
+
+    Code(await Hand(rig, p.Id, leg.Id, Pay("paynow"))).Should().Be("card_cash_out_owner_only");
+    Code(await Submit(rig, p.Id, leg.Id, Pay("paynow", "customer card is closed", false, owner: true))).Should().Be("card_cash_out_ack_required");
+    (await Submit(rig, p.Id, leg.Id, Pay("paynow", "customer card is closed", true, owner: true))).IsSuccess().Should().BeTrue();
+    var row = (await Audit(p.Id, AdminAuditTypes.WithdrawalLegPaidByHand)).Single();
+    Details(row)["cardCashOutAcknowledged"].Should().Be("true");
+  }
+
+  [LocalPostgresFact]
+  public async Task RR6_a_FAILED_webhook_between_the_gateway_read_and_the_lock_is_refused_not_swallowed()
+  {
+    var (rig, p, card, _, fund) = await Mixed();
+    (await Start(rig, p.Id, card.Id)).IsSuccess().Should().BeTrue();
+    rig.Gateway.RefundStatuses["rfd_rr6"] = Refund("rfd_rr6", fund.Intent, card.Net, PayoutOutcome.InFlight, "RECEIVED", null);
+    rig.Gateway.AfterRefundLookup = async _ =>
+    {
+      rig.Gateway.RefundStatuses["rfd_rr6"] = Refund("rfd_rr6", fund.Intent, card.Net, PayoutOutcome.Failed, "FAILED", null);
+      (await Webhook(rig, RefundEvent("refund.failed", "rfd_rr6", fund.Intent!, "FAILED", card.Net))).IsSuccess().Should().BeTrue();
+    };
+
+    Code(await Submit(rig, p.Id, card.Id, Pay("card_manual_refund", refund: "rfd_rr6"))).Should().Be("refund_failed");
+    var leg = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id);
+    (leg.Status, leg.HandHeld, leg.HandPaidVia).Should().Be((WithdrawalLegStatus.Pending, true, null));
+    (await Loss(rig, "rfd_rr6")).Row!.ResolvedAt.Should().BeNull("the failed row stays visible to an admin");
+  }
+
+  [LocalPostgresFact]
+  public async Task RR8_a_refund_whose_loss_row_finance_already_resolved_cannot_pay_a_part()
+  {
+    var (rig, p, card, _, fund) = await Mixed();
+    (await Webhook(rig, RefundEvent("refund.settled", "rfd_rr8", fund.Intent!, "SETTLED", card.Net))).IsSuccess().Should().BeTrue();
+    var row = (await Loss(rig, "rfd_rr8")).Row!;
+    await using (var db = pg.Context())
+      (await new FundingLossRepository(db, NullLogger<FundingLossRepository>.Instance).Resolve(row.Id, "finance", "debited from the wallet")).IsSuccess().Should().BeTrue();
+    rig.Gateway.RefundStatuses["rfd_rr8"] = Refund("rfd_rr8", fund.Intent, card.Net) with { CreatedAt = DateTime.UtcNow };
+
+    Code(await Hand(rig, p.Id, card.Id, Pay("card_manual_refund", refund: "rfd_rr8"))).Should().Be("refund_already_accounted");
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).HandPaidVia.Should().BeNull();
+  }
+
+  [LocalPostgresFact]
+  public async Task RR7_reconcile_finds_a_missed_FAILED_webhook_of_a_hand_refund_and_the_watch_lists_the_withdrawal()
+  {
+    var (rig, p, card, _, fund) = await Mixed();
+    rig.Gateway.RefundStatuses["rfd_rr7"] = Refund("rfd_rr7", fund.Intent, card.Net, PayoutOutcome.InFlight, "ACCEPTED", null);
+    (await Hand(rig, p.Id, card.Id, Pay("card_manual_refund", refund: "rfd_rr7"))).IsSuccess().Should().BeTrue("a card refund takes days: SETTLED is never required at submit");
+    await using (var db = pg.Context())
+      (await new App.Modules.Withdrawals.Data.LateSettlementWatchRepository(db, NullLogger<App.Modules.Withdrawals.Data.LateSettlementWatchRepository>.Instance)
+        .RecentlyReturnedWithdrawalIds(DateTime.UtcNow.AddDays(-14), 100)).Get().Should().Contain(p.Id, "the sweep lists a withdrawal with an open hand refund");
+
+    rig.Gateway.RefundStatuses["rfd_rr7"] = Refund("rfd_rr7", fund.Intent, card.Net, PayoutOutcome.Failed, "FAILED", null);
+    rig.Gateway.RefundLookups.Clear();
+    (await rig.Run(s => s.Reconcile(p.Id))).IsSuccess().Should().BeTrue();
+
+    rig.Gateway.RefundLookups.Should().Contain("rfd_rr7");
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).Status.Should().Be(WithdrawalLegStatus.Pending, "payable again: the missed event was found");
+  }
+
+  [LocalPostgresFact]
+  public async Task RR9_a_frozen_paynow_submit_next_to_a_held_card_part_says_to_submit_the_card_part_first()
+  {
+    var (rig, p, card, paynow, fund) = await Mixed();
+    (await Start(rig, p.Id, card.Id)).IsSuccess().Should().BeTrue();
+    (await Start(rig, p.Id, paynow.Id)).IsSuccess().Should().BeTrue();
+    rig.Gateway.RefundStatuses["rfd_rr9"] = Refund("rfd_rr9", fund.Intent, card.Net);
+    (await Webhook(rig, RefundEvent("refund.settled", "rfd_rr9", fund.Intent!, "SETTLED", card.Net))).IsSuccess().Should().BeTrue();
+
+    var refused = await Submit(rig, p.Id, paynow.Id, Pay("paynow"));
+
+    Code(refused).Should().Be(PieceReason.FundingFrozen);
+    ((WithdrawalPiecesException)refused.FailureOrDefault()!).Message.Should().Contain("submit that card part first");
+    (await Submit(rig, p.Id, card.Id, Pay("card_manual_refund", refund: "rfd_rr9"))).IsSuccess().Should().BeTrue();
+    (await Submit(rig, p.Id, paynow.Id, Pay("paynow"))).IsSuccess().Should().BeTrue();
+  }
+
+  [LocalPostgresFact]
+  public async Task The_server_switch_off_refuses_start_submit_and_release_with_a_clear_code()
+  {
+    var (rig, p, card, paynow, _) = await Mixed();
+    (await Start(rig, p.Id, paynow.Id)).IsSuccess().Should().BeTrue();
+    rig.Config.PayByHandEnabled = false;
+
+    Code(await Start(rig, p.Id, card.Id)).Should().Be("pay_by_hand_disabled");
+    Code(await Submit(rig, p.Id, paynow.Id, Pay("paynow"))).Should().Be("pay_by_hand_disabled");
+    Code(await Release(rig, p.Id, paynow.Id)).Should().Be("pay_by_hand_disabled");
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == paynow.Id).HandHeld.Should().BeTrue("a switch-off changes nothing already held");
+
+    rig.Config.PayByHandEnabled = true;
+    (await Submit(rig, p.Id, paynow.Id, Pay("paynow"))).IsSuccess().Should().BeTrue();
   }
 }

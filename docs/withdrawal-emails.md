@@ -120,7 +120,9 @@ while AFTER the refund settles (the hourly `RefundArnBackfillWorker` fills it in
   sent as before, no row); an opted-out customer is never held (the opt-out check comes first) and a hold whose
   customer opted out meanwhile is dropped (`opted_out`);
 - a held row **expires**: past `HoldUntil` + the 3-day window + 1 h grace (the job was off, or we rolled back) it is given up
-  (`GaveUp`, `expired`, audit `withdrawal.email_gave_up`) and never sent, like any other retry row;
+  (`GaveUp`, `expired`, audit `withdrawal.email_gave_up`) and never sent, like any other retry row. This is decided BEFORE the withdrawal is read and whatever the row's state (a
+  Held row a failed read turned into Retry keeps its `HoldUntil`), so a failing first read after days off cannot revive it; if its
+  claim is already taken (an old pod sent it) it is flagged `Uncertain` instead;
 - the email is not held when somebody already sent it (the claim is taken, e.g. by an old pod): no row, no false alert.
 
 Once the claim is taken it is the normal once-only send (definite failure: retry; uncertain: flagged, never resent).

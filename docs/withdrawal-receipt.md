@@ -49,14 +49,23 @@ Customer data stays inside the PDF the customer owns. Nothing about the card, pa
 
 ## Attached to the "Withdrawal completed" email
 
-The Completed email attaches this same PDF (`WithdrawalEmailService` asks `IWithdrawalReceiptService.Get(id, null)`, the very render the
-download endpoint uses), next to the older per-PayNow-leg payout receipts, which stay.
+The Completed email attaches this same PDF: `WithdrawalEmailService` asks `IWithdrawalReceiptPdfSource`, which opens a DI scope of its
+own and calls `IWithdrawalReceiptService.Get(id, null)`, the very render the download endpoint uses. It sits next to the older
+per-PayNow-leg payout receipts, which stay.
 
-* It is rendered from the committed state, BEFORE the once-only claim, bounded to 10 s. Any failure (a refusal, a render error, a
-  timeout) is logged by withdrawal id only and the email goes out without it: neither the claim nor the send ever depends on it.
-* The email text says the receipt is attached and, when the withdrawal has a card refund, that the bank reference (ARN) is added to it
-  once the bank's network publishes it (download it again from the withdrawal page). A settled refund without an ARN reads
-  "Bank reference (ARN): pending" on the PDF.
+* **Its own scope, never the caller's.** The receipt read runs on a DbContext (and connection) of its own, inside `Task.Run`, bounded to
+  10 s. The claim and the send run on the caller's context, which the receipt never touches, so a slow read cannot break the claim or
+  hang the scope. Any failure (a refusal, a render error, a stall, a timeout) is logged by withdrawal id only and the email goes out
+  without the PDF: neither the claim nor the send ever depends on it. An abandoned read ends later and disposes its own scope.
+* **Order: hold (ARN, see withdrawal-emails.md) -> render -> claim -> send.** A held email renders nothing; the PDF is made at send time,
+  so it contains the ARN the email shows; a retry renders again.
+* The email text says the receipt is attached. Only when a settled card refund still has no ARN (sent after the 24 h wait) does it add
+  that the bank reference (ARN) is added to the PDF once the bank's network publishes it; that refund reads
+  "Bank reference (ARN): pending" on the PDF. Amounts paid by hand never wait for an ARN.
 * Same opt-out as the email itself: an opted-out customer's receipt is not even rendered. Nothing is sent to anybody new.
-* Tests: `CardRefundCompletionEmailTests` (attached bytes, asked before the claim, failure / throw / hang, opt-out, registration) and the
-  real template.
+* **Old-style PayNow Completed emails** (`WithdrawalCompletedEmail`) get no receipt PDF, only their own payout receipt (owner/lead decision:
+  no old-style PayNow withdrawal is pending on prod; the PDF stays downloadable on the withdrawal page). Old-style card refunds and
+  new-style withdrawals get it.
+* Tests: `CardRefundCompletionEmailTests` (attached bytes, asked before the claim, failure / throw / hang, opt-out, registration, held ->
+  one email), `WithdrawalReceiptAttachLiveTests` / `WithdrawalReceiptAttachPiecesLiveTests` (live PostgreSQL: same text as the download,
+  a stalled read, a slow render, held -> ARN -> one email with the ARN in the PDF) and the real template.

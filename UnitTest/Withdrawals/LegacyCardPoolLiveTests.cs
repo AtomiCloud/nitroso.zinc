@@ -149,6 +149,23 @@ public partial class LegacyWithdrawalLiveTests
     rig.Gateway.PayoutCalls.Should().ContainSingle();
   }
 
+  // CodeRabbit on #145: a refund window shorter than the card rail must not hide young unknown money from the rule
+  [LocalPostgresFact]
+  public async Task Fallback_only_counts_young_unknown_money_even_when_the_refund_window_is_shorter_than_the_card_rail()
+  {
+    var rig = await NewRig();
+    var recent = await rig.Topup(60, null);
+    await rig.Execute($"UPDATE \"Payments\" SET \"CreatedAt\" = {DateTime.UtcNow.AddDays(-10)} WHERE \"ExternalReference\" = {recent}");
+    rig.Settings = rig.Settings with { PayNowMode = PayNowMode.FallbackOnly };
+    rig.UseListing();
+    var request = new WithdrawalRecord { Amount = 60, Method = WithdrawalMethod.PayNow, PayNowNumber = "+65-91234567", PayeeName = "Jane Tan" };
+
+    // refund window 5 days: the 10 day old payment is outside the pool's window but inside the 177 day card rail
+    var refused = await rig.Run(s => s.Create(rig.User, request, 5));
+
+    refused.FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>().Which.Message.Should().Contain("PayNow can carry up to SGD 0.00");
+  }
+
   [LocalPostgresFact]
   public async Task Approve_of_a_paynow_the_cards_cannot_take_passes_the_recheck_and_a_redrive_is_never_rechecked()
   {
@@ -163,8 +180,8 @@ public partial class LegacyWithdrawalLiveTests
     (await rig.Run(s => s.Approve(id))).IsFailure().Should().BeTrue();
     (await rig.Read(id)).Status.Status.Should().Be(WithdrawStatus.Processing, "the first send was claimed");
 
-    // the cards now could take more than the wallet holds (an unrelated card top-up), but a re-drive resends an approved payout
-    await rig.Topup(500, "card");
+    // a fresh check would now refuse (the cards could take 520 of the 100 the wallet holds), but a re-drive resends an approved payout
+    await rig.Uncredited(500, "card");
     rig.Gateway.PayoutBehavior = null;
     Rig.Ok(await rig.Run(s => s.Approve(id)));
     rig.Gateway.PayoutCalls.Should().HaveCount(2);

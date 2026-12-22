@@ -133,6 +133,9 @@ public partial class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres
     }
 
     // a funded top-up of any stored method (null = no method recorded), for the card-only pool tests
+    // a captured payment with NO ledger credit: card capacity the wallet's money does not back (a fresh rule check would fail)
+    public async Task Uncredited(decimal amount, string? method) => await Payment(amount, method!);
+
     public async Task<string> Topup(decimal amount, string? method)
     {
       var (payment, intent) = await Payment(amount, method!);

@@ -324,13 +324,14 @@ public class WithdrawalService(
         // allowance; no other card money is unlocked by it
         if (record.Amount <= allowance)
           return share;
+        var capacityR = await this.PayNowCardCapacity(w.Principal.Id, refundWindowDays);
+        if (capacityR.IsFailure())
+          return capacityR.FailureOrDefault();
         var fundingR = await repo.LegacyFunding(w.Principal.Id, null);
         if (fundingR.IsFailure())
           return fundingR.FailureOrDefault();
-        var roomR = await this.PayNowRoom(w.Principal.Id, LegacyPromoRule.MaxNewReserve(fundingR.SuccessOrDefault()!), refundWindowDays);
-        if (roomR.IsFailure())
-          return roomR.FailureOrDefault();
-        var room = roomR.SuccessOrDefault();
+        var capacity = capacityR.SuccessOrDefault();
+        var room = new PayNowRoomInfo(LegacyPayNowRoom.Room(LegacyPromoRule.MaxNewReserve(fundingR.SuccessOrDefault()!), capacity), capacity);
         // PayNow may carry only the money the cards cannot take (refused money is part of that room: the pool
         // no longer holds it); no other card money is unlocked by a small non-card top-up
         if (LegacyPayNowRoom.Fits(record.Amount, room.Room))
@@ -348,24 +349,31 @@ public class WithdrawalService(
   // What a classic PayNow withdrawal may take under FallbackOnly (see LegacyPayNowRoom for the arithmetic).
   private record PayNowRoomInfo(decimal Room, decimal CardCapacity);
 
-  private async Task<Result<PayNowRoomInfo>> PayNowRoom(Guid walletId, decimal cashUsable, int refundWindowDays)
+  // The card capacity of the wallet. The caller reads the wallet's cash (LegacyFunding) AFTER this returns: a card
+  // refund committing in between then only lowers the cash (its money left Usable) while its net is missing here, so the
+  // room can only come out smaller, never larger (the safe direction). Read in the other order the same race overstates it.
+  private async Task<Result<decimal>> PayNowCardCapacity(Guid walletId, int refundWindowDays)
   {
     var now = DateTime.UtcNow;
-    var paymentsR = await refundRepo.ListFundingPayments(walletId, now.AddDays(-refundWindowDays));
-    if (paymentsR.IsFailure())
-      return paymentsR.FailureOrDefault();
-    var payments = paymentsR.SuccessOrDefault();
-    var poolR = await this.ComputePool(walletId, refundWindowDays, default, payments);
-    if (poolR.IsFailure())
-      return poolR.FailureOrDefault();
-    var pool = poolR.SuccessOrDefault().Sum(x => x.Refundable);
-
-    // young unknown money (no / unrecognised method): may be card money, so it is not PayNow-able yet
     var cardWindow = new Pieces.PieceSettings
     {
       CardRefundMaxAgeDays = piecesConfig?.CardRefundMaxAgeDays ?? new Pieces.PieceSettings().CardRefundMaxAgeDays,
       CardRefundSafetyDays = piecesConfig?.CardRefundSafetyDays ?? new Pieces.PieceSettings().CardRefundSafetyDays,
     }.CardRailWindow;
+    // one read serves both windows: the refund window can be shorter than the card rail (configurable), and young
+    // unknown money must count either way, while the pool keeps its own cutoff
+    var widest = refundWindowDays > cardWindow.TotalDays ? TimeSpan.FromDays(refundWindowDays) : cardWindow;
+    var paymentsR = await refundRepo.ListFundingPayments(walletId, now - widest);
+    if (paymentsR.IsFailure())
+      return paymentsR.FailureOrDefault();
+    var payments = paymentsR.SuccessOrDefault();
+    var poolR = await this.ComputePool(walletId, refundWindowDays, default,
+      payments.Where(p => p.CreatedAt >= now.AddDays(-refundWindowDays)).ToList());
+    if (poolR.IsFailure())
+      return poolR.FailureOrDefault();
+    var pool = poolR.SuccessOrDefault().Sum(x => x.Refundable);
+
+    // young unknown money (no / unrecognised method): may be card money, so it is not PayNow-able yet
     var youngUnknown = payments
       .Where(p => Pieces.WithdrawalSources.PaymentSourceOf(p.Method) == Pieces.WithdrawalSources.PaymentSourceUnknown
         && now < p.CreatedAt + cardWindow)
@@ -393,8 +401,7 @@ public class WithdrawalService(
       openCardNet += Math.Max(0m, c.Amount - fee - c.AttachedRefundTotal);
     }
 
-    var capacity = LegacyPayNowRoom.CardCapacity(pool, openCardNet, youngUnknown);
-    return new PayNowRoomInfo(LegacyPayNowRoom.Room(cashUsable, capacity), capacity);
+    return LegacyPayNowRoom.CardCapacity(pool, openCardNet, youngUnknown);
   }
 
   // Approve of a classic PayNow withdrawal (first send only; a re-drive resends an approved payout): under
@@ -415,15 +422,17 @@ public class WithdrawalService(
       return settingsR.FailureOrDefault();
     if ((settingsR.SuccessOrDefault()?.Record ?? WithdrawalSettingsRecord.Default).PayNowMode != PayNowMode.FallbackOnly)
       return true;
+    var capacityR = await this.PayNowCardCapacity(w.Wallet.Id, refundWindowDays);
+    if (capacityR.IsFailure())
+      return capacityR.FailureOrDefault();
+    // read after the capacity inputs (see PayNowCardCapacity)
     var fundingR = await repo.LegacyFunding(w.Wallet.Id, id);
     if (fundingR.IsFailure())
       return fundingR.FailureOrDefault();
     // the withdrawal's own reserve is out of the usable money: add it back, as at create
     var cash = LegacyPromoRule.MaxNewReserve(fundingR.SuccessOrDefault()!) + p.Record.Amount;
-    var roomR = await this.PayNowRoom(w.Wallet.Id, cash, refundWindowDays);
-    if (roomR.IsFailure())
-      return roomR.FailureOrDefault();
-    var room = roomR.SuccessOrDefault();
+    var capacity = capacityR.SuccessOrDefault();
+    var room = new PayNowRoomInfo(LegacyPayNowRoom.Room(cash, capacity), capacity);
     if (LegacyPayNowRoom.Fits(p.Record.Amount, room.Room))
       return true;
     return new InvalidWithdrawalOperationException(

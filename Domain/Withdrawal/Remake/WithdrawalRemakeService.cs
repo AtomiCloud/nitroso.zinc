@@ -4,6 +4,7 @@ using System.Text;
 using CSharp_Result;
 using Domain.Exceptions;
 using Domain.Payment;
+using Domain.Withdrawal.Pieces;
 
 namespace Domain.Withdrawal;
 
@@ -163,8 +164,10 @@ public class WithdrawalRemakeService(
         if (existing != null) return new Plan(id, Kind.Done, w, Existing: existing);
         if (await unit.NoticeClaimed(id)) return new Plan(id, Kind.Done, w);
         var resumed = await unit.Quote(w, true, false);
-        return resumed.IsFailure()
-          ? new Plan(id, Kind.Failed, w, resumed.FailureOrDefault()!.Message)
+        if (resumed.IsFailure()) return new Plan(id, Kind.Failed, w, resumed.FailureOrDefault()!.Message);
+        // already cancelled: never tell the customer "add your PayNow details" for money that is blocked right now
+        return Blocked(resumed.SuccessOrDefault().Plan) is { } why
+          ? new Plan(id, Kind.Failed, w, why, resumed.SuccessOrDefault())
           : new Plan(id, Kind.Resume, w, Quote: resumed.SuccessOrDefault());
       }
 
@@ -181,11 +184,26 @@ public class WithdrawalRemakeService(
         return new Plan(id, Kind.Ambiguous, w, WithdrawalUpgradeCancelService.AmbiguousReason);
 
       var quote = await unit.Quote(w, false, false);
-      return quote.IsFailure()
-        ? new Plan(id, Kind.Failed, w, quote.FailureOrDefault()!.Message)
+      if (quote.IsFailure()) return new Plan(id, Kind.Failed, w, quote.FailureOrDefault()!.Message);
+      return Blocked(quote.SuccessOrDefault().Plan) is { } blocked
+        ? new Plan(id, Kind.NotEligible, w, blocked, quote.SuccessOrDefault())
         : new Plan(id, Kind.Eligible, w, Quote: quote.SuccessOrDefault());
     }
     catch (Exception ex) { return new Plan(id, Kind.Failed, Reason: ex.Message); }
+  }
+
+  // Money that is blocked right now (a frozen or reversed funding, a gateway read that could not be verified, promotional
+  // credit) is neither card money nor something "add your PayNow details" would release: the customer would be told
+  // the wrong thing and the old withdrawal cancelled for nothing. Such an id is left exactly as it is.
+  private static readonly string[] BlockingReasons =
+    [PieceReason.FundingUnverified, PieceReason.FundingReversed, PieceReason.FundingFrozen, PieceReason.Promo];
+
+  private static string? Blocked(RemakePlan plan)
+  {
+    var reasons = plan.RemainderReasons.Intersect(BlockingReasons).ToArray();
+    if (reasons.Length > 0)
+      return $"part of the money is blocked ({string.Join(", ", reasons)}): resolve that first; nothing was changed";
+    return plan.Verified ? null : "the gateway reads behind the card part are not verified right now: try again later; nothing was changed";
   }
 
   // same guard as cancel-for-upgrade: fail closed on any error

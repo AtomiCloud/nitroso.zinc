@@ -522,6 +522,26 @@ public class WithdrawalRemakeLiveTests(WalletPiecesLivePostgres postgres)
   }
 
   [LocalPostgresFact]
+  public async Task A_gateway_read_that_cannot_be_verified_leaves_the_withdrawal_exactly_as_it_was()
+  {
+    var env = await NewEnv();
+    await env.Rig.Card(40, fingerprint: "fp_u");
+    var old = await SeedLegacy(env, 40);
+    env.Rig.Verified = false; // Airwallex cannot be read right now
+    var before = await Fingerprint(env.Wallet);
+    var dry = (await Dry(env, old)).Entries.Single();
+    dry.Outcome.Should().Be(RemakeOutcome.NotEligible);
+    dry.Reason.Should().MatchRegex("blocked|not verified");
+    var applied = (await env.Service.Run([old], false, (await Dry(env, old)).ConfirmToken)).Get().Entries.Single();
+    applied.Outcome.Should().Be(RemakeOutcome.NotEligible);
+    (await Fingerprint(env.Wallet)).Should().Be(before, "nothing was cancelled, created or sent");
+    env.Mail.Messages.Should().BeEmpty();
+    env.Rig.Verified = true;
+    (await Apply(env, old)).Entries.Single().Outcome.Should().Be(RemakeOutcome.Remade);
+    await P1(env);
+  }
+
+  [LocalPostgresFact]
   public async Task Wallet_activation_and_flow_gates_make_a_withdrawal_not_eligible()
   {
     var env = await NewEnv();

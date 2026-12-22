@@ -297,12 +297,15 @@ public class WithdrawalRemakeTests
   private sealed class GateImpl(Harness h) : IUpgradeCancelGate { public bool Open => h.Gate; }
   private sealed class Probe(Harness h) : IWithdrawalFlowProbe { public bool IsLegacy(Withdrawal w) => w.Principal.Flow == WithdrawalFlow.Legacy && !h.Pieces; }
 
-  private static RemakeQuote PlanOf(decimal original, decimal card, decimal fee = 0m, params string[] reasons)
+  private static RemakeQuote PlanOf(decimal original, decimal card, decimal fee = 0m, params string[] reasons) => PlanOf(original, card, fee, true, reasons);
+
+  private static RemakeQuote PlanOf(decimal original, decimal card, decimal fee, bool verified, params string[] reasons)
   {
     var legs = card <= 0m ? [] : new[] { new RemakeLeg("visa", "4242", null, card, fee, card - fee, T0, false) };
     return new RemakeQuote(new RemakePlan
     {
       CardAmount = card, Legs = legs, Fee = fee, Net = card - fee, Remainder = original - card, RemainderReasons = reasons,
+      Verified = verified,
     }, card > 0m ? "quote-hash" : null);
   }
 
@@ -408,6 +411,51 @@ public class WithdrawalRemakeTests
     (await h.Service.Run([A, B], false, token)).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
     h.Log.Should().NotContain(l => l.StartsWith("cancel:") || l.StartsWith("create:"));
     h.Notices.Should().BeEmpty();
+  }
+
+  [Theory]
+  [InlineData(PieceReason.FundingFrozen)]
+  [InlineData(PieceReason.FundingReversed)]
+  [InlineData(PieceReason.FundingUnverified)]
+  [InlineData(PieceReason.Promo)]
+  public async Task Money_that_is_blocked_right_now_leaves_the_withdrawal_untouched(string reason)
+  {
+    var h = Make(W(A, amount: 100));
+    h.Quote = (w, _) => PlanOf(100, 60, 0m, reason);
+    var r = await Dry(h, A);
+    r.Entries.Single().Outcome.Should().Be(RemakeOutcome.NotEligible);
+    r.Entries.Single().Reason.Should().Contain(reason).And.Contain("nothing was changed");
+    r.Entries.Single().Plan.Should().NotBeNull("the owner still sees what was planned");
+    var applied = (await h.Service.Run([A], false, r.ConfirmToken)).SuccessOrDefault()!;
+    applied.Entries.Single().Outcome.Should().Be(RemakeOutcome.NotEligible);
+    h.Log.Should().NotContain(l => l.StartsWith("cancel:") || l.StartsWith("create:"));
+    h.Notices.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task An_unverified_gateway_read_leaves_the_withdrawal_untouched_and_a_blocked_resume_is_failed_not_emailed()
+  {
+    var h = Make(W(A, amount: 100));
+    h.Quote = (w, _) => PlanOf(100, 100, 0m, false);
+    (await Dry(h, A)).Entries.Single().Reason.Should().Contain("not verified");
+
+    // already cancelled by the tool, then the gateway read is blocked: nothing is created or sent until it clears
+    var resumed = Make(W(B, WithdrawStatus.Cancel, amount: 100, note: WithdrawalRemakeService.Note));
+    resumed.Quote = (w, _) => PlanOf(100, 0, 0m, true, PieceReason.FundingUnverified);
+    var e = (await Dry(resumed, B)).Entries.Single();
+    e.Outcome.Should().Be(RemakeOutcome.Failed);
+    e.Reason.Should().Contain("blocked");
+    resumed.Creates.Should().BeEmpty();
+    resumed.Notices.Should().BeEmpty();
+  }
+
+  [Fact]
+  public void The_endpoint_is_admin_only_and_a_dry_run_by_default()
+  {
+    var method = typeof(WithdrawalRemakeController).GetMethod(nameof(WithdrawalRemakeController.RemakeAsPieces))!;
+    method.GetCustomAttribute<Microsoft.AspNetCore.Authorization.AuthorizeAttribute>()!.Policy.Should().Be(App.StartUp.Registry.AuthPolicies.OnlyAdmin);
+    method.GetCustomAttribute<Microsoft.AspNetCore.Mvc.HttpPostAttribute>()!.Template.Should().Be("remake-as-pieces");
+    new RemakeAsPiecesReq().DryRun.Should().BeTrue();
   }
 
   [Fact]

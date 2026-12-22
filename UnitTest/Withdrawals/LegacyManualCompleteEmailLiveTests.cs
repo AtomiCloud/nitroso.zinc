@@ -125,7 +125,7 @@ public partial class LegacyWithdrawalLiveTests
         new WithdrawalEmailService(rig.Mail, rig.Mail, new MailMonitor<App.StartUp.Options.DomainOptions>(new()), new WithdrawalEmailClaimRepository(db)));
       (await effects.Regenerate(w.Id)).IsFailure().Should().BeTrue();
       await effects.TryDeliver(w.Id);
-      (await new WithdrawalEmailClaimRepository(db).Claim(w.Id, WithdrawalEmailKind.Completed)).Should().BeFalse();
+      (await new WithdrawalEmailClaimRepository(db).Claim(w.Id, WithdrawalEmailKind.Completed) != null).Should().BeFalse();
     }
     rig.Mail.Messages.Should().BeEmpty();
     rig.Mail.Rendered.Should().BeEmpty();

@@ -187,10 +187,27 @@ public class WithdrawalUpgradeCancelTests
     var r = await Dry(h, A, B, C);
     r.Entries.Should().OnlyContain(e => e.Outcome == UpgradeCancelOutcome.AmbiguousLineage && !e.Eligible);
     r.Entries.Should().OnlyContain(e => e.Reason!.StartsWith("ambiguous_lineage"));
-    var applied = (await h.Service.Run([A, B, C], false, r.ConfirmToken)).SuccessOrDefault()!;
+    var applied = (await h.Service.Run([A, B, C], false, r.ConfirmToken, default, true)).SuccessOrDefault()!;
     applied.Entries.Should().OnlyContain(e => e.Outcome == UpgradeCancelOutcome.AmbiguousLineage);
     h.Cancels.Should().BeEmpty();
     h.Emails.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task Apply_sends_no_email_by_default_and_a_rerun_neither_recancels_nor_emails()
+  {
+    var h = Make(W(A, amountOrNull: 40), W(B, amountOrNull: 41));
+    var token = (await Dry(h, A, B)).ConfirmToken;
+    var applied = (await h.Service.Run([A, B], false, token)).SuccessOrDefault()!;
+    applied.Entries.Should().OnlyContain(e => e.Outcome == UpgradeCancelOutcome.Cancelled && e.Email == null && e.EmailError == null);
+    h.Cancels.Should().HaveCount(2);
+    h.Emails.Should().BeEmpty("owner rule: no customer email from a migration tool unless asked for");
+    // the re-run (even with notifyCustomers=false again) is quiet too
+    var token2 = (await Dry(h, A, B)).ConfirmToken;
+    (await h.Service.Run([A, B], false, token2)).SuccessOrDefault()!.Entries
+      .Should().OnlyContain(e => e.Outcome == UpgradeCancelOutcome.AlreadyCancelled && e.Email == null);
+    h.Emails.Should().BeEmpty();
+    h.Cancels.Should().HaveCount(2);
   }
 
   [Fact]
@@ -198,7 +215,7 @@ public class WithdrawalUpgradeCancelTests
   {
     var h = Make(W(A, amountOrNull: 40), W(B, amountOrNull: 40), W(C, amountOrNull: 99));
     var token = (await Dry(h, A, B, C)).ConfirmToken;
-    var r = (await h.Service.Run([A, B, C], false, token)).SuccessOrDefault()!;
+    var r = (await h.Service.Run([A, B, C], false, token, default, true)).SuccessOrDefault()!;
     r.Entries.ToDictionary(e => e.WithdrawalId, e => e.Outcome).Should().BeEquivalentTo(new Dictionary<Guid, UpgradeCancelOutcome>
     {
       [A] = UpgradeCancelOutcome.AmbiguousLineage, [B] = UpgradeCancelOutcome.AmbiguousLineage, [C] = UpgradeCancelOutcome.Cancelled,
@@ -242,7 +259,7 @@ public class WithdrawalUpgradeCancelTests
     h.SearchCount = 0;
     h.SiblingAtSearch = 2; // search 1 = the apply-time plan, search 2 = the check right before Cancel
     h.Sibling = W(B, amountOrNull: 40);
-    var e = (await h.Service.Run([A], false, token)).SuccessOrDefault()!.Entries[0];
+    var e = (await h.Service.Run([A], false, token, default, true)).SuccessOrDefault()!.Entries[0];
     e.Outcome.Should().Be(UpgradeCancelOutcome.AmbiguousLineage);
     h.Cancels.Should().BeEmpty();
   }
@@ -277,7 +294,7 @@ public class WithdrawalUpgradeCancelTests
     var h = Make(W(A));
     h.EmailThrows = "550 rejected <someone@example.com>";
     var token = (await Dry(h, A)).ConfirmToken;
-    var e = (await h.Service.Run([A], false, token)).SuccessOrDefault()!.Entries[0];
+    var e = (await h.Service.Run([A], false, token, default, true)).SuccessOrDefault()!.Entries[0];
     e.Outcome.Should().Be(UpgradeCancelOutcome.Cancelled);
     e.EmailError.Should().Be(WithdrawalUpgradeCancelService.DeliveryFailed).And.NotContain("example.com");
   }
@@ -330,7 +347,7 @@ public class WithdrawalUpgradeCancelTests
   {
     var h = Make(W(A), W(B, notifications: false), W(C, email: null));
     var token = (await Dry(h, A, B, C)).ConfirmToken;
-    var r = (await h.Service.Run([C, B, A], false, token)).SuccessOrDefault()!;
+    var r = (await h.Service.Run([C, B, A], false, token, default, true)).SuccessOrDefault()!;
     r.Entries.Should().OnlyContain(e => e.Outcome == UpgradeCancelOutcome.Cancelled);
     h.Cancels.Should().BeEquivalentTo([A, B, C]);
     h.Store.Values.Should().OnlyContain(w => w.Principal.Status.Status == WithdrawStatus.Cancel
@@ -348,7 +365,7 @@ public class WithdrawalUpgradeCancelTests
     var h = Make(W(A), W(B), W(C));
     h.FailCancel.Add(B);
     var token = (await Dry(h, A, B, C)).ConfirmToken;
-    var r = (await h.Service.Run([A, B, C], false, token)).SuccessOrDefault()!;
+    var r = (await h.Service.Run([A, B, C], false, token, default, true)).SuccessOrDefault()!;
     var byId = r.Entries.ToDictionary(e => e.WithdrawalId);
     byId[A].Outcome.Should().Be(UpgradeCancelOutcome.Cancelled);
     byId[B].Outcome.Should().Be(UpgradeCancelOutcome.Failed);
@@ -361,7 +378,7 @@ public class WithdrawalUpgradeCancelTests
     h.FailCancel.Clear();
     var cancelsBefore = h.Cancels.Count;
     var token2 = (await Dry(h, A, B, C)).ConfirmToken;
-    var r2 = (await h.Service.Run([A, B, C], false, token2)).SuccessOrDefault()!;
+    var r2 = (await h.Service.Run([A, B, C], false, token2, default, true)).SuccessOrDefault()!;
     var by2 = r2.Entries.ToDictionary(e => e.WithdrawalId);
     by2[A].Outcome.Should().Be(UpgradeCancelOutcome.AlreadyCancelled);
     by2[A].Email.Should().Be(EmailSendOutcome.SkippedAlreadySent);
@@ -377,7 +394,7 @@ public class WithdrawalUpgradeCancelTests
   {
     var h = Make(W(A, WithdrawStatus.Cancel, note: "user cancelled"));
     var token = (await Dry(h, A)).ConfirmToken;
-    var r = (await h.Service.Run([A], false, token)).SuccessOrDefault()!;
+    var r = (await h.Service.Run([A], false, token, default, true)).SuccessOrDefault()!;
     r.Entries[0].Outcome.Should().Be(UpgradeCancelOutcome.NotEligible);
     h.Cancels.Should().BeEmpty();
     h.Emails.Should().BeEmpty();
@@ -392,7 +409,7 @@ public class WithdrawalUpgradeCancelTests
     var scopesAfterDry = h.Scopes;
     scopesAfterDry.Should().Be(6, "a read and a pending-list check per id");
     h.Scopes = 0;
-    await h.Service.Run([A, B, C], false, token);
+    await h.Service.Run([A, B, C], false, token, default, true);
     // 3 reads + 3 pending-list checks (plan) + 3 apply units of work, never nested or shared
     h.Scopes.Should().Be(9);
     h.MaxOpenScopes.Should().Be(1);
@@ -404,7 +421,7 @@ public class WithdrawalUpgradeCancelTests
     var h = Make(W(A, email: "old@example.com"));
     h.EmailAfterCancel = "new@example.com";
     var token = (await Dry(h, A)).ConfirmToken;
-    await h.Service.Run([A], false, token);
+    await h.Service.Run([A], false, token, default, true);
     h.EmailTo.Should().Equal("new@example.com");
   }
 
@@ -464,19 +481,19 @@ public class WithdrawalUpgradeCancelTests
       await db.SaveChangesAsync();
 
       var claims = new WithdrawalEmailClaimRepository(db);
-      (await claims.Claim(completed, WithdrawalEmailKind.Completed)).Should().BeTrue();
-      (await claims.Claim(completed, WithdrawalEmailKind.Completed)).Should().BeFalse("replays never double-claim");
+      (await claims.Claim(completed, WithdrawalEmailKind.Completed) != null).Should().BeTrue();
+      (await claims.Claim(completed, WithdrawalEmailKind.Completed) != null).Should().BeFalse("replays never double-claim");
       await db.Withdrawals.Where(x => x.Id == manual).ExecuteUpdateAsync(s => s.SetProperty(x => x.ManualReason, "leg_failed"));
-      (await claims.Claim(manual, WithdrawalEmailKind.PayNowDetailsRequired)).Should().BeFalse("another manual reason must not send a stale details notice");
+      (await claims.Claim(manual, WithdrawalEmailKind.PayNowDetailsRequired) != null).Should().BeFalse("another manual reason must not send a stale details notice");
       await db.Withdrawals.Where(x => x.Id == manual).ExecuteUpdateAsync(s => s.SetProperty(x => x.ManualReason, "paynow_details_required"));
-      (await claims.Claim(manual, WithdrawalEmailKind.PayNowDetailsRequired)).Should().BeTrue();
-      (await claims.Claim(manual, WithdrawalEmailKind.PayNowDetailsRequired)).Should().BeFalse();
-      (await claims.Claim(cancelled, WithdrawalEmailKind.CancelledUpgrade)).Should().BeTrue();
-      (await claims.Claim(cancelled, WithdrawalEmailKind.CancelledUpgrade)).Should().BeFalse();
+      (await claims.Claim(manual, WithdrawalEmailKind.PayNowDetailsRequired) != null).Should().BeTrue();
+      (await claims.Claim(manual, WithdrawalEmailKind.PayNowDetailsRequired) != null).Should().BeFalse();
+      (await claims.Claim(cancelled, WithdrawalEmailKind.CancelledUpgrade) != null).Should().BeTrue();
+      (await claims.Claim(cancelled, WithdrawalEmailKind.CancelledUpgrade) != null).Should().BeFalse();
       // wrong status: nothing is claimed
-      (await claims.Claim(pending, WithdrawalEmailKind.Completed)).Should().BeFalse();
-      (await claims.Claim(pending, WithdrawalEmailKind.CancelledUpgrade)).Should().BeFalse();
-      (await claims.Claim(pending, WithdrawalEmailKind.PayNowDetailsRequired)).Should().BeFalse();
+      (await claims.Claim(pending, WithdrawalEmailKind.Completed) != null).Should().BeFalse();
+      (await claims.Claim(pending, WithdrawalEmailKind.CancelledUpgrade) != null).Should().BeFalse();
+      (await claims.Claim(pending, WithdrawalEmailKind.PayNowDetailsRequired) != null).Should().BeFalse();
       // concurrent claimers: exactly one wins
       var raced = Guid.NewGuid();
       db.Withdrawals.Add(new WithdrawalData { Id = raced, CreatedAt = DateTime.UtcNow, Status = (byte)WithdrawStatus.Cancel, Amount = 1, WalletId = wallet });
@@ -484,7 +501,7 @@ public class WithdrawalUpgradeCancelTests
       var wins = await Task.WhenAll(Enumerable.Range(0, 8).Select(async _ =>
       {
         await using var other = new MainDbContext(new LocalOptions(root), NullLoggerFactory.Instance);
-        return await new WithdrawalEmailClaimRepository(other).Claim(raced, WithdrawalEmailKind.CancelledUpgrade);
+        return await new WithdrawalEmailClaimRepository(other).Claim(raced, WithdrawalEmailKind.CancelledUpgrade) != null;
       }));
       wins.Count(x => x).Should().Be(1);
       // the claims are independent columns

@@ -809,7 +809,7 @@ public partial class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres
         new WithdrawalEmailService(rig.Mail, rig.Mail, new MailMonitor<DomainOptions>(new()), new WithdrawalEmailClaimRepository(db)));
       (await effects.Regenerate(w.Id)).IsFailure().Should().BeTrue();
       await effects.TryDeliver(w.Id);
-      (await new WithdrawalEmailClaimRepository(db).Claim(w.Id, WithdrawalEmailKind.Completed)).Should().BeFalse();
+      (await new WithdrawalEmailClaimRepository(db).Claim(w.Id, WithdrawalEmailKind.Completed) != null).Should().BeFalse();
     }
 
     rig.Mail.Messages.Should().BeEmpty();

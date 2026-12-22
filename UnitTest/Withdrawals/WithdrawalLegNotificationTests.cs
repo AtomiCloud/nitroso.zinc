@@ -76,6 +76,34 @@ public class WithdrawalLegNotificationTests
   }
 
   [Fact]
+  public async Task A_retry_of_one_email_never_sends_its_siblings_so_history_that_was_never_delivered_stays_unsent()
+  {
+    var w = Example(); var id = w.Principal.Id;
+    var returnedA = Leg(id, 1, WithdrawalLegRail.Card) with { Status = WithdrawalLegStatus.ReturnedToWallet };
+    var returnedB = Leg(id, 2, WithdrawalLegRail.Card) with { Status = WithdrawalLegStatus.ReturnedToWallet };
+    var paid = Leg(id, 3, WithdrawalLegRail.Card);
+    w = w with { Principal = w.Principal with { Legs = [returnedA, returnedB, paid] } };
+    var emails = new Emails();
+    await Adapter(emails).TryNotify(w, new Dictionary<Guid, byte[]>(), new WithdrawalEmailKey(id, WithdrawalEmailKind.CardRefundReturned, returnedB.Id));
+    emails.Returned.Should().Equal(returnedB.Id);
+    emails.Completed.Should().Be(0);
+    emails.Details.Should().Be(0);
+
+    var completed = new Emails();
+    await Adapter(completed).TryNotify(w, new Dictionary<Guid, byte[]>(), new WithdrawalEmailKey(id, WithdrawalEmailKind.Completed));
+    completed.Completed.Should().Be(1);
+    completed.Returned.Should().BeEmpty();
+
+    var details = w with { Principal = w.Principal with { Status = new() { Status = WithdrawStatus.RequireManualIntervention }, ManualReason = "paynow_details_required" } };
+    var onlyDetails = new Emails();
+    await Adapter(onlyDetails).TryNotify(details, new Dictionary<Guid, byte[]>(), new WithdrawalEmailKey(id, WithdrawalEmailKind.PayNowDetailsRequired));
+    (onlyDetails.Details, onlyDetails.Returned.Count, onlyDetails.Completed).Should().Be((1, 0, 0));
+    var noDetails = new Emails();
+    await Adapter(noDetails).TryNotify(details, new Dictionary<Guid, byte[]>(), new WithdrawalEmailKey(id, WithdrawalEmailKind.CardRefundReturned, returnedA.Id));
+    noDetails.Details.Should().Be(0);
+  }
+
+  [Fact]
   public async Task Email_failure_is_reported_without_throwing_after_the_money_committed()
   {
     var emails = new Emails { Fail = true };

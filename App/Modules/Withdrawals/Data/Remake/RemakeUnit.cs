@@ -42,8 +42,24 @@ public sealed class RemakeUnit(
     return got.IsSuccess() ? got.SuccessOrDefault() : throw got.FailureOrDefault()!;
   }
 
-  public Task<bool> NoticeClaimed(Guid withdrawalId) =>
-    db.Withdrawals.AsNoTracking().AnyAsync(x => x.Id == withdrawalId && x.RemadeEmailClaimedAt != null);
+  public async Task<bool> NoticeClaimed(Guid withdrawalId)
+  {
+    if (await db.Withdrawals.AsNoTracking().AnyAsync(x => x.Id == withdrawalId && x.RemadeEmailClaimedAt != null)) return true;
+    return await db.WithdrawalEmailDeliveries.AsNoTracking()
+      .AnyAsync(x => x.WithdrawalId == withdrawalId && x.Kind == nameof(WithdrawalEmailKind.Remade));
+  }
+
+  // a Dropped delivery row: the job only reads Retry rows and never retries Remade, so this only marks the id as finished
+  public async Task MarkRemade(Guid withdrawalId)
+  {
+    var now = DateTime.UtcNow;
+    var kind = nameof(WithdrawalEmailKind.Remade);
+    var state = nameof(WithdrawalEmailDeliveryState.Dropped);
+    await db.Database.ExecuteSqlInterpolatedAsync($@"
+      INSERT INTO ""WithdrawalEmailDeliveries"" (""WithdrawalId"", ""Kind"", ""LegId"", ""State"", ""Attempts"", ""LastError"", ""CreatedAt"", ""UpdatedAt"")
+      VALUES ({withdrawalId}, {kind}, {Guid.Empty}, {state}, 0, {"not_notified"}, {now}, {now})
+      ON CONFLICT (""WithdrawalId"", ""Kind"", ""LegId"") DO NOTHING");
+  }
 
   // the same predicate as WithdrawalLegRepository.HasOpenLateSettlement (that one needs the wallet lock of a create)
   public Task<bool> HasOpenLateSettlement(Guid walletId) =>

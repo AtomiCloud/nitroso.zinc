@@ -57,6 +57,13 @@ App:
     UnpaidGiveUpAfterHours: 24
     DepositMaxAgeHours: 72
     MaxPauseSeconds: 900
+  # The durable retry of the withdrawal money emails (WithdrawalEmailRetryWorker): one pod sends the emails that
+  # are due after a definite SMTP failure. The schedule is fixed: 1 min, 5 min, 30 min, 2 h, 6 h, then every 12 h
+  # for 3 days, then an audit row (withdrawal.email_gave_up) and an error log.
+  EmailRetry:
+    Enabled: true
+    IntervalSeconds: 60
+    MaxPerRun: 50
 Swagger:
   Title: Lapras Nitroso Zinc API
   Description: 'Nitroso-Zinc: API for BunnyBooker'

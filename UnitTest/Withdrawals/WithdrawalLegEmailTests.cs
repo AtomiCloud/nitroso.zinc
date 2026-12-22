@@ -345,14 +345,18 @@ public class WithdrawalLegEmailTests
   }
 
   [Fact]
-  public async Task Card_refund_returned_ignores_the_opt_out_and_only_describes_a_returned_card_leg()
+  public async Task Card_refund_returned_follows_the_opt_out_and_only_describes_a_returned_card_leg()
   {
-    // a money notice, like the upgrade-cancel one: sent even when the user opted out
-    WithdrawalEmailPolicy.ShouldSend(W(notifications: false).User.Record, WithdrawalEmailKind.CardRefundReturned).Should().BeTrue();
+    // owner ruling !A340 (2026-12-22): an opted-out customer gets no email and no claim is burned
+    WithdrawalEmailPolicy.ShouldSend(W(notifications: false).User.Record, WithdrawalEmailKind.CardRefundReturned).Should().BeFalse();
+    WithdrawalEmailPolicy.ShouldSend(W(notifications: false).User.Record, WithdrawalEmailKind.CardRefundRejected).Should().BeFalse();
+    WithdrawalEmailPolicy.ShouldSend(W().User.Record, WithdrawalEmailKind.CardRefundReturned).Should().BeTrue();
     var optOut = Harness();
     var (optedOut, optedOutLeg) = Returned(notifications: false);
-    (await optOut.Service.SendCardRefundReturned(optedOut, optedOutLeg)).SuccessOrDefault().Should().Be(EmailSendOutcome.Sent);
-    optOut.Smtp.Messages.Should().ContainSingle();
+    (await optOut.Service.SendCardRefundReturned(optedOut, optedOutLeg)).SuccessOrDefault().Should().Be(EmailSendOutcome.SkippedOptOut);
+    optOut.Smtp.Messages.Should().BeEmpty();
+    optOut.Claims.Claimed.Should().BeEmpty();
+    optOut.Claims.Settled.Should().BeEmpty();
     var noAddress = Harness();
     var (addressless, addresslessLeg) = Returned();
     addressless = addressless with { User = addressless.User with { Record = addressless.User.Record with { Email = "  " } } };
@@ -540,8 +544,16 @@ public class WithdrawalLegEmailTests
   private sealed class Claims : IWithdrawalEmailClaimRepository
   {
     public HashSet<(Guid, WithdrawalEmailKind)> Claimed { get; } = [];
-    public Task<bool> Claim(Guid id, WithdrawalEmailKind kind) => Task.FromResult(Claimed.Add((id, kind)));
-    public Task<bool> ClaimLeg(Guid withdrawalId, Guid legId, WithdrawalEmailKind kind) => Task.FromResult(Claimed.Add((legId, kind)));
+    public List<(WithdrawalEmailKey Key, DateTime? ClaimedAt, EmailAttemptResult Result, string? Error)> Settled { get; } = [];
+    public Task<DateTime?> Claim(Guid id, WithdrawalEmailKind kind) => Task.FromResult<DateTime?>(Claimed.Add((id, kind)) ? DateTime.UtcNow : null);
+    public Task<DateTime?> ClaimLeg(Guid withdrawalId, Guid legId, WithdrawalEmailKind kind) => Task.FromResult<DateTime?>(Claimed.Add((legId, kind)) ? DateTime.UtcNow : null);
+    public Task<EmailSettled?> Settle(WithdrawalEmailKey key, DateTime? claimedAt, EmailAttemptResult result, string? error)
+    {
+      Settled.Add((key, claimedAt, result, error));
+      // the real repository frees the claim of a definite failure
+      if (result == EmailAttemptResult.DefinitelyFailed) Claimed.Remove((key.LegId ?? key.WithdrawalId, key.Kind));
+      return Task.FromResult<EmailSettled?>(null);
+    }
   }
 
   private sealed class Renderer : IEmailRenderer

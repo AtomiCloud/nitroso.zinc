@@ -188,7 +188,7 @@ public class WithdrawalRemakeLiveTests(WalletPiecesLivePostgres postgres)
   private static async Task<RemakeReport> Apply(Env env, params Guid[] ids)
   {
     var token = (await Dry(env, ids)).ConfirmToken;
-    var r = await env.Service.Run(ids, false, token);
+    var r = await env.Service.Run(ids, false, token, notifyCustomers: true);
     r.IsSuccess().Should().BeTrue(r.FailureOrDefault()?.Message);
     return r.Get();
   }
@@ -414,7 +414,7 @@ public class WithdrawalRemakeLiveTests(WalletPiecesLivePostgres postgres)
     var token = (await Dry(env, old)).ConfirmToken;
 
     env.Scope.FailCreate = true;
-    var failed = (await env.Service.Run([old], false, token)).Get().Entries.Single();
+    var failed = (await env.Service.Run([old], false, token, notifyCustomers: true)).Get().Entries.Single();
     failed.Outcome.Should().Be(RemakeOutcome.CancelledNotRemade);
     failed.Reason.Should().Contain("back in the wallet");
     (await kit.Books(env.Wallet)).Wallet.Usable.Should().Be(40m, "the money is usable again");
@@ -460,7 +460,7 @@ public class WithdrawalRemakeLiveTests(WalletPiecesLivePostgres postgres)
     }
     var before = await Fingerprint(env.Wallet);
 
-    var refused = await env.Service.Run([old], false, token);
+    var refused = await env.Service.Run([old], false, token, notifyCustomers: true);
     refused.FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
     (await Fingerprint(env.Wallet)).Should().Be(before);
     (await kit.Books(env.Wallet)).Wallet.Usable.Should().Be(40m);
@@ -492,7 +492,7 @@ public class WithdrawalRemakeLiveTests(WalletPiecesLivePostgres postgres)
         .Cancel(id, env.Rig.User, "changed my mind");
       theirs.IsSuccess().Should().BeTrue();
     };
-    var e = (await env.Service.Run([old], false, token)).Get().Entries.Single();
+    var e = (await env.Service.Run([old], false, token, notifyCustomers: true)).Get().Entries.Single();
     e.Outcome.Should().Be(RemakeOutcome.Changed, e.Reason);
     (await AllWithdrawals(env.Wallet)).Should().ContainSingle();
     var books = await kit.Books(env.Wallet);
@@ -642,7 +642,7 @@ public class WithdrawalRemakeLiveTests(WalletPiecesLivePostgres postgres)
     var old = await SeedLegacy(env, oldAmount);
     var token = (await Dry(env, old)).ConfirmToken;
     env.Scope.FailCreate = true;
-    (await env.Service.Run([old], false, token)).Get().Entries.Single().Outcome.Should().Be(RemakeOutcome.CancelledNotRemade);
+    (await env.Service.Run([old], false, token, notifyCustomers: true)).Get().Entries.Single().Outcome.Should().Be(RemakeOutcome.CancelledNotRemade);
     env.Scope.FailCreate = false;
     return (env, old, piece);
   }
@@ -761,8 +761,8 @@ public class WithdrawalRemakeLiveTests(WalletPiecesLivePostgres postgres)
       var old = await SeedLegacy(env, 100);
       var token = (await Dry(env, old)).ConfirmToken;
       var runs = await Task.WhenAll(
-        Task.Run(() => env.Service.Run([old], false, token)),
-        Task.Run(() => env.Service.Run([old], false, token))).WaitAsync(TimeSpan.FromSeconds(90));
+        Task.Run(() => env.Service.Run([old], false, token, notifyCustomers: true)),
+        Task.Run(() => env.Service.Run([old], false, token, notifyCustomers: true))).WaitAsync(TimeSpan.FromSeconds(90));
       // a run that loads its plan after the other has moved the withdrawal is refused whole (token mismatch): also fine
       foreach (var refused in runs.Where(r => r.IsFailure()))
         refused.FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
@@ -798,7 +798,7 @@ public class WithdrawalRemakeLiveTests(WalletPiecesLivePostgres postgres)
       await using var db = pg.Context();
       await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE \"Withdrawals\" SET \"Status\" = {(byte)WithdrawStatus.Processing} WHERE \"Id\" = {id}");
     };
-    var e = (await env.Service.Run([old], false, token)).Get().Entries.Single();
+    var e = (await env.Service.Run([old], false, token, notifyCustomers: true)).Get().Entries.Single();
     e.Outcome.Should().Be(RemakeOutcome.Changed, e.Reason);
     e.Reason.Should().Contain("Processing").And.Contain("nothing was changed");
     var books = await kit.Books(env.Wallet);
@@ -849,7 +849,7 @@ public class WithdrawalRemakeLiveTests(WalletPiecesLivePostgres postgres)
         CREATE TRIGGER remake_audit_refuse BEFORE INSERT ON ""AdminAuditEvents"" FOR EACH ROW EXECUTE FUNCTION remake_audit_refuse();");
     try
     {
-      var failed = (await env.Service.Run([old], false, token)).Get().Entries.Single();
+      var failed = (await env.Service.Run([old], false, token, notifyCustomers: true)).Get().Entries.Single();
       failed.Outcome.Should().Be(RemakeOutcome.CancelledNotRemade, failed.Reason);
       // the create's own transaction rolled back: no new withdrawal row, no reserve, no ledger row, no audit row
       (await AllWithdrawals(env.Wallet)).Should().ContainSingle().Which.Principal.Status.Status.Should().Be(WithdrawStatus.Cancel);
@@ -883,7 +883,7 @@ public class WithdrawalRemakeLiveTests(WalletPiecesLivePostgres postgres)
     var dry = (await Dry(env, old)).Entries.Single();
     dry.Outcome.Should().Be(RemakeOutcome.NotEligible);
     dry.Reason.Should().MatchRegex("blocked|not verified");
-    var applied = (await env.Service.Run([old], false, (await Dry(env, old)).ConfirmToken)).Get().Entries.Single();
+    var applied = (await env.Service.Run([old], false, (await Dry(env, old)).ConfirmToken, notifyCustomers: true)).Get().Entries.Single();
     applied.Outcome.Should().Be(RemakeOutcome.NotEligible);
     (await Fingerprint(env.Wallet)).Should().Be(before, "nothing was cancelled, created or sent");
     env.Mail.Messages.Should().BeEmpty();
@@ -923,9 +923,9 @@ public class WithdrawalRemakeLiveTests(WalletPiecesLivePostgres postgres)
     await using var db = pg.Context();
     var claims = new WithdrawalEmailClaimRepository(db);
     var made = (await AllWithdrawals(env.Wallet)).Single(w => w.Principal.Id != old).Principal.Id;
-    (await claims.Claim(made, WithdrawalEmailKind.Remade)).Should().BeFalse("the new Pending withdrawal cannot carry the claim");
-    (await claims.Claim(old, WithdrawalEmailKind.Remade)).Should().BeTrue();
-    (await claims.Claim(old, WithdrawalEmailKind.Remade)).Should().BeFalse();
+    (await claims.Claim(made, WithdrawalEmailKind.Remade) != null).Should().BeFalse("the new Pending withdrawal cannot carry the claim");
+    (await claims.Claim(old, WithdrawalEmailKind.Remade) != null).Should().BeTrue();
+    (await claims.Claim(old, WithdrawalEmailKind.Remade) != null).Should().BeFalse();
   }
 
   [LocalPostgresFact]

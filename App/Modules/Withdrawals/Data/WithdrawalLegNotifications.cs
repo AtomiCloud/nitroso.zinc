@@ -7,23 +7,24 @@ namespace App.Modules.Withdrawals.Data;
 public class WithdrawalLegNotifications(IWithdrawalEmailService emails, ILogger<WithdrawalLegNotifications> logger)
   : IWithdrawalLegNotifications
 {
-  public async Task TryNotify(Withdrawal withdrawal, IReadOnlyDictionary<Guid, byte[]> receipts)
+  public async Task TryNotify(Withdrawal withdrawal, IReadOnlyDictionary<Guid, byte[]> receipts, WithdrawalEmailKey? only = null)
   {
     var p = withdrawal.Principal;
     if (p.Flow != WithdrawalFlow.Pieces || p.Legs.Any(l => l.PostSettlementFailure || l.Payout?.PostSettlementFailure == true)) return;
-    if (p.ManualReason == "paynow_details_required")
+    if (p.ManualReason == "paynow_details_required" && (only == null || only.Value.Kind == WithdrawalEmailKind.PayNowDetailsRequired))
     {
       var result = await emails.SendPayNowDetailsRequired(withdrawal);
       if (result.IsFailure()) logger.LogError(result.FailureOrDefault(), "PayNow details email failed for {WithdrawalId}", p.Id);
     }
     // single-source: one notice per card leg whose refund failed and went back to the wallet
     foreach (var returned in p.Legs.Where(l => l.Status == WithdrawalLegStatus.ReturnedToWallet
-      && l.Rail == WithdrawalLegRail.Card && !l.AbsorbedByFee))
+      && l.Rail == WithdrawalLegRail.Card && !l.AbsorbedByFee
+      && (only == null || (only.Value.Kind == WithdrawalEmailKind.CardRefundReturned && only.Value.LegId == l.Id))))
     {
       var sent = await emails.SendCardRefundReturned(withdrawal, returned);
       if (sent.IsFailure()) logger.LogError(sent.FailureOrDefault(), "Card refund returned email failed for {WithdrawalId} leg {LegId}", p.Id, returned.Id);
     }
-    if (p.Status.Status != WithdrawStatus.Completed) return;
+    if (p.Status.Status != WithdrawStatus.Completed || (only != null && only.Value.Kind != WithdrawalEmailKind.Completed)) return;
     var legs = p.Legs.Select(l => new WithdrawalEmailLeg {
       Id = l.Id.ToString("D"), Rail = l.Rail == WithdrawalLegRail.Card ? WithdrawalEmailLegRail.Card : WithdrawalEmailLegRail.PayNow,
       Status = Enum.Parse<WithdrawalEmailLegStatus>(l.Status.ToString()),

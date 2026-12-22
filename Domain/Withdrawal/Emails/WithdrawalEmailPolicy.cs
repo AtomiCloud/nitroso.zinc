@@ -9,7 +9,7 @@ public enum WithdrawalEmailKind
   CancelledUpgrade,
 
   // single-source (contract v2.0): a card leg's refund failed and its money went
-  // back to the wallet; claimed once per LEG
+  // back to the wallet; claimed once per LEG. Follows the customer's email opt-out.
   CardRefundReturned,
 
   // legacy flow: the card refused every refund of a card withdrawal and zinc
@@ -25,17 +25,16 @@ public enum WithdrawalEmailKind
 
 public static class WithdrawalEmailPolicy
 {
-  // The completed email follows the user's opt-out exactly like the existing
-  // PayNow payout email (#87). The one-off cut-over notice is transactional:
-  // it tells the user their money request was cancelled, so it is sent even
-  // when they opted out of notifications (like the booking Completed email).
-  // The single-source "card refund failed, the money is back in your wallet,
-  // withdraw it by PayNow" notice is the same kind of money notice: always sent,
-  // and so is the legacy "your card refund could not be completed" notice
-  // (CardRefundRejected): the money never reached the card (ruling 2026-12-19).
+  // Only two notices ignore the user's email opt-out, both one-off notices about a decision an admin made on their
+  // money: the cut-over cancellation (CancelledUpgrade) and the re-made notice (Remade).
+  // Everything else follows the opt-out, on owner rulings: the Completed email (like the PayNow payout email #87 and
+  // the booking confirmation), the "add your PayNow details" notice, and (!A340, 2026-12-22) the card-refund
+  // notices: the single-source "your card refund could not go through, the money is back in your wallet" (per leg) and
+  // the legacy "your card refund could not be completed" (CardRefundRejected). An opted-out customer still sees
+  // the return in the app (the withdrawal status and the wallet balance); only the email is skipped, and its
+  // claim is never set.
   public static bool AlwaysSent(WithdrawalEmailKind kind) =>
-    kind is WithdrawalEmailKind.CancelledUpgrade or WithdrawalEmailKind.CardRefundReturned
-      or WithdrawalEmailKind.CardRefundRejected or WithdrawalEmailKind.Remade;
+    kind is WithdrawalEmailKind.CancelledUpgrade or WithdrawalEmailKind.Remade;
 
   public static bool HasAddress(UserRecord user) => !string.IsNullOrWhiteSpace(user.Email);
 

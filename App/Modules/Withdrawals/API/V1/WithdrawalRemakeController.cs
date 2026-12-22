@@ -20,6 +20,11 @@ public record RemakeAsPiecesReq
 
   // the confirmToken of a dry run of the same ids (at most 30 minutes old)
   public string? Confirm { get; init; }
+
+  // false (the default): the customers get NO email. Only an explicit true sends the "your withdrawal was upgraded"
+  // notice (owner rule: no customer email from a migration unless the owner approved the email and its wording).
+  // The notice is never retried automatically.
+  public bool NotifyCustomers { get; init; } = false;
 }
 
 public record RemakeLegRes(string? Brand, string? Last4, string? Via, decimal Gross, decimal Fee, decimal Net,
@@ -79,12 +84,12 @@ public class WithdrawalRemakeController(IWithdrawalRemakeService service, IAuthH
   // what stays in the wallet) and returns a confirmToken. Applying needs dryRun=false AND that token, issued
   // for the same ids at most 30 minutes ago and matching a FRESH plan: any change since the dry run is refused
   // with 409. Per id: cancel the old withdrawal (normal legacy cancel), create ONE card withdrawal for the card
-  // part (deterministic clientRequestId, so a re-run replays), one notice email. One failure does not stop the
+  // part (deterministic clientRequestId, so a re-run replays), one notice email ONLY when notifyCustomers is true (default false: no customer is emailed). One failure does not stop the
   // others. Admin only; apply also needs App:WalletPiecesEnabled.
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("remake-as-pieces")]
   public async Task<ActionResult<RemakeAsPiecesRes>> RemakeAsPieces([FromBody] RemakeAsPiecesReq req)
   {
-    var x = await service.Run(req.WithdrawalIds.ToArray(), req.DryRun, req.Confirm, this.HttpContext.RequestAborted)
+    var x = await service.Run(req.WithdrawalIds.ToArray(), req.DryRun, req.Confirm, this.HttpContext.RequestAborted, req.NotifyCustomers)
       .Then(r => r.ToRes(), Errors.MapNone);
     return this.ReturnResult(x);
   }

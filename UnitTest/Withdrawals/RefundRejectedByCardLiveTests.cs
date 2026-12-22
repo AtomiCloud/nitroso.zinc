@@ -600,7 +600,7 @@ public partial class RefundRejectedByCardLiveTests(WalletPiecesLivePostgres post
   // ------------------------------------------------------------ email
 
   [LocalPostgresFact]
-  public async Task The_customer_is_emailed_once_even_when_opted_out_of_notifications()
+  public async Task The_customer_is_emailed_once_but_an_opted_out_customer_is_not_emailed_and_still_sees_the_return()
   {
     var rig = await NewRig();
     await rig.Card(10);
@@ -616,8 +616,13 @@ public partial class RefundRejectedByCardLiveTests(WalletPiecesLivePostgres post
     var q = await Sent(quiet, 4);
     quiet.Outcomes[RefundId(q.Id, 1, 0)] = PayoutOutcome.Failed;
     Rig.Ok(await quiet.Fail(q.Id, 0)).Status.Status.Should().Be(WithdrawStatus.Rejected);
-    // a transactional money notice: sent even to a customer who opted out (ruling 2026-12-19)
-    quiet.Mail.Messages.Should().ContainSingle().Which.Subject.Should().Contain("card refund could not be completed");
+    // owner ruling !A340 (2026-12-22): the card-refusal email follows the opt-out. No email, and no claim burned
+    quiet.Mail.Messages.Should().BeEmpty();
+    await using var db = postgres.Context();
+    (await db.Withdrawals.AsNoTracking().SingleAsync(x => x.Id == q.Id)).CardRefusalEmailClaimedAt.Should().BeNull();
+    (await db.WithdrawalEmailDeliveries.AsNoTracking().AnyAsync(x => x.WithdrawalId == q.Id)).Should().BeFalse();
+    // the in-app return is untouched: the withdrawal is Rejected and the money is back in the wallet (nothing reserved)
+    (await quiet.Books()).WithdrawReserve.Should().Be(0m);
   }
 
   // ------------------------------------------------------------ admin endpoint

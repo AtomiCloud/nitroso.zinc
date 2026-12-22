@@ -232,6 +232,8 @@ public class WithdrawalRemakeTests
     public RemakeWalletState Wallet = new(true, false);
     public Dictionary<Guid, Withdrawal> Created { get; } = [];
     public HashSet<Guid> Claimed { get; } = [];
+    // the durable "finished" marker of a wallet-only re-make that was not announced (not the notice claim)
+    public HashSet<Guid> Marked { get; } = [];
     public bool CreateFails;
     public List<(string User, CreatePiecesWithdrawal Request)> Creates { get; } = [];
     public List<Guid> Notices { get; } = [];
@@ -267,7 +269,8 @@ public class WithdrawalRemakeTests
     }
     public Task<Withdrawal?> FindByClientRequest(Guid walletId, Guid clientRequestId) =>
       Task.FromResult(h.Created.TryGetValue(clientRequestId, out var c) ? c : null);
-    public Task<bool> NoticeClaimed(Guid withdrawalId) => Task.FromResult(h.Claimed.Contains(withdrawalId));
+    public Task<bool> NoticeClaimed(Guid withdrawalId) => Task.FromResult(h.Claimed.Contains(withdrawalId) || h.Marked.Contains(withdrawalId));
+    public Task MarkRemade(Guid withdrawalId) { h.Marked.Add(withdrawalId); h.Log.Add($"marked:{withdrawalId.ToString()[^1]}"); return Task.CompletedTask; }
     public Task<bool> HasOpenLateSettlement(Guid walletId) => Task.FromResult(h.LateSettlement);
     public Task<string?> MovedSinceCancel(Withdrawal cancelled) => Task.FromResult(h.Moved(cancelled));
   }
@@ -387,7 +390,7 @@ public class WithdrawalRemakeTests
   private static async Task<RemakeReport> Apply(Harness h, params Guid[] ids)
   {
     var token = (await Dry(h, ids)).ConfirmToken;
-    var applied = await h.Service.Run(ids, false, token);
+    var applied = await h.Service.Run(ids, false, token, notifyCustomers: true);
     applied.IsSuccess().Should().BeTrue(applied.FailureOrDefault()?.Message);
     return applied.SuccessOrDefault()!;
   }
@@ -449,7 +452,7 @@ public class WithdrawalRemakeTests
     {
       [A] = RemakeOutcome.AmbiguousLineage, [B] = RemakeOutcome.AmbiguousLineage, [C] = RemakeOutcome.WouldRemake,
     });
-    var applied = (await h.Service.Run([A, B, C], false, r.ConfirmToken)).SuccessOrDefault()!;
+    var applied = (await h.Service.Run([A, B, C], false, r.ConfirmToken, notifyCustomers: true)).SuccessOrDefault()!;
     applied.Entries.Where(e => e.Outcome == RemakeOutcome.AmbiguousLineage).Should().HaveCount(2);
     h.Log.Where(l => l.StartsWith("cancel:")).Should().Equal($"cancel:c:{WithdrawalRemakeService.Note}");
   }
@@ -459,21 +462,21 @@ public class WithdrawalRemakeTests
   {
     var h = Make(W(A), W(B));
     var token = (await Dry(h, A, B)).ConfirmToken;
-    (await h.Service.Run([A, B], false, null)).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
-    (await h.Service.Run([A, B], false, "garbage")).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
-    (await h.Service.Run([A], false, token)).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
-    (await h.Service.Run([A, C], false, token)).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
+    (await h.Service.Run([A, B], false, null, notifyCustomers: true)).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
+    (await h.Service.Run([A, B], false, "garbage", notifyCustomers: true)).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
+    (await h.Service.Run([A], false, token, notifyCustomers: true)).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
+    (await h.Service.Run([A, C], false, token, notifyCustomers: true)).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
     // the customer cancelled after the dry run: the fresh plan differs from the reviewed one, so the whole request is refused
     h.Store[B] = W(B, WithdrawStatus.Cancel, note: "customer");
-    (await h.Service.Run([A, B], false, token)).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
+    (await h.Service.Run([A, B], false, token, notifyCustomers: true)).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
     // the plan moved (a gateway fact changed what the card can take)
     h.Store[B] = W(B);
     h.Quote = (w, _) => PlanOf(w.Principal.Record.Amount, 10);
-    (await h.Service.Run([A, B], false, token)).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
+    (await h.Service.Run([A, B], false, token, notifyCustomers: true)).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
     // expired
     h.Quote = (w, _) => PlanOf(w.Principal.Record.Amount, w.Principal.Record.Amount);
     h.Time.Now = h.Time.Now.AddMinutes(31);
-    (await h.Service.Run([A, B], false, token)).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
+    (await h.Service.Run([A, B], false, token, notifyCustomers: true)).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
     h.Log.Should().NotContain(l => l.StartsWith("cancel:") || l.StartsWith("create:"));
     h.Notices.Should().BeEmpty();
   }
@@ -491,7 +494,7 @@ public class WithdrawalRemakeTests
     r.Entries.Single().Outcome.Should().Be(RemakeOutcome.NotEligible);
     r.Entries.Single().Reason.Should().Contain(reason).And.Contain("nothing was changed");
     r.Entries.Single().Plan.Should().NotBeNull("the owner still sees what was planned");
-    var applied = (await h.Service.Run([A], false, r.ConfirmToken)).SuccessOrDefault()!;
+    var applied = (await h.Service.Run([A], false, r.ConfirmToken, notifyCustomers: true)).SuccessOrDefault()!;
     applied.Entries.Single().Outcome.Should().Be(RemakeOutcome.NotEligible);
     h.Log.Should().NotContain(l => l.StartsWith("cancel:") || l.StartsWith("create:"));
     h.Notices.Should().BeEmpty();
@@ -512,7 +515,7 @@ public class WithdrawalRemakeTests
     var r = await Dry(h, A);
     r.Entries.Single().Outcome.Should().Be(RemakeOutcome.NotEligible);
     r.Entries.Single().Reason.Should().Contain(reason).And.Contain("PayNow").And.Contain("nothing was changed");
-    var applied = (await h.Service.Run([A], false, r.ConfirmToken)).SuccessOrDefault()!;
+    var applied = (await h.Service.Run([A], false, r.ConfirmToken, notifyCustomers: true)).SuccessOrDefault()!;
     applied.Entries.Single().Outcome.Should().Be(RemakeOutcome.NotEligible);
     h.Log.Should().NotContain(l => l.StartsWith("cancel:") || l.StartsWith("create:"));
     h.Store[A].Principal.Status.Status.Should().Be(WithdrawStatus.Pending);
@@ -526,7 +529,7 @@ public class WithdrawalRemakeTests
     h.Quote = (w, _) => PlanOf(100, 60, 0m, PieceReason.TooOld);
     var token = (await Dry(h, A)).ConfirmToken;
     h.Quote = (w, _) => NotPayNowable(PlanOf(100, 60, 0m, PieceReason.TooOld));
-    (await h.Service.Run([A], false, token)).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
+    (await h.Service.Run([A], false, token, notifyCustomers: true)).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
   }
 
   [Fact]
@@ -537,7 +540,7 @@ public class WithdrawalRemakeTests
     var dry = await Dry(h, A);
     dry.Entries.Single().Outcome.Should().Be(RemakeOutcome.NotEligible);
     dry.Entries.Single().Reason.Should().Contain("late settlement").And.Contain("nothing was changed");
-    (await h.Service.Run([A], false, dry.ConfirmToken)).SuccessOrDefault()!.Entries.Single().Outcome.Should().Be(RemakeOutcome.NotEligible);
+    (await h.Service.Run([A], false, dry.ConfirmToken, notifyCustomers: true)).SuccessOrDefault()!.Entries.Single().Outcome.Should().Be(RemakeOutcome.NotEligible);
     h.Log.Should().NotContain(l => l.StartsWith("cancel:") || l.StartsWith("create:"));
 
     var resumed = Make(W(B, WithdrawStatus.Cancel, amount: 100, note: WithdrawalRemakeService.Note));
@@ -557,7 +560,7 @@ public class WithdrawalRemakeTests
     var dry = (await Dry(h, A)).Entries.Single();
     dry.Outcome.Should().Be(RemakeOutcome.NotEligible);
     dry.Reason.Should().Contain("used after the cancel").And.Contain("by hand");
-    var applied = (await h.Service.Run([A], false, (await Dry(h, A)).ConfirmToken)).SuccessOrDefault()!.Entries.Single();
+    var applied = (await h.Service.Run([A], false, (await Dry(h, A)).ConfirmToken, notifyCustomers: true)).SuccessOrDefault()!.Entries.Single();
     applied.Outcome.Should().Be(RemakeOutcome.NotEligible);
     h.Creates.Should().BeEmpty();
     h.Notices.Should().BeEmpty();
@@ -571,7 +574,7 @@ public class WithdrawalRemakeTests
     var token = (await Dry(h, A)).ConfirmToken;
     h.Moved = _ => "the wallet has a newer withdrawal";
     // the plan the owner reviewed (a Resume) is no longer the plan: the whole request is refused
-    (await h.Service.Run([A], false, token)).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
+    (await h.Service.Run([A], false, token, notifyCustomers: true)).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
     h.Creates.Should().BeEmpty();
     h.Notices.Should().BeEmpty();
   }
@@ -583,7 +586,7 @@ public class WithdrawalRemakeTests
     var token = (await Dry(h, A)).ConfirmToken;
     // another run (or this one, with its answer lost) commits the cancel with the tool's own note, then this cancel is refused
     h.BeforeCancel = id => h.Store[id] = W(id, WithdrawStatus.Cancel, amount: 100, note: WithdrawalRemakeService.Note);
-    var e = (await h.Service.Run([A], false, token)).SuccessOrDefault()!.Entries.Single();
+    var e = (await h.Service.Run([A], false, token, notifyCustomers: true)).SuccessOrDefault()!.Entries.Single();
     e.Outcome.Should().Be(RemakeOutcome.CancelledNotRemade);
     e.Reason.Should().Contain("re-run").And.NotContain("nothing was changed");
     h.Creates.Should().BeEmpty("this run does not create: a re-run (with its own dry run) finishes it");
@@ -608,7 +611,7 @@ public class WithdrawalRemakeTests
         Principal = W(Guid.NewGuid(), WithdrawStatus.Pending, 100, flow: WithdrawalFlow.Pieces, method: WithdrawalMethod.Pieces).Principal with { Legs = LegsOf(100) },
       };
     };
-    var e = (await h.Service.Run([A], false, token)).SuccessOrDefault()!.Entries.Single();
+    var e = (await h.Service.Run([A], false, token, notifyCustomers: true)).SuccessOrDefault()!.Entries.Single();
     e.Outcome.Should().Be(RemakeOutcome.Changed);
     e.Reason.Should().Contain("already re-made").And.Contain("this run changed nothing");
     e.NewWithdrawalId.Should().NotBeNull();
@@ -639,6 +642,26 @@ public class WithdrawalRemakeTests
     method.GetCustomAttribute<Microsoft.AspNetCore.Authorization.AuthorizeAttribute>()!.Policy.Should().Be(App.StartUp.Registry.AuthPolicies.OnlyAdmin);
     method.GetCustomAttribute<Microsoft.AspNetCore.Mvc.HttpPostAttribute>()!.Template.Should().Be("remake-as-pieces");
     new RemakeAsPiecesReq().DryRun.Should().BeTrue();
+    // owner rule (2026-12-22): no customer email from a migration unless asked for
+    new RemakeAsPiecesReq().NotifyCustomers.Should().BeFalse();
+  }
+
+  [Fact]
+  public async Task The_remake_sends_no_email_by_default_and_only_an_explicit_notifyCustomers_sends_the_notice()
+  {
+    var quiet = Make(W(A, amount: 100));
+    var token = (await Dry(quiet, A)).ConfirmToken;
+    var applied = (await quiet.Service.Run([A], false, token)).SuccessOrDefault()!.Entries.Single();
+    applied.Outcome.Should().NotBe(RemakeOutcome.Failed);
+    applied.Email.Should().BeNull("no notice was attempted");
+    applied.EmailError.Should().BeNull();
+    quiet.Models.Should().BeEmpty();
+    quiet.Claimed.Should().BeEmpty("no claim is burned either: a later, approved run can still send it");
+
+    var loud = Make(W(A, amount: 100));
+    var sent = (await Apply(loud, A)).Entries.Single();
+    sent.Email.Should().Be(EmailSendOutcome.Sent);
+    loud.Models.Should().ContainSingle();
   }
 
   [Fact]
@@ -647,7 +670,7 @@ public class WithdrawalRemakeTests
     var h = Make(W(A));
     h.Gate = false;
     var token = (await Dry(h, A)).ConfirmToken;
-    (await h.Service.Run([A], false, token)).FailureOrDefault().Should().BeOfType<InvalidResyncRequestException>();
+    (await h.Service.Run([A], false, token, notifyCustomers: true)).FailureOrDefault().Should().BeOfType<InvalidResyncRequestException>();
     h.Log.Should().NotContain(l => l.StartsWith("cancel:"));
   }
 
@@ -796,13 +819,38 @@ public class WithdrawalRemakeTests
   }
 
   [Fact]
+  public async Task A_quiet_wallet_only_remake_reaches_done_and_a_later_run_never_remakes_it_or_creates_a_card_withdrawal()
+  {
+    var h = Make(W(A, amount: 50));
+    h.Quote = (w, _) => PlanOf(50, 0, 0m, PieceReason.PayNowDeposit);
+    var token = (await Dry(h, A)).ConfirmToken;
+    var first = (await h.Service.Run([A], false, token)).SuccessOrDefault()!.Entries.Single();
+    first.Outcome.Should().Be(RemakeOutcome.WalletOnly);
+    h.Notices.Should().BeEmpty("nobody was emailed");
+    h.Claimed.Should().BeEmpty("and no notice claim was burned");
+    h.Marked.Should().Equal(A);
+    // later, the card part has become available: a plain re-run must NOT plan it again, create anything or email anyone
+    h.Quote = (w, _) => PlanOf(50, 50, 0m);
+    foreach (var notify in new[] { false, true })
+    {
+      var again = (await h.Service.Run([A], true, null, notifyCustomers: notify)).SuccessOrDefault()!.Entries.Single();
+      again.Outcome.Should().Be(RemakeOutcome.AlreadyRemade);
+      var token2 = (await h.Service.Run([A], true, null)).SuccessOrDefault()!.ConfirmToken;
+      var applied = (await h.Service.Run([A], false, token2, notifyCustomers: notify)).SuccessOrDefault()!.Entries.Single();
+      applied.Outcome.Should().Be(RemakeOutcome.AlreadyRemade);
+    }
+    h.Creates.Should().BeEmpty("no card withdrawal is ever created for it");
+    h.Notices.Should().BeEmpty();
+  }
+
+  [Fact]
   public async Task A_customer_who_cancels_between_the_plan_and_the_cancel_changes_nothing()
   {
     var h = Make(W(A));
     var token = (await Dry(h, A)).ConfirmToken;
     // the customer cancels in the very instant the tool calls cancel: the normal cancel refuses (not Pending any more)
     h.BeforeCancel = id => h.Store[id] = W(id, WithdrawStatus.Cancel, note: "customer changed their mind");
-    var e = (await h.Service.Run([A], false, token)).SuccessOrDefault()!.Entries.Single();
+    var e = (await h.Service.Run([A], false, token, notifyCustomers: true)).SuccessOrDefault()!.Entries.Single();
     e.Outcome.Should().Be(RemakeOutcome.Changed);
     h.Creates.Should().BeEmpty();
     h.Notices.Should().BeEmpty();
@@ -818,7 +866,7 @@ public class WithdrawalRemakeTests
     // the first plan (token check) is the reviewed one; the re-plan right before the cancel finds a different card part
     var reviewed = h.Quote;
     h.Quote = (w, real) => ++calls <= 1 ? reviewed(w, real) : PlanOf(100, 80);
-    var e = (await h.Service.Run([A], false, token)).SuccessOrDefault()!.Entries.Single();
+    var e = (await h.Service.Run([A], false, token, notifyCustomers: true)).SuccessOrDefault()!.Entries.Single();
     e.Outcome.Should().Be(RemakeOutcome.Changed);
     h.Log.Should().NotContain(l => l.StartsWith("cancel:"));
   }

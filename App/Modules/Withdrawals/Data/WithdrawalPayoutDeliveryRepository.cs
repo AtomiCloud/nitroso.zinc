@@ -9,7 +9,8 @@ public interface IWithdrawalPayoutDeliveryRepository
   Task<IAsyncDisposable> Lock(Guid id);
   Task<Withdrawal?> Get(Guid id);
   Task<bool> SaveReceipt(Guid id, string transferId, string key);
-  Task<bool> ClaimEmail(Guid id, string transferId);
+  // the claim value (the time), or null when somebody else holds the claim or the transfer is not the paid one
+  Task<DateTime?> ClaimEmail(Guid id, string transferId);
   // The Settled refund fragments of a legacy card withdrawal's payout attempt, oldest request first,
   // each with the card (brand/last4) of the funding payment when zinc knows it.
   Task<IReadOnlyList<SettledCardRefund>> SettledCardRefunds(Guid id, int attempt);
@@ -82,10 +83,13 @@ public class WithdrawalPayoutDeliveryRepository(MainDbContext db) : IWithdrawalP
       .Select(x => new SettledCardRefund(x.Amount, x.CardBrand, x.CardLast4)).ToArray();
   }
   // Commit the at-most-once SMTP claim BEFORE sending. SMTP has no idempotency
-  // protocol: an uncertain delivery must never trigger an automatic duplicate.
-  public async Task<bool> ClaimEmail(Guid id, string transferId) => await db.Withdrawals.Where(x => x.Id == id && x.PayoutEmailClaimedAt == null
-      && x.ConfirmationNumber == transferId && x.Status == (byte)WithdrawStatus.Completed
-      && !x.PostSettlementFailure && x.Receipt == null
-      && (x.GatewayStatus == "PAID" || x.GatewayStatus == "SETTLED"))
-    .ExecuteUpdateAsync(s => s.SetProperty(x => x.PayoutEmailClaimedAt, DateTime.UtcNow)) == 1;
+  // protocol: an uncertain delivery must never trigger an automatic duplicate. The claim and the delivery row
+  // (Sending) commit together, so a send that dies half way leaves a trace the sweeper flags.
+  public async Task<DateTime?> ClaimEmail(Guid id, string transferId) =>
+    await new WithdrawalEmailClaimRepository(db).ClaimWith(new WithdrawalEmailKey(id, WithdrawalEmailKind.Completed), now => db.Withdrawals
+      .Where(x => x.Id == id && x.PayoutEmailClaimedAt == null
+        && x.ConfirmationNumber == transferId && x.Status == (byte)WithdrawStatus.Completed
+        && !x.PostSettlementFailure && x.Receipt == null
+        && (x.GatewayStatus == "PAID" || x.GatewayStatus == "SETTLED"))
+      .ExecuteUpdateAsync(s => s.SetProperty(x => x.PayoutEmailClaimedAt, now)));
 }

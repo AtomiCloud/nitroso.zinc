@@ -59,7 +59,9 @@ public interface IWithdrawalUpgradeCancelService
     IReadOnlyCollection<Guid> withdrawalIds,
     bool dryRun,
     string? confirm,
-    CancellationToken ct = default
+    CancellationToken ct = default,
+    // owner rule: no customer email from a migration tool unless asked for. Default: the cancellation is applied, NO email goes out
+    bool notifyCustomers = false
   );
 }
 
@@ -104,9 +106,11 @@ public class WithdrawalUpgradeCancelService(
     IReadOnlyCollection<Guid> withdrawalIds,
     bool dryRun,
     string? confirm,
-    CancellationToken ct = default
+    CancellationToken ct = default,
+    bool notifyCustomers = false
   )
   {
+    this.notify = notifyCustomers;
     var ids = withdrawalIds.Distinct().OrderBy(x => x).ToArray();
     if (ids.Length == 0) return new InvalidResyncRequestException("withdrawalIds must not be empty");
     if (ids.Length > MaxIds) return new InvalidResyncRequestException($"at most {MaxIds} withdrawalIds per request");
@@ -260,9 +264,13 @@ public class WithdrawalUpgradeCancelService(
   // The withdrawal is RE-READ so the notice goes to the user's current address
   // (it may have changed or been erased since the plan was read) and only for
   // a withdrawal that is really cancelled by this tool.
-  private static async Task<UpgradeCancelEntry> Notify(
+  // set by Run for the whole (sequential) apply: whether this run may email the customers
+  private bool notify;
+
+  private async Task<UpgradeCancelEntry> Notify(
     IWithdrawalService withdrawals, IWithdrawalEmailService email, UpgradeCancelEntry entry, Guid id)
   {
+    if (!this.notify) return entry;
     try
     {
       var fresh = await withdrawals.Get(id, null);

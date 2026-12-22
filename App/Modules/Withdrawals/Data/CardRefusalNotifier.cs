@@ -7,8 +7,8 @@ namespace App.Modules.Withdrawals.Data;
 
 // After a card refusal is recorded: the "your card refund could not be completed;
 // the money is back in your wallet; withdraw it by PayNow" email, once per
-// withdrawal (claim column CardRefusalEmailClaimedAt), sent even when the user opted out
-// of notifications (a transactional money notice).
+// withdrawal (claim column CardRefusalEmailClaimedAt). Follows the user's email opt-out (!A340, 2026-12-22): an
+// opted-out customer still sees the return in the app (status, wallet); the claim is never set for them.
 // Best effort: the money decision is already committed.
 public class CardRefusalNotifier(
   IWithdrawalRepository withdrawals,

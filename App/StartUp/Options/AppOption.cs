@@ -11,6 +11,9 @@ public class AppOption
   // the automatic reconcile of in-flight payouts (ReconcileWorker); on unless switched off
   public AutoReconcileOption AutoReconcile { get; set; } = new();
 
+  // the durable retry of the withdrawal money emails (WithdrawalEmailRetryWorker); on unless switched off
+  public EmailRetryOption EmailRetry { get; set; } = new();
+
   [Required, MinLength(2)]
   public string Landscape { get; set; } = string.Empty;
 
@@ -37,6 +40,19 @@ public class AppOption
 
   [Required, AllowedValues("Server", "Migration")]
   public string Mode { get; set; } = string.Empty;
+}
+
+// App:EmailRetry: the WithdrawalEmailRetryWorker. One pod runs a pass every IntervalSeconds (fleet-wide) and sends at
+// most MaxPerRun due emails. The retry schedule itself is fixed (WithdrawalEmailRetryPolicy). Out-of-range values are clamped.
+public class EmailRetryOption
+{
+  public bool Enabled { get; set; } = true;
+
+  [Range(10, 3600)]
+  public int IntervalSeconds { get; set; } = 60;
+
+  [Range(1, 500)]
+  public int MaxPerRun { get; set; } = 50;
 }
 
 // App:AutoReconcile — the ReconcileWorker: a gentle SAFETY NET under the Airwallex webhooks, not a poller.

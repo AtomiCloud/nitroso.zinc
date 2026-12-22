@@ -1,3 +1,29 @@
+## [1.107.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.106.1...v1.107.0) (2026-12-22)
+
+
+### 📜 Documentation 📜
+
+* **withdrawals:** describe approve legDetail as selected, not sent ([1e8afb5](https://github.com/AtomiCloud/nitroso.zinc/commit/1e8afb58743b0ee3c39bde73db9f58f2fed1cf78)), closes [#140](https://github.com/AtomiCloud/nitroso.zinc/issues/140)
+* **withdrawals:** PaymentSourceOf now decides the legacy pool ([f696b15](https://github.com/AtomiCloud/nitroso.zinc/commit/f696b156c9b7c5738222ef896b803ca0614e135d))
+
+
+### ✨ Features ✨
+
+* **withdrawals:** approve audit leg detail and card refund preview ([b08ab50](https://github.com/AtomiCloud/nitroso.zinc/commit/b08ab503e778eb20e1431d79209de2a0845023b2))
+* **withdrawals:** rate-limit and cancel the card refund preview ([e9a9f3e](https://github.com/AtomiCloud/nitroso.zinc/commit/e9a9f3e730a5c5664170e16ae762badfce502f2f))
+* **withdrawals:** remake legacy pending withdrawals as pieces ([54206f6](https://github.com/AtomiCloud/nitroso.zinc/commit/54206f6b8d39805f995a97cfc9f90276efe853d3))
+* **withdrawals:** say if each previewed card refund is a card payment ([3597434](https://github.com/AtomiCloud/nitroso.zinc/commit/35974348fc2e9e5e6daefdcb40a44a7f4335df03))
+
+
+### 🐛 Bug Fixes 🐛
+
+* **wallets:** close two proof pass gaps next to deleted bookings ([8a081f2](https://github.com/AtomiCloud/nitroso.zinc/commit/8a081f21c2e889ab3f86991ff6eda0e2c8cfd08c))
+* **withdrawals:** harden remake resume, rail rule and audit row ([c83b669](https://github.com/AtomiCloud/nitroso.zinc/commit/c83b669dc0985d8030ffe631e0930afe781265c1)), closes [zinc#139](https://github.com/AtomiCloud/zinc/issues/139)
+* **withdrawals:** leave blocked money alone when remaking ([6fb1f85](https://github.com/AtomiCloud/nitroso.zinc/commit/6fb1f85e27ae17470682432093edc4f23a5ceb29))
+* **withdrawals:** legacy card-refund pool holds card payments only ([8bdcb02](https://github.com/AtomiCloud/nitroso.zinc/commit/8bdcb026300c9bb3330ff02a17bd4ec2716cca83))
+* say what happened in the remake-as-pieces email ([1d24b00](https://github.com/AtomiCloud/nitroso.zinc/commit/1d24b003c224d25c46863f863d576dbe13a13f9f))
+* **wallets:** settle refused wallets with proof from their bookings ([e66585d](https://github.com/AtomiCloud/nitroso.zinc/commit/e66585d562a46b351dee7b04642b3d71fb6d5223))
+
 ## [1.106.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.106.0...v1.106.1) (2026-12-22)
 
 

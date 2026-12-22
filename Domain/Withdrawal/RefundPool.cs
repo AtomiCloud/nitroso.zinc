@@ -92,6 +92,9 @@ public static class RefundPool
           PaymentIntentId = p.PaymentIntentId,
           CreatedAt = p.CreatedAt,
           Refundable = room,
+          Method = p.Method,
+          CardBrand = p.CardBrand,
+          CardLast4 = p.CardLast4,
         };
       })
       .Where(p => p.Refundable > 0)

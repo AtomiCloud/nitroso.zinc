@@ -171,7 +171,9 @@ public static class WithdrawalMapper
   };
 
   public static WithdrawalLegSlice ToDomain(this WithdrawalLegSliceData data) => new(
-    data.LotId, data.Amount, data.Fee, (LotSource)data.Source, data.PieceCreatedAt, data.PaymentId, data.PaymentIntentId);
+    data.LotId, data.Amount, data.Fee, (LotSource)data.Source, data.PieceCreatedAt, data.PaymentId, data.PaymentIntentId,
+    // the lot is only loaded by the single-withdrawal read
+    data is { PaymentId: not null, Lot: { } lot } ? lot.Original : null);
 
   public static WithdrawalLegData Update(this WithdrawalLegData data, WithdrawalLeg leg)
   {

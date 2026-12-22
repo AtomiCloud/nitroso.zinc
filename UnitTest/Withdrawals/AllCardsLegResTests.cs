@@ -43,6 +43,16 @@ public class AllCardsLegResTests
   }
 
   [Fact]
+  public void A_slice_shows_the_whole_top_up_it_was_cut_from_and_null_when_unknown()
+  {
+    var leg = Leg(null);
+    leg = leg with { Slices = [leg.Slices[0] with { TopUpAmount = 20m }] };
+    var web = new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web);
+    System.Text.Json.JsonSerializer.Serialize(leg.ToRes().Slices, web).Should().Contain("\"amount\":5").And.Contain("\"topUpAmount\":20");
+    System.Text.Json.JsonSerializer.Serialize(Leg(null).ToRes().Slices, web).Should().Contain("\"topUpAmount\":null");
+  }
+
+  [Fact]
   public void A_PayNow_leg_has_no_card_label()
   {
     var res = (Leg("googlepay") with { Rail = WithdrawalLegRail.PayNow, Card = null }).ToRes();

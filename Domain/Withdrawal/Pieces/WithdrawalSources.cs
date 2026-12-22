@@ -75,6 +75,28 @@ public static class WithdrawalSources
   // that payment.
   public static readonly IReadOnlySet<string> WalletMethods = new HashSet<string>(StringComparer.Ordinal) { "googlepay", "applepay" };
 
+  // the phone wallet of a Payments.Method value; null for a plain card or any other method
+  public static string? MethodVia(string? method) =>
+    method?.Trim().ToLowerInvariant() is { } m && WalletMethods.Contains(m) ? m : null;
+
+  // Read-only label for the admin card-refund preview: is a funding payment a CARD payment (plain card,
+  // Google Pay or Apple Pay over a card)? "card" / "pay_now" / "unknown" (no method stored, or any other
+  // method). Display only: the refund planner does not read it.
+  public const string PaymentSourceCard = "card";
+  public const string PaymentSourcePayNow = "pay_now";
+  public const string PaymentSourceUnknown = "unknown";
+
+  public static string PaymentSourceOf(string? method)
+  {
+    if (MethodVia(method) != null) return PaymentSourceCard;
+    return Domain.Wallet.Lots.PaymentSource.FromMethod(method?.Trim()).Source switch
+    {
+      Domain.Wallet.Lots.LotSource.Card => PaymentSourceCard,
+      Domain.Wallet.Lots.LotSource.PayNow => PaymentSourcePayNow,
+      _ => PaymentSourceUnknown,
+    };
+  }
+
   public const string WalletKeyPrefix = "wallet:";
 
   // "Back to card" (additive, after contract v2.0): ONE choice over the card part of EVERY card
@@ -89,8 +111,7 @@ public static class WithdrawalSources
   // Plain cards are NEVER merged across fingerprints.
   public static string CardKey(string? fingerprint, string? brand, string? last4, string intentId, string? method = null)
   {
-    var m = method?.Trim().ToLowerInvariant();
-    if (m != null && WalletMethods.Contains(m))
+    if (MethodVia(method) is { } m)
       return string.IsNullOrWhiteSpace(brand) ? $"{WalletKeyPrefix}{m}" : $"{WalletKeyPrefix}{m}:{brand.Trim().ToLowerInvariant()}";
     if (!string.IsNullOrWhiteSpace(fingerprint)) return $"card:{fingerprint.Trim()}";
     if (!string.IsNullOrWhiteSpace(brand) && !string.IsNullOrWhiteSpace(last4))

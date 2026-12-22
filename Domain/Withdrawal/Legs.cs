@@ -25,8 +25,11 @@ public record WithdrawalSyncDiff(Guid LotId, string Field, decimal Before, decim
 
 // Relational slices retain the exact funding lineage and the fee allocation.
 // Neither later rail-policy changes nor FIFO may choose different money.
+// TopUpAmount is read-only display data (the whole top-up this slice was cut from: its lot's original amount);
+// null when the slice has no payment behind it, or when the read did not load the lot. Never persisted.
 public record WithdrawalLegSlice(Guid LotId, decimal Amount, decimal Fee, LotSource Source,
-  DateTime PieceCreatedAt, Guid? PaymentId = null, string? PaymentIntentId = null);
+  DateTime PieceCreatedAt, Guid? PaymentId = null, string? PaymentIntentId = null,
+  decimal? TopUpAmount = null);
 
 public record WithdrawalLeg
 {

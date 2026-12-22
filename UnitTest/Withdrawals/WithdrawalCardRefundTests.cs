@@ -102,7 +102,7 @@ public class WithdrawalCardRefundTests
   }
 
   private static Harness Make(Withdrawal? withdrawal, decimal? minimum = null, decimal? usable = null,
-    IWithdrawalSettlementEffects? effects = null)
+    IWithdrawalSettlementEffects? effects = null, IFeeCalculator? fees = null)
   {
     // usable: the wallet's whole usable balance (the legacy minimum is waived for exactly that amount)
     if (usable != null && withdrawal != null)
@@ -120,7 +120,7 @@ public class WithdrawalCardRefundTests
       new TransactionGenerator(),
       new FakeWithdrawalStorage(),
       new PassThroughTransactionManager(),
-      new FourPercentFeeCalculator(),
+      fees ?? new FourPercentFeeCalculator(),
       payNowGateway,
       refunds,
       gateway,
@@ -289,6 +289,114 @@ public class WithdrawalCardRefundTests
 
     pool.IsSuccess().Should().BeTrue();
     pool.SuccessOrDefault().Should().Be(40m + 50m);
+  }
+
+  // ---- Preview (read-only; the real-Postgres side is CardRefundPreviewLiveTests) ----
+
+  // The legacy pool takes any SUCCEEDED Airwallex payment, so a planned "card refund" can sit on a PayNow top-up:
+  // the preview says which payments are card payments. Display only: the plan itself is unchanged.
+  [Fact]
+  public async Task Preview_labels_each_planned_refund_by_how_its_payment_was_made()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    var h = Make(w);
+    // six payments of 16 = the net of 96, oldest first
+    h.Refunds.FundingPayments =
+    [
+      Payment(16m, 80, "int_paynow") with { Method = "pay_now" },
+      Payment(16m, 70, "int_gpay") with { Method = "googlepay", CardBrand = "visa", CardLast4 = "2267" },
+      Payment(16m, 60, "int_apay") with { Method = "applepay", CardBrand = "visa", CardLast4 = "1111" },
+      Payment(16m, 50, "int_card") with { Method = "card", CardBrand = "visa", CardLast4 = "4242" },
+      Payment(16m, 40, "int_none"),
+      Payment(16m, 30, "int_odd") with { Method = "bank_transfer" },
+    ];
+
+    var preview = (await h.Service.PreviewCardRefund(w.Principal.Id)).Get();
+
+    var res = App.Modules.Withdrawals.API.V1.CardRefundPreviewMapper.ToRes(preview);
+    res.Fragments.Select(f => (f.Source, f.Via)).Should().Equal(
+      ("pay_now", null), ("card", "googlepay"), ("card", "applepay"), ("card", null), ("unknown", null), ("unknown", null));
+    h.Gateway.Requests.Should().BeEmpty();
+    h.Refunds.Fragments.Should().BeEmpty();
+  }
+
+  // A flat fee at or above the amount leaves nothing to pay out: Approve refuses, and the preview says the same, before
+  // anything is claimed, planned, written or sent. (Existing fakes charge 4%, so this branch had no test.)
+  [Theory]
+  [InlineData(100)] // fee == amount
+  [InlineData(150)] // fee > amount
+  public async Task A_flat_fee_at_or_above_the_amount_is_refused_alike_by_approve_and_the_preview(int flatFee)
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    var h = Make(w, fees: new FlatFeeCalculator(flatFee));
+    h.Refunds.FundingPayments = [Payment(200m, 10, "int_A")];
+
+    var preview = (await h.Service.PreviewCardRefund(w.Principal.Id)).FailureOrDefault();
+    var approve = (await h.Service.Approve(w.Principal.Id)).FailureOrDefault();
+
+    var p = preview.Should().BeOfType<InvalidWithdrawalOperationException>().Subject;
+    var a = approve.Should().BeOfType<InvalidWithdrawalOperationException>().Subject;
+    a.Message.Should().Be(p.Message).And.Contain("equals or exceeds the withdrawal amount");
+    h.Repo.StatusWrites.Should().BeEmpty("the row stays Pending");
+    h.Refunds.Fragments.Should().BeEmpty();
+    h.Gateway.Requests.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task Preview_shows_the_plan_approve_then_sends_and_changes_nothing()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    var h = Make(w);
+    h.Refunds.FundingPayments =
+    [
+      Payment(100m, 5, "int_new"),
+      Payment(50m, 90, "int_old") with { Method = "googlepay", CardBrand = "visa", CardLast4 = "2267" },
+    ];
+
+    var preview = (await h.Service.PreviewCardRefund(w.Principal.Id)).Get();
+
+    (preview.Gross, preview.Fee, preview.Net).Should().Be((Amount, Fee, Net));
+    preview.Fragments.Select(f => (f.Payment.PaymentIntentId, f.Amount)).Should().Equal(("int_old", 50m), ("int_new", 46m));
+    var res = App.Modules.Withdrawals.API.V1.CardRefundPreviewMapper.ToRes(preview);
+    res.Fragments.Select(f => (f.Card?.Brand, f.Card?.Last4, f.Via)).Should().Equal(("visa", "2267", "googlepay"), (null, null, null));
+    h.Gateway.Requests.Should().BeEmpty();
+    h.Repo.StatusWrites.Should().BeEmpty();
+    h.Refunds.Fragments.Should().BeEmpty();
+
+    (await h.Service.Approve(w.Principal.Id)).IsSuccess().Should().BeTrue();
+    h.Gateway.Requests.Select(r => (r.PaymentIntentId, r.Amount)).Should().Equal(preview.Fragments.Select(f => (f.Payment.PaymentIntentId, f.Amount)));
+  }
+
+  [Theory]
+  [InlineData(WithdrawStatus.Processing, WithdrawalMethod.CardRefund, WithdrawalFlow.Legacy)]
+  [InlineData(WithdrawStatus.Completed, WithdrawalMethod.CardRefund, WithdrawalFlow.Legacy)]
+  [InlineData(WithdrawStatus.RequireManualIntervention, WithdrawalMethod.CardRefund, WithdrawalFlow.Legacy)]
+  [InlineData(WithdrawStatus.Pending, WithdrawalMethod.PayNow, WithdrawalFlow.Legacy)]
+  [InlineData(WithdrawStatus.Pending, WithdrawalMethod.Pieces, WithdrawalFlow.Pieces)]
+  public async Task Preview_refuses_anything_but_a_pending_legacy_card_refund(WithdrawStatus status, WithdrawalMethod method, WithdrawalFlow flow)
+  {
+    var w = WithdrawalWith(status, method);
+    w = w with { Principal = w.Principal with { Flow = flow } };
+    var h = Make(w);
+    h.Refunds.FundingPayments = [Payment(200m, 10)];
+
+    var result = await h.Service.PreviewCardRefund(w.Principal.Id);
+
+    result.FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>()
+      .Which.Operation.Should().Be(WithdrawalOperations.PreviewCardRefund);
+    h.Gateway.ListedIntents.Should().BeEmpty("refused before the gateway is asked anything");
+  }
+
+  [Fact]
+  public async Task Preview_reports_a_silent_gateway_instead_of_a_guessed_plan()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    var h = Make(w);
+    h.Refunds.FundingPayments = [Payment(200m, 10)];
+    h.Gateway.ListFailing = true;
+
+    (await h.Service.PreviewCardRefund(w.Principal.Id)).FailureOrDefault().Should().BeOfType<RefundGatewayUnavailableException>();
+    h.Repo.StatusWrites.Should().BeEmpty();
   }
 
   // ---- Create (pool pre-check) ----
@@ -1742,6 +1850,14 @@ public class WithdrawalCardRefundTests
   private sealed class PassThroughTransactionManager : ITransactionManager
   {
     public Task<Result<T>> Start<T>(Func<Task<Result<T>>> func) => func();
+  }
+
+  private sealed class FlatFeeCalculator(decimal flat) : IFeeCalculator
+  {
+    public Task<Result<FeeSpec>> Current(FeeType type) =>
+      Task.FromResult<Result<FeeSpec>>(new FeeSpec { Percentage = 0m, FlatAmount = flat });
+
+    public Task<Result<decimal>> Compute(FeeType type, decimal amount) => Task.FromResult<Result<decimal>>(flat);
   }
 
   private sealed class FourPercentFeeCalculator : IFeeCalculator

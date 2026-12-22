@@ -119,7 +119,8 @@ public record WithdrawalRes(
 }
 
 public record WithdrawalSyncDiffRes(Guid LotId, string Field, decimal Before, decimal After);
-public record WithdrawalLegSliceRes(Guid LotId, decimal Amount, string Source, DateTime PieceCreatedAt);
+// topUpAmount (additive): the whole top-up this slice was cut from; null when no payment is behind it
+public record WithdrawalLegSliceRes(Guid LotId, decimal Amount, string Source, DateTime PieceCreatedAt, decimal? TopUpAmount = null);
 public record WithdrawalLegRes(Guid Id, string Rail, string Status, bool AbsorbedByFee,
   decimal Gross, decimal Fee, decimal Net, bool Verified, PieceCardRes? Card,
   IReadOnlyList<WithdrawalLegSliceRes> Slices, WithdrawalRefundRes? Refund,

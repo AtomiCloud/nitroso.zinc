@@ -73,6 +73,7 @@ public class RolePolicyMatrixTests
     "GET api/v1/Booking/analysis/boosts",
     "POST api/v1/Booking/ktmb-cost",
     "POST api/v1/Withdrawal/{id:guid}/reject",
+    "GET api/v1/admin/withdrawals/{id:guid}/card-refund-preview",
   ];
 
   private static IEnumerable<(string Route, string? Policy)> Routes()

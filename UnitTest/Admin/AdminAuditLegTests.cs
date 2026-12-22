@@ -45,6 +45,56 @@ public class AdminAuditLegTests
   }
 
   [Fact]
+  public async Task Approve_details_say_which_payment_and_top_up_each_leg_pays_without_last4_and_keep_the_legs_string_unchanged()
+  {
+    var w = new LegWorld(x => x.Card(1, 20, ageDays: 3, last4: "0008").Card(2, 10, ageDays: 2, brand: "mastercard", last4: "2267", method: "googlepay").PayNow(3, 20));
+    var p = await w.Create(LegWorld.Picks((1, 20), (2, 10), (3, 20)));
+
+    await w.Ok(w.Approve(p.Id));
+
+    var legs = w.Now_(p.Id).Legs.OrderBy(l => l.LegNo).ToArray();
+    var details = w.Audit.Entries.Single().Details;
+    details["legs"].Should().Be(string.Join(";", legs.Select(l =>
+      $"{l.Id}:{l.LegNo}:{l.Rail}:{AdminAuditEntry.Money(l.Gross)}:{AdminAuditEntry.Money(l.Net)}:{l.Attempt}")), "argon parses these six fields");
+
+    var entries = details["legDetail"]!.Split(';').Select(e => e.Split('|')).ToArray();
+    entries.Should().HaveCount(3).And.AllSatisfy(e => e.Should().HaveCount(8));
+    entries.Select(e => (e[0], e[1], e[2], e[3])).Should().Equal(
+      ("1", "Card", "visa", legs[0].Slices.Single().PaymentId!.Value.ToString()),
+      ("2", "Card", "mastercard", legs[1].Slices.Single().PaymentId!.Value.ToString()),
+      ("3", "PayNow", "", ""));
+    entries.Should().NotContain(e => e.Contains("0008") || e.Contains("2267"), "the card's last4 is never stored in the trail");
+    entries.Zip(legs).Should().AllSatisfy(x =>
+    {
+      x.First[4].Should().Be(x.Second.Slices.Min(s => s.PieceCreatedAt).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"));
+      x.First[5..].Should().Equal(AdminAuditEntry.Money(x.Second.Gross), AdminAuditEntry.Money(x.Second.Fee), AdminAuditEntry.Money(x.Second.Net));
+    });
+    details.Values.Should().NotContain(v => v != null && (v.Contains("TAN") || v.Contains("91234567")));
+  }
+
+  [Fact]
+  public void The_leg_detail_encoding_is_eight_fields_whatever_the_card_brand_says()
+  {
+    var at = new DateTime(2026, 12, 19, 3, 0, 0, 750, DateTimeKind.Utc);
+    var lot = new WithdrawalLegSlice(Guid.NewGuid(), 20m, 0.5m, Domain.Wallet.Lots.LotSource.Card, at, Guid.Parse("abcdef01-2345-6789-abcd-ef0123456789"), "int_x");
+    var card = new WithdrawalLeg
+    {
+      Id = Guid.NewGuid(), WithdrawalId = Guid.NewGuid(), LegNo = 1, Rail = WithdrawalLegRail.Card, Gross = 20m, Fee = 0.5m, Net = 19.5m,
+      Card = new Domain.Withdrawal.Pieces.PieceCard("visa", "4242"), Slices = [lot],
+    };
+    var payNow = card with
+    {
+      LegNo = 2, Rail = WithdrawalLegRail.PayNow, PayNowFullName = "TAN AH KOW", PayNowPhone = "+65-91234567",
+      Slices = [lot with { PieceCreatedAt = at.AddDays(2) }, lot with { PieceCreatedAt = at.AddDays(1) }],
+    };
+
+    AdminAuditPass.LegDetail([card, payNow]).Should().Be(
+      "1|Card|visa|abcdef01-2345-6789-abcd-ef0123456789|2026-12-19T03:00:00Z|20.00|0.50|19.50;2|PayNow|||2026-12-20T03:00:00Z|20.00|0.50|19.50");
+    AdminAuditPass.LegDetail([card with { Card = new("a|b;c", null), Slices = [] }])
+      .Should().Be("1|Card|a b c|||20.00|0.50|19.50");
+  }
+
+  [Fact]
   public async Task Reject_writes_one_entry_with_its_ledger_and_a_failed_audit_write_rolls_the_reject_back()
   {
     var w = new LegWorld(x => x.PayNow(1, 30));

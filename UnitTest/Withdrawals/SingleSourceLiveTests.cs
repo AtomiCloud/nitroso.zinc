@@ -31,6 +31,26 @@ public class SingleSourceLiveTests(WalletPiecesLivePostgres postgres)
     (await kit.Books(wallet)).Rows.Where(t => t.TransactionType == (short)type).Sum(t => t.Amount);
 
   [LocalPostgresFact]
+  public async Task The_single_read_carries_each_slices_whole_top_up_and_the_approve_audit_names_card_and_top_up()
+  {
+    var rig = await NewRig();
+    await rig.Card(20);
+    await rig.Card(30);
+    var p = await rig.CreateSource(Visa, 40m);
+
+    var legs = (await rig.Read(p.Id)).Legs;
+    legs.Select(l => (l.Slices.Single().Amount, l.Slices.Single().TopUpAmount)).Should().Equal((20m, 20m), (20m, 30m));
+
+    await rig.ApproveOk(p.Id);
+    await using var db = pg.Context();
+    var row = (await UnitTest.Admin.AdminAuditKit.Rows(db, q => q.Where(x => x.WithdrawalId == p.Id))).Single();
+    var stored = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string?>>(row.Details)!;
+    stored["legDetail"].Should().Be(Domain.Audit.AdminAuditPass.LegDetail(legs))
+      .And.MatchRegex(@"^1\|Card\|visa\|[0-9a-f-]{36}\|\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\|20\.00\|");
+    stored["legDetail"]!.Split(';').SelectMany(e => e.Split('|')).Should().NotContain("4242", "last4 is never stored in the trail");
+  }
+
+  [LocalPostgresFact]
   public async Task Card_source_create_persists_the_source_and_reserves_oldest_first()
   {
     var rig = await NewRig();

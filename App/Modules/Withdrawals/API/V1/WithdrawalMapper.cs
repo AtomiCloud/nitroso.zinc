@@ -108,7 +108,8 @@ public static class WithdrawalMapper
       WithdrawalPiecesMapper.Money(leg.Gross), WithdrawalPiecesMapper.Money(leg.Fee), WithdrawalPiecesMapper.Money(leg.Net),
       leg.Verified, leg.Rail != WithdrawalLegRail.Card || leg.Card == null ? null
         : new PieceCardRes(leg.Card.Brand, via != null && !includePayoutDiagnostics ? null : leg.Card.Last4),
-      leg.Slices.Select(s => new WithdrawalLegSliceRes(s.LotId, WithdrawalPiecesMapper.Money(s.Amount), s.Source.ToString(), s.PieceCreatedAt)).ToArray(),
+      leg.Slices.Select(s => new WithdrawalLegSliceRes(s.LotId, WithdrawalPiecesMapper.Money(s.Amount), s.Source.ToString(), s.PieceCreatedAt,
+        s.TopUpAmount is { } topUp ? WithdrawalPiecesMapper.Money(topUp) : null)).ToArray(),
       leg.Rail == WithdrawalLegRail.Card ? leg.Refund?.ToRes(includePayoutDiagnostics) : null,
       leg.Rail == WithdrawalLegRail.PayNow && leg.Payout is { } payout
         ? payout.ToRes(includePayoutDiagnostics) with { DefinitivelyFailed = leg.DefinitivelyFailed } : null,

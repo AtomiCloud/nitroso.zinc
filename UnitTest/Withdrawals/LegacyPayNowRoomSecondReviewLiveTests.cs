@@ -136,6 +136,25 @@ public partial class LegacyWithdrawalLiveTests
     (await rig.CreatePayNow(20)).IsSuccess().Should().BeTrue();
   }
 
+  // CodeRabbit on the second-review commit: the fee of a finished card refund is phantom capacity only while its source payment
+  // is still in the pool; once that payment aged out of the window the fee must not shrink the capacity of NEWER card payments
+  [LocalPostgresFact]
+  public async Task N2_the_fee_of_a_finished_card_refund_counts_only_while_its_source_payment_is_in_the_pool()
+  {
+    var rig = await NewRig();
+    var old = await rig.Topup(100, "card");
+    var card = await rig.CreateCard(100); // net 97.50, fee 2.50
+    rig.Settings = rig.Settings with { PayNowMode = PayNowMode.FallbackOnly };
+    rig.UseListing();
+    Rig.Ok(await rig.Run(s => s.Approve(card.Id)));
+    await rig.Execute($"UPDATE \"Withdrawals\" SET \"Status\" = {(byte)WithdrawStatus.Completed}, \"CompletedAt\" = {DateTime.UtcNow} WHERE \"Id\" = {card.Id}");
+    await rig.Backdate(old, 190); // the source payment left the 180 day window
+    await rig.Topup(100, "card");
+
+    (await rig.RunAny(s => s.PayNowRoom(rig.User))).Get().Should().Be(0m, "the new card payment can take all of its 100");
+    RefusedByRoom(await rig.CreatePayNow(2.5m));
+  }
+
   // N3: GET refundable asks the gateway ONCE per card top-up, not twice
   [LocalPostgresFact]
   public async Task N3_the_pool_and_the_paynow_room_come_from_one_gateway_read_per_card_topup()

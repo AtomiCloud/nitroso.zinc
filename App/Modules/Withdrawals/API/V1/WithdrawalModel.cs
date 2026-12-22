@@ -153,7 +153,8 @@ public record LegNoteReq(string? Note);
 // withdrawals already carry. Not part of Pool (the card rail will not retry it).
 // PayNowRoom: the exact room a classic PayNow request is checked against at create (0 when none): FallbackOnly = money the
 // cards cannot take, Enabled = usable money that is not promotional credit, Disabled = 0. Money a card refused
-// (RefundRejectedByCard) is always PayNow-able on top, so a form may allow max(PayNowRoom, RefundRejectedByCard).
+// (RefundRejectedByCard) is PayNow-able on top in Enabled and FallbackOnly, so a form may allow max(PayNowRoom, RefundRejectedByCard);
+// in Disabled, Create rejects every classic PayNow withdrawal, so a form must offer no PayNow amount.
 public record RefundablePoolRes(decimal Pool, int WindowDays, decimal RefundRejectedByCard = 0m, decimal PayNowRoom = 0m);
 
 // Historic-refund reconciliation window (owner-only). Dates are inclusive

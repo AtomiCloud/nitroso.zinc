@@ -300,6 +300,9 @@ public record WithdrawalCandidate
   // fragments already attached, so an amount-coverage score never double-counts
   // evidence a previous reconciliation run wrote
   public required decimal AttachedRefundTotal { get; init; }
+
+  // the non-failed fragments by payment: which payments the refund's money went back to (empty when none is attached)
+  public IReadOnlyList<(Guid PaymentId, decimal Amount)> FragmentsByPayment { get; init; } = [];
 }
 
 // A funding payment still inside the refund window, and how much of its

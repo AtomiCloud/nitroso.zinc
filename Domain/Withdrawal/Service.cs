@@ -386,7 +386,9 @@ public class WithdrawalService(
       payments.Where(p => p.CreatedAt >= now.AddDays(-refundWindowDays)).ToList());
     if (poolR.IsFailure())
       return poolR.FailureOrDefault();
-    var pool = poolR.SuccessOrDefault().Sum(x => x.Refundable);
+    var pooled = poolR.SuccessOrDefault().ToList();
+    var pool = pooled.Sum(x => x.Refundable);
+    var pooledIds = pooled.Select(p => p.PaymentId).ToHashSet();
 
     var readR = await roomReader.Read(walletId, withdrawalId, cardWindow, now);
     if (readR.IsFailure())
@@ -418,7 +420,7 @@ public class WithdrawalService(
       if (c.Status is WithdrawStatus.Pending or WithdrawStatus.Processing or WithdrawStatus.RequireManualIntervention)
         cardRefundHeld += Math.Max(0m, c.Amount - c.AttachedRefundTotal);
       else if (c.Status == WithdrawStatus.Completed && (c.CompletedAt ?? c.CreatedAt) >= windowStart)
-        cardRefundHeld += Math.Max(0m, c.Fee ?? 0m);
+        cardRefundHeld += FeeOnPooledPayments(c, pooledIds);
     }
 
     var cash = LegacyPromoRule.MaxNewReserve(funding) + addBack;
@@ -453,6 +455,19 @@ public class WithdrawalService(
     if (roomR.IsFailure())
       return roomR.FailureOrDefault();
     return roomR.SuccessOrDefault().Room;
+  }
+
+  // The part of a finished card refund's fee that belongs to payments still in the pool: the phantom capacity the fee
+  // left behind exists only there (a payment that aged out of the window is not in the pool, so its fee must not shrink the
+  // capacity of newer card payments). Pro rata to what the fragments took from each payment; a refund with no fragment
+  // on record has no known source, so it counts nothing (the safe direction: the room stays smaller).
+  private static decimal FeeOnPooledPayments(WithdrawalCandidate c, HashSet<Guid> pooledIds)
+  {
+    var fee = Math.Max(0m, c.Fee ?? 0m);
+    var total = c.FragmentsByPayment.Sum(f => f.Amount);
+    if (fee == 0m || total <= 0m)
+      return 0m;
+    return fee * c.FragmentsByPayment.Where(f => pooledIds.Contains(f.PaymentId)).Sum(f => f.Amount) / total;
   }
 
   // GET Withdrawal/refundable/{userId}: the pool and the PayNow room from ONE computation (the pool reads the gateway

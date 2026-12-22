@@ -130,8 +130,8 @@ public class PiecesD1BackfillLiveTests(WalletPiecesLivePostgres postgres) : ICla
     // W6: like W1 but its bookings are gone from the Bookings table: nothing to link with, still refused
     var w6 = await D1Seed.TwoSeatsOneCancelled(db, 306, withBookings: false);
 
-    // --- the read-only count: before (the previous release's replay, which has D1 already: the twins
-    // rule changes none of these) vs after, and it writes nothing
+    // --- the read-only count: before (the previous release's replay, which has D1 already: the proof
+    // pass changes none of these) vs after, and it writes nothing
     var count = await new WalletPiecesConversionCount(postgres.Context()).Run(pageSize: 4);
     count.Wallets.Should().Be(6);
     count.Before.Convertible.Wallets.Should().Be(4);
@@ -141,6 +141,7 @@ public class PiecesD1BackfillLiveTests(WalletPiecesLivePostgres postgres) : ICla
     count.NewlyConvertible.Wallets.Should().Be(0);
     count.ConvertibleViaIdentical.Wallets.Should().Be(0);
     count.NewlyRefused.Wallets.Should().Be(0);
+    count.AcceptedDiffers.Wallets.Should().Be(0);
     count.ConvertibleViaInterchangeable.Wallets.Should().Be(1);
     count.After.RefusedByReason.Keys.Should().BeEquivalentTo(
       ["mismatch: usable", "lineage: Ambiguous booking key and amount"]);

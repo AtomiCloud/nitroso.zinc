@@ -29,16 +29,21 @@ public record WalletPiecesConversionReport
 {
   public int Wallets { get; init; }
   public ConversionBucket AlreadyHasLots { get; init; } = new();
-  // the replay of the previous release (D1 rules, no twins rule) and the replay as it is now
+  // the replay of an earlier release (by default the previous one: no proof pass) and the replay as it is now
   public ConversionSide Before { get; init; } = new();
   public ConversionSide After { get; init; } = new();
   public ConversionBucket NewlyConvertible { get; init; } = new();
   // must stay empty: a new rule never refuses a wallet the previous replay accepted
   public ConversionBucket NewlyRefused { get; init; } = new();
-  // now: wallets that convert thanks to an interchangeable (FIFO), outcome-linked or twins match
+  // must stay empty: wallets the earlier replay accepts whose lots, movements or links are now different
+  public ConversionBucket AcceptedDiffers { get; init; } = new();
+  // now: wallets that convert thanks to an interchangeable (FIFO), outcome-linked or twins match, or to
+  // the proof pass (ProvenBy: by which of its rules; a wallet can use several)
   public ConversionBucket ConvertibleViaInterchangeable { get; init; } = new();
   public ConversionBucket ConvertibleViaOutcome { get; init; } = new();
   public ConversionBucket ConvertibleViaIdentical { get; init; } = new();
+  public ConversionBucket ConvertibleViaProofs { get; init; } = new();
+  public SortedDictionary<string, ConversionBucket> ProvenBy { get; init; } = new(StringComparer.Ordinal);
   // newly convertible wallets a money operation already marked PiecesBroken (they need the backfill's
   // ReactivateBroken), and those with a withdrawal not final yet (ReactivateBroken waits for it)
   public ConversionBucket NewlyConvertibleBroken { get; init; } = new();
@@ -59,8 +64,8 @@ public record ShapeOutcome
   public ConversionBucket NowConvertible { get; init; } = new();
 }
 
-// How many wallets the pieces backfill would activate with the previous release's replay (before) and
-// with this one (after).
+// How many wallets the pieces backfill would activate with an earlier release's replay (before) and with
+// this one (after).
 // READ-ONLY by construction: every page runs in its own REPEATABLE READ transaction that first sets
 // itself READ ONLY (any write would fail in PostgreSQL) and is always rolled back. Nothing tracked,
 // nothing saved. Prints counts and money totals only: no ids, names or ledger text (reasons are the
@@ -71,8 +76,9 @@ public class WalletPiecesConversionCount(MainDbContext db)
 
   // replayAll: also replay the wallets that already have pieces, from their ledger, as if they had none
   // (only to compare the two replays over every wallet; such a wallet's real pieces are never touched)
+  // earlier: which release's rules the "before" column replays with
   public async Task<WalletPiecesConversionReport> Run(int pageSize = 200, Action<string>? progress = null, CancellationToken ct = default,
-    bool replayAll = false)
+    bool replayAll = false, ReplayRules earlier = ReplayRules.Twins)
   {
     db.ChangeTracker.QueryTrackingBehavior = QueryTrackingBehavior.NoTracking;
     var report = new WalletPiecesConversionReport();
@@ -102,7 +108,7 @@ public class WalletPiecesConversionCount(MainDbContext db)
           // Build writes the inferred withdrawal identity onto the fetched rows: restore it between runs
           var original = input.Dated.Select(t => t.WithdrawalId).ToArray();
           void Restore() { for (var i = 0; i < original.Length; i++) input.Dated[i].WithdrawalId = original[i]; }
-          var beforeLoaded = WalletPiecesReplay.Build(input, identicalHoldings: false);
+          var beforeLoaded = WalletPiecesReplay.Build(input, earlier);
           var before = Classify(beforeLoaded, wallet);
           Restore();
           var afterLoaded = WalletPiecesReplay.Build(input);
@@ -124,12 +130,20 @@ public class WalletPiecesConversionCount(MainDbContext db)
               r = r with { TwinChoiceDiffers = r.TwinChoiceDiffers.Add(money) };
           }
           if (before == null && after != null) r = r with { NewlyRefused = r.NewlyRefused.Add(money) };
+          if (before == null && !SamePersisted(beforeLoaded.Replay, afterLoaded.Replay)) r = r with { AcceptedDiffers = r.AcceptedDiffers.Add(money) };
           if (after == null && afterLoaded.Replay.Issues.Any(i => i.Reason == LedgerReplay.InterchangeableReason))
             r = r with { ConvertibleViaInterchangeable = r.ConvertibleViaInterchangeable.Add(money) };
           else if (after == null && afterLoaded.Replay.Issues.Any(i => i.Reason == LedgerReplay.OutcomeReason))
             r = r with { ConvertibleViaOutcome = r.ConvertibleViaOutcome.Add(money) };
           if (after == null && afterLoaded.Replay.Issues.Any(i => i.Reason == LedgerReplay.IdenticalReason))
             r = r with { ConvertibleViaIdentical = r.ConvertibleViaIdentical.Add(money) };
+          if (after == null && afterLoaded.Replay.Proven)
+          {
+            var by = new SortedDictionary<string, ConversionBucket>(r.ProvenBy, StringComparer.Ordinal);
+            foreach (var reason in afterLoaded.Replay.Issues.Select(i => i.Reason).Distinct().Where(LedgerReplay.ProofReasons.Contains))
+              by[reason] = (by.TryGetValue(reason, out var b) ? b : new ConversionBucket()).Add(money);
+            r = r with { ConvertibleViaProofs = r.ConvertibleViaProofs.Add(money), ProvenBy = by };
+          }
           if (after != null && ShapeOf(afterLoaded) is { } shape)
           {
             var shapes = new SortedDictionary<string, ConversionBucket>(r.RefusedShapes, StringComparer.Ordinal);
@@ -169,10 +183,9 @@ public class WalletPiecesConversionCount(MainDbContext db)
     static string Clean(string reason) => Masked.Replace(reason.Split(';')[0], "#");
     if (loaded.MetadataIssues.Count > 0) return "metadata: " + Clean(loaded.MetadataIssues[0].Reason);
     if (!loaded.Replay.Succeeded) return "replay failed: " + Clean(loaded.Replay.Issues.LastOrDefault()?.Reason ?? "unknown");
-    var blocking = loaded.Replay.Issues.FirstOrDefault(i => i.Reason.StartsWith("Ambiguous", StringComparison.Ordinal)
-      || i.Reason.StartsWith("Amount-only", StringComparison.Ordinal));
+    var blocking = loaded.Replay.Issues.FirstOrDefault(LedgerReplay.Refuses);
     if (blocking != null) return "lineage: " + Clean(blocking.Reason);
-    if (hydration && !WalletPiecesReplay.HydrationAgrees(loaded)) return "lineage: twins read back differently by the live hydrator";
+    if (hydration && !WalletPiecesReplay.HydrationAgrees(loaded)) return "lineage: read back differently by the live hydrator";
     var state = loaded.Replay.State.Balance;
     if (LotEngine.Matches(loaded.Replay.State, wallet.ToRecord())) return null;
     var parts = new List<string>();

@@ -207,6 +207,10 @@ public static class DomainServices
 
     s.AddScoped<IWithdrawalExporter, WithdrawalExporter>().AutoTrace<IWithdrawalExporter>();
 
+    // the admin withdrawals list (one call, fixed number of SQL commands)
+    s.AddScoped<IAdminWithdrawalListReader, AdminWithdrawalListReader>()
+      .AutoTrace<IAdminWithdrawalListReader>();
+
     s.AddScoped<IFeeCalculator, FeeCalculator>().AutoTrace<IFeeCalculator>();
 
     s.AddScoped<IFeeRepository, FeeRepository>().AutoTrace<IFeeRepository>();

@@ -57,7 +57,7 @@ public record AdminListPlannedCardRes(
 public record AdminListDeadlineRes(DateTime At, int DaysLeft, bool Urgent, bool Closed, int WindowDays, string Basis);
 
 public record AdminWithdrawalListRowRes(
-  // exactly what GET Withdrawal returns per row today (payout diagnostics included): status, record, payout, payee, flow ...
+  // the same shape as GET Withdrawal per row (status, record, payout, payee, flow ...) EXCEPT the images: the list does not run the image enricher, so complete.receipt is the raw storage key and payoutReceipt.url is null
   WithdrawalPrincipalRes Principal,
   AdminListUserRes User,
   Guid WalletId,

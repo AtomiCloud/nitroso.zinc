@@ -3,10 +3,14 @@ using System.Text.Json;
 using App.Modules.Withdrawals.API.V1;
 using App.Modules.Withdrawals.Data;
 using App.StartUp.Registry;
+using CSharp_Result;
+using Domain;
+using FluentValidation;
 using Domain.Withdrawal;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using UnitTest.Wallets;
 
@@ -17,6 +21,12 @@ namespace UnitTest.Withdrawals;
 public class AdminWithdrawalListLiveTests(WalletPiecesLivePostgres postgres)
   : WithdrawalLegLiveBase(postgres), IClassFixture<WalletPiecesLivePostgres>
 {
+  internal sealed class NoFee(decimal fee = 0m) : IFeeCalculator
+  {
+    public Task<Result<FeeSpec>> Current(FeeType type) => Task.FromResult<Result<FeeSpec>>(new FeeSpec { Percentage = 0m, FlatAmount = fee });
+    public Task<Result<decimal>> Compute(FeeType type, decimal amount) => Task.FromResult<Result<decimal>>(fee);
+  }
+
   private sealed class Commands : ILoggerProvider, ILogger
   {
     public List<string> Sql { get; } = [];
@@ -35,7 +45,7 @@ public class AdminWithdrawalListLiveTests(WalletPiecesLivePostgres postgres)
     using var commands = new Commands();
     using var logging = LoggerFactory.Create(b => b.AddProvider(commands));
     await using var db = pg.Context(logging);
-    var page = await new AdminWithdrawalListReader(db).List(search, text, 180, CancellationToken.None);
+    var page = await new AdminWithdrawalListReader(db, new NoFee()).List(search, text, 180, CancellationToken.None);
     return (page, commands.Sql.Count);
   }
 
@@ -205,5 +215,112 @@ public class AdminWithdrawalListLiveTests(WalletPiecesLivePostgres postgres)
     sw.ElapsedMilliseconds.Should().BeLessThan(500, "read + map + serialise 50 rows; measured on a throwaway local PG");
     var file = Environment.GetEnvironmentVariable("ZINC_LIST_PERF_OUT");
     if (file != null) await File.AppendAllTextAsync(file, $"rows=50 legs=100 commands={commands} ms={sw.ElapsedMilliseconds} bytes={json.Length}\n");
+  }
+
+  // Z1: the REAL controller, built by the app's own container (AddDomainServices), answers the route. A lost registration
+  // is a 500 for every admin; this is the test that would have caught it.
+  [Fact]
+  public void The_reader_is_registered_in_the_container()
+  {
+    var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection();
+    App.Modules.DomainServices.AddDomainServices(services);
+    // AutoTrace wraps it, so the plain implementation type is not the descriptor to look for
+    services.Should().Contain(d => d.ServiceType == typeof(IAdminWithdrawalListReader));
+  }
+
+  [LocalPostgresFact]
+  public async Task The_real_controller_from_the_app_container_answers_50_rows_end_to_end()
+  {
+    var rig = await NewRig();
+    var funds = new List<LegLiveKit.Fund>();
+    for (var i = 0; i < 100; i++) funds.Add(await rig.Card(10));
+    for (var i = 0; i < 50; i++) await rig.Create((funds[2 * i], 10), (funds[2 * i + 1], 10));
+
+    var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection();
+    services.AddLogging();
+    services.AddOptions<App.StartUp.Options.WithdrawalOption>();
+    services.AddOptions<App.StartUp.Options.Auth.AuthOption>();
+    services.AddSingleton<App.StartUp.Services.Auth.IAuthHelper, App.StartUp.Services.Auth.AuthHelper>();
+    services.AddValidatorsFromAssemblyContaining<SearchWithdrawalQueryValidator>();
+    App.Modules.DomainServices.AddDomainServices(services);
+    services.AddScoped<App.StartUp.Database.MainDbContext>(_ => pg.Context());
+    await using var provider = services.BuildServiceProvider();
+
+    async Task<(AdminWithdrawalListRes Body, long Ms)> Call()
+    {
+      using var scope = provider.CreateScope();
+      var controller = Microsoft.Extensions.DependencyInjection.ActivatorUtilities.CreateInstance<AdminWithdrawalListController>(scope.ServiceProvider);
+      controller.ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext { HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext() };
+      var sw = System.Diagnostics.Stopwatch.StartNew();
+      var res = await controller.List(new AdminWithdrawalListQuery(null, rig.User, null, null, null, null, null, null, null, null, 50, 0));
+      var json = JsonSerializer.Serialize((res.Result as Microsoft.AspNetCore.Mvc.ObjectResult)?.Value, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+      sw.Stop();
+      return (JsonSerializer.Deserialize<AdminWithdrawalListRes>(json, new JsonSerializerOptions(JsonSerializerDefaults.Web))!, sw.ElapsedMilliseconds);
+    }
+
+    await Call(); // warm
+    var (body, ms) = await Call();
+    body.Rows.Should().HaveCount(50);
+    body.Total.Should().Be(50);
+    body.Rows.Sum(r => r.Legs.Count).Should().Be(100);
+    ms.Should().BeLessThan(500);
+    var file = Environment.GetEnvironmentVariable("ZINC_LIST_PERF_OUT");
+    if (file != null) await File.AppendAllTextAsync(file, $"controller-from-DI rows=50 legs=100 ms={ms}\n");
+  }
+
+  // Z2: a write between the page read and the include reads must not blank the legs of the rows behind it
+  [LocalPostgresFact]
+  public async Task A_row_that_enters_the_page_during_the_read_does_not_blank_the_other_rows()
+  {
+    var rig = await NewRig();
+    var f = new List<LegLiveKit.Fund>();
+    for (var i = 0; i < 4; i++) f.Add(await rig.Card(10));
+    var w = new List<Guid>();
+    for (var i = 0; i < 4; i++) w.Add((await rig.Create((f[i], 10))).Id);
+    for (var i = 0; i < 4; i++) await Exec($"UPDATE \"Withdrawals\" SET \"CreatedAt\" = {DateTime.UtcNow.AddDays(-(10 - i))} WHERE \"Id\" = {w[i]}");
+    await Exec($"UPDATE \"Withdrawals\" SET \"Status\" = {(byte)WithdrawStatus.Rejected} WHERE \"Id\" = {w[3]}");
+
+    var fired = false;
+    var sqls = 0;
+    var hook = new Interleave(sql =>
+    {
+      // after the 2nd command (count, then the page): the rejected row becomes Pending and the OLDEST of all
+      if (++sqls != 2 || fired) return;
+      fired = true;
+      Exec($"UPDATE \"Withdrawals\" SET \"Status\" = {(byte)WithdrawStatus.Pending}, \"CreatedAt\" = {DateTime.UtcNow.AddDays(-20)} WHERE \"Id\" = {w[3]}").GetAwaiter().GetResult();
+    });
+    using var logging = LoggerFactory.Create(b => b.AddProvider(hook));
+    await using var db = pg.Context(logging);
+    var page = await new AdminWithdrawalListReader(db, new NoFee()).List(For(rig.User, limit: 3), null, 180, CancellationToken.None);
+
+    fired.Should().BeTrue("the interleaving happened");
+    page.Rows.Should().HaveCount(3);
+    page.Rows.Should().OnlyContain(r => r.Withdrawal.Principal.Legs.Count == 1, "every row of the snapshot keeps its legs");
+    page.Rows.Select(r => r.Withdrawal.Principal.Id).Should().Equal(w[0], w[1], w[2]);
+  }
+
+  private sealed class Interleave(Action<string> on) : ILoggerProvider, ILogger
+  {
+    public ILogger CreateLogger(string categoryName) => this;
+    public bool IsEnabled(LogLevel level) => true;
+    public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+    public void Log<TState>(LogLevel level, EventId id, TState state, Exception? error, Func<TState, Exception?, string> formatter)
+    {
+      if (id == RelationalEventId.CommandExecuted) on(formatter(state, error));
+    }
+    public void Dispose() { }
+  }
+
+  // A4: "@alice", a NUL byte and a part of the withdrawal id
+  [LocalPostgresFact]
+  public async Task Search_takes_the_at_sign_a_part_of_the_id_and_survives_a_NUL_byte()
+  {
+    var rig = await NewRig();
+    var id = (await rig.Create((await rig.Card(20), 20))).Id;
+    (await List(new WithdrawalSearch { Limit = 50 }, "@" + rig.User)).Page.Total.Should().Be(1);
+    (await List(new WithdrawalSearch { Limit = 50 }, id.ToString()[..8])).Page.Rows.Single().Withdrawal.Principal.Id.Should().Be(id);
+    (await List(new WithdrawalSearch { Limit = 50 }, id.ToString()[9..23].ToUpperInvariant())).Page.Rows.Single().Withdrawal.Principal.Id.Should().Be(id);
+    (await List(For(rig.User), "ab\0cd")).Page.Total.Should().Be(0);
+    (await List(For(rig.User), "\0")).Page.Total.Should().Be(1, "only a NUL is an empty search");
   }
 }

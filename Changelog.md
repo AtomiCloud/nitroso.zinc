@@ -1,3 +1,19 @@
+## [1.110.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.109.0...v1.110.0) (2026-12-22)
+
+
+### ✨ Features ✨
+
+* **withdrawals:** attach the withdrawal receipt PDF to the email ([843f724](https://github.com/AtomiCloud/nitroso.zinc/commit/843f72420a943357b2256bb8243c2c83483cb31b))
+* **withdrawals:** one admin list call with legs, customer and deadline ([bd96953](https://github.com/AtomiCloud/nitroso.zinc/commit/bd969532ca8fbd7eae92fc54e24e785eed848ea8))
+
+
+### 🐛 Bug Fixes 🐛
+
+* **withdrawals:** admin list search finds a leg's payout confirmation ([f838622](https://github.com/AtomiCloud/nitroso.zinc/commit/f838622d917a3cd7ea6f65618492f5db5f295872)), closes [#149](https://github.com/AtomiCloud/nitroso.zinc/issues/149)
+* **withdrawals:** read the admin list fee once per call ([cae7a1b](https://github.com/AtomiCloud/nitroso.zinc/commit/cae7a1b41dc16c2fcf6ce1b580ab830ba81b99d8))
+* **withdrawals:** register the admin list reader, read one snapshot ([93c1614](https://github.com/AtomiCloud/nitroso.zinc/commit/93c1614e0124809756215d436371e7b97653b5cc))
+* **withdrawals:** render the receipt PDF in its own scope ([01b8e27](https://github.com/AtomiCloud/nitroso.zinc/commit/01b8e2767d427188f5652d9156da8d3a6bb42386))
+
 ## [1.109.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.108.0...v1.109.0) (2026-12-22)
 
 

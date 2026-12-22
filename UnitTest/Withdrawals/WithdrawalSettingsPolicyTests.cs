@@ -236,7 +236,7 @@ public class WithdrawalSettingsPolicyTests
 
     ShouldBeRejectedCreate(result, "fallback");
     h.Wallet.PrepareWithdrawCalls.Should().Be(0);
-    h.Refunds.PoolQueries.Should().Be(1, "the pool is computed exactly once");
+    h.Refunds.PoolQueries.Should().Be(2, "the pool is computed exactly once: one payments list before the gateway reads, one after the snapshot (F2 of the third review)");
   }
 
   [Fact]

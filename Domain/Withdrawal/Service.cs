@@ -388,12 +388,33 @@ public class WithdrawalService(
       return poolR.FailureOrDefault();
     var pooled = poolR.SuccessOrDefault().ToList();
     var pool = pooled.Sum(x => x.Refundable);
-    var pooledIds = pooled.Select(p => p.PaymentId).ToHashSet();
+    // The card payments INSIDE THE REFUND WINDOW, not only the ones with money left in the pool: a card refund that
+    // emptied an older top-up took that top-up's share of its fee with it, so that share must be subtracted too
+    // (third review F1). The fee is then subtracted once in full for refunds whose top-ups are all in the window.
+    var windowCardIds = payments
+      .Where(p => p.CreatedAt >= now.AddDays(-refundWindowDays) && Pieces.WithdrawalSources.IsCardRefundable(p.Method))
+      .Select(p => p.PaymentId).ToHashSet();
 
     var readR = await roomReader.Read(walletId, withdrawalId, cardWindow, now);
     if (readR.IsFailure())
       return readR.FailureOrDefault();
     var (funding, candidates, unknownHeld) = readR.SuccessOrDefault()!;
+
+    // F2 (third review): list the payments AGAIN after the snapshot. A card top-up credited during the gateway reads is in
+    // the wallet money just read but not in the pool, so it would count as PayNow-able money. Its captured amount joins
+    // the pool (nothing of it can have been refunded yet); the unknown-method fallback below uses the fresh list too.
+    var freshR = await refundRepo.ListFundingPayments(walletId, now - widest);
+    if (freshR.IsFailure())
+      return freshR.FailureOrDefault();
+    var seen = payments.Select(p => p.PaymentId).ToHashSet();
+    var arrived = freshR.SuccessOrDefault().Where(p => !seen.Contains(p.PaymentId)).ToList();
+    var arrivedCards = arrived
+      .Where(p => p.CreatedAt >= now.AddDays(-refundWindowDays) && Pieces.WithdrawalSources.IsCardRefundable(p.Method))
+      .ToList();
+    pool += arrivedCards.Sum(p => p.CapturedAmount);
+    foreach (var p in arrivedCards)
+      windowCardIds.Add(p.PaymentId);
+    payments = [.. payments, .. arrived];
 
     // Unknown-method money (no / unrecognised method) younger than the card rail may be card money, so it is not
     // PayNow-able yet. Only money STILL HELD counts (M2 of the #145 review): top-ups already spent or paid out must not
@@ -424,10 +445,10 @@ public class WithdrawalService(
         if (c.FragmentsByPayment.Count == 0)
           cardRefundHeld += Math.Max(0m, c.Amount - c.AttachedRefundTotal);
         else
-          cardRefundHeld += Math.Max(0m, c.Amount - Math.Max(0m, c.Fee ?? 0m) - c.AttachedRefundTotal) + FeeOnPooledPayments(c, pooledIds);
+          cardRefundHeld += Math.Max(0m, c.Amount - Math.Max(0m, c.Fee ?? 0m) - c.AttachedRefundTotal) + FeeOnWindowPayments(c, windowCardIds);
       }
       else if (c.Status == WithdrawStatus.Completed && (c.CompletedAt ?? c.CreatedAt) >= windowStart)
-        cardRefundHeld += FeeOnPooledPayments(c, pooledIds);
+        cardRefundHeld += FeeOnWindowPayments(c, windowCardIds);
     }
 
     var cash = LegacyPromoRule.MaxNewReserve(funding) + addBack;
@@ -464,17 +485,17 @@ public class WithdrawalService(
     return roomR.SuccessOrDefault().Room;
   }
 
-  // The part of a finished card refund's fee that belongs to payments still in the pool: the phantom capacity the fee
-  // left behind exists only there (a payment that aged out of the window is not in the pool, so its fee must not shrink the
-  // capacity of newer card payments). Pro rata to what the fragments took from each payment; a refund with no fragment
+  // The part of a card refund's fee that belongs to card payments inside the refund window (even ones the refund emptied: the
+  // fee sits on the last top-up as phantom capacity either way). A payment that aged out of the window is not in the pool, so its
+  // fee must not shrink the capacity of newer card payments. Pro rata to what the fragments took from each payment; a refund with no fragment
   // on record has no known source, so it counts nothing (the safe direction: the room stays smaller).
-  private static decimal FeeOnPooledPayments(WithdrawalCandidate c, HashSet<Guid> pooledIds)
+  private static decimal FeeOnWindowPayments(WithdrawalCandidate c, HashSet<Guid> windowIds)
   {
     var fee = Math.Max(0m, c.Fee ?? 0m);
     var total = c.FragmentsByPayment.Sum(f => f.Amount);
     if (fee == 0m || total <= 0m)
       return 0m;
-    return fee * c.FragmentsByPayment.Where(f => pooledIds.Contains(f.PaymentId)).Sum(f => f.Amount) / total;
+    return fee * c.FragmentsByPayment.Where(f => windowIds.Contains(f.PaymentId)).Sum(f => f.Amount) / total;
   }
 
   // GET Withdrawal/refundable/{userId}: the pool and the PayNow room from ONE computation (the pool reads the gateway

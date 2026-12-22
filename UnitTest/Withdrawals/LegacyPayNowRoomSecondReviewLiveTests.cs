@@ -172,6 +172,89 @@ public partial class LegacyWithdrawalLiveTests
     (await rig.RunAny(s => s.PayNowRoom(rig.User))).Get().Should().Be(0m, "the new card payment can take all of its 100");
   }
 
+  private static Domain.FeeSpec FourPercent => new() { Percentage = 4m, FlatAmount = 0m };
+
+  // Third review F1: a card refund that EMPTIES several top-ups leaves its fee on the last one. The fee of every top-up inside
+  // the refund window must be subtracted, not only of those with money left in the pool. 4% fee, PayNow 20 accepted, a card
+  // refund of ALL the card money approved, then the PayNow 20 is approved: room 20 and it passes
+  [LocalPostgresFact]
+  public async Task F1_a_fair_paynow_passes_approve_after_a_card_refund_emptied_several_topups()
+  {
+    foreach (var cards in new[] { new[] { 100m, 100m }, [50m, 50m, 50m, 50m], [180m, 20m], [190m, 5m, 5m] })
+      await FairPayNowAfterCardRefundOf(cards);
+  }
+
+  private async Task FairPayNowAfterCardRefundOf(decimal[] cards)
+  {
+    var why = string.Join(" + ", cards);
+    var rig = await NewRig();
+    rig.Fee = FourPercent;
+    foreach (var c in cards) await rig.Topup(c, "card");
+    await rig.Topup(20, "pay_now");
+    rig.Settings = rig.Settings with { PayNowMode = PayNowMode.FallbackOnly };
+    rig.UseListing();
+    (await rig.RunAny(s => s.PayNowRoom(rig.User))).Get().Should().Be(20m, $"{why}: before anything is asked");
+
+    var paynow = Rig.Ok(await rig.CreatePayNow(20));
+    var card = await rig.CreateCard(cards.Sum());
+    Rig.Ok(await rig.Run(s => s.Approve(card.Id)));
+    Rig.Ok(await rig.Run(s => s.Approve(paynow.Id)));
+
+    rig.Gateway.PayoutCalls.Should().ContainSingle($"{why}: the PayNow 20 goes (non-card money)");
+    rig.Gateway.RefundCalls.Sum(r => r.Amount).Should().Be(cards.Sum() * 0.96m, why);
+  }
+
+  // Third review F1, smaller form: cards 96 + 100, PayNow 20, a card refund of 100 (net 96, empties the first top-up): room 20
+  // while the refund is Pending AND once it is approved (it used to drop to 16)
+  [LocalPostgresFact]
+  public async Task F1_the_room_stays_20_before_and_after_a_card_refund_that_empties_the_first_topup()
+  {
+    var rig = await NewRig();
+    rig.Fee = FourPercent;
+    await rig.Topup(96, "card");
+    await rig.Topup(100, "card");
+    await rig.Topup(20, "pay_now");
+    rig.Settings = rig.Settings with { PayNowMode = PayNowMode.FallbackOnly };
+    rig.UseListing();
+
+    var card = await rig.CreateCard(100);
+    (await rig.RunAny(s => s.PayNowRoom(rig.User))).Get().Should().Be(20m, "the card refund is Pending");
+    Rig.Ok(await rig.Run(s => s.Approve(card.Id)));
+    (await rig.Read(card.Id)).Status.Status.Should().Be(WithdrawStatus.Processing);
+    (await rig.RunAny(s => s.PayNowRoom(rig.User))).Get().Should().Be(20m, "the card refund is approved");
+    (await rig.CreatePayNow(20)).IsSuccess().Should().BeTrue();
+  }
+
+  // Third review F2: a card top-up credited DURING Approve's gateway calls is card money. Card 100 + PayNow 100, PayNow 100
+  // requested, 100 spent: approve is refused; a card top-up of 100 landing mid-approve must not open room for the payout
+  [LocalPostgresFact]
+  public async Task F2_a_card_topup_credited_during_the_gateway_calls_of_approve_still_blocks_the_paynow()
+  {
+    var rig = await NewRig();
+    await rig.Topup(100, "card");
+    await rig.Topup(100, "pay_now");
+    rig.Settings = rig.Settings with { PayNowMode = PayNowMode.FallbackOnly };
+    rig.UseListing();
+    var paynow = Rig.Ok(await rig.CreatePayNow(100));
+    await rig.Outflow(100);
+
+    var fired = false;
+    rig.Gateway.ListRefundsAnswer = async intent =>
+    {
+      if (!fired)
+      {
+        fired = true;
+        await rig.Topup(100, "card"); // lands after the payments were listed, before the wallet is read
+      }
+      return rig.Listing(intent);
+    };
+
+    RefusedByRoom(await rig.Run(s => s.Approve(paynow.Id)), "PayNow can no longer carry this amount");
+    fired.Should().BeTrue("the top-up landed during the gateway calls");
+    rig.Gateway.PayoutCalls.Should().BeEmpty();
+    (await rig.Read(paynow.Id)).Status.Status.Should().Be(WithdrawStatus.Pending);
+  }
+
   // N3: GET refundable asks the gateway ONCE per card top-up, not twice
   [LocalPostgresFact]
   public async Task N3_the_pool_and_the_paynow_room_come_from_one_gateway_read_per_card_topup()

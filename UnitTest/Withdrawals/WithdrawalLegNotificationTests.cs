@@ -104,6 +104,23 @@ public class WithdrawalLegNotificationTests
   }
 
   [Fact]
+  public async Task A_card_leg_hands_the_arn_and_settle_time_of_its_refund_to_the_email()
+  {
+    var w = Example(); var id = w.Principal.Id;
+    var settled = new DateTime(2026, 12, 22, 9, 0, 0, DateTimeKind.Utc);
+    var leg = Leg(id, 1, WithdrawalLegRail.Card) with { Refund = new WithdrawalRefundFragment
+    {
+      Id = Guid.NewGuid(), WithdrawalId = id, PaymentId = Guid.NewGuid(), PaymentIntentId = "int_x", AirwallexRefundId = "rf_x",
+      AcquirerReferenceNumber = "74123456789012345678901", RequestId = "r", Amount = 10, Status = RefundFragmentStatus.Settled,
+      CreatedAt = settled, SettledAt = settled,
+    } };
+    var emails = new Emails();
+    await Adapter(emails).TryNotify(w with { Principal = w.Principal with { Legs = [leg] } }, new Dictionary<Guid, byte[]>());
+    var sent = emails.Legs!.Single();
+    (sent.CardArn, sent.SettledAt).Should().Be(("74123456789012345678901", settled));
+  }
+
+  [Fact]
   public async Task Email_failure_is_reported_without_throwing_after_the_money_committed()
   {
     var emails = new Emails { Fail = true };

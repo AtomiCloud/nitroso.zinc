@@ -29,6 +29,11 @@ public interface IWithdrawalEmailClaimRepository
   //   Uncertain        -> the claim STAYS, the row goes to Uncertain + audit row (never resent automatically)
   // A claim that is no longer ours (the sweeper flagged it) is left alone.
   Task<EmailSettled?> Settle(WithdrawalEmailKey key, DateTime? claimedAt, EmailAttemptResult result, string? error);
+
+  // The Completed email waits for a card refund ARN (WithdrawalEmailArnHold): nothing is claimed; the delivery row is
+  // Held, looked at again at NextAttemptAt and released at `until` at the latest. Never touches a row whose email is
+  // being sent or was sent.
+  Task Hold(WithdrawalEmailKey key, DateTime until);
 }
 
 public record WithdrawalEmailDelivery(WithdrawalEmailKey Key, WithdrawalEmailDeliveryState State, int Attempts,
@@ -199,6 +204,21 @@ public class WithdrawalEmailClaimRepository(
     };
   }
 
+  public async Task Hold(WithdrawalEmailKey key, DateTime until)
+  {
+    var now = this.Stamp();
+    var next = WithdrawalEmailArnHold.NextCheck(now, until);
+    var leg = key.LegId ?? Guid.Empty;
+    var kind = key.Kind.ToString();
+    var held = nameof(WithdrawalEmailDeliveryState.Held);
+    await db.Database.ExecuteSqlInterpolatedAsync($@"
+      INSERT INTO ""WithdrawalEmailDeliveries"" (""WithdrawalId"", ""Kind"", ""LegId"", ""State"", ""Attempts"", ""NextAttemptAt"", ""HoldUntil"", ""CreatedAt"", ""UpdatedAt"")
+      VALUES ({key.WithdrawalId}, {kind}, {leg}, {held}, 0, {next}, {until}, {now}, {now})
+      ON CONFLICT (""WithdrawalId"", ""Kind"", ""LegId"")
+      DO UPDATE SET ""State"" = {held}, ""NextAttemptAt"" = {next}, ""HoldUntil"" = {until}, ""UpdatedAt"" = {now}
+      WHERE ""WithdrawalEmailDeliveries"".""State"" IN ('Held', 'Retry', 'GaveUp', 'Dropped')");
+  }
+
   public async Task<EmailSettled?> Settle(WithdrawalEmailKey key, DateTime? claimedAt, EmailAttemptResult result, string? error)
   {
     var now = this.Stamp();
@@ -217,7 +237,7 @@ public class WithdrawalEmailClaimRepository(
     // the attempt must still own its row: a Sending row of ours, or (before any claim) no row / a Retry row
     var owned = claimedAt != null
       ? row is { State: nameof(WithdrawalEmailDeliveryState.Sending) } && row.ClaimedAt == claimedAt
-      : row == null || row.State == nameof(WithdrawalEmailDeliveryState.Retry);
+      : row == null || row.State is nameof(WithdrawalEmailDeliveryState.Retry) or nameof(WithdrawalEmailDeliveryState.Held);
     if (!owned)
     {
       if (tx != null) await tx.RollbackAsync();
@@ -264,7 +284,7 @@ public class WithdrawalEmailClaimRepository(
     else if (row != null)
     {
       var before = row.UpdatedAt;
-      written = await this.Rows(key).Where(x => x.State == nameof(WithdrawalEmailDeliveryState.Retry) && x.UpdatedAt == before)
+      written = await this.Rows(key).Where(x => (x.State == nameof(WithdrawalEmailDeliveryState.Retry) || x.State == nameof(WithdrawalEmailDeliveryState.Held)) && x.UpdatedAt == before)
         .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, state).SetProperty(x => x.Attempts, attempts)
           .SetProperty(x => x.NextAttemptAt, next).SetProperty(x => x.FirstFailedAt, first).SetProperty(x => x.LastError, failure)
           .SetProperty(x => x.UpdatedAt, now).SetProperty(x => x.FlaggedAt, flagged));
@@ -316,8 +336,9 @@ public class WithdrawalEmailClaimRepository(
   public async Task<IReadOnlyList<WithdrawalEmailDelivery>> Due(DateTime now, int limit)
   {
     var retry = nameof(WithdrawalEmailDeliveryState.Retry);
+    var held = nameof(WithdrawalEmailDeliveryState.Held);
     var rows = await db.WithdrawalEmailDeliveries.AsNoTracking()
-      .Where(x => x.State == retry && x.NextAttemptAt <= now)
+      .Where(x => (x.State == retry || x.State == held) && x.NextAttemptAt <= now)
       .OrderBy(x => x.NextAttemptAt).Take(limit).ToListAsync();
     return rows.Select(ToDomain).ToArray();
   }
@@ -366,7 +387,7 @@ public class WithdrawalEmailClaimRepository(
     var name = state.ToString();
     var before = row.UpdatedAt;
     await using var tx = this.InTransaction ? null : await db.Database.BeginTransactionAsync();
-    var changed = await this.Rows(key).Where(x => x.State == retry && x.UpdatedAt == before)
+    var changed = await this.Rows(key).Where(x => (x.State == retry || x.State == nameof(WithdrawalEmailDeliveryState.Held)) && x.UpdatedAt == before)
       .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, name).SetProperty(x => x.LastError, reason)
         .SetProperty(x => x.UpdatedAt, now).SetProperty(x => x.FlaggedAt, now).SetProperty(x => x.NextAttemptAt, (DateTime?)null));
     if (changed != 1)
@@ -387,7 +408,8 @@ public class WithdrawalEmailClaimRepository(
     var now = this.Stamp();
     var retry = nameof(WithdrawalEmailDeliveryState.Retry);
     var name = state.ToString();
-    return await this.Rows(key).Where(x => x.State == retry && (ifUpdatedAt == null || x.UpdatedAt == ifUpdatedAt))
+    var held = nameof(WithdrawalEmailDeliveryState.Held);
+    return await this.Rows(key).Where(x => (x.State == retry || x.State == held) && (ifUpdatedAt == null || x.UpdatedAt == ifUpdatedAt))
       .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, name).SetProperty(x => x.LastError, reason)
         .SetProperty(x => x.UpdatedAt, now).SetProperty(x => x.NextAttemptAt, (DateTime?)null)) == 1;
   }

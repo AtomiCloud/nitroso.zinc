@@ -34,6 +34,8 @@ public class WithdrawalLegNotifications(IWithdrawalEmailService emails, ILogger<
       CardVia = l.ViaFor(p.Source),
       PayNowFullName = l.PayNowFullName ?? p.Record.PayeeName, PayNowPhone = l.PayNowPhone ?? p.Record.PayNowNumber,
       PaidByHand = l.Receipt != null,
+      CardArn = l.Rail == WithdrawalLegRail.Card ? l.Refund?.AcquirerReferenceNumber : null,
+      SettledAt = l.Rail == WithdrawalLegRail.Card ? l.Refund?.SettledAt : null,
       ReceiptPdf = l.Rail == WithdrawalLegRail.PayNow ? receipts.GetValueOrDefault(l.Id) : null,
     }).ToArray();
     var completed = await emails.SendWithdrawalCompleted(withdrawal, legs);

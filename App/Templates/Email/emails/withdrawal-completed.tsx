@@ -115,6 +115,9 @@ export default function WithdrawalCompleted({
             <Column style={{ padding: '10px 0', verticalAlign: 'top' }}>
               <Text style={{ ...cellText, fontWeight: 600 }}>Card refund · {'{{ label }}'}</Text>
               <Text style={small}>{'{{ statementNote }}'}</Text>
+              {'{{#if arn}}'}
+              <Text style={small}>Bank reference (ARN): {'{{ arn }}'}</Text>
+              {'{{/if}}'}
             </Column>
             <Column style={{ padding: '10px 0 10px 12px', verticalAlign: 'top', width: '120px' }}>
               <Text style={amountCell}>SGD {'{{ amount }}'}</Text>

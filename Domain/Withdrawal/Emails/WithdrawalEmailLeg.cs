@@ -28,6 +28,11 @@ public record WithdrawalEmailLeg
   public string? Id { get; init; }
   public required WithdrawalEmailLegRail Rail { get; init; }
 
+  // Card legs only: the Acquirer Reference Number of this refund (what the customer's bank traces it by), null until
+  // the network publishes it, and when the refund settled (null = unknown)
+  public string? CardArn { get; init; }
+  public DateTime? SettledAt { get; init; }
+
   // card legs only; free text from the payment gateway, sanitised on render
   public string? CardBrand { get; init; }
   public string? CardLast4 { get; init; }
@@ -72,6 +77,8 @@ public enum EmailSendOutcome
   SkippedReceiptPending,
   // the withdrawal is not Completed yet, or a non-absorbed leg is still Pending/Processing
   SkippedNotFinal,
+  // a settled card refund has no ARN yet: the email waits (WithdrawalEmailArnHold) and the retry job asks again
+  SkippedHeldForArn,
 }
 
 // Called by the pieces flow (Z6) after the money has committed. Failures are

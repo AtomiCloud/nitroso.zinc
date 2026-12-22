@@ -102,3 +102,21 @@ each other send one email, because the claim lets exactly one through.
 - Do not call `remake-as-pieces` / `cancel-for-upgrade` until every pod is new: 1.107.1 ignores the unknown
   `notifyCustomers` field and sends the notice.
 - `Down` drops the table. To stop the job without a deploy: `App:EmailRetry:Enabled: false`.
+
+## The ARN on the Completed email (owner !A343)
+
+Each card refund line of the Completed email shows `Bank reference (ARN): <arn>` (old-style legacy card refunds and
+new-style card legs; the templates are English only, there is no locale variant in zinc). The network publishes the ARN a
+while AFTER the refund settles (the hourly `RefundArnBackfillWorker` fills it in), so:
+
+- if every settled card refund already has its ARN, the email goes out at once;
+- if one has none, the email is **held** (`WithdrawalEmailArnHold`): nothing is claimed, the delivery row goes to `Held`
+  (`HoldUntil` = last settle + 24 h, `NextAttemptAt` = look again in 5 minutes), no timer lives in memory. The retry job
+  re-reads the withdrawal each time; as soon as every settled card refund has an ARN the email is sent with them;
+- at the latest 24 h after the LAST settle it is sent without the missing ARN;
+- an amount an admin paid by hand has no card and needs none; a completion older than 24 h is never held (history is
+  sent as before, no row); an opted-out customer is never held (the opt-out check comes first) and a hold whose
+  customer opted out meanwhile is dropped (`opted_out`).
+
+Once the claim is taken it is the normal once-only send (definite failure: retry; uncertain: flagged, never resent).
+Migration `AddWithdrawalEmailHold`: one nullable column `HoldUntil` on the new table; old pods ignore the table.

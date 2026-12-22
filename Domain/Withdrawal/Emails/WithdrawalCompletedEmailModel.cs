@@ -3,7 +3,7 @@ using System.Text;
 
 namespace Domain.Withdrawal;
 
-public record CardLegLine(string Label, string Amount, string StatementNote);
+public record CardLegLine(string Label, string Amount, string StatementNote, string? Arn = null);
 
 // PayeeName is masked ("Jane A. T."), MaskedPhone is "•••• 4567".
 public record PayNowLegLine(string PayeeName, string MaskedPhone, string Amount);
@@ -59,7 +59,8 @@ public record WithdrawalCompletedEmailModel
       // no card, no statement note
       .Select(l => l.ManualRemainder
         ? new CardLegLine(PaidByHandLabel, Money(l.Net), "")
-        : new CardLegLine(CardLabel(l.CardBrand, l.CardLast4, l.CardVia), Money(l.Net), StatementNote))
+        : new CardLegLine(CardLabel(l.CardBrand, l.CardLast4, l.CardVia), Money(l.Net), StatementNote,
+          string.IsNullOrWhiteSpace(l.CardArn) ? null : l.CardArn.Trim()))
       .ToArray();
     var payNowLegs = paid
       .Where(l => l.Rail == WithdrawalEmailLegRail.PayNow)

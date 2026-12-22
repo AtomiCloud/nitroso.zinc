@@ -15,7 +15,8 @@ public class WithdrawalEmailService(
   IEmailRenderer renderer,
   IOptionsMonitor<DomainOptions> options,
   IWithdrawalEmailClaimRepository claims,
-  ILogger<WithdrawalEmailService>? logger = null
+  ILogger<WithdrawalEmailService>? logger = null,
+  TimeProvider? time = null
 ) : IWithdrawalEmailService
 {
   public const string CompletedTemplate = "withdrawal-completed";
@@ -58,6 +59,14 @@ public class WithdrawalEmailService(
             && !l.AbsorbedByFee && !l.PaidByHand && l.ReceiptPdf is not { Length: > 0 }))
         return EmailSendOutcome.SkippedReceiptPending;
 
+      // a settled card refund without its ARN yet: wait (at most 24 h after the last settle), then send without it
+      var now = (time ?? TimeProvider.System).GetUtcNow().UtcDateTime;
+      if (WithdrawalEmailArnHold.HoldUntil(legs, withdrawal.Principal.Complete?.CompletedAt ?? now, now) is { } until)
+      {
+        await claims.Hold(new WithdrawalEmailKey(withdrawal.Principal.Id, WithdrawalEmailKind.Completed), until);
+        return EmailSendOutcome.SkippedHeldForArn;
+      }
+
       var receipts = legs
         .Where(l => l.Rail == WithdrawalEmailLegRail.PayNow && l.Status == WithdrawalEmailLegStatus.Completed
           && !l.AbsorbedByFee && l.ReceiptPdf is { Length: > 0 })
@@ -75,7 +84,7 @@ public class WithdrawalEmailService(
         // the email only mentions attached receipts when there really are some
         ["hasReceipts"] = receipts.Length > 0,
         ["hasCardLegs"] = model.CardLegs.Count > 0,
-        ["cardLegs"] = model.CardLegs.Select(c => new { label = c.Label, amount = c.Amount, statementNote = c.StatementNote }).ToArray(),
+        ["cardLegs"] = model.CardLegs.Select(c => new { label = c.Label, amount = c.Amount, statementNote = c.StatementNote, arn = c.Arn }).ToArray(),
         ["hasPayNow"] = model.PayNowLegs.Count > 0,
         ["payNowLegs"] = model.PayNowLegs.Select(p => new { payee = p.PayeeName, phone = p.MaskedPhone, amount = p.Amount }).ToArray(),
         ["fee"] = model.Fee,

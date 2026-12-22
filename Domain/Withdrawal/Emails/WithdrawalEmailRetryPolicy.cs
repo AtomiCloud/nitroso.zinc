@@ -17,6 +17,10 @@ public enum WithdrawalEmailDeliveryState
 {
   // claimed, the send is running (or its pod died: the sweeper flags it after StaleSendingAfter)
   Sending,
+  // the Completed email waits for the ARN of a settled card refund (WithdrawalEmailArnHold): nothing is claimed, the
+  // job looks again at NextAttemptAt and sends at the latest at HoldUntil, with or without the ARN
+  Held,
+
   // a definite failure: the claim is free and the retry worker sends again at NextAttemptAt
   Retry,
   Sent,
@@ -62,4 +66,32 @@ public static class WithdrawalEmailRetryPolicy
     var next = now + Delay(failedAttempts);
     return next > deadline ? deadline : next;
   }
+}
+
+// Owner (!A343): the Completed email lists each card refund with its "Bank reference (ARN)". The network publishes the ARN
+// some time AFTER the refund settles (zinc's hourly RefundArnBackfillWorker fills it), so while a settled card refund has
+// none the email is HELD (nothing claimed, a Held delivery row, no timer in memory) and the retry job looks again every few
+// minutes. It is sent as soon as every settled card refund has its ARN, and at the latest MaxHold after the LAST settle,
+// without the missing ARN. An amount an admin paid by hand has no card and needs none.
+public static class WithdrawalEmailArnHold
+{
+  public static readonly TimeSpan MaxHold = TimeSpan.FromHours(24);
+  public static readonly TimeSpan Recheck = TimeSpan.FromMinutes(5);
+
+  private static bool NeedsArn(WithdrawalEmailLeg l) =>
+    l.Rail == WithdrawalEmailLegRail.Card && l.Status == WithdrawalEmailLegStatus.Completed && !l.AbsorbedByFee
+    && !l.ManualRemainder && string.IsNullOrWhiteSpace(l.CardArn);
+
+  // null = send now. Otherwise the moment the hold ends. `completedAt` stands in for a refund whose settle time is unknown.
+  public static DateTime? HoldUntil(IReadOnlyList<WithdrawalEmailLeg> legs, DateTime completedAt, DateTime now)
+  {
+    if (!legs.Any(NeedsArn)) return null;
+    var lastSettle = legs
+      .Where(l => l.Rail == WithdrawalEmailLegRail.Card && l.Status == WithdrawalEmailLegStatus.Completed && !l.AbsorbedByFee && !l.ManualRemainder)
+      .Select(l => l.SettledAt ?? completedAt).DefaultIfEmpty(completedAt).Max();
+    var until = lastSettle + MaxHold;
+    return now < until ? until : null;
+  }
+
+  public static DateTime NextCheck(DateTime now, DateTime until) => now + Recheck < until ? now + Recheck : until;
 }

@@ -95,7 +95,7 @@ public partial class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres
       {
         Id = r.Key, PaymentIntentId = intent, Amount = r.Value.Amount,
         Outcome = Outcomes.TryGetValue(r.Key, out var o) ? o : PayoutOutcome.InFlight,
-        AcquirerReferenceNumber = null, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow, RequestId = r.Value.RequestId,
+        AcquirerReferenceNumber = "74000000000000000000001", CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow, RequestId = r.Value.RequestId,
       }).ToList();
 
     public void UseListing() => Gateway.ListRefundsAnswer = intent => Task.FromResult<Result<List<GatewayRefund>>>(Listing(intent));
@@ -510,7 +510,7 @@ public partial class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres
     Rig.Ok(await rig.Run(s => s.Approve(w.Id)));
     rig.Outcomes[RefundId(w.Id, 1, 0)] = PayoutOutcome.Settled;
     rig.Outcomes[RefundId(w.Id, 1, 1)] = PayoutOutcome.Failed;
-    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-0", RefundId(w.Id, 1, 0), 1)));
+    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-0", RefundId(w.Id, 1, 0), 1, "74000000000000000000001")));
     Rig.Ok(await rig.Run(s => s.FailRefundFragment(w.Id, $"{w.Id}-1-1", RefundId(w.Id, 1, 1), "declined", 1)))
       .Status.Status.Should().Be(WithdrawStatus.RequireManualIntervention);
 
@@ -648,7 +648,7 @@ public partial class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres
     rig.Outcomes[RefundId(w.Id, 1, 0)] = PayoutOutcome.Settled;
     rig.Gateway.RefundStatuses[RefundId(w.Id, 1, 0)] = new RefundStatus
     {
-      Outcome = PayoutOutcome.Settled, ConfirmationNumber = RefundId(w.Id, 1, 0), AcquirerReferenceNumber = null, GatewayStatus = "SETTLED",
+      Outcome = PayoutOutcome.Settled, ConfirmationNumber = RefundId(w.Id, 1, 0), AcquirerReferenceNumber = "74000000000000000000001", GatewayStatus = "SETTLED",
     };
     Rig.Ok(await rig.Run(s => s.Reconcile(w.Id))).Status.Status.Should().Be(WithdrawStatus.Completed);
     (await rig.Books()).Should().Be((10m, 0m));
@@ -674,7 +674,7 @@ public partial class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres
       rig.Outcomes[RefundId(w.Id, 1, i)] = PayoutOutcome.Settled;
       rig.Gateway.RefundStatuses[RefundId(w.Id, 1, i)] = new RefundStatus
       {
-        Outcome = PayoutOutcome.Settled, ConfirmationNumber = RefundId(w.Id, 1, i), AcquirerReferenceNumber = null, GatewayStatus = "SETTLED",
+        Outcome = PayoutOutcome.Settled, ConfirmationNumber = RefundId(w.Id, 1, i), AcquirerReferenceNumber = "74000000000000000000001", GatewayStatus = "SETTLED",
       };
     }
     return (rig, w);
@@ -685,9 +685,9 @@ public partial class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres
   {
     var (rig, w) = await ApprovedTwoCard();
 
-    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-0", RefundId(w.Id, 1, 0), 1)));
+    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-0", RefundId(w.Id, 1, 0), 1, "74000000000000000000001")));
     rig.Mail.Messages.Should().BeEmpty("a partial settlement completes nothing");
-    var done = Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-1", RefundId(w.Id, 1, 1), 1)));
+    var done = Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-1", RefundId(w.Id, 1, 1), 1, "74000000000000000000001")));
     done.Status.Status.Should().Be(WithdrawStatus.Completed);
 
     var mail = rig.Mail.Messages.Should().ContainSingle().Subject;
@@ -701,8 +701,8 @@ public partial class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres
     (await rig.Books()).Should().Be((0m, 0m));
 
     // duplicate deliveries of either settled event, and a second reconcile, send nothing more
-    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-1", RefundId(w.Id, 1, 1), 1)));
-    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-0", RefundId(w.Id, 1, 0), 1)));
+    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-1", RefundId(w.Id, 1, 1), 1, "74000000000000000000001")));
+    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-0", RefundId(w.Id, 1, 0), 1, "74000000000000000000001")));
     (await rig.Run(s => s.Reconcile(w.Id))).IsFailure().Should().BeTrue("a Completed card withdrawal is not reconciled");
     rig.Mail.Messages.Should().ContainSingle();
   }
@@ -717,8 +717,8 @@ public partial class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres
     rig.Mail.Messages.Should().ContainSingle();
     rig.Mail.Rendered.Single().Should().Contain(AirwallexNote).And.Contain("\"total\":\"97.50\"");
     // the webhooks that arrive after the sweep are duplicates
-    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-0", RefundId(w.Id, 1, 0), 1)));
-    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-1", RefundId(w.Id, 1, 1), 1)));
+    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-0", RefundId(w.Id, 1, 0), 1, "74000000000000000000001")));
+    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-1", RefundId(w.Id, 1, 1), 1, "74000000000000000000001")));
     rig.Mail.Messages.Should().ContainSingle();
   }
 
@@ -726,15 +726,15 @@ public partial class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres
   public async Task Concurrent_duplicate_settles_send_one_email()
   {
     var (rig, w) = await ApprovedTwoCard();
-    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-0", RefundId(w.Id, 1, 0), 1)));
+    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-0", RefundId(w.Id, 1, 0), 1, "74000000000000000000001")));
 
     // racing deliveries: the RepeatableRead write aborts the losers (the gateway redelivers them)
     await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Task.Run(async () =>
     {
-      try { await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-1", RefundId(w.Id, 1, 1), 1)); }
+      try { await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-1", RefundId(w.Id, 1, 1), 1, "74000000000000000000001")); }
       catch (InvalidOperationException) { /* serialization failure: this delivery lost the race */ }
     })));
-    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-1", RefundId(w.Id, 1, 1), 1)));
+    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-1", RefundId(w.Id, 1, 1), 1, "74000000000000000000001")));
 
     (await rig.Read(w.Id)).Status.Status.Should().Be(WithdrawStatus.Completed);
     rig.Mail.Messages.Should().ContainSingle();
@@ -779,8 +779,8 @@ public partial class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres
     (await rig.Read(w.Id)).PayoutEmailClaimedAt.Should().BeNull();
 
     rig.Mail.FailRender = false;
-    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-1", RefundId(w.Id, 1, 1), 1)));
-    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-1", RefundId(w.Id, 1, 1), 1)));
+    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-1", RefundId(w.Id, 1, 1), 1, "74000000000000000000001")));
+    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-1", RefundId(w.Id, 1, 1), 1, "74000000000000000000001")));
 
     rig.Mail.Messages.Should().ContainSingle();
     (await rig.Books()).Should().Be((0m, 0m));
@@ -797,8 +797,8 @@ public partial class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres
     rig.Mail.Messages.Clear();
 
     // duplicate settled webhooks, a reconcile, the admin regenerate endpoint, a direct delivery and a raw claim
-    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-1", RefundId(w.Id, 1, 1), 1)));
-    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-0", RefundId(w.Id, 1, 0), 1)));
+    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-1", RefundId(w.Id, 1, 1), 1, "74000000000000000000001")));
+    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-0", RefundId(w.Id, 1, 0), 1, "74000000000000000000001")));
     (await rig.Run(s => s.Reconcile(w.Id))).IsFailure().Should().BeTrue();
     var (svc, db) = rig.Build();
     await using (db)

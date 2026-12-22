@@ -87,19 +87,20 @@ public class WithdrawalEmailRetrier(
         key.Kind, key.WithdrawalId, key.LegId, why);
       return "dropped";
     }
+    // the claim is set although the row says Retry: only an OLD pod does that (it claims, fails and keeps the claim). We have
+    // no proof anybody received it, so: flag it for a person, never resend, never call it Sent. This comes BEFORE the window
+    // check: an old pod may have delivered it during a rollback, and "expired" would read as "never delivered".
+    if (await store.IsClaimed(key))
+    {
+      await store.Flag(row, WithdrawalEmailDeliveryState.Uncertain, "claimed_elsewhere");
+      return "uncertain";
+    }
     // a row that outlived its window (the job was off, or we rolled back) is given up, never sent
     var now = (time ?? TimeProvider.System).GetUtcNow().UtcDateTime;
     if (row.FirstFailedAt is { } first && now > first + WithdrawalEmailRetryPolicy.Window + WithdrawalEmailRetryPolicy.ExpiryGrace)
     {
       await store.Flag(row, WithdrawalEmailDeliveryState.GaveUp, "expired");
       return "gave_up";
-    }
-    // the claim is set although the row says Retry: only an OLD pod does that (it claims, fails and keeps the claim). We have
-    // no proof anybody received it, so: flag it for a person, never resend, never call it Sent.
-    if (await store.IsClaimed(key))
-    {
-      await store.Flag(row, WithdrawalEmailDeliveryState.Uncertain, "claimed_elsewhere");
-      return "uncertain";
     }
 
     string? failure = null;
@@ -119,7 +120,7 @@ public class WithdrawalEmailRetrier(
     catch (Exception e) { failure = e.GetType().Name; }
 
     var after = await store.Get(key);
-    if (after != null && (after.State != WithdrawalEmailDeliveryState.Retry || after.UpdatedAt != row.UpdatedAt))
+    if (after != null && (after.State is not (WithdrawalEmailDeliveryState.Retry or WithdrawalEmailDeliveryState.Held) || after.UpdatedAt != row.UpdatedAt))
       return after.State.ToString().ToLowerInvariant();
     // the re-delivery never reached the claim (a guard said no, a render or read failed): that is a failed try
     return await this.Failed(row, failure ?? "not_sent");

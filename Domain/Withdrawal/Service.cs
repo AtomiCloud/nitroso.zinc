@@ -343,7 +343,8 @@ public class WithdrawalService(
     }
   }
 
-  // The wallet's refundable pool: captured Airwallex card payments inside the
+  // The wallet's refundable pool: captured Airwallex CARD payments (card / Google Pay /
+  // Apple Pay; never PayNow or an unknown method) inside the
   // window, oldest first, each minus what has already gone back to that card
   // — the gateway's own refund record (which includes refunds an admin issued
   // by hand on the dashboard) plus any active zinc fragment the gateway does
@@ -358,6 +359,9 @@ public class WithdrawalService(
     var since = DateTime.UtcNow.AddDays(-refundWindowDays);
     return refundRepo
       .ListFundingPayments(walletId, since)
+      // card payments only (WithdrawalSources.IsCardRefundable): PayNow and no-method payments are not
+      // refundable to a card, so they are neither planned nor counted in the pool
+      .Then(all => all.Where(p => Pieces.WithdrawalSources.IsCardRefundable(p.Method)).ToList(), Errors.MapNone)
       .ThenAwait(async Task<Result<List<RefundablePayment>>> (payments) =>
       {
         var fragmentsR = await refundRepo.ListActiveRefundsByPayment(

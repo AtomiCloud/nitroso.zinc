@@ -97,6 +97,13 @@ public static class WithdrawalSources
     };
   }
 
+  // THE rule for the legacy (old-style, Flow=Legacy, Method=CardRefund) refund pool: only a CARD payment
+  // (card / googlepay / applepay, via PaymentSourceOf) may be refunded back to a card. PayNow (the gateway
+  // refunds it only within 90 days, to the payer's bank account) and a payment with no / an unrecognised
+  // method are not. Used by WithdrawalService.ComputePool, so create (pool size, PayNowMode FallbackOnly),
+  // approve (planner) and the admin card-refund preview all agree. Pieces withdrawals do not read it.
+  public static bool IsCardRefundable(string? method) => PaymentSourceOf(method) == PaymentSourceCard;
+
   public const string WalletKeyPrefix = "wallet:";
 
   // "Back to card" (additive, after contract v2.0): ONE choice over the card part of EVERY card

@@ -21,7 +21,7 @@ public interface IWithdrawalService
     int refundWindowDays = DefaultRefundWindowDays
   );
 
-  // The user's refundable pool: captured gateway card payments inside the
+  // The user's refundable pool: captured gateway CARD payments (never PayNow or no-method) inside the
   // window, minus refunds already issued against them (any withdrawal)
   Task<Result<decimal>> RefundablePool(
     string userId,

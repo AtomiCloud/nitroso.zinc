@@ -18,8 +18,9 @@ namespace App.Modules.Withdrawals.API.V1;
 // One refund Approve would create: amount goes back to the payment paymentRef (first 8 hex digits of paymentId)
 // made at topUpAt. card is null when zinc has no card stored for the payment. via is "googlepay" / "applepay"
 // for a phone wallet payment (card.last4 is then the device token's, shown to staff like on the legs).
-// source is card (plain card, googlepay, applepay) / pay_now / unknown (no method stored): the legacy refund pool takes any
-// SUCCEEDED Airwallex payment, so a planned "card refund" can sit on a PayNow top-up. Only card is known to be refundable.
+// source is card (plain card, googlepay, applepay) / pay_now / unknown (no method stored). The legacy refund pool now holds
+// card payments only (WithdrawalSources.IsCardRefundable), so a fresh plan always says "card"; the field stays for the wire
+// shape and for a plan read by an older client.
 public record CardRefundPreviewFragmentRes(
   Guid PaymentId,
   string PaymentRef,

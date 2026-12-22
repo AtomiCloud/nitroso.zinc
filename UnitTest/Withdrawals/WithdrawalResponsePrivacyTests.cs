@@ -74,6 +74,27 @@ public class WithdrawalResponsePrivacyTests
     proxy.Calls.Count(x => x == nameof(IWithdrawalService.Approve)).Should().Be(approveCalls);
   }
 
+  // review N3 of #145: the pool and the PayNow room come from ONE service call (each computation reads the gateway once
+  // per card top-up), never from RefundablePool + PayNowRoom
+  [Fact]
+  public async Task The_refundable_endpoint_asks_the_service_once_for_the_pool_and_the_paynow_room()
+  {
+    var service = DispatchProxy.Create<IWithdrawalService, ServiceProxy>();
+    var proxy = (ServiceProxy)(object)service;
+    var controller = new WithdrawalController(service, new(), new(), new(), new(), new(), new(),
+      new WithdrawalImageEnricher(new NoFilesStorage()), null!, null!, new Snapshot<WithdrawalOption>(new()), new Auth("admin")) {
+      ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext {
+        User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, UserId)], "test")),
+      } },
+    };
+
+    var result = await controller.Refundable(UserId);
+
+    var body = result.Result.Should().BeOfType<OkObjectResult>().Subject.Value.Should().BeOfType<RefundablePoolRes>().Subject;
+    (body.Pool, body.PayNowRoom, body.RefundRejectedByCard).Should().Be((35m, 12.34m, 1m), "the room is floored to cents");
+    proxy.Calls.Should().Equal(nameof(IWithdrawalService.RefundableOverview), nameof(IWithdrawalService.RefundRejectedByCard));
+  }
+
   [Fact]
   public async Task A_null_approval_snapshot_element_returns_conflict_before_execution()
   {
@@ -347,6 +368,8 @@ public class WithdrawalResponsePrivacyTests
           Task.FromResult<Result<WithdrawalPrincipal>>(CreateFailure),
         nameof(IWithdrawalService.Cancel) or nameof(IWithdrawalService.Create) =>
           Task.FromResult<Result<WithdrawalPrincipal>>(Withdrawal.Principal),
+        nameof(IWithdrawalService.RefundableOverview) => Task.FromResult<Result<RefundableOverview>>(new RefundableOverview(35m, 12.345m)),
+        nameof(IWithdrawalService.RefundRejectedByCard) => Task.FromResult<Result<decimal>>(1m),
         nameof(IWithdrawalService.Get) => Task.FromResult<Result<Withdrawal?>>(Withdrawal),
         nameof(IWithdrawalService.Search) => Task.FromResult<Result<IEnumerable<WithdrawalPrincipal>>>(new[] { Withdrawal.Principal }),
         _ => throw new InvalidOperationException("Unexpected service call: " + method),

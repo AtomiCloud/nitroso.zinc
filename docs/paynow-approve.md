@@ -10,7 +10,44 @@ Both existing /api/v1/Withdrawal and /api/v1/withdrawals routes are accepted.
 Approve accepts an optional JSON body { "payeeName": "Jane Tan" }. PayNow needs a
 stored or provided legal name (2–140 characters); missing names return a 400
 payee_name_required problem, invalid names payee_name_invalid. Card refunds
-ignore the name. Existing withdrawals can be approved in FallbackOnly mode.
+ignore the name. In FallbackOnly mode a classic (legacy) PayNow withdrawal is re-checked when it is first approved: it must still
+fit the money the cards cannot take (see below), or Approve answers 400 `invalid_withdrawal_operation` and nothing is sent. The
+money stays reserved and the withdrawal stays Pending (reject it to release the reserve). A re-drive is not re-checked.
+
+## FallbackOnly rule (classic PayNow)
+
+A classic PayNow withdrawal may take only money the cards cannot take:
+
+```text
+cardCapacity = max(0, card pool - card money that left but the pool still counts) + unknown-method money still held and young
+room         = max(0, usable money that is not promotional credit - cardCapacity)      amount <= room
+```
+
+- card pool: card / Google Pay / Apple Pay top-ups inside the refund window, minus refunds (`insufficient_refundable_pool` rules). The payments are listed again after the snapshot: a card top-up credited during the gateway reads counts in full.
+- card money that left but the pool still counts: for Pending, Processing and RequireManualIntervention card refunds with NO fragment yet,
+  the GROSS amount (net + fee); with fragments on record, the net still to be planned (gross - fee - planned fragments, those are out of the pool)
+  in full plus the fee pro rata to its fragments, only the part on card payments inside the refund window; plus the fee of Completed card
+  refunds inside the refund window, on the same terms. Payments inside the window count even when the refund emptied them (a refund with no fragment on record counts nothing). The fee is paid with card money too, so it is no card capacity either; without this a customer who empties a mixed
+  wallet (card 100 + PayNow 20, then a card refund of 100) would see the PayNow 20 refused at approve.
+- unknown-method money: top-ups with no or an unrecognised method may be card money, like the pieces engine
+  (`WithdrawalQuoter`). Only what is **still held** in lots younger than the card rail (180 - 3 days) counts: spent unknown
+  money does not block real PayNow money. Held = usable + withdrawal reserve + what the replay shows paid out through a withdrawal
+  (the same way promo is counted), because a classic withdrawal takes the OLDEST pieces first: a PayNow payout of real PayNow
+  money is booked against an older unknown piece, and counting only the usable part would let that piece look gone and open the
+  room again, one split request at a time. Unknown money that was legitimately paid out earlier keeps blocking until day 177 or
+  until the methods backfill names it (the safe direction). It comes from the ledger replay; when the replay cannot be
+  trusted the captured amount of those payments is used instead (conservative). Run the methods backfill to classify such a payment.
+- money a card already refused stays PayNow-able: Create and Approve both pass when the withdrawal's stamped refusal allowance
+  covers it, whatever the room.
+- the funding, the open card refunds and the held unknown money are read in ONE RepeatableRead snapshot (after the slow gateway
+  reads), so a card refund created while an approval is being checked cannot leave the old, higher usable figure next to it.
+- Enabled and Disabled are unchanged.
+
+`GET Withdrawal/refundable/{userId}` returns `payNowRoom` (pool and room from ONE computation: one gateway read per card top-up): the exact room Create checks (FallbackOnly: the formula above;
+Enabled: the usable money that is not promotional credit; Disabled: 0). A form may allow `max(payNowRoom, refundRejectedByCard)`.
+Known, accepted: a request that fits can stop fitting when the customer spends money before an admin approves it (Approve
+refuses, the money stays reserved, reject releases it); and with card refunds switched off while PayNow is FallbackOnly a wallet has
+no way out, so do not switch card refunds off without setting PayNow to Enabled.
 
 Principal responses add payeeName and payoutReceipt { key, url }. The signed PDF
 URL lasts one hour. The payout adds attempt, transferId, gatewayStatus,

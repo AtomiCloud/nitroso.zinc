@@ -80,6 +80,7 @@ public class WithdrawalRemakeLiveTests(WalletPiecesLivePostgres postgres)
         new WithdrawalRepository(db, NullLogger<WithdrawalRepository>.Instance), t.kit.Wallets(db), t.kit.Txs(db), LegLiveKit.Generator,
         rig.Gateway, manager, new App.Modules.Withdrawals.FeeCalculator(new FakeFees(PieceFixtures.TwoAndHalf)), rig.Gateway,
         new WithdrawalRefundRepository(db, NullLogger<WithdrawalRefundRepository>.Instance), rig.Gateway, new LegSettings(rig.Settings),
+        new PayNowRoomReader(db, NullLogger<WithdrawalRepository>.Instance, NullLogger<WithdrawalRefundRepository>.Instance),
         payoutLock: new WithdrawalPayoutDeliveryRepository(db), legService: legs, piecesConfig: rig.Config,
         audit: UnitTest.Admin.AdminAuditKit.Log(db, rig.Actor));
       var (sync, settings, fees, losses) = rig.Parts(db);
@@ -452,6 +453,7 @@ public class WithdrawalRemakeLiveTests(WalletPiecesLivePostgres postgres)
         new App.Modules.System.TransactionManager(NullLogger<App.Modules.System.TransactionManager>.Instance, db, Options.Create(new AppOption { WalletPiecesEnabled = true })),
         new App.Modules.Withdrawals.FeeCalculator(new FakeFees(PieceFixtures.TwoAndHalf)), env.Rig.Gateway,
         new WithdrawalRefundRepository(db, NullLogger<WithdrawalRefundRepository>.Instance), env.Rig.Gateway, new LegSettings(env.Rig.Settings),
+        new PayNowRoomReader(db, NullLogger<WithdrawalRepository>.Instance, NullLogger<WithdrawalRefundRepository>.Instance),
         payoutLock: new WithdrawalPayoutDeliveryRepository(db), audit: UnitTest.Admin.AdminAuditKit.Log(db, env.Rig.Actor))
         .Cancel(old, env.Rig.User, "changed my mind");
       cancel.IsSuccess().Should().BeTrue(cancel.FailureOrDefault()?.ToString());
@@ -485,6 +487,7 @@ public class WithdrawalRemakeLiveTests(WalletPiecesLivePostgres postgres)
       var theirs = await new WithdrawalService(new WithdrawalRepository(db, NullLogger<WithdrawalRepository>.Instance), kit.Wallets(db), kit.Txs(db),
         LegLiveKit.Generator, env.Rig.Gateway, manager, new App.Modules.Withdrawals.FeeCalculator(new FakeFees(PieceFixtures.TwoAndHalf)), env.Rig.Gateway,
         new WithdrawalRefundRepository(db, NullLogger<WithdrawalRefundRepository>.Instance), env.Rig.Gateway, new LegSettings(env.Rig.Settings),
+        new PayNowRoomReader(db, NullLogger<WithdrawalRepository>.Instance, NullLogger<WithdrawalRefundRepository>.Instance),
         payoutLock: new WithdrawalPayoutDeliveryRepository(db), audit: UnitTest.Admin.AdminAuditKit.Log(db, env.Rig.Actor))
         .Cancel(id, env.Rig.User, "changed my mind");
       theirs.IsSuccess().Should().BeTrue();

@@ -32,12 +32,14 @@ public class WithdrawalServiceGuardTests
     FakeTransactionRepository Txn,
     FakePayoutGateway Gateway
   ) Make(Withdrawal? withdrawal, GatewayMode mode = GatewayMode.Succeeds,
-    PayNowMode payNowMode = PayNowMode.Enabled, IWithdrawalSettlementEffects? effects = null)
+    PayNowMode payNowMode = PayNowMode.Enabled, IWithdrawalSettlementEffects? effects = null,
+    IWithdrawalRefundRepository? refunds = null)
   {
     var repo = new FakeWithdrawalRepository(withdrawal);
     var wallet = new FakeWalletRepository();
     var txn = new FakeTransactionRepository();
     var gateway = new FakePayoutGateway(mode);
+    var emptyRefunds = new UnusedRefundRepository();
     var service = new WithdrawalService(
       repo,
       wallet,
@@ -47,7 +49,7 @@ public class WithdrawalServiceGuardTests
       new PassThroughTransactionManager(),
       new FourPercentFeeCalculator(),
       gateway,
-      new UnusedRefundRepository(),
+      refunds ?? new UnusedRefundRepository(),
       new UnusedRefundGateway(),
       // both rails wide open: this suite exercises the PayNow rail's guards
       // and money movement, not the method policy
@@ -59,7 +61,9 @@ public class WithdrawalServiceGuardTests
           PayNowMode = payNowMode,
           SweepEnabled = false,
         }
-      ), effects
+      ),
+      new SequentialRoomReader(repo, refunds ?? emptyRefunds),
+      effects
     );
     return (service, repo, wallet, txn, gateway);
   }
@@ -247,9 +251,21 @@ public class WithdrawalServiceGuardTests
   public async Task FallbackOnly_still_allows_approval_of_existing_paynow_withdrawals()
   {
     var w = WithdrawalWith(WithdrawStatus.Pending);
-    var (service, _, _, _, gateway) = Make(w, payNowMode: PayNowMode.FallbackOnly);
+    // no card money in the wallet: the whole PayNow amount is money the cards cannot take, so the re-check passes
+    var (service, _, _, _, gateway) = Make(w, payNowMode: PayNowMode.FallbackOnly, refunds: new EmptyPoolRefundRepository());
     (await service.Approve(w.Principal.Id)).IsSuccess().Should().BeTrue();
     gateway.Requests.Should().ContainSingle();
+  }
+
+  // the machine identity (tin's sweep) never approves PayNow: that answer comes before the FallbackOnly re-check reads any pool
+  [Fact]
+  public async Task Machine_approve_of_paynow_is_refused_before_the_fallback_recheck_reads_the_pool()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    var (service, _, _, _, gateway) = Make(w, payNowMode: PayNowMode.FallbackOnly); // the Unused refund repository throws if the pool is read
+
+    (await service.Approve(w.Principal.Id, byMachine: true)).FailureOrDefault().Should().BeOfType<PayNowApprovalRequiresAdminException>();
+    gateway.Requests.Should().BeEmpty();
   }
 
   [Fact]
@@ -1228,8 +1244,21 @@ public class WithdrawalServiceGuardTests
 
   // ---- fakes ----
 
+  // A wallet with no top-ups: the pool read the FallbackOnly re-check does (and nothing else) answers empty
+  internal sealed class EmptyPoolRefundRepository : UnusedRefundRepository, IWithdrawalRefundRepository
+  {
+    public new Task<Result<List<FundingPayment>>> ListFundingPayments(Guid walletId, DateTime since) =>
+      Task.FromResult<Result<List<FundingPayment>>>(new List<FundingPayment>());
+
+    public new Task<Result<List<WithdrawalRefundFragment>>> ListActiveRefundsByPayment(IEnumerable<Guid> paymentIds) =>
+      Task.FromResult<Result<List<WithdrawalRefundFragment>>>(new List<WithdrawalRefundFragment>());
+
+    public new Task<Result<List<WithdrawalCandidate>>> ListCandidatesByWallets(IEnumerable<Guid> walletIds) =>
+      Task.FromResult<Result<List<WithdrawalCandidate>>>(new List<WithdrawalCandidate>());
+  }
+
   // the PayNow rail must never touch the card-refund collaborators
-  internal sealed class UnusedRefundRepository : IWithdrawalRefundRepository
+  internal class UnusedRefundRepository : IWithdrawalRefundRepository
   {
     public Task<Result<List<FundingPayment>>> ListFundingPayments(Guid walletId, DateTime since) =>
       throw new NotImplementedException();

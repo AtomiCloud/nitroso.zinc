@@ -233,6 +233,10 @@ public class WithdrawalRefundRepository(
           Attached = x
             .Refunds.Where(r => r.Status != (byte)RefundFragmentStatus.Failed)
             .Sum(r => (decimal?)r.Amount),
+          Fragments = x
+            .Refunds.Where(r => r.Status != (byte)RefundFragmentStatus.Failed)
+            .Select(r => new { r.PaymentId, r.Amount })
+            .ToList(),
         })
         .ToArrayAsync();
       return rows
@@ -248,6 +252,7 @@ public class WithdrawalRefundRepository(
           CreatedAt = x.CreatedAt,
           CompletedAt = x.CompletedAt,
           AttachedRefundTotal = x.Attached ?? 0m,
+          FragmentsByPayment = x.Fragments.Select(f => (f.PaymentId, f.Amount)).ToList(),
         })
         .ToList();
     }

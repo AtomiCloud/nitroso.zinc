@@ -207,6 +207,9 @@ public static class DomainServices
     s.AddScoped<IWithdrawalRefundRepository, WithdrawalRefundRepository>()
       .AutoTrace<IWithdrawalRefundRepository>();
 
+    // the PayNow room (classic FallbackOnly rule) reads funding + open card refunds in one RepeatableRead snapshot
+    s.AddScoped<IPayNowRoomReader, PayNowRoomReader>();
+
     s.AddScoped<IRefundGateway, AirwallexRefundGateway>().AutoTrace<IRefundGateway>();
 
     // ARN backfill for card refunds settled before ARN capture existed

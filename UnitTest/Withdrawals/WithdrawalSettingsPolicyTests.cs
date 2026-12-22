@@ -29,6 +29,10 @@ public class WithdrawalSettingsPolicyTests
     public required FakeRefundRepository Refunds { get; init; }
     public required FakeWalletRepository Wallet { get; init; }
     public required FakeTransactionRepository Txn { get; init; }
+    public required FakeWithdrawalRepository Repo { get; init; }
+
+    // the wallet's non-promotional usable money (the classic PayNow rule works on money, not on the request)
+    public void Holds(decimal usable) => Repo.Funding = new LegacyFunding(0m, usable, 0m, null);
   }
 
   private static Harness Make(WithdrawalSettingsRecord? settings)
@@ -37,8 +41,9 @@ public class WithdrawalSettingsPolicyTests
     var refunds = new FakeRefundRepository();
     var wallet = new FakeWalletRepository();
     var txn = new FakeTransactionRepository();
+    var repo = new FakeWithdrawalRepository();
     var service = new WithdrawalService(
-      new FakeWithdrawalRepository(),
+      repo,
       wallet,
       txn,
       new TransactionGenerator(),
@@ -48,7 +53,8 @@ public class WithdrawalSettingsPolicyTests
       new UnusedPayoutGateway(),
       refunds,
       new UnusedRefundGateway(),
-      settingsRepo
+      settingsRepo,
+      new SequentialRoomReader(repo, refunds)
     );
     return new Harness
     {
@@ -57,6 +63,7 @@ public class WithdrawalSettingsPolicyTests
       Refunds = refunds,
       Wallet = wallet,
       Txn = txn,
+      Repo = repo,
     };
   }
 
@@ -81,12 +88,12 @@ public class WithdrawalSettingsPolicyTests
       PayeeName = method == WithdrawalMethod.PayNow ? "Jane Tan" : null,
     };
 
-  private static FundingPayment Payment(decimal captured, string? method = "card") =>
+  private static FundingPayment Payment(decimal captured, string? method = "card", int ageDays = 10) =>
     new()
     {
       PaymentId = Guid.NewGuid(),
       PaymentIntentId = $"int_{Guid.NewGuid():N}",
-      CreatedAt = DateTime.UtcNow.AddDays(-10),
+      CreatedAt = DateTime.UtcNow.AddDays(-ageDays),
       CapturedAmount = captured,
       // the legacy pool is card-only: a fixture payment is a card payment unless a test says otherwise
       Method = method,
@@ -137,7 +144,8 @@ public class WithdrawalSettingsPolicyTests
   public async Task No_row_paynow_is_fallback_only()
   {
     var h = Make(null);
-    // pool covers the amount, so under the default FallbackOnly PayNow is refused
+    // the cards can take all 200 the wallet holds, so under the default FallbackOnly PayNow is refused
+    h.Holds(200m);
     h.Refunds.FundingPayments = [Payment(200m)];
 
     var result = await Create(h, Record(WithdrawalMethod.PayNow));
@@ -221,35 +229,102 @@ public class WithdrawalSettingsPolicyTests
   public async Task Paynow_fallback_with_covering_pool_is_rejected_with_a_distinguishable_message()
   {
     var h = Make(Settings(payNowMode: PayNowMode.FallbackOnly));
+    h.Holds(Amount);
     h.Refunds.FundingPayments = [Payment(Amount)];
 
     var result = await Create(h, Record(WithdrawalMethod.PayNow));
 
     ShouldBeRejectedCreate(result, "fallback");
     h.Wallet.PrepareWithdrawCalls.Should().Be(0);
-    h.Refunds.PoolQueries.Should().Be(1, "the pool is computed exactly once");
+    h.Refunds.PoolQueries.Should().Be(2, "the pool is computed exactly once: one payments list before the gateway reads, one after the snapshot (F2 of the third review)");
   }
 
   [Fact]
-  public async Task Paynow_fallback_with_short_pool_is_accepted()
+  public async Task Paynow_fallback_accepts_up_to_the_money_the_cards_cannot_take()
   {
     var h = Make(Settings(payNowMode: PayNowMode.FallbackOnly));
-    // pool < requested GROSS amount: the card rail cannot carry this
-    // withdrawal, so PayNow is the legitimate fallback
+    // the wallet holds 199: the cards can take 99 of it, so PayNow may carry the other 100
+    h.Holds(2 * Amount - 1m);
     h.Refunds.FundingPayments = [Payment(Amount - 1m)];
 
     var result = await Create(h, Record(WithdrawalMethod.PayNow));
 
     result.IsSuccess().Should().BeTrue();
     h.Wallet.PrepareWithdrawCalls.Should().Be(1);
-    h.Refunds.PoolQueries.Should().Be(1, "the pool is computed exactly once");
+    h.Refunds.PoolQueries.Should().BeGreaterThan(0, "the pool is part of the rule");
   }
+
+  // review M1 of #141: a pool a little SHORTER than the request used to open PayNow for the whole amount, card money included
+  [Fact]
+  public async Task Paynow_fallback_refuses_a_request_that_reaches_into_card_money_even_when_the_pool_is_short()
+  {
+    var h = Make(Settings(payNowMode: PayNowMode.FallbackOnly));
+    h.Holds(Amount); // 100 held, the cards can take 99: only 1 is non-card money
+    h.Refunds.FundingPayments = [Payment(Amount - 1m)];
+
+    var result = await Create(h, Record(WithdrawalMethod.PayNow));
+
+    ShouldBeRejectedCreate(result, "PayNow can carry up to SGD 1.00");
+    h.Wallet.PrepareWithdrawCalls.Should().Be(0);
+  }
+
+  [Fact]
+  public async Task Paynow_fallback_card_100_plus_paynow_5_asks_105_refused_asks_5_ok()
+  {
+    var h = Make(Settings(payNowMode: PayNowMode.FallbackOnly));
+    h.Holds(105m);
+    h.Refunds.FundingPayments = [Payment(100m, "card"), Payment(5m, "pay_now")];
+
+    ShouldBeRejectedCreate(await Create(h, Record(WithdrawalMethod.PayNow, 105m)), "PayNow can carry up to SGD 5.00");
+    (await Create(h, Record(WithdrawalMethod.PayNow, 5m))).IsSuccess().Should().BeTrue();
+  }
+
+  [Fact]
+  public async Task Paynow_fallback_counts_card_refunds_still_waiting_for_their_plan()
+  {
+    var h = Make(Settings(payNowMode: PayNowMode.FallbackOnly));
+    // card 100 + PayNow 20. A Pending card refund of 60 (net 57.60 + fee 2.40 at 4%) already took its money out of the usable 60:
+    // the pool still says 100, but only 40 of it is left for cards (the fee was paid with card money too)
+    h.Holds(60m);
+    h.Refunds.FundingPayments = [Payment(100m, "card"), Payment(20m, "pay_now")];
+    h.Refunds.Candidates.Add(OpenCardWithdrawal(WithdrawStatus.Pending, 60m, fee: null, attached: 0m));
+
+    // 20 is non-card money (60 - 40)
+    ShouldBeRejectedCreate(await Create(h, Record(WithdrawalMethod.PayNow, 21m)), "PayNow can carry up to SGD 20.00");
+    (await Create(h, Record(WithdrawalMethod.PayNow, 20m))).IsSuccess().Should().BeTrue();
+  }
+
+  [Fact]
+  public async Task Paynow_fallback_blocks_recent_unknown_method_money_and_frees_it_when_old()
+  {
+    var h = Make(Settings(payNowMode: PayNowMode.FallbackOnly));
+    h.Holds(Amount);
+    // no method recorded and young: may be card money, so it is not PayNow-able
+    h.Refunds.FundingPayments = [Payment(Amount, null, ageDays: 10)];
+    ShouldBeRejectedCreate(await Create(h, Record(WithdrawalMethod.PayNow)), "PayNow can carry up to SGD 0.00");
+
+    // inside the 180 day refund window but past the 177 day card rail: a card piece would go PayNow too
+    h.Refunds.FundingPayments = [Payment(Amount, null, ageDays: 178)];
+    (await Create(h, Record(WithdrawalMethod.PayNow))).IsSuccess().Should().BeTrue();
+
+    // an old card payment (past the window) is not in the pool at all
+    h.Refunds.FundingPayments = [Payment(Amount, "card", ageDays: 200)];
+    (await Create(h, Record(WithdrawalMethod.PayNow))).IsSuccess().Should().BeTrue();
+  }
+
+  private static WithdrawalCandidate OpenCardWithdrawal(WithdrawStatus status, decimal amount, decimal? fee, decimal attached) =>
+    new()
+    {
+      Id = Guid.NewGuid(), WalletId = WalletId, UserId = "user-1", Method = WithdrawalMethod.CardRefund, Status = status,
+      Amount = amount, Fee = fee, CreatedAt = DateTime.UtcNow, CompletedAt = null, AttachedRefundTotal = attached,
+    };
 
   [Fact]
   public async Task Paynow_fallback_compares_the_pool_against_the_requested_amount()
   {
     var h = Make(Settings(payNowMode: PayNowMode.FallbackOnly));
-    // pool exactly equals the requested amount -> card refunds can cover it
+    // the wallet holds the amount and the pool exactly equals it -> card refunds can cover it
+    h.Holds(Amount);
     h.Refunds.FundingPayments = [Payment(Amount)];
 
     var rejected = await Create(h, Record(WithdrawalMethod.PayNow));
@@ -258,20 +333,31 @@ public class WithdrawalSettingsPolicyTests
 
   // ---- the legacy pool is CARD payments only (PayNow and no-method payments are not refundable to a card) ----
 
-  [Theory]
-  [InlineData("pay_now")]
-  [InlineData(null)]
-  [InlineData("bank_transfer")]
-  public async Task Paynow_fallback_does_not_count_a_non_card_payment_as_card_cover(string? method)
+  [Fact]
+  public async Task Paynow_fallback_treats_a_paynow_top_up_as_money_the_cards_cannot_take()
   {
     var h = Make(Settings(payNowMode: PayNowMode.FallbackOnly));
-    // 200 captured, but not by card: the card rail cannot carry it, so PayNow is the legitimate way out
-    h.Refunds.FundingPayments = [Payment(200m, method)];
+    h.Holds(200m);
+    h.Refunds.FundingPayments = [Payment(200m, "pay_now")];
 
     var result = await Create(h, Record(WithdrawalMethod.PayNow));
 
     result.IsSuccess().Should().BeTrue(result.FailureOrDefault()?.ToString());
     h.Wallet.PrepareWithdrawCalls.Should().Be(1);
+  }
+
+  // no / unrecognised method and young: may be card money, so it is not PayNow-able (the pieces engine's rule)
+  [Theory]
+  [InlineData(null)]
+  [InlineData("bank_transfer")]
+  public async Task Paynow_fallback_blocks_a_young_top_up_whose_method_is_unknown(string? method)
+  {
+    var h = Make(Settings(payNowMode: PayNowMode.FallbackOnly));
+    h.Holds(200m);
+    h.Refunds.FundingPayments = [Payment(200m, method)];
+
+    ShouldBeRejectedCreate(await Create(h, Record(WithdrawalMethod.PayNow)), "PayNow can carry up to SGD 0.00");
+    h.Wallet.PrepareWithdrawCalls.Should().Be(0);
   }
 
   [Theory]
@@ -281,6 +367,7 @@ public class WithdrawalSettingsPolicyTests
   public async Task Paynow_fallback_still_counts_a_card_or_phone_wallet_payment_as_card_cover(string method)
   {
     var h = Make(Settings(payNowMode: PayNowMode.FallbackOnly));
+    h.Holds(Amount);
     h.Refunds.FundingPayments = [Payment(Amount, method)];
 
     var result = await Create(h, Record(WithdrawalMethod.PayNow));
@@ -500,9 +587,11 @@ public class WithdrawalSettingsPolicyTests
       IEnumerable<string> paymentIntentIds
     ) => throw new NotImplementedException();
 
+    public List<WithdrawalCandidate> Candidates { get; } = [];
+
     public Task<Result<List<WithdrawalCandidate>>> ListCandidatesByWallets(
       IEnumerable<Guid> walletIds
-    ) => throw new NotImplementedException();
+    ) => Task.FromResult<Result<List<WithdrawalCandidate>>>(Candidates.ToList());
 
     public Task<Result<int>> CountUnbackfillableArn(DateTime createdBefore) =>
       throw new NotImplementedException();

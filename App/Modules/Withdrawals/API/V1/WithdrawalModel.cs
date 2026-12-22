@@ -151,7 +151,11 @@ public record LegNoteReq(string? Note);
 // back in the wallet and can be withdrawn by PayNow even when PayNow is only a
 // fallback — capped at the wallet's usable balance, minus what PayNow
 // withdrawals already carry. Not part of Pool (the card rail will not retry it).
-public record RefundablePoolRes(decimal Pool, int WindowDays, decimal RefundRejectedByCard = 0m);
+// PayNowRoom: the exact room a classic PayNow request is checked against at create (0 when none): FallbackOnly = money the
+// cards cannot take, Enabled = usable money that is not promotional credit, Disabled = 0. Money a card refused
+// (RefundRejectedByCard) is PayNow-able on top in Enabled and FallbackOnly, so a form may allow max(PayNowRoom, RefundRejectedByCard);
+// in Disabled, Create rejects every classic PayNow withdrawal, so a form must offer no PayNow amount.
+public record RefundablePoolRes(decimal Pool, int WindowDays, decimal RefundRejectedByCard = 0m, decimal PayNowRoom = 0m);
 
 // Historic-refund reconciliation window (owner-only). Dates are inclusive
 // calendar days in the export's business timezone, like the export query.
@@ -223,7 +227,7 @@ public record RefundReconciliationApplyRes(
 
 // POST Withdrawal/settings: replace the withdrawal method policy and the tin
 // sweep switch. PayNowMode: "Enabled" | "Disabled" | "FallbackOnly" (PayNow
-// accepted only when the refundable pool cannot cover the amount).
+// accepted only up to the money the card refunds cannot take: LegacyPayNowRoom).
 public record SetWithdrawalSettingsReq(
   bool CardRefundEnabled,
   string PayNowMode,

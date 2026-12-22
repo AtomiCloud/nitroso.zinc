@@ -328,6 +328,7 @@ public class AdminAuditLiveTests(WalletPiecesLivePostgres postgres)
     {
       var svc = new WithdrawalService(null!, null!, null!, null!, null!, Manager(db), null!, null!, null!, null!,
         new App.Modules.Withdrawals.Data.WithdrawalSettingsRepository(db, NullLogger<App.Modules.Withdrawals.Data.WithdrawalSettingsRepository>.Instance),
+        null!,
         audit: AdminAuditKit.Log(db, actor));
       (await svc.CreateSettings(new WithdrawalSettingsRecord { CardRefundEnabled = false, PayNowMode = PayNowMode.Enabled, SweepEnabled = true }))
         .IsSuccess().Should().BeTrue();

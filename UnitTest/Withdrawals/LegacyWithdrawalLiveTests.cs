@@ -45,6 +45,8 @@ public partial class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres
     public bool Emails { get; set; }
     public MailBox Mail { get; } = new();
 
+    // the withdrawal fee (2.5% unless a test asks for the prod-like 4%)
+    public Domain.FeeSpec Fee { get; set; } = PieceFixtures.TwoAndHalf;
     public WithdrawalSettingsRecord Settings { get; set; } = new() { CardRefundEnabled = true, PayNowMode = PayNowMode.Enabled, SweepEnabled = false };
     // who the admin audit trail sees as the caller (every legacy live rig writes the real trail)
     public UnitTest.Admin.TestAuditActor Actor { get; } = new();
@@ -62,14 +64,22 @@ public partial class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres
       var db = pg.Context();
       var svc = new WithdrawalService(
         new WithdrawalRepository(db, NullLogger<WithdrawalRepository>.Instance), Wallets(db), Txs(db), Generator, Gateway,
-        Manager(db), new App.Modules.Withdrawals.FeeCalculator(new FakeFees(PieceFixtures.TwoAndHalf)), Gateway,
+        Manager(db), new App.Modules.Withdrawals.FeeCalculator(new FakeFees(Fee)), Gateway,
         new WithdrawalRefundRepository(db, NullLogger<WithdrawalRefundRepository>.Instance), Gateway, new LegSettings(Settings),
+        new PayNowRoomReader(db, NullLogger<WithdrawalRepository>.Instance, NullLogger<WithdrawalRefundRepository>.Instance),
         settlementEffects: Emails ? new WithdrawalSettlementEffects(new WithdrawalPayoutDeliveryRepository(db), Gateway,
           new PayNowPayoutReceipt(), new WithdrawalCompletedEmail(Mail, Mail, new MailMonitor<DomainOptions>(new())),
           new MailMonitor<WithdrawalOption>(new()), NullLogger<WithdrawalSettlementEffects>.Instance,
           new WithdrawalEmailService(Mail, Mail, new MailMonitor<DomainOptions>(new()), new WithdrawalEmailClaimRepository(db))) : null,
         payoutLock: new WithdrawalPayoutDeliveryRepository(db), audit: AuditOverride ?? UnitTest.Admin.AdminAuditKit.Log(db, Actor));
       return (svc, db);
+    }
+
+    public async Task<Result<T>> RunAny<T>(Func<WithdrawalService, Task<Result<T>>> call)
+    {
+      var (svc, db) = Build();
+      await using var _ = db;
+      return await call(svc);
     }
 
     public async Task<Result<WithdrawalPrincipal>> Run(Func<WithdrawalService, Task<Result<WithdrawalPrincipal>>> call)
@@ -133,6 +143,14 @@ public partial class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres
     }
 
     // a funded top-up of any stored method (null = no method recorded), for the card-only pool tests
+    // the top-up behind `intent` happened `days` ago: the payment row AND its ledger credit (the lot is born at the credit)
+    public async Task Backdate(string intent, int days)
+    {
+      var at = DateTime.UtcNow.AddDays(-days);
+      await Execute($"UPDATE \"Transactions\" SET \"CreatedAt\" = {at} WHERE \"PaymentId\" IN (SELECT \"Id\" FROM \"Payments\" WHERE \"ExternalReference\" = {intent})");
+      await Execute($"UPDATE \"Payments\" SET \"CreatedAt\" = {at} WHERE \"ExternalReference\" = {intent}");
+    }
+
     public async Task<string> Topup(decimal amount, string? method)
     {
       var (payment, intent) = await Payment(amount, method!);

@@ -1124,7 +1124,8 @@ public class WalletPiecesLiveTests(WalletPiecesLivePostgres postgres)
       new TransactionGenerator(), edges, Manager(),
       new App.Modules.Withdrawals.FeeCalculator(new FeeRepository(db, NullLogger<FeeRepository>.Instance)),
       edges, new WithdrawalRefundRepository(db, NullLogger<WithdrawalRefundRepository>.Instance), edges,
-      settings ?? new EnabledWithdrawalSettings());
+      settings ?? new EnabledWithdrawalSettings(),
+      new App.Modules.Withdrawals.Data.PayNowRoomReader(db, NullLogger<WithdrawalRepository>.Instance, NullLogger<WithdrawalRefundRepository>.Instance));
   }
 
   private sealed class EnabledWithdrawalSettings(Func<Task>? beforeRead = null) : IWithdrawalSettingsRepository

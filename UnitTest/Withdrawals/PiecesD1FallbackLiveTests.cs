@@ -33,6 +33,7 @@ public class PiecesD1FallbackLiveTests(WalletPiecesLivePostgres postgres) : ICla
     new App.Modules.Withdrawals.FeeCalculator(new FakeFees(PieceFixtures.TwoAndHalf)), gateway,
     new WithdrawalRefundRepository(db, NullLogger<WithdrawalRefundRepository>.Instance), gateway,
     new LegSettings(new WithdrawalSettingsRecord { CardRefundEnabled = true, PayNowMode = PayNowMode.Enabled, SweepEnabled = false }),
+    new App.Modules.Withdrawals.Data.PayNowRoomReader(db, NullLogger<WithdrawalRepository>.Instance, NullLogger<WithdrawalRefundRepository>.Instance),
     piecesConfig: new FakePiecesConfig { Enabled = true },
     audit: AdminAuditKit.Log(db, new TestAuditActor { Id = "customer", Kind = AdminAuditActorKinds.User }),
     piecesFallback: fallback ? new WalletPiecesFallback(db) : null);

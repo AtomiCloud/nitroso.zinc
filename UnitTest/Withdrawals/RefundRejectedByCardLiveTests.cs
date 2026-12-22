@@ -66,6 +66,7 @@ public partial class RefundRejectedByCardLiveTests(WalletPiecesLivePostgres post
         withdrawals, Wallets(db), Txs(db), Generator, Gateway,
         Manager(db), new App.Modules.Withdrawals.FeeCalculator(new FakeFees(PieceFixtures.TwoAndHalf)), Gateway,
         new WithdrawalRefundRepository(db, NullLogger<WithdrawalRefundRepository>.Instance), Gateway, new LegSettings(() => Settings),
+        new PayNowRoomReader(db, NullLogger<WithdrawalRepository>.Instance, NullLogger<WithdrawalRefundRepository>.Instance),
         payoutLock: new WithdrawalPayoutDeliveryRepository(db),
         refusals: Feature ? refusals : null,
         refusalNotifier: Feature ? notifier : null,
@@ -533,6 +534,27 @@ public partial class RefundRejectedByCardLiveTests(WalletPiecesLivePostgres post
     await rig.Card(10);
     (await rig.PayNowable()).Should().Be(0m, "fresh card money never becomes PayNow-able through an old refusal");
     (await rig.CreatePayNow(4)).IsFailure().Should().BeTrue();
+  }
+
+  // review H1 of #145: card A 100, card B 100, 100 spent. The card refund of 100 goes to A and A refuses it. A's 100 is out
+  // of the pool but B's 100 still counts, though that much was already spent: Create passes by the stamped allowance, and
+  // Approve must pass by it too (it used to apply the room rule alone and refuse money a card already refused)
+  [LocalPostgresFact]
+  public async Task Approve_of_a_paynow_carried_by_the_refusal_allowance_passes_like_create()
+  {
+    var rig = await NewRig();
+    await rig.Card(100); // A
+    await rig.Card(100); // B
+    await rig.Outflow(100); // spent
+    var w = await Sent(rig, 100);
+    rig.Outcomes[RefundId(w.Id, 1, 0)] = PayoutOutcome.Failed;
+    Rig.Ok(await rig.Fail(w.Id, 0)).Status.Status.Should().Be(WithdrawStatus.Rejected);
+    (await rig.PayNowable()).Should().Be(100m);
+
+    var payNow = Rig.Ok(await rig.CreatePayNow(100));
+
+    Rig.Ok(await rig.Run(s => s.Approve(payNow.Id)));
+    rig.Gateway.PayoutCalls.Should().ContainSingle();
   }
 
   [LocalPostgresFact]

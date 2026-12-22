@@ -1,3 +1,15 @@
+## [1.106.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.105.2...v1.106.0) (2026-12-22)
+
+
+### ✨ Features ✨
+
+* **cash-float:** owner-only cash float overview with an editable exclusion list ([2a5b06a](https://github.com/AtomiCloud/nitroso.zinc/commit/2a5b06a0c79dc70e0b66f1a707dfd45efd571641))
+
+
+### 🐛 Bug Fixes 🐛
+
+* **cash-float:** per-part counts, problem title, timeout ([2161702](https://github.com/AtomiCloud/nitroso.zinc/commit/21617029e34e4ff7e55beab7e59fe9518c204f05))
+
 ## [1.105.2](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.105.1...v1.105.2) (2026-12-21)
 
 

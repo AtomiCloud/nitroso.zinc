@@ -37,6 +37,11 @@ public interface IRemakeUnit
   // the "upgraded" notice of this cancelled withdrawal was already claimed (sent, or at least attempted)
   Task<bool> NoticeClaimed(Guid withdrawalId);
 
+  // Durable "this one is finished" marker for a re-make that created NO card withdrawal (all wallet): without it, a run with
+  // notifyCustomers=false leaves nothing behind (no notice claim, no new withdrawal), so a later run would plan it again
+  // and could create a card withdrawal once the card part becomes available. Idempotent.
+  Task MarkRemade(Guid withdrawalId);
+
   // a late settlement of a card leg of this wallet is still open (the create refuses such a wallet)
   Task<bool> HasOpenLateSettlement(Guid walletId);
 
@@ -420,6 +425,15 @@ public class WithdrawalRemakeService(
     var outcome = made == null ? RemakeOutcome.WalletOnly
       : actual.Remainder > 0m ? RemakeOutcome.RemadeCardOnly : RemakeOutcome.Remade;
     var entry = Describe(p, outcome, null, actual) with { NewWithdrawalId = made?.Id };
+    // with notifyCustomers the notice claim is the marker (as before); without it nothing else would remember
+    if (made == null && !this.notify)
+    {
+      try { await scope.Run(async unit => { await unit.MarkRemade(p.Id); return 0; }); }
+      catch (Exception)
+      {
+        entry = entry with { Reason = "the finished marker could not be written: do not re-run this id until it is checked by hand" };
+      }
+    }
     return await this.Notify(entry, p, actual);
   }
 

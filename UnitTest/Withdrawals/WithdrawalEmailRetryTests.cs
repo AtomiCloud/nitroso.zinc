@@ -109,6 +109,10 @@ public class WithdrawalEmailRetryRuleTests
     Why(WithdrawalEmailKind.Completed, W(WithdrawStatus.Completed)).Should().BeNull();
     Why(WithdrawalEmailKind.Completed, W(WithdrawStatus.Cancel)).Should().Be("status_Cancel");
     Why(WithdrawalEmailKind.Completed, W(WithdrawStatus.Processing)).Should().Be("status_Processing");
+    // a payout that failed after it settled is for a person, never for the retry job
+    var settledThenFailed = new WithdrawalLeg { Id = Guid.NewGuid(), WithdrawalId = Guid.NewGuid(), LegNo = 1, Rail = WithdrawalLegRail.PayNow,
+      Status = WithdrawalLegStatus.Completed, Gross = 5, Fee = 0, Net = 5, PostSettlementFailure = true };
+    Why(WithdrawalEmailKind.Completed, W(WithdrawStatus.Completed, legs: settledThenFailed)).Should().Be("post_settlement_failure");
     Why(WithdrawalEmailKind.PayNowDetailsRequired, W(WithdrawStatus.RequireManualIntervention, reason: "paynow_details_required")).Should().BeNull();
     Why(WithdrawalEmailKind.PayNowDetailsRequired, W(WithdrawStatus.RequireManualIntervention, reason: "leg_failed")).Should().NotBeNull();
     Why(WithdrawalEmailKind.CardRefundRejected, W(WithdrawStatus.Rejected, method: WithdrawalMethod.CardRefund)).Should().BeNull();
@@ -302,7 +306,7 @@ public class WithdrawalEmailRetryLiveTests(WalletPiecesLivePostgres pg) : IClass
           new WithdrawalPayoutDeliveryRepository(sp.GetRequiredService<MainDbContext>()), sp.GetRequiredService<MainDbContext>()))
         .AddScoped<IWithdrawalEmailRetrier>(sp => new WithdrawalEmailRetrier(sp.GetRequiredService<IWithdrawalRepository>(),
           sp.GetRequiredService<IWithdrawalEmailDeliveryStore>(), sp.GetRequiredService<IWithdrawalEmailClaimRepository>(),
-          sp.GetRequiredService<IWithdrawalEmailService>(), sp.GetRequiredService<IWithdrawalRedelivery>(), this.Logs.For<WithdrawalEmailRetrier>()));
+          sp.GetRequiredService<IWithdrawalEmailService>(), sp.GetRequiredService<IWithdrawalRedelivery>(), this.Logs.For<WithdrawalEmailRetrier>(), this.Clock));
       services.AddScoped<WithdrawalEmailClaimRepository>(sp => this.Repo(sp.GetRequiredService<MainDbContext>()));
       if (realLock)
         services.AddScoped<App.Modules.Common.IBackgroundJobLock>(sp =>
@@ -684,6 +688,27 @@ public class WithdrawalEmailRetryLiveTests(WalletPiecesLivePostgres pg) : IClass
   }
 
   [LocalPostgresFact]
+  public async Task Flagging_a_retry_row_only_acts_on_the_row_exactly_as_it_was_read_and_audits_only_when_it_wrote()
+  {
+    await using var rig = new Rig(pg);
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    var key = new WithdrawalEmailKey(id, WithdrawalEmailKind.Completed);
+    rig.Mail.Script.Enqueue(Refused());
+    (await rig.Service().SendWithdrawalCompleted(await rig.Load(id), [CardLeg])).IsFailure().Should().BeTrue();
+    var stale = (await rig.Repo().Get(key))!;
+    // another attempt claims, fails definitely and re-schedules: a NEW Retry row
+    rig.Clock.Now = rig.Clock.Now.AddSeconds(5);
+    var claim = await rig.Repo().Claim(id, WithdrawalEmailKind.Completed);
+    await rig.Repo().Settle(key, claim, EmailAttemptResult.DefinitelyFailed, "SmtpException");
+    (await rig.Repo().Flag(stale, WithdrawalEmailDeliveryState.GaveUp, "expired")).Should().BeFalse();
+    (await rig.Row(id, WithdrawalEmailKind.Completed))!.State.Should().Be("Retry", "the stale flag left the newer retry alone");
+    (await rig.Audit(id)).Should().BeEmpty("nothing was written, nothing is audited");
+    var fresh = (await rig.Repo().Get(key))!;
+    (await rig.Repo().Flag(fresh, WithdrawalEmailDeliveryState.GaveUp, "expired")).Should().BeTrue();
+    (await rig.Audit(id)).Should().ContainSingle().Which.Type.Should().Be(AdminAuditTypes.WithdrawalEmailGaveUp);
+  }
+
+  [LocalPostgresFact]
   public async Task Closing_a_retry_row_only_acts_on_the_row_exactly_as_it_was_read()
   {
     await using var rig = new Rig(pg);
@@ -754,8 +779,244 @@ public class WithdrawalEmailRetryLiveTests(WalletPiecesLivePostgres pg) : IClass
       await db.Withdrawals.Where(x => x.Id == id).ExecuteUpdateAsync(s => s.SetProperty(x => x.PayoutEmailClaimedAt, DateTime.UtcNow));
     rig.Clock.Now = rig.Clock.Now.AddMinutes(2);
     await rig.Tick();
+    rig.Mail.Sent.Should().BeEmpty("never resent");
+    (await rig.Row(id, WithdrawalEmailKind.Completed))!.State.Should().Be("Uncertain", "no proof anybody received it: flagged, not Sent");
+    (await rig.Audit(id)).Should().ContainSingle().Which.Type.Should().Be(AdminAuditTypes.WithdrawalEmailUncertain);
+    await rig.Tick();
     rig.Mail.Sent.Should().BeEmpty();
-    (await rig.Row(id, WithdrawalEmailKind.Completed))!.State.Should().Be("Sent");
+  }
+
+  // ------------------------------------------------------------------ review of #146: F2 window, F3 opt-out, (c) actor
+
+  [LocalPostgresFact]
+  public async Task A_row_that_outlived_its_window_is_given_up_never_sent()
+  {
+    await using var rig = new Rig(pg);
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    rig.Mail.Script.Enqueue(Refused());
+    (await rig.Service().SendWithdrawalCompleted(await rig.Load(id), [CardLeg])).IsFailure().Should().BeTrue();
+    var first = (await rig.Row(id, WithdrawalEmailKind.Completed))!.FirstFailedAt!.Value;
+    // the job was off for 60 days (a pause, a rollback to 1.107.x): the row is long past its 3-day window
+    rig.Clock.Now = new DateTimeOffset(first.AddDays(60), TimeSpan.Zero);
+    await rig.Tick();
+    rig.Mail.Sent.Should().BeEmpty("a 60 day old retry is never sent");
+    var row = (await rig.Row(id, WithdrawalEmailKind.Completed))!;
+    (row.State, row.LastError).Should().Be(("GaveUp", "expired"));
+    (await rig.Audit(id)).Should().ContainSingle().Which.Type.Should().Be(AdminAuditTypes.WithdrawalEmailGaveUp);
+    (await rig.Withdrawal(id)).PayoutEmailClaimedAt.Should().BeNull();
+  }
+
+  [LocalPostgresFact]
+  public async Task A_try_on_the_deadline_itself_still_goes_out()
+  {
+    await using var rig = new Rig(pg);
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    rig.Mail.Script.Enqueue(Refused());
+    (await rig.Service().SendWithdrawalCompleted(await rig.Load(id), [CardLeg])).IsFailure().Should().BeTrue();
+    var first = (await rig.Row(id, WithdrawalEmailKind.Completed))!.FirstFailedAt!.Value;
+    rig.Clock.Now = new DateTimeOffset(first + WithdrawalEmailRetryPolicy.Window + TimeSpan.FromMinutes(30), TimeSpan.Zero);
+    await rig.Tick();
+    rig.Mail.Sent.Should().ContainSingle("within the one hour grace after the deadline");
+  }
+
+  [LocalPostgresFact]
+  public async Task An_opt_out_between_the_failure_and_the_retry_closes_the_row_quietly_no_gave_up_alert()
+  {
+    await using var rig = new Rig(pg);
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    rig.Mail.Script.Enqueue(Refused());
+    (await rig.Service().SendWithdrawalCompleted(await rig.Load(id), [CardLeg])).IsFailure().Should().BeTrue();
+    await using (var db = pg.Context())
+      await db.Users.Where(x => x.Id == rig.User).ExecuteUpdateAsync(s => s.SetProperty(x => x.EmailNotifications, false));
+    rig.Clock.Now = rig.Clock.Now.AddMinutes(2);
+    await rig.Tick();
+    rig.Clock.Now = rig.Clock.Now.AddDays(4);
+    await rig.Tick();
+    rig.Mail.Sent.Should().BeEmpty();
+    var row = (await rig.Row(id, WithdrawalEmailKind.Completed))!;
+    (row.State, row.LastError).Should().Be(("Dropped", "opted_out"));
+    (await rig.Audit(id)).Should().BeEmpty("a customer who opted out is not an alert");
+    (await rig.Withdrawal(id)).PayoutEmailClaimedAt.Should().BeNull();
+  }
+
+  [LocalPostgresFact]
+  public async Task The_audit_rows_of_the_email_flags_are_always_the_systems_even_inside_an_admins_request()
+  {
+    await using var rig = new Rig(pg);
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    var key = new WithdrawalEmailKey(id, WithdrawalEmailKind.Completed);
+    await using var db = pg.Context();
+    // built exactly as the DI registration builds it
+    var repo = WithdrawalEmailClaimRepository.ForSystem(db, AdminAuditKit.Encryption, NullLoggerFactory.Instance, rig.Clock);
+    var claim = await repo.Claim(id, WithdrawalEmailKind.Completed);
+    await repo.Settle(key, claim, EmailAttemptResult.Uncertain, "IOException");
+    var audit = await rig.Audit(id);
+    audit.Should().ContainSingle();
+    (audit[0].ActorId, audit[0].ActorKind).Should().Be(("system", AdminAuditActorKinds.System));
+  }
+
+  [Fact]
+  public void The_wiring_registers_the_worker_and_the_system_audit_repository()
+  {
+    var services = new ServiceCollection();
+    App.Modules.DomainServices.AddDomainServices(services);
+    services.Should().Contain(d => d.ServiceType == typeof(Microsoft.Extensions.Hosting.IHostedService)
+      && d.ImplementationType == typeof(WithdrawalEmailRetryWorker), "the retry job must run");
+    services.Single(d => d.ServiceType == typeof(WithdrawalEmailClaimRepository)).ImplementationFactory
+      .Should().NotBeNull("the repository is built with the system audit actor, not the request's");
+  }
+
+  private sealed class HangingClient : ISmtpClient
+  {
+    public string Mailbox => "transactional";
+    public async Task<Result<Unit>> SendAsync(SmtpEmailMessage email, CancellationToken cancellationToken = default)
+    {
+      await Task.Delay(Timeout.Infinite, CancellationToken.None);
+      return new Unit();
+    }
+  }
+
+  [LocalPostgresFact]
+  public async Task A_send_that_never_returns_is_cut_off_by_the_deadline_and_flagged_uncertain_never_resent()
+  {
+    await using var rig = new Rig(pg);
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    var key = new WithdrawalEmailKey(id, WithdrawalEmailKind.Completed);
+    var claim = await rig.Repo().Claim(id, WithdrawalEmailKind.Completed);
+    var message = new SmtpEmailMessage { To = "a@example.invalid", Subject = "s", Body = "b" };
+    var sent = await WithdrawalEmailSend.SendClaimed(rig.Repo(), key, claim!.Value, new HangingClient(), message, null, TimeSpan.FromMilliseconds(300))
+      .WaitAsync(TimeSpan.FromSeconds(20));
+    sent.IsFailure().Should().BeTrue();
+    sent.FailureOrDefault().Should().BeOfType<TimeoutException>();
+    (await rig.Row(id, WithdrawalEmailKind.Completed))!.State.Should().Be("Uncertain");
+    (await rig.Audit(id)).Should().ContainSingle().Which.Type.Should().Be(AdminAuditTypes.WithdrawalEmailUncertain);
+    (await rig.Withdrawal(id)).PayoutEmailClaimedAt.Should().NotBeNull("the claim stays: nothing is resent");
+  }
+
+  // ------------------------------------------------------------------ review of #146: F5/F6 through the REAL re-delivery
+
+  private sealed class NoStorage : IWithdrawalStorage
+  {
+    public Task<Result<string>> Save(Stream stream) => throw new NotSupportedException();
+    public Task<Result<string>> SavePayoutReceipt(string transferId, Stream stream) => throw new NotSupportedException();
+    public Task<Result<byte[]>> ReadPayoutReceipt(string key) => throw new NotSupportedException();
+    public Task<Result<string>> Get(string key) => throw new NotSupportedException();
+    public Task<Result<string>> Get(string key, TimeSpan expiry) => throw new NotSupportedException();
+  }
+
+  private sealed class BrokenPdf : IPayNowPayoutReceipt
+  {
+    public byte[] Render(Withdrawal withdrawal, string senderBusinessName, string? requestId = null) => throw new InvalidOperationException("no pdf");
+  }
+
+  // the production re-delivery (WithdrawalRedelivery over WithdrawalLegEffects over WithdrawalLegNotifications over the real email
+  // service) on a Completed pieces withdrawal that has: a PayNow leg whose PDF cannot be produced, and returned card legs
+  private static (WithdrawalRedelivery Redelivery, MainDbContext Db) RealRedelivery(Rig rig)
+  {
+    var db = rig.Pg.Context();
+    var emails = rig.Service(db);
+    var effects = new WithdrawalLegEffects(new WithdrawalRepository(db, NullLogger<WithdrawalRepository>.Instance),
+      new WithdrawalLegRepository(db, NullLogger<WithdrawalLegRepository>.Instance),
+      new App.Modules.System.TransactionManager(NullLogger<App.Modules.System.TransactionManager>.Instance, db,
+        Options.Create(new AppOption { WalletPiecesEnabled = true })),
+      new WithdrawalPayoutDeliveryRepository(db), new NoStorage(), new BrokenPdf(),
+      new Monitor<WithdrawalOption>(new WithdrawalOption { SenderBusinessName = "Synthetic" }), NullLogger<WithdrawalLegEffects>.Instance,
+      new WithdrawalLegNotifications(emails, NullLogger<WithdrawalLegNotifications>.Instance));
+    return (new WithdrawalRedelivery(effects, null!, null!), db);
+  }
+
+  private async Task<(Rig Rig, Guid Id, Guid Failed, Guid Historical)> PiecesWithTwoReturnedLegsAndAnUnrenderablePayNowLeg()
+  {
+    var rig = new Rig(pg);
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    await using (var db = pg.Context())
+    {
+      await db.Withdrawals.Where(x => x.Id == id).ExecuteUpdateAsync(s => s.SetProperty(x => x.Flow, (byte)WithdrawalFlow.Pieces));
+      db.WithdrawalLegs.Add(new WithdrawalLegData { Id = Guid.NewGuid(), WithdrawalId = id, LegNo = 1, Rail = (byte)WithdrawalLegRail.PayNow,
+        Status = (byte)WithdrawalLegStatus.Completed, Gross = 5, Net = 5, ConfirmationNumber = "T-1", GatewayStatus = "PAID",
+        PayNowFullName = "A B", PayNowPhone = "+6500000000", CompletedAt = DateTime.UtcNow });
+      await db.SaveChangesAsync();
+    }
+    var failed = await rig.SeedReturnedLeg(id);
+    var historical = await rig.SeedReturnedLeg(id);
+    // the failed one: a definite failure of ITS email was recorded by the new code (a Retry row, no claim)
+    rig.Mail.Script.Enqueue(Refused());
+    var leg = new WithdrawalLeg { Id = failed, WithdrawalId = id, LegNo = 2, Rail = WithdrawalLegRail.Card,
+      Status = WithdrawalLegStatus.ReturnedToWallet, Gross = 5, Fee = 0, Net = 5 };
+    var loaded = await rig.Load(id);
+    loaded = loaded with { Principal = loaded.Principal with { Flow = WithdrawalFlow.Pieces, Legs = [leg] } };
+    (await rig.Service().SendCardRefundReturned(loaded, leg)).IsFailure().Should().BeTrue();
+    (await rig.Row(id, WithdrawalEmailKind.CardRefundReturned, failed))!.State.Should().Be("Retry");
+    return (rig, id, failed, historical);
+  }
+
+  [LocalPostgresFact]
+  public async Task Through_the_real_redelivery_one_failed_leg_email_is_the_only_send_and_history_stays_unsent()
+  {
+    var (rig, id, failed, historical) = await this.PiecesWithTwoReturnedLegsAndAnUnrenderablePayNowLeg();
+    await using var _ = rig;
+    var (redelivery, db) = RealRedelivery(rig);
+    await using var __ = db;
+    var key = new WithdrawalEmailKey(id, WithdrawalEmailKind.CardRefundReturned, failed);
+    (await redelivery.Pieces(id, key)).IsSuccess().Should().BeTrue();
+    rig.Mail.Sent.Should().ContainSingle("exactly the failed leg's email: not its returned sibling, not the Completed email");
+    (await rig.Row(id, WithdrawalEmailKind.CardRefundReturned, failed))!.State.Should().Be("Sent");
+    (await rig.Row(id, WithdrawalEmailKind.CardRefundReturned, historical)).Should().BeNull("the historical leg was never claimed or touched");
+    await using var check = pg.Context();
+    (await check.WithdrawalLegs.AsNoTracking().SingleAsync(x => x.Id == historical)).ReturnEmailClaimedAt.Should().BeNull();
+    (await check.WithdrawalLegs.AsNoTracking().SingleAsync(x => x.Id == failed)).ReturnEmailClaimedAt.Should().NotBeNull();
+    (await rig.Withdrawal(id)).PayoutEmailClaimedAt.Should().BeNull("the Completed email was not sent either");
+  }
+
+  [LocalPostgresFact]
+  public async Task The_whole_worker_through_the_real_redelivery_sends_one_email_for_one_failed_leg()
+  {
+    var (rig, id, failed, historical) = await this.PiecesWithTwoReturnedLegsAndAnUnrenderablePayNowLeg();
+    await using var _ = rig;
+    var (redelivery, db) = RealRedelivery(rig);
+    await using var __ = db;
+    var services = new ServiceCollection().AddLogging()
+      .AddScoped(_ => rig.Pg.Context())
+      .AddScoped(sp => rig.Repo(sp.GetRequiredService<MainDbContext>()))
+      .AddScoped<IWithdrawalEmailDeliveryStore>(sp => sp.GetRequiredService<WithdrawalEmailClaimRepository>())
+      .AddScoped<IWithdrawalEmailClaimRepository>(sp => sp.GetRequiredService<WithdrawalEmailClaimRepository>())
+      .AddScoped<IWithdrawalEmailService>(sp => rig.Service(sp.GetRequiredService<MainDbContext>()))
+      .AddScoped<IWithdrawalRepository>(sp => new WithdrawalRepository(sp.GetRequiredService<MainDbContext>(), NullLogger<WithdrawalRepository>.Instance))
+      .AddScoped<IWithdrawalRedelivery>(sp => RealRedelivery(rig).Redelivery)
+      .AddScoped<IWithdrawalEmailRetrier>(sp => new WithdrawalEmailRetrier(sp.GetRequiredService<IWithdrawalRepository>(),
+        sp.GetRequiredService<IWithdrawalEmailDeliveryStore>(), sp.GetRequiredService<IWithdrawalEmailClaimRepository>(),
+        sp.GetRequiredService<IWithdrawalEmailService>(), sp.GetRequiredService<IWithdrawalRedelivery>(), NullLogger<WithdrawalEmailRetrier>.Instance, rig.Clock))
+      .AddSingleton<App.Modules.Common.IBackgroundJobLock>(rig.Lock);
+    var worker = new WithdrawalEmailRetryWorker(services.BuildServiceProvider().GetRequiredService<IServiceScopeFactory>(),
+      BackgroundJobTests.NoDelay(), new Monitor<AppOption>(new AppOption()), NullLogger<WithdrawalEmailRetryWorker>.Instance, rig.Clock);
+    rig.Clock.Now = rig.Clock.Now.AddMinutes(2);
+    await rig.Tick(worker);
+    rig.Mail.Sent.Should().ContainSingle();
+    await rig.Tick(worker);
+    rig.Mail.Sent.Should().ContainSingle("and only once");
+    (await rig.Row(id, WithdrawalEmailKind.CardRefundReturned, historical)).Should().BeNull();
+  }
+
+  [LocalPostgresFact]
+  public async Task The_remake_finished_marker_is_durable_idempotent_and_never_touched_by_the_retry_job()
+  {
+    await using var rig = new Rig(pg);
+    var id = await rig.Seed(WithdrawStatus.Cancel, note: Domain.Withdrawal.WithdrawalRemakeService.Note);
+    var other = await rig.Seed(WithdrawStatus.Cancel, note: Domain.Withdrawal.WithdrawalRemakeService.Note);
+    await using var db = pg.Context();
+    var unit = new RemakeUnit(db, null!, null!, null!, null!, null!);
+    (await unit.NoticeClaimed(id)).Should().BeFalse();
+    await unit.MarkRemade(id);
+    await unit.MarkRemade(id);
+    (await unit.NoticeClaimed(id)).Should().BeTrue("a later run sees it as finished");
+    (await unit.NoticeClaimed(other)).Should().BeFalse();
+    var row = (await rig.Row(id, WithdrawalEmailKind.Remade))!;
+    (row.State, row.LastError).Should().Be(("Dropped", "not_notified"));
+    (await rig.Withdrawal(id)).RemadeEmailClaimedAt.Should().BeNull("it is not a notice claim");
+    rig.Clock.Now = rig.Clock.Now.AddDays(1);
+    await rig.Tick();
+    rig.Mail.Sent.Should().BeEmpty();
+    (await rig.Row(id, WithdrawalEmailKind.Remade))!.State.Should().Be("Dropped");
   }
 
   // ------------------------------------------------------------------ owner rule: history is never emailed

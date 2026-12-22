@@ -36,6 +36,9 @@ public static class WithdrawalEmailRetryPolicy
     TimeSpan.FromHours(2), TimeSpan.FromHours(6)];
   public static readonly TimeSpan Then = TimeSpan.FromHours(12);
   public static readonly TimeSpan Window = TimeSpan.FromDays(3);
+  // a try is still allowed this long after the deadline (the last one is scheduled exactly ON it); past that, the row has
+  // outlived its window (a pause, a rollback, a disabled job): it is given up, never sent
+  public static readonly TimeSpan ExpiryGrace = TimeSpan.FromHours(1);
 
   // a Sending row older than this belongs to a pod that died between the claim and the answer
   public static readonly TimeSpan StaleSendingAfter = TimeSpan.FromMinutes(15);

@@ -14,7 +14,10 @@ public static class WithdrawalEmailOwed
     switch (key.Kind)
     {
       case WithdrawalEmailKind.Completed:
-        return status == WithdrawStatus.Completed ? null : $"status_{status}";
+        if (status != WithdrawStatus.Completed) return $"status_{status}";
+        // a payout that failed after it settled is for a person, not for the retry job
+        return p.Payout?.PostSettlementFailure == true || p.Legs.Any(l => l.PostSettlementFailure || l.Payout?.PostSettlementFailure == true)
+          ? "post_settlement_failure" : null;
       case WithdrawalEmailKind.PayNowDetailsRequired:
         return status == WithdrawStatus.RequireManualIntervention && p.ManualReason == "paynow_details_required"
           ? null : $"status_{status}";

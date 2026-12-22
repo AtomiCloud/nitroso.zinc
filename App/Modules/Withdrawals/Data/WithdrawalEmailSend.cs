@@ -44,13 +44,18 @@ public static class SmtpSendFailure
 
 public static class WithdrawalEmailSend
 {
+  // a bit above the SMTP client's own Timeout (30 s on every landscape), so the client normally answers first
+  public static readonly TimeSpan SendDeadline = TimeSpan.FromSeconds(90);
+
   // Send a message whose claim `claimedAt` is already won, then record the answer on the delivery row. A bookkeeping
   // failure never changes the answer the caller sees; the row stays Sending and the sweeper flags it for a human.
   public static async Task<Result<Unit>> SendClaimed(IWithdrawalEmailClaimRepository claims, WithdrawalEmailKey key,
-    DateTime claimedAt, ISmtpClient client, SmtpEmailMessage message, ILogger? logger)
+    DateTime claimedAt, ISmtpClient client, SmtpEmailMessage message, ILogger? logger, TimeSpan? deadline = null)
   {
     Result<Unit> sent;
-    try { sent = await client.SendAsync(message); }
+    // Every send is time-bounded, whatever the client does: a hung send is an UNCERTAIN answer (it may have been delivered)
+    // and never holds the retry job (and its lock) hostage.
+    try { sent = await client.SendAsync(message).WaitAsync(deadline ?? SendDeadline); }
     catch (Exception ex) { sent = ex; }
     var failure = sent.IsFailure() ? sent.FailureOrDefault() : null;
     var result = failure == null ? EmailAttemptResult.Sent : SmtpSendFailure.Classify(failure);

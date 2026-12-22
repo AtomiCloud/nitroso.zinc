@@ -48,7 +48,8 @@ public class WithdrawalEmailRetrier(
   IWithdrawalEmailClaimRepository claims,
   IWithdrawalEmailService emails,
   IWithdrawalRedelivery redelivery,
-  ILogger<WithdrawalEmailRetrier> logger
+  ILogger<WithdrawalEmailRetrier> logger,
+  TimeProvider? time = null
 ) : IWithdrawalEmailRetrier
 {
   public async Task<string> Retry(WithdrawalEmailDelivery row)
@@ -77,13 +78,28 @@ public class WithdrawalEmailRetrier(
         key.Kind, key.WithdrawalId, key.LegId, gone);
       return "dropped";
     }
-    // somebody (an old pod, an admin retry, a webhook) delivered it meanwhile
+    // the customer opted out (or lost the address) since the failure: nothing is owed, nothing is claimed, nobody is alerted
+    if (!WithdrawalEmailPolicy.ShouldSend(w!.User.Record, key.Kind))
+    {
+      var why = WithdrawalEmailPolicy.HasAddress(w.User.Record) ? "opted_out" : "no_address";
+      await store.Close(key, WithdrawalEmailDeliveryState.Dropped, why, row.UpdatedAt);
+      logger.LogInformation("Withdrawal money email {Kind} for {WithdrawalId} leg {LegId} is no longer wanted ({Reason}); not sent, retries stopped",
+        key.Kind, key.WithdrawalId, key.LegId, why);
+      return "dropped";
+    }
+    // a row that outlived its window (the job was off, or we rolled back) is given up, never sent
+    var now = (time ?? TimeProvider.System).GetUtcNow().UtcDateTime;
+    if (row.FirstFailedAt is { } first && now > first + WithdrawalEmailRetryPolicy.Window + WithdrawalEmailRetryPolicy.ExpiryGrace)
+    {
+      await store.Flag(row, WithdrawalEmailDeliveryState.GaveUp, "expired");
+      return "gave_up";
+    }
+    // the claim is set although the row says Retry: only an OLD pod does that (it claims, fails and keeps the claim). We have
+    // no proof anybody received it, so: flag it for a person, never resend, never call it Sent.
     if (await store.IsClaimed(key))
     {
-      await store.Close(key, WithdrawalEmailDeliveryState.Sent, "claimed_elsewhere", row.UpdatedAt);
-      logger.LogInformation("Withdrawal money email {Kind} for {WithdrawalId} leg {LegId} was claimed by another path; retries stopped",
-        key.Kind, key.WithdrawalId, key.LegId);
-      return "claimed_elsewhere";
+      await store.Flag(row, WithdrawalEmailDeliveryState.Uncertain, "claimed_elsewhere");
+      return "uncertain";
     }
 
     string? failure = null;

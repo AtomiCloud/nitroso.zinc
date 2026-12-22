@@ -27,6 +27,17 @@ not resending risks a lost one. Both cannot be avoided, so zinc chooses by what 
   happened before the connection, or a pod that died after the claim): the claim is **kept**, nothing is resent, and a human
   is told. Prefer no duplicate to a second money email. The classification is `SmtpSendFailure.Classify`.
 
+### Every send is time-bounded
+
+`System.Net.Mail.SmtpClient.Timeout` only bounds the SYNCHRONOUS `Send`; `SendMailAsync` ignores it, can hang for ever, and
+reports success when the connection drops after DATA. `NativeSmtpClient` therefore runs `Send` off-thread
+(`Task.Run`): a hang raises `SmtpException` "timed out" and a connection closed after the final dot raises
+`SmtpException` <- `IOException`, both **Uncertain**. As a second line of defence `WithdrawalEmailSend.SendClaimed` cuts any
+client off after 90 s (`SendDeadline`, a `TimeoutException`, Uncertain), so a hung send never holds the retry job's lock.
+The SMTP timeout is 30 000 ms on every landscape: raichu had 5 000 ms, which was dead config for the async call but would
+have turned every send slower than 5 s (PDF attachments) into a never-retried Uncertain once `Send` honoured it.
+Tests: `NativeSmtpClientTests` (real client, loopback server: hang after DATA, close, reset, 451, accepted).
+
 ## How it works
 
 Every email still goes: opt-out check, render, **claim** (a nullable timestamp column on `Withdrawals` / `WithdrawalLegs`,
@@ -43,9 +54,18 @@ transaction, and the send's outcome is written back to that row:
 | `Dropped`   | no longer owed (the withdrawal left the state the email describes); reason logged         |
 
 The release is `UPDATE ... SET claim = NULL WHERE claim = <our claim value>`: a claim someone else holds is never undone.
+Every write to the delivery row carries its ownership in the statement itself (the `Sending` row that still holds our claim;
+the `Retry` row exactly as read, matched on `UpdatedAt`); a stale write matches nothing and changes, flags and logs nothing.
 
 Retry schedule (`WithdrawalEmailRetryPolicy`): 1 min, 5 min, 30 min, 2 h, 6 h, then every 12 h until 3 days after the first
-failure; the last try lands on the deadline, and if it fails too the row is `GaveUp`.
+failure; the last try lands on the deadline, and if it fails too the row is `GaveUp`. The window is also checked AT SEND
+TIME: a `Retry` row more than 1 h past its deadline (the job was off, or we rolled back and forward) is given up with
+reason `expired` (audit `withdrawal.email_gave_up`), never sent.
+
+At retry time, before anything is sent: a withdrawal that left the state the email describes (or has a post-settlement
+failure) is `Dropped`; a customer who opted out (or has no address) is `Dropped` as `opted_out` / `no_address` with no alert
+(an opt-out is not a failure); a `Retry` row whose claim is already set (an OLD pod claimed it and failed, or delivered it:
+we cannot know) is `Uncertain` + audit `withdrawal.email_uncertain`: flagged, never resent, never called `Sent`.
 
 The job (`WithdrawalEmailRetryWorker`, a `SingleRunnerJob` under an advisory lock, every 60 s, `App:EmailRetry`) reads due
 rows from the database (nothing in memory: pods restart). For each it checks the email is still owed
@@ -61,8 +81,12 @@ each other send one email, because the claim lets exactly one through.
 - A retry sends only its own email, never the other emails the same withdrawal might owe (a historical, never delivered
   one stays unsent).
 - `Remade` and `CancelledUpgrade` come from admin migration tools: a definite failure frees their claim and writes
-  `withdrawal.email_gave_up` at once; the job never retries them. `remake-as-pieces` sends no email unless the request has
-  `notifyCustomers: true`.
+  `withdrawal.email_gave_up` at once; the job never retries them. `remake-as-pieces` AND `cancel-for-upgrade` send no
+  email unless the request has `notifyCustomers: true` (default `false`; a re-run never emails either).
+- A wallet-only re-make (no card withdrawal created) that was not announced leaves no notice claim, so it writes a durable
+  "finished" marker: a `Dropped` `Remade` row (`not_notified`) in `WithdrawalEmailDeliveries`. A later run reads it as
+  already re-made and never re-makes it or creates a card withdrawal. The retry job reads only `Retry` rows, so the marker is
+  never touched by it. (With `notifyCustomers: true` the notice claim stays the marker, as before.)
 
 ## Rollout and rollback
 
@@ -73,5 +97,8 @@ each other send one email, because the claim lets exactly one through.
 - Rollback to 1.107.x is safe: old pods ignore the table. Rows left in `Retry` have a free claim: an old pod's normal
   delivery trigger (a webhook, the admin `payout-receipt` retry) sends them once, as before. Rows in `Sending`/`Uncertain`
   have a set claim, so an old pod never resends them. Rolling forward again, the job finds a `Retry` row whose claim is
-  now set and closes it as `Sent` (`claimed_elsewhere`) without sending.
+  now set and flags it `Uncertain` (`claimed_elsewhere`, with an audit row) without sending: an old pod keeps its claim when its
+  send fails, so there is no proof the customer got it.
+- Do not call `remake-as-pieces` / `cancel-for-upgrade` until every pod is new: 1.107.1 ignores the unknown
+  `notifyCustomers` field and sends the notice.
 - `Down` drops the table. To stop the job without a deploy: `App:EmailRetry:Enabled: false`.

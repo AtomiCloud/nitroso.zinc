@@ -232,6 +232,8 @@ public class WithdrawalRemakeTests
     public RemakeWalletState Wallet = new(true, false);
     public Dictionary<Guid, Withdrawal> Created { get; } = [];
     public HashSet<Guid> Claimed { get; } = [];
+    // the durable "finished" marker of a wallet-only re-make that was not announced (not the notice claim)
+    public HashSet<Guid> Marked { get; } = [];
     public bool CreateFails;
     public List<(string User, CreatePiecesWithdrawal Request)> Creates { get; } = [];
     public List<Guid> Notices { get; } = [];
@@ -267,7 +269,8 @@ public class WithdrawalRemakeTests
     }
     public Task<Withdrawal?> FindByClientRequest(Guid walletId, Guid clientRequestId) =>
       Task.FromResult(h.Created.TryGetValue(clientRequestId, out var c) ? c : null);
-    public Task<bool> NoticeClaimed(Guid withdrawalId) => Task.FromResult(h.Claimed.Contains(withdrawalId));
+    public Task<bool> NoticeClaimed(Guid withdrawalId) => Task.FromResult(h.Claimed.Contains(withdrawalId) || h.Marked.Contains(withdrawalId));
+    public Task MarkRemade(Guid withdrawalId) { h.Marked.Add(withdrawalId); h.Log.Add($"marked:{withdrawalId.ToString()[^1]}"); return Task.CompletedTask; }
     public Task<bool> HasOpenLateSettlement(Guid walletId) => Task.FromResult(h.LateSettlement);
     public Task<string?> MovedSinceCancel(Withdrawal cancelled) => Task.FromResult(h.Moved(cancelled));
   }
@@ -813,6 +816,31 @@ public class WithdrawalRemakeTests
     again.Outcome.Should().Be(RemakeOutcome.AlreadyRemade);
     h.Notices.Should().Equal(A);
     h.Creates.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task A_quiet_wallet_only_remake_reaches_done_and_a_later_run_never_remakes_it_or_creates_a_card_withdrawal()
+  {
+    var h = Make(W(A, amount: 50));
+    h.Quote = (w, _) => PlanOf(50, 0, 0m, PieceReason.PayNowDeposit);
+    var token = (await Dry(h, A)).ConfirmToken;
+    var first = (await h.Service.Run([A], false, token)).SuccessOrDefault()!.Entries.Single();
+    first.Outcome.Should().Be(RemakeOutcome.WalletOnly);
+    h.Notices.Should().BeEmpty("nobody was emailed");
+    h.Claimed.Should().BeEmpty("and no notice claim was burned");
+    h.Marked.Should().Equal(A);
+    // later, the card part has become available: a plain re-run must NOT plan it again, create anything or email anyone
+    h.Quote = (w, _) => PlanOf(50, 50, 0m);
+    foreach (var notify in new[] { false, true })
+    {
+      var again = (await h.Service.Run([A], true, null, notifyCustomers: notify)).SuccessOrDefault()!.Entries.Single();
+      again.Outcome.Should().Be(RemakeOutcome.AlreadyRemade);
+      var token2 = (await h.Service.Run([A], true, null)).SuccessOrDefault()!.ConfirmToken;
+      var applied = (await h.Service.Run([A], false, token2, notifyCustomers: notify)).SuccessOrDefault()!.Entries.Single();
+      applied.Outcome.Should().Be(RemakeOutcome.AlreadyRemade);
+    }
+    h.Creates.Should().BeEmpty("no card withdrawal is ever created for it");
+    h.Notices.Should().BeEmpty();
   }
 
   [Fact]

@@ -1,3 +1,6 @@
+using App.Modules.Admin.Data;
+using App.StartUp.Options;
+using Microsoft.Extensions.Options;
 using App.StartUp.Database;
 using Domain.Audit;
 using Domain.Withdrawal;
@@ -41,6 +44,8 @@ public interface IWithdrawalEmailDeliveryStore
   // close a Retry row: Sent (somebody else delivered it) or Dropped (no longer owed); `reason` is a short code
   // `ifUpdatedAt`: only the row exactly as the caller read it (an attempt that moved it since is left alone)
   Task<bool> Close(WithdrawalEmailKey key, WithdrawalEmailDeliveryState state, string reason, DateTime? ifUpdatedAt = null);
+  // a Retry row exactly as read -> GaveUp (+ audit "gave_up") or Uncertain (+ audit "uncertain"), for a reason that needs a person
+  Task<bool> Flag(WithdrawalEmailDelivery row, WithdrawalEmailDeliveryState state, string reason);
   Task<bool> IsClaimed(WithdrawalEmailKey key);
 }
 
@@ -52,6 +57,13 @@ public class WithdrawalEmailClaimRepository(
 ) : IWithdrawalEmailClaimRepository, IWithdrawalEmailDeliveryStore
 {
   private readonly TimeProvider clock = time ?? TimeProvider.System;
+
+  // The delivery rows and their audit flags are the SYSTEM's, whoever's request was running when a send failed: the audit
+  // log is built here with the system actor (docs/admin-audit-trail.md), never taken from the request's.
+  public static WithdrawalEmailClaimRepository ForSystem(MainDbContext db, IOptions<EncryptionOption> encryption,
+    ILoggerFactory loggers, TimeProvider? time = null) =>
+    new(db, new AdminAuditLog(db, new SystemAdminAuditActor(), encryption, loggers.CreateLogger<AdminAuditLog>()),
+      loggers.CreateLogger<WithdrawalEmailClaimRepository>(), time);
 
   // PostgreSQL keeps microseconds: a claim value must survive the round trip to be compared with later
   private DateTime Stamp()
@@ -342,6 +354,32 @@ public class WithdrawalEmailClaimRepository(
         key.Kind, key.WithdrawalId, key.LegId, row.ClaimedAt);
     }
     return flagged;
+  }
+
+  public async Task<bool> Flag(WithdrawalEmailDelivery row, WithdrawalEmailDeliveryState state, string reason)
+  {
+    if (state is not (WithdrawalEmailDeliveryState.GaveUp or WithdrawalEmailDeliveryState.Uncertain))
+      throw new ArgumentOutOfRangeException(nameof(state));
+    var key = row.Key;
+    var now = this.Stamp();
+    var retry = nameof(WithdrawalEmailDeliveryState.Retry);
+    var name = state.ToString();
+    var before = row.UpdatedAt;
+    await using var tx = this.InTransaction ? null : await db.Database.BeginTransactionAsync();
+    var changed = await this.Rows(key).Where(x => x.State == retry && x.UpdatedAt == before)
+      .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, name).SetProperty(x => x.LastError, reason)
+        .SetProperty(x => x.UpdatedAt, now).SetProperty(x => x.FlaggedAt, now).SetProperty(x => x.NextAttemptAt, (DateTime?)null));
+    if (changed != 1)
+    {
+      if (tx != null) await tx.RollbackAsync();
+      return false;
+    }
+    await this.Flag(key, state == WithdrawalEmailDeliveryState.GaveUp ? AdminAuditTypes.WithdrawalEmailGaveUp : AdminAuditTypes.WithdrawalEmailUncertain,
+      state == WithdrawalEmailDeliveryState.GaveUp ? "gave_up" : "uncertain", row.Attempts, row.FirstFailedAt, reason);
+    if (tx != null) await tx.CommitAsync();
+    logger?.LogError("Withdrawal money email {Kind} for {WithdrawalId} leg {LegId} is now {State} ({Reason}): needs a human; nothing is sent",
+      key.Kind, key.WithdrawalId, key.LegId, state, reason);
+    return true;
   }
 
   public async Task<bool> Close(WithdrawalEmailKey key, WithdrawalEmailDeliveryState state, string reason, DateTime? ifUpdatedAt = null)

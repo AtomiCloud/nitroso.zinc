@@ -164,13 +164,18 @@ Response (`AdminAuditPageRes`):
 - **Approve detail.** `withdrawal.approve` rows carry `legDetail` (brand, payment id, top-up time, amounts per leg; never the card last4 or the payee): see [withdrawal-refund-visibility.md](withdrawal-refund-visibility.md).
 
 - **Withdrawal money emails (see [withdrawal-emails.md](withdrawal-emails.md)).** `withdrawal.email_uncertain` and
-  `withdrawal.email_gave_up` are written by the system (no request) in the same transaction as the flag. They hold the
+  `withdrawal.email_gave_up` are always written with actor `system` (the repository builds its own audit log with a fixed
+  system actor, so a failure inside an admin's request, e.g. `payout-receipt`, is never attributed to that admin), in the
+  same transaction as the flag. They hold the
   withdrawal id, the leg id (per-leg email), the email kind, the attempt count, the first-failure time and the TYPE of the
   last error: never an address, a name, a message or a card detail.
 - **`remake-as-pieces` sends no email by default.** The request flag `notifyCustomers` (default `false`) must be `true` for
   the "your withdrawal was upgraded" notice to go out (owner rule 2026-12-22: no customer email from a migration unless the
   owner approved the email and its wording). With `false` nothing is emailed and no claim is burned, so a later approved
   run can still send it. The entry's `email` and `emailError` stay empty. The notice is never retried by a background job.
+  A wallet-only re-make that is not announced writes a durable `Dropped` `Remade` delivery row as its "finished" marker.
+- **`cancel-for-upgrade` has the same flag.** `notifyCustomers` (default `false`): without it the cancellation is applied and
+  nobody is emailed, on the first run and on any re-run.
 
 - **Manual complete emails the customer (legacy card refund).** `POST withdrawals/{id}/complete` on a legacy
   `CardRefund` withdrawal (parked or pending) stamps `CardRefundEmailDueAt` in the completing transaction, exactly like

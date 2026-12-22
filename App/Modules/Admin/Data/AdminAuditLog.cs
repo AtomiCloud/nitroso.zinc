@@ -37,6 +37,13 @@ public class HttpAdminAuditActor(IHttpContextAccessor accessor, IAuthHelper auth
   }
 }
 
+// The service itself, whatever request is running: for rows that are the system's own (the withdrawal email retry and its
+// flags), so a failure that happens inside an admin's request is never attributed to that admin.
+public class SystemAdminAuditActor : IAdminAuditActor
+{
+  public (string Id, string Kind) Current() => ("system", AdminAuditActorKinds.System);
+}
+
 public class AdminAuditLog(
   MainDbContext db,
   IAdminAuditActor actor,

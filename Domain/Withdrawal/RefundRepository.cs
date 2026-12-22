@@ -7,8 +7,9 @@ namespace Domain.Withdrawal;
 // against them
 public interface IWithdrawalRefundRepository
 {
-  // Captured gateway card payments of the wallet created at or after `since`,
-  // oldest first — the raw refundable pool before subtracting prior refunds
+  // Captured gateway payments of the wallet created at or after `since`, oldest first, ANY method.
+  // The service keeps only the card ones (WithdrawalSources.IsCardRefundable, in ComputePool) before it
+  // subtracts prior refunds to get the refundable pool
   Task<Result<List<FundingPayment>>> ListFundingPayments(Guid walletId, DateTime since);
 
   // Non-Failed fragments against these payment ids, across ALL withdrawals.

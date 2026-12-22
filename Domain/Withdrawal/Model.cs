@@ -250,7 +250,8 @@ public record FundingPayment
 
   public required decimal CapturedAmount { get; init; }
 
-  // display only (never used to plan): how the payment was made
+  // how the payment was made. The pool keeps only card payments (WithdrawalSources.IsCardRefundable);
+  // the card brand / last4 are display only (never used to plan)
   public string? Method { get; init; }
   public string? CardBrand { get; init; }
   public string? CardLast4 { get; init; }

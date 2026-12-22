@@ -53,6 +53,10 @@ withdrawal already lists its legs and has no preview.
 ```
 
 - `gross - fee = net`, and the fragments add up to `net`, oldest payment first.
+- **Card payments only.** The plan, the pool size and Approve use only card top-ups (card / Google Pay / Apple Pay). A PayNow
+  top-up (Airwallex refunds it only within 90 days, to the payer's bank account) and a top-up with no recorded method are
+  never planned, so `source` is always `card` in a fresh plan. When the card payments no longer cover the net, the
+  answer is the same 409 `insufficient_refundable_pool` below, and the user is steered to PayNow.
 - `card` is null when zinc has no card stored for that payment. `via` is `googlepay` / `applepay` for a phone wallet
   payment (the last4 is then the device token's, not the card's).
 - **Same code as Approve.** The fee (`ApprovalFee`) and the plan (`PlanCardRefund`) are the methods Approve itself calls.

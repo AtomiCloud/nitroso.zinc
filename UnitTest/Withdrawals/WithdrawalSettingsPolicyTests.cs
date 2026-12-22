@@ -81,13 +81,15 @@ public class WithdrawalSettingsPolicyTests
       PayeeName = method == WithdrawalMethod.PayNow ? "Jane Tan" : null,
     };
 
-  private static FundingPayment Payment(decimal captured) =>
+  private static FundingPayment Payment(decimal captured, string? method = "card") =>
     new()
     {
       PaymentId = Guid.NewGuid(),
       PaymentIntentId = $"int_{Guid.NewGuid():N}",
       CreatedAt = DateTime.UtcNow.AddDays(-10),
       CapturedAmount = captured,
+      // the legacy pool is card-only: a fixture payment is a card payment unless a test says otherwise
+      Method = method,
     };
 
   private static Task<Result<WithdrawalPrincipal>> Create(Harness h, WithdrawalRecord record) =>
@@ -252,6 +254,67 @@ public class WithdrawalSettingsPolicyTests
 
     var rejected = await Create(h, Record(WithdrawalMethod.PayNow));
     ShouldBeRejectedCreate(rejected, "fallback");
+  }
+
+  // ---- the legacy pool is CARD payments only (PayNow and no-method payments are not refundable to a card) ----
+
+  [Theory]
+  [InlineData("pay_now")]
+  [InlineData(null)]
+  [InlineData("bank_transfer")]
+  public async Task Paynow_fallback_does_not_count_a_non_card_payment_as_card_cover(string? method)
+  {
+    var h = Make(Settings(payNowMode: PayNowMode.FallbackOnly));
+    // 200 captured, but not by card: the card rail cannot carry it, so PayNow is the legitimate way out
+    h.Refunds.FundingPayments = [Payment(200m, method)];
+
+    var result = await Create(h, Record(WithdrawalMethod.PayNow));
+
+    result.IsSuccess().Should().BeTrue(result.FailureOrDefault()?.ToString());
+    h.Wallet.PrepareWithdrawCalls.Should().Be(1);
+  }
+
+  [Theory]
+  [InlineData("card")]
+  [InlineData("googlepay")]
+  [InlineData("applepay")]
+  public async Task Paynow_fallback_still_counts_a_card_or_phone_wallet_payment_as_card_cover(string method)
+  {
+    var h = Make(Settings(payNowMode: PayNowMode.FallbackOnly));
+    h.Refunds.FundingPayments = [Payment(Amount, method)];
+
+    var result = await Create(h, Record(WithdrawalMethod.PayNow));
+
+    ShouldBeRejectedCreate(result, "fallback");
+  }
+
+  [Theory]
+  [InlineData("pay_now")]
+  [InlineData(null)]
+  public async Task Card_refund_create_is_short_when_the_only_payments_are_not_card(string? method)
+  {
+    var h = Make(Settings(cardRefundEnabled: true, payNowMode: PayNowMode.FallbackOnly));
+    h.Refunds.FundingPayments = [Payment(200m, method)];
+
+    var result = await Create(h, Record(WithdrawalMethod.CardRefund));
+
+    var error = result.FailureOrDefault().Should().BeOfType<InsufficientRefundablePoolException>().Subject;
+    error.Available.Should().Be(0m);
+    h.Wallet.PrepareWithdrawCalls.Should().Be(0, "a hopeless request never locks the user's funds");
+  }
+
+  [Fact]
+  public async Task Mixed_wallet_pool_is_the_card_money_only()
+  {
+    var h = Make(Settings(cardRefundEnabled: true));
+    h.Refunds.FundingPayments =
+    [
+      Payment(10m, "card"), Payment(500m, "pay_now"), Payment(7m, "googlepay"), Payment(300m, null), Payment(3m, "applepay"),
+    ];
+
+    var pool = await h.Service.RefundablePool("user-1");
+
+    pool.Get().Should().Be(20m);
   }
 
   // ---- settings read/write plumbing ----

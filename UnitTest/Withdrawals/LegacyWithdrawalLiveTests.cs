@@ -45,7 +45,7 @@ public partial class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres
     public bool Emails { get; set; }
     public MailBox Mail { get; } = new();
 
-    public WithdrawalSettingsRecord Settings { get; } = new() { CardRefundEnabled = true, PayNowMode = PayNowMode.Enabled, SweepEnabled = false };
+    public WithdrawalSettingsRecord Settings { get; set; } = new() { CardRefundEnabled = true, PayNowMode = PayNowMode.Enabled, SweepEnabled = false };
     // who the admin audit trail sees as the caller (every legacy live rig writes the real trail)
     public UnitTest.Admin.TestAuditActor Actor { get; } = new();
     // replaces the real audit log (e.g. one whose writes fail)
@@ -128,6 +128,14 @@ public partial class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres
     public async Task<string> Card(decimal amount)
     {
       var (payment, intent) = await Payment(amount, "card");
+      await Credit(amount, DepositLedger(amount), payment);
+      return intent;
+    }
+
+    // a funded top-up of any stored method (null = no method recorded), for the card-only pool tests
+    public async Task<string> Topup(decimal amount, string? method)
+    {
+      var (payment, intent) = await Payment(amount, method!);
       await Credit(amount, DepositLedger(amount), payment);
       return intent;
     }
@@ -217,6 +225,19 @@ public partial class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres
     {
       await using var db = pg.Context();
       await db.Database.ExecuteSqlInterpolatedAsync(sql);
+    }
+
+    // a refund fragment already planned on the payment behind `intent` (what an older zinc left on a claimed withdrawal)
+    public async Task PlanFragment(Guid withdrawalId, string intent, decimal amount, string requestId)
+    {
+      await using var db = pg.Context();
+      var payment = await db.Payments.AsNoTracking().SingleAsync(p => p.ExternalReference == intent);
+      db.WithdrawalRefunds.Add(new WithdrawalRefundData
+      {
+        Id = Guid.NewGuid(), WithdrawalId = withdrawalId, PaymentId = payment.Id, PaymentIntentId = intent,
+        RequestId = requestId, Amount = amount, Status = 0, CreatedAt = DateTime.UtcNow,
+      });
+      await db.SaveChangesAsync();
     }
 
     public static WithdrawalPrincipal Ok(Result<WithdrawalPrincipal> r)

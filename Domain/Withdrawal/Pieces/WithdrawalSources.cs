@@ -79,9 +79,9 @@ public static class WithdrawalSources
   public static string? MethodVia(string? method) =>
     method?.Trim().ToLowerInvariant() is { } m && WalletMethods.Contains(m) ? m : null;
 
-  // Read-only label for the admin card-refund preview: is a funding payment a CARD payment (plain card,
-  // Google Pay or Apple Pay over a card)? "card" / "pay_now" / "unknown" (no method stored, or any other
-  // method). Display only: the refund planner does not read it.
+  // Is a funding payment a CARD payment (plain card, Google Pay or Apple Pay over a card)? "card" / "pay_now" /
+  // "unknown" (no method stored, or any other method). It decides the legacy refund pool (IsCardRefundable, used
+  // by WithdrawalService.ComputePool) and labels each fragment of the admin card-refund preview.
   public const string PaymentSourceCard = "card";
   public const string PaymentSourcePayNow = "pay_now";
   public const string PaymentSourceUnknown = "unknown";
@@ -96,6 +96,13 @@ public static class WithdrawalSources
       _ => PaymentSourceUnknown,
     };
   }
+
+  // THE rule for the legacy (old-style, Flow=Legacy, Method=CardRefund) refund pool: only a CARD payment
+  // (card / googlepay / applepay, via PaymentSourceOf) may be refunded back to a card. PayNow (the gateway
+  // refunds it only within 90 days, to the payer's bank account) and a payment with no / an unrecognised
+  // method are not. Used by WithdrawalService.ComputePool, so create (pool size, PayNowMode FallbackOnly),
+  // approve (planner) and the admin card-refund preview all agree. Pieces withdrawals do not read it.
+  public static bool IsCardRefundable(string? method) => PaymentSourceOf(method) == PaymentSourceCard;
 
   public const string WalletKeyPrefix = "wallet:";
 

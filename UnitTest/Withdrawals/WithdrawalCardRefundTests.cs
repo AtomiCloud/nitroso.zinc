@@ -195,13 +195,15 @@ public class WithdrawalCardRefundTests
     };
   }
 
-  private static FundingPayment Payment(decimal captured, int ageDays, string? intent = null) =>
+  private static FundingPayment Payment(decimal captured, int ageDays, string? intent = null, string? method = "card") =>
     new()
     {
       PaymentId = Guid.NewGuid(),
       PaymentIntentId = intent ?? $"int_{Guid.NewGuid():N}",
       CreatedAt = DateTime.UtcNow.AddDays(-ageDays),
       CapturedAmount = captured,
+      // the legacy pool is card-only: a fixture payment is a card payment unless a test says otherwise
+      Method = method,
     };
 
   // ---- RefundPlanner (pure fragment planning) ----
@@ -293,29 +295,29 @@ public class WithdrawalCardRefundTests
 
   // ---- Preview (read-only; the real-Postgres side is CardRefundPreviewLiveTests) ----
 
-  // The legacy pool takes any SUCCEEDED Airwallex payment, so a planned "card refund" can sit on a PayNow top-up:
-  // the preview says which payments are card payments. Display only: the plan itself is unchanged.
+  // The legacy pool takes CARD payments only (card / googlepay / applepay): the plan skips the PayNow, no-method and
+  // other-method payments, and each planned refund is labelled by how its payment was made.
   [Fact]
-  public async Task Preview_labels_each_planned_refund_by_how_its_payment_was_made()
+  public async Task Preview_plans_only_card_payments_and_labels_each_by_how_it_was_made()
   {
     var w = WithdrawalWith(WithdrawStatus.Pending);
     var h = Make(w);
-    // six payments of 16 = the net of 96, oldest first
+    // three card payments of 32 = the net of 96, oldest first; the older PayNow / no-method / other ones are skipped
     h.Refunds.FundingPayments =
     [
-      Payment(16m, 80, "int_paynow") with { Method = "pay_now" },
-      Payment(16m, 70, "int_gpay") with { Method = "googlepay", CardBrand = "visa", CardLast4 = "2267" },
-      Payment(16m, 60, "int_apay") with { Method = "applepay", CardBrand = "visa", CardLast4 = "1111" },
-      Payment(16m, 50, "int_card") with { Method = "card", CardBrand = "visa", CardLast4 = "4242" },
-      Payment(16m, 40, "int_none"),
-      Payment(16m, 30, "int_odd") with { Method = "bank_transfer" },
+      Payment(16m, 90, "int_paynow") with { Method = "pay_now" },
+      Payment(16m, 85, "int_none", null),
+      Payment(16m, 80, "int_odd") with { Method = "bank_transfer" },
+      Payment(32m, 70, "int_gpay") with { Method = "googlepay", CardBrand = "visa", CardLast4 = "2267" },
+      Payment(32m, 60, "int_apay") with { Method = "applepay", CardBrand = "visa", CardLast4 = "1111" },
+      Payment(32m, 50, "int_card") with { Method = "card", CardBrand = "visa", CardLast4 = "4242" },
     ];
 
     var preview = (await h.Service.PreviewCardRefund(w.Principal.Id)).Get();
 
     var res = App.Modules.Withdrawals.API.V1.CardRefundPreviewMapper.ToRes(preview);
     res.Fragments.Select(f => (f.Source, f.Via)).Should().Equal(
-      ("pay_now", null), ("card", "googlepay"), ("card", "applepay"), ("card", null), ("unknown", null), ("unknown", null));
+      ("card", "googlepay"), ("card", "applepay"), ("card", null));
     h.Gateway.Requests.Should().BeEmpty();
     h.Refunds.Fragments.Should().BeEmpty();
   }
@@ -768,6 +770,75 @@ public class WithdrawalCardRefundTests
     h.Repo.LastPayoutWritten!.ConfirmationNumber
       .Should()
       .Be(h.Refunds.Fragments[0].AirwallexRefundId);
+  }
+
+  // ---- the legacy pool is CARD payments only ----
+
+  // PayNow, no-method and other-method payments are older than the card ones: a pool without the filter would
+  // plan the refund onto them first
+  [Fact]
+  public async Task Approve_plans_only_card_payments()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    var h = Make(w);
+    h.Refunds.FundingPayments =
+    [
+      Payment(100m, 90, "int_paynow") with { Method = "pay_now" },
+      Payment(100m, 85, "int_none", null),
+      Payment(100m, 80, "int_odd") with { Method = "bank_transfer" },
+      Payment(50m, 70, "int_card"),
+      Payment(100m, 60, "int_gpay") with { Method = "googlepay" },
+    ];
+
+    var result = await h.Service.Approve(w.Principal.Id);
+
+    result.IsSuccess().Should().BeTrue(result.FailureOrDefault()?.ToString());
+    h.Gateway.Requests.Select(r => r.PaymentIntentId).Should().Equal("int_card", "int_gpay");
+    h.Refunds.Fragments.Select(f => f.PaymentIntentId).Should().Equal("int_card", "int_gpay");
+    h.Refunds.Fragments.Sum(f => f.Amount).Should().Be(Net);
+  }
+
+  // a pool the filter shrinks below the net is the existing short pool: back to Pending with the existing error
+  [Theory]
+  [InlineData("pay_now")]
+  [InlineData(null)]
+  public async Task Approve_with_no_card_payment_left_is_the_existing_short_pool_error(string? method)
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    var h = Make(w);
+    h.Refunds.FundingPayments = [Payment(500m, 10, "int_A", method)];
+
+    var result = await h.Service.Approve(w.Principal.Id);
+
+    var error = result.FailureOrDefault().Should().BeOfType<InsufficientRefundablePoolException>().Subject;
+    (error.Required, error.Available).Should().Be((Net, 0m));
+    h.Repo.StatusWrites.Select(s => s.Status).Should().ContainInOrder(WithdrawStatus.Processing, WithdrawStatus.Pending);
+    h.Gateway.Requests.Should().BeEmpty();
+    h.Refunds.Fragments.Should().BeEmpty();
+  }
+
+  // Processing withdrawals planned under the old rule may hold a fragment on a PayNow payment: a re-drive sends
+  // those stored fragments verbatim and never asks the pool, so the rule change cannot touch them
+  [Fact]
+  public async Task Approve_redrive_of_a_fragment_planned_on_a_paynow_payment_is_unchanged()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Processing, WithdrawalMethod.CardRefund,
+      new WithdrawalPayout { ConfirmationNumber = null, Fee = Fee, Attempt = 1, RequestedAt = DateTime.UtcNow });
+    var h = Make(w);
+    var paynow = Payment(200m, 20, "int_paynow") with { Method = "pay_now" };
+    h.Refunds.FundingPayments = [paynow];
+    h.Refunds.Fragments.Add(new WithdrawalRefundFragment
+    {
+      Id = Guid.NewGuid(), WithdrawalId = w.Principal.Id, PaymentId = paynow.PaymentId, PaymentIntentId = paynow.PaymentIntentId,
+      AirwallexRefundId = null, RequestId = $"{w.Principal.Id}-1-0", Amount = Net, Status = RefundFragmentStatus.Created,
+      CreatedAt = DateTime.UtcNow, SettledAt = null,
+    });
+
+    var result = await h.Service.Approve(w.Principal.Id);
+
+    result.IsSuccess().Should().BeTrue(result.FailureOrDefault()?.ToString());
+    h.Gateway.Requests.Should().ContainSingle().Which.RequestId.Should().Be($"{w.Principal.Id}-1-0");
+    h.Refunds.Fragments.Should().ContainSingle("no re-planning on re-drive");
   }
 
   // ---- SettleRefundFragment (webhook success) ----

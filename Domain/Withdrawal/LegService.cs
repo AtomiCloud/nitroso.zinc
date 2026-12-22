@@ -55,6 +55,9 @@ public interface IWithdrawalLegService
   // #13: durable admin claim of a failed single-source card leg BEFORE paying it by hand (suppresses the automatic return)
   Task<Result<WithdrawalPrincipal>> ClaimManualResolution(Guid id, Guid legId, string claimedBy, string note);
   Task<Result<WithdrawalPrincipal>> ReleaseManualResolution(Guid id, Guid legId, string releasedBy);
+  Task<Result<WithdrawalPrincipal>> StartHandPay(Guid id, Guid legId, string adminId);
+  Task<Result<WithdrawalPrincipal>> ReleaseHandPay(Guid id, Guid legId, string releasedBy, bool isOwner);
+  Task<Result<WithdrawalPrincipal>> FailHandRefund(Guid id, Guid legId, string refundId, string? gatewayStatus);
   // #14: closes the finance incident of a refund that settled after its leg went back to the wallet
   Task<Result<WithdrawalPrincipal>> ResolveLateSettlement(Guid id, Guid legId, string resolvedBy, string note);
   Task<Result<WithdrawalPrincipal>> Reconcile(Guid id);

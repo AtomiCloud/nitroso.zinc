@@ -25,8 +25,8 @@ public partial class WithdrawalLegService
       return Problem("withdrawal_in_flight", 409, "This withdrawal already ended; its reserve was settled or released.");
     if (peek.Get().Principal.Legs.Any(l => l.LateSettlementOpen))
       return WithdrawalsFrozen();
-    if (peek.Get().Principal.Legs.Any(l => l.ManualClaimed && l.Status == WithdrawalLegStatus.Failed))
-      return Problem("withdrawal_in_flight", 409, "A leg is held for manual resolution (an admin may be paying it by hand): release the claim first.");
+    if (peek.Get().Principal.Legs.Any(l => l.ManualClaimed && l.Status == WithdrawalLegStatus.Failed || l.HandHeld))
+      return Problem("withdrawal_in_flight", 409, "A part is held for payment by hand (an admin may be paying it now): release the hold first.");
     if (peek.Get().Principal.Legs.Any(l => l.PostSettlementFailure || l.Status is WithdrawalLegStatus.Processing or WithdrawalLegStatus.Completed
       || l.Attempt > 0 && !l.DefinitivelyFailed && l.Status is not (WithdrawalLegStatus.SwitchedToPayNow or WithdrawalLegStatus.ReturnedToWallet)))
       return Problem("withdrawal_in_flight", 409, "The reserve cannot be released while any leg has settled or may still move money.");
@@ -43,7 +43,7 @@ public partial class WithdrawalLegService
       var w = read.Get();
       var p = w.Principal;
       if (p.Flow != WithdrawalFlow.Pieces || p.ReserveCollectedAt != null || p.Complete != null
-        || p.Legs.Any(l => l.ManualClaimed && l.Status == WithdrawalLegStatus.Failed || l.LateSettlementOpen)
+        || p.Legs.Any(l => l.ManualClaimed && l.Status == WithdrawalLegStatus.Failed || l.HandHeld || l.LateSettlementOpen)
         || proven.Any(old => !SameFailedAttempt(old, p.Legs.SingleOrDefault(l => l.Id == old.Id)))
         || p.Legs.Where(l => l.DefinitivelyFailed).Any(current => !proven.Any(old => old.Id == current.Id && SameFailedAttempt(old, current)))
         || (reject ? !(p.Status.Status is WithdrawStatus.Pending or WithdrawStatus.RequireManualIntervention
@@ -92,7 +92,7 @@ public partial class WithdrawalLegService
       var read = await legsRepo.Lock(id, userId).NullToError(id.ToString());
       if (read.IsFailure()) return read.FailureOrDefault();
       var w = read.Get(); var p = w.Principal;
-      if (p.Flow != WithdrawalFlow.Pieces || p.Legs.Any(l => l.Rail == WithdrawalLegRail.PayNow && (l.Attempt > 0 || l.Payout != null
+      if (p.Flow != WithdrawalFlow.Pieces || p.Legs.Any(l => l.Rail == WithdrawalLegRail.PayNow && (l.Attempt > 0 || l.Payout != null || l.HandHeld
           || l.Status is WithdrawalLegStatus.Processing or WithdrawalLegStatus.Completed or WithdrawalLegStatus.Failed))
         || !(p.Status.Status == WithdrawStatus.Pending
           || p.Status.Status == WithdrawStatus.RequireManualIntervention && p.ManualReason == "paynow_details_required"))
@@ -132,6 +132,7 @@ public partial class WithdrawalLegService
       var w = read.Get(); var p = w.Principal;
       var leg = p.Legs.SingleOrDefault(l => l.Id == legId);
       if (p.Source != null) return SingleSourceRefusal();
+      if (leg?.HandHeld == true) return Problem("hand_hold_held", 409, "This part is held for payment by hand: release the hold first.");
       if (p.Flow != WithdrawalFlow.Pieces || p.ReserveCollectedAt != null || leg == null
         || leg.Rail != WithdrawalLegRail.Card || leg.PostSettlementFailure
         || !(leg.DefinitivelyFailed && before != null && SameFailedAttempt(before, leg)
@@ -188,7 +189,9 @@ public partial class WithdrawalLegService
     leg.ManualClaimed && leg.ManualClaimedBy != completerId
       ? Problem("manual_claim_held", 409,
         "This leg is claimed for manual resolution by another admin. Only that admin can mark it paid, or release the claim first.")
-      : null;
+      : leg.HandHeld && leg.HandHoldBy != completerId
+        ? Problem("hand_hold_held", 409, "Another admin holds this part to pay it by hand. Only that admin (or an owner) can release it first.")
+        : null;
 
   public async Task<Result<WithdrawalPrincipal>> MarkPaid(Guid id, Guid legId, string completerId, Stream receipt)
   {
@@ -215,7 +218,7 @@ public partial class WithdrawalLegService
       var saved = await storage.Save(receipt);
       if (saved.IsFailure()) return saved.FailureOrDefault();
       return await Audited(await SaveAndRollup(w, p.Legs.Select(l => l.Id != legId ? l : l with {
-        Status = WithdrawalLegStatus.Completed, CompletedAt = Now, Receipt = saved.Get(), CompleterId = completerId,
+        Status = WithdrawalLegStatus.Completed, CompletedAt = Now, Receipt = saved.Get(), CompleterId = completerId, HandHoldBy = null, HandHoldAt = null,
       }).ToArray()), LegEntry(w, leg, AdminAuditTypes.WithdrawalLegMarkPaid, "paid") with
       {
         Direction = AdminAuditDirections.Debit, Beneficiaries = LegBeneficiary(p, leg),
@@ -284,6 +287,7 @@ public partial class WithdrawalLegService
         return (Problem("leg_already_returned", 409, "The money of this leg is already back in the wallet; there is nothing to pay by hand."), false);
       return (Problem("manual_claim_not_applicable", 409, "Only a failed card leg of an unsettled single-source card withdrawal can be claimed."), false);
     }
+    if (leg.HandHeld) return (Problem("hand_hold_held", 409, "This part is held for payment by hand: release the hold first."), false);
     if (leg.ManualClaimed)
       return leg.ManualClaimedBy == claimedBy && leg.Status == WithdrawalLegStatus.Failed
         ? (Problem("manual_claim_held", 409, "Already claimed."), true)
@@ -429,7 +433,7 @@ public partial class WithdrawalLegService
     var otherFailed = legs.Any(l => l.Status == WithdrawalLegStatus.Failed && !(ReturnsFailedCardLegs(p) && ReturnableLeg(l)));
     // #14: a refund that settled after its leg went back to the wallet is a finance incident until resolved
     var lateOpen = legs.Any(l => l.LateSettlementOpen);
-    var claimed = legs.Any(l => l.ManualClaimed && l.Status == WithdrawalLegStatus.Failed);
+    var claimed = legs.Any(l => l.HeldForManual && l.Status == WithdrawalLegStatus.Failed);
     var status = lateOpen ? WithdrawStatus.RequireManualIntervention : allReturned ? WithdrawStatus.Rejected
       : postFailure || needsDetails || unknown || otherFailed || returnStuck
       ? WithdrawStatus.RequireManualIntervention

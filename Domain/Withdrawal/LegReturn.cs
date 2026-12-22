@@ -31,7 +31,8 @@ public partial class WithdrawalLegService
     && !l.PostSettlementFailure && l.Payout?.PostSettlementFailure != true && l.Receipt == null
     // #13: a durable manual-resolution claim suppresses the automatic return (the claim and the return are
     // both decided under the wallet + withdrawal lock, so exactly one of them wins)
-    && !l.ManualClaimed;
+    // a pay-by-hand hold does the same: the admin may already have paid it outside Airwallex
+    && !l.HeldForManual;
 
   // Failed card legs of this withdrawal go back to the wallet (single-source card, reserve
   // not yet collected) instead of waiting for a human.

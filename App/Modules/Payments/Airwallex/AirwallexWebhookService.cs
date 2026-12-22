@@ -472,17 +472,29 @@ public partial class AirwallexWebhookService(
   // A refund an admin made by hand and then attached to a withdrawal leg (pay by hand) is that leg's OWN refund: its
   // fragment already holds the refund id (request id "hand-<legId>"), so it is not a loss and never freezes the
   // wallet. Null = not such a refund (the caller records it as a funding loss). A FAILED event is never taken
-  // here: a visible, non-freezing row tells an admin the card was not paid.
+  // here: the part is parked as a post-settlement failure (the card was not paid), and a visible, non-freezing row
+  // is recorded as well.
   private async Task<Result<Unit>?> HandAttachedRefund(AirwallexEvent evt)
   {
     if (refundRepo == null) return null;
     var parsed = adapter.ProcessRefundEvent(evt);
-    if (parsed.Outcome == TransferOutcome.Failed || string.IsNullOrWhiteSpace(parsed.RefundId)) return null;
+    if (string.IsNullOrWhiteSpace(parsed.RefundId)) return null;
     var attached = await refundRepo.ListByAirwallexRefundIds([parsed.RefundId]);
     if (attached.IsFailure())
       return new PayoutPokeInfraException("attached refund lookup failed: " + attached.FailureOrDefault().GetType().Name);
     if (attached.Get().FirstOrDefault(f => f.RequestId.StartsWith(WithdrawalLegService.HandFragmentPrefix, StringComparison.Ordinal)) is not { } own)
       return null;
+    if (parsed.Outcome == TransferOutcome.Failed)
+    {
+      // the refund the admin made by hand did not reach the card: the leg must not read "paid" for good
+      if (legService != null && Guid.TryParseExact(own.RequestId[WithdrawalLegService.HandFragmentPrefix.Length..], "N", out var legId))
+      {
+        var parked = await legService.FailHandRefund(own.WithdrawalId, legId, parsed.RefundId, RefundEventStatus(evt));
+        if (parked.IsFailure() && parked.FailureOrDefault() is not StalePayoutEventException)
+          return new PayoutPokeInfraException("failed hand refund could not be parked: " + parked.FailureOrDefault().GetType().Name);
+      }
+      return null;
+    }
     logger.LogInformation("Airwallex refund event '{Name}' (refund '{RefundId}') belongs to the hand-paid leg fragment '{FragmentId}'",
       evt.Name, parsed.RefundId, own.Id);
     var arn = parsed.AcquirerReferenceNumber;

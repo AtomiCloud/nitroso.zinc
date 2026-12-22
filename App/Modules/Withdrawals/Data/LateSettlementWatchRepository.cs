@@ -15,11 +15,11 @@ public class LateSettlementWatchRepository(MainDbContext db, ILogger<LateSettlem
       && (l.Status == (byte)WithdrawalLegStatus.ReturnedToWallet && l.ReturnedAt >= since
         || l.Status == (byte)WithdrawalLegStatus.Cancelled && l.Withdrawal.CompletedAt >= since
         || l.Status == (byte)WithdrawalLegStatus.Completed && l.Receipt != null && l.CompletedAt >= since
-        || l.Status == (byte)WithdrawalLegStatus.Failed && l.ManualClaimedAt >= since));
+        || l.Status == (byte)WithdrawalLegStatus.Failed && (l.ManualClaimedAt >= since || l.HandHoldAt >= since)));
 
   private static IQueryable<Guid> Newest(IQueryable<WithdrawalLegData> legs, int limit) => legs
     .GroupBy(l => l.WithdrawalId)
-    .Select(g => new { Id = g.Key, At = g.Max(x => x.ReturnedAt ?? x.CompletedAt ?? x.ManualClaimedAt ?? x.Withdrawal.CompletedAt) })
+    .Select(g => new { Id = g.Key, At = g.Max(x => x.ReturnedAt ?? x.CompletedAt ?? x.ManualClaimedAt ?? x.HandHoldAt ?? x.Withdrawal.CompletedAt) })
     .OrderByDescending(x => x.At).Take(Math.Max(1, limit)).Select(x => x.Id);
 
   public async Task<Result<IReadOnlyList<Guid>>> RecentlyReturnedWithdrawalIds(DateTime since, int limit)

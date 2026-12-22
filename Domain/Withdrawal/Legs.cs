@@ -67,6 +67,14 @@ public record WithdrawalLeg
   // and on a leg MarkPaid completed. Set together with Receipt, Status Completed and CompleterId.
   public string? HandPaidVia { get; init; }
   public bool HandPaid => Status == WithdrawalLegStatus.Completed && HandPaidVia != null;
+  // pay-by-hand step 1: ONE admin durably holds this leg BEFORE paying it outside Airwallex. While held, Approve,
+  // a customer cancel, a reject, the automatic return, a PayNow-details change and every other admin refuse the
+  // leg (decided under the same wallet + withdrawal lock). Only the holder (or an owner) may release it.
+  public string? HandHoldBy { get; init; }
+  public DateTime? HandHoldAt { get; init; }
+  public bool HandHeld => HandHoldBy != null;
+  // held for a manual payment, by the older #13 claim or by a pay-by-hand hold: nothing else may move this leg
+  public bool HeldForManual => ManualClaimed || HandHeld;
   public string? PayoutReceipt { get; init; }
   public string? PayNowFullName { get; init; }
   public string? PayNowPhone { get; init; }

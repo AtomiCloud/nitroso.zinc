@@ -418,7 +418,7 @@ public partial class WithdrawalLegService
     if (frozen.IsFailure()) return frozen.FailureOrDefault();
     if (frozen.Get()) return WithdrawalsFrozen();
     var legs = p.Legs;
-    var pending = legs.Where(l => l.Status == WithdrawalLegStatus.Pending && !l.AbsorbedByFee).OrderBy(l => l.LegNo).ToArray();
+    var pending = legs.Where(l => l.Status == WithdrawalLegStatus.Pending && !l.AbsorbedByFee && !l.HandHeld).OrderBy(l => l.LegNo).ToArray();
     // Re-drive only inside the gateway idempotency window, on BOTH rails: the same attempt, request id and payload.
     var redrive = legs.Where(l => l.Status == WithdrawalLegStatus.Processing && Executable(p, l)).OrderBy(l => l.LegNo).ToArray();
     var pastWindow = legs.Where(l => l.Status == WithdrawalLegStatus.Processing && !l.PostSettlementFailure && !HasConfirmation(l)
@@ -973,10 +973,10 @@ public partial class WithdrawalLegService
     var seen = refundId;
     switch (status.Outcome)
     {
-      case PayoutOutcome.Settled when failed && leg.ManualClaimed:
+      case PayoutOutcome.Settled when failed && leg.HeldForManual:
         // an admin took this failed leg over to pay it by hand and the refund settled anyway: park it, never revive it
         return await ObserveRefundGuarded(id, leg.LegNo, leg.Attempt, seen, PayoutOutcome.Settled, status.GatewayStatus, status.AcquirerReferenceNumber, verified: true);
-      case PayoutOutcome.InFlight when failed && leg.ManualClaimed:
+      case PayoutOutcome.InFlight when failed && leg.HeldForManual:
         return await Current(id);   // a claimed leg is never reopened as Processing; its settlement is a late settlement
       case PayoutOutcome.Settled when failed:
       case PayoutOutcome.InFlight when failed:
@@ -1053,7 +1053,7 @@ public partial class WithdrawalLegService
       var now = Now;
       // an admin claimed this failed leg to pay it by hand (possibly between the unlocked gateway read and this lock):
       // it is never revived, because a revived leg that later settles would complete and collect with no incident
-      if (current.ManualClaimed)
+      if (current.HeldForManual)
       {
         if (outcome != PayoutOutcome.Settled) return w.Principal;   // still moving: stays Failed + claimed, a later settlement parks as a late settlement
         var claimedFragmentR = await refunds.GetByRequestId(current.RequestId);

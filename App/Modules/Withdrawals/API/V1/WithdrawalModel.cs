@@ -142,7 +142,11 @@ public record WithdrawalLegRes(Guid Id, string Rail, string Status, bool Absorbe
   // The receipt above is the admin's proof; the note and any card cash-out acknowledgement stay in the audit trail.
   string? HandPaidVia = null,
   // admin callers only: the id of the admin who paid it by hand (the leg's CompletedAt says when)
-  string? HandPaidBy = null);
+  string? HandPaidBy = null,
+  // pay by hand step 1: an admin holds this leg (Approve skips it, a cancel / reject is refused); who (admin callers only) and since when
+  bool HandHeld = false, string? HandHeldBy = null, DateTime? HandHeldAt = null,
+  // a Processing leg may only be paid by hand from this time on (a day after it was sent) and only if Airwallex did not pay it
+  DateTime? HandPayableFrom = null);
 public record PayNowBeneficiaryRes(string? FullName, string? Phone);
 
 public record PayNowDetailsReq(string? PayNowFullName, string? PayNowPhone);

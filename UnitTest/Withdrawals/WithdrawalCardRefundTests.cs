@@ -102,7 +102,7 @@ public class WithdrawalCardRefundTests
   }
 
   private static Harness Make(Withdrawal? withdrawal, decimal? minimum = null, decimal? usable = null,
-    IWithdrawalSettlementEffects? effects = null)
+    IWithdrawalSettlementEffects? effects = null, IFeeCalculator? fees = null)
   {
     // usable: the wallet's whole usable balance (the legacy minimum is waived for exactly that amount)
     if (usable != null && withdrawal != null)
@@ -120,7 +120,7 @@ public class WithdrawalCardRefundTests
       new TransactionGenerator(),
       new FakeWithdrawalStorage(),
       new PassThroughTransactionManager(),
-      new FourPercentFeeCalculator(),
+      fees ?? new FourPercentFeeCalculator(),
       payNowGateway,
       refunds,
       gateway,
@@ -318,6 +318,28 @@ public class WithdrawalCardRefundTests
       ("pay_now", null), ("card", "googlepay"), ("card", "applepay"), ("card", null), ("unknown", null), ("unknown", null));
     h.Gateway.Requests.Should().BeEmpty();
     h.Refunds.Fragments.Should().BeEmpty();
+  }
+
+  // A flat fee at or above the amount leaves nothing to pay out: Approve refuses, and the preview says the same, before
+  // anything is claimed, planned, written or sent. (Existing fakes charge 4%, so this branch had no test.)
+  [Theory]
+  [InlineData(100)] // fee == amount
+  [InlineData(150)] // fee > amount
+  public async Task A_flat_fee_at_or_above_the_amount_is_refused_alike_by_approve_and_the_preview(int flatFee)
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    var h = Make(w, fees: new FlatFeeCalculator(flatFee));
+    h.Refunds.FundingPayments = [Payment(200m, 10, "int_A")];
+
+    var preview = (await h.Service.PreviewCardRefund(w.Principal.Id)).FailureOrDefault();
+    var approve = (await h.Service.Approve(w.Principal.Id)).FailureOrDefault();
+
+    var p = preview.Should().BeOfType<InvalidWithdrawalOperationException>().Subject;
+    var a = approve.Should().BeOfType<InvalidWithdrawalOperationException>().Subject;
+    a.Message.Should().Be(p.Message).And.Contain("equals or exceeds the withdrawal amount");
+    h.Repo.StatusWrites.Should().BeEmpty("the row stays Pending");
+    h.Refunds.Fragments.Should().BeEmpty();
+    h.Gateway.Requests.Should().BeEmpty();
   }
 
   [Fact]
@@ -1828,6 +1850,14 @@ public class WithdrawalCardRefundTests
   private sealed class PassThroughTransactionManager : ITransactionManager
   {
     public Task<Result<T>> Start<T>(Func<Task<Result<T>>> func) => func();
+  }
+
+  private sealed class FlatFeeCalculator(decimal flat) : IFeeCalculator
+  {
+    public Task<Result<FeeSpec>> Current(FeeType type) =>
+      Task.FromResult<Result<FeeSpec>>(new FeeSpec { Percentage = 0m, FlatAmount = flat });
+
+    public Task<Result<decimal>> Compute(FeeType type, decimal amount) => Task.FromResult<Result<decimal>>(flat);
   }
 
   private sealed class FourPercentFeeCalculator : IFeeCalculator

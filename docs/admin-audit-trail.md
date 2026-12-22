@@ -157,6 +157,8 @@ Response (`AdminAuditPageRes`):
 
 ## Related withdrawal and API follow-ups
 
+- **Approve detail.** `withdrawal.approve` rows carry `legDetail` (brand, payment id, top-up time, amounts per leg; never the card last4 or the payee): see [withdrawal-refund-visibility.md](withdrawal-refund-visibility.md).
+
 - **Manual complete emails the customer (legacy card refund).** `POST withdrawals/{id}/complete` on a legacy
   `CardRefund` withdrawal (parked or pending) stamps `CardRefundEmailDueAt` in the completing transaction, exactly like
   the automatic completion. After the commit the once-only claim runs and the email goes out; a failed email is

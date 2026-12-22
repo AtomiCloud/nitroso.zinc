@@ -78,7 +78,7 @@ public interface IWithdrawalService
   // Fails with the error Approve would raise (e.g. the pool no longer covers
   // the net). Takes no lock, writes nothing and sends nothing; like Approve it
   // asks the gateway which refunds already exist (GET only).
-  Task<Result<CardRefundPreview>> PreviewCardRefund(Guid id, int refundWindowDays = DefaultRefundWindowDays);
+  Task<Result<CardRefundPreview>> PreviewCardRefund(Guid id, int refundWindowDays = DefaultRefundWindowDays, CancellationToken ct = default);
 
   Task<Result<WithdrawalPrincipal>> RecordPayoutProgress(Guid id, int? attempt, string? transferId,
     string? gatewayStatus, string? lastError = null) => throw new NotImplementedException();

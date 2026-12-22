@@ -353,7 +353,7 @@ public class WithdrawalService(
   // fails rather than falling back to zinc's partial view — planning against
   // a number that ignores hand-issued refunds is how a withdrawal ends up
   // carving a refund the gateway can never create.
-  private Task<Result<List<RefundablePayment>>> ComputePool(Guid walletId, int refundWindowDays)
+  private Task<Result<List<RefundablePayment>>> ComputePool(Guid walletId, int refundWindowDays, CancellationToken ct = default)
   {
     var since = DateTime.UtcNow.AddDays(-refundWindowDays);
     return refundRepo
@@ -365,7 +365,7 @@ public class WithdrawalService(
         );
         if (fragmentsR.IsFailure())
           return (Result<List<RefundablePayment>>)fragmentsR.FailureOrDefault();
-        var gatewayR = await this.GatewayRefundsByIntent(payments.Select(p => p.PaymentIntentId));
+        var gatewayR = await this.GatewayRefundsByIntent(payments.Select(p => p.PaymentIntentId), ct);
         if (gatewayR.IsFailure())
           return (Result<List<RefundablePayment>>)gatewayR.FailureOrDefault();
         var refusedR = await this.Refusals(walletId);
@@ -382,13 +382,16 @@ public class WithdrawalService(
   private const int GatewayRefundLookupConcurrency = 4;
 
   private async Task<Result<Dictionary<string, List<GatewayRefund>>>> GatewayRefundsByIntent(
-    IEnumerable<string> paymentIntentIds
+    IEnumerable<string> paymentIntentIds,
+    CancellationToken ct = default
   )
   {
     var intents = paymentIntentIds.Distinct(StringComparer.Ordinal);
     var byIntent = new Dictionary<string, List<GatewayRefund>>(StringComparer.Ordinal);
     foreach (var batch in intents.Chunk(GatewayRefundLookupConcurrency))
     {
+      // the preview passes the request token: an admin who closed the dialog stops the fan-out. Approve passes none.
+      ct.ThrowIfCancellationRequested();
       var results = await Task.WhenAll(
         batch.Select(async intent =>
           (Intent: intent, Refunds: await refundGateway.ListRefundsByPaymentIntent(intent))
@@ -959,11 +962,12 @@ public class WithdrawalService(
   private async Task<Result<List<(RefundablePayment Payment, decimal Amount)>>> PlanCardRefund(
     Withdrawal withdrawal,
     decimal fee,
-    int refundWindowDays
+    int refundWindowDays,
+    CancellationToken ct = default
   )
   {
     var net = withdrawal.Principal.Record.Amount - fee;
-    var poolR = await this.ComputePool(withdrawal.Wallet.Id, refundWindowDays);
+    var poolR = await this.ComputePool(withdrawal.Wallet.Id, refundWindowDays, ct);
     return poolR.Then(pool => RefundPlanner.Plan(net, pool));
   }
 
@@ -972,7 +976,8 @@ public class WithdrawalService(
   // credit, odd stored amount, fee, short pool) come back as the same errors.
   public async Task<Result<CardRefundPreview>> PreviewCardRefund(
     Guid id,
-    int refundWindowDays = DefaultRefundWindowDays
+    int refundWindowDays = DefaultRefundWindowDays,
+    CancellationToken ct = default
   )
   {
     var read = await repo.Get(id, null).NullToError(id.ToString());
@@ -1004,7 +1009,7 @@ public class WithdrawalService(
     if (feeR.IsFailure())
       return feeR.FailureOrDefault();
     var fee = feeR.SuccessOrDefault();
-    var planR = await this.PlanCardRefund(w, fee, refundWindowDays);
+    var planR = await this.PlanCardRefund(w, fee, refundWindowDays, ct);
     if (planR.IsFailure())
       return planR.FailureOrDefault();
     return new CardRefundPreview(id, p.Record.Amount, fee, p.Record.Amount - fee, planR.SuccessOrDefault());

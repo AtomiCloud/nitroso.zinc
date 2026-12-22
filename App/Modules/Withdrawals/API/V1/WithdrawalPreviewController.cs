@@ -2,6 +2,7 @@ using System.Net.Mime;
 using App.Modules.Common;
 using App.StartUp.Options;
 using App.StartUp.Registry;
+using App.StartUp.Services;
 using App.StartUp.Services.Auth;
 using Asp.Versioning;
 using CSharp_Result;
@@ -9,6 +10,7 @@ using Domain.Withdrawal;
 using Domain.Withdrawal.Pieces;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Extensions.Options;
 
 namespace App.Modules.Withdrawals.API.V1;
@@ -69,10 +71,10 @@ public class WithdrawalPreviewController(
 {
   // Before approving an old-style back-to-card withdrawal: which payments the refund would go to. The same plan
   // Approve uses, computed now and only shown: nothing is written, locked or sent.
-  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpGet("{id:guid}/card-refund-preview")]
+  [Authorize(Policy = AuthPolicies.OnlyAdmin), EnableRateLimiting(RateLimitPolicies.Read), HttpGet("{id:guid}/card-refund-preview")]
   public async Task<ActionResult<CardRefundPreviewRes>> CardRefundPreview(Guid id)
   {
-    var x = await service.PreviewCardRefund(id, withdrawalOptions.Value.RefundWindowDays)
+    var x = await service.PreviewCardRefund(id, withdrawalOptions.Value.RefundWindowDays, this.HttpContext.RequestAborted)
       .Then(p => p.ToRes(), Errors.MapNone);
     return this.ReturnResult(x);
   }

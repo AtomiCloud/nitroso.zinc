@@ -431,7 +431,7 @@ public class WithdrawalRemakeService(
         if (w == null) return entry with { EmailError = "could not reload the withdrawal to send the notice" };
         if (w.Principal.Status.Status != WithdrawStatus.Cancel || w.Principal.Complete?.Note != Note)
           return entry with { EmailError = "the withdrawal is no longer cancelled by this tool; no notice sent" };
-        var model = RemadeEmailModel.From(w.Principal.Record.Amount, actual.Legs, actual.Remainder);
+        var model = RemadeEmailModel.From(w.Principal.Record.Amount, actual.Legs, actual.Remainder, entry.NewWithdrawalId);
         var sent = await unit.Mail.SendRemade(w, model);
         // delivery diagnostics can echo the recipient address: the report only says it failed
         return sent.IsFailure()

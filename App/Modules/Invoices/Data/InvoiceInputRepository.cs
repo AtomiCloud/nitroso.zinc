@@ -172,7 +172,9 @@ public class InvoiceInputRepository(MainDbContext db, ILogger<InvoiceInputReposi
           -- and the owner chose not to repair the rows. NOT affected: KTMB
           -- top-ups (TopupMyr / TopupSgd) and fees. One side effect: the
           -- invoice's fee rate (fees / GrossDeposits) is high by
-          -- missing / gathered, at most 1.51% (2026-11).
+          -- missing / gathered, at most 1.51% (2026-11). The same rows lower
+          -- Deposits in BookingAnalysisRepository and PartnerEconomicsRepository:
+          -- same filter, same sum.
           -- To count them: GET api/v1/Admin/payments/resync/credited/count
           -- (PaymentRepository.CountCreditedCandidates). To list them, the
           -- per-month table and a read-only SQL: docs/partner-invoice-known-gaps.md

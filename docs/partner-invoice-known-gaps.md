@@ -106,8 +106,9 @@ month listed here.
 
 ## Other caveats
 
-Both are already written next to the code:
-
+- The same 137 rows lower `Deposits` in two other reports that keep the same
+  filter and the same sum: `BookingAnalysisRepository` (the P&L) and
+  `PartnerEconomicsRepository`.
 - The June, July and August 2026 invoices were built from hand-downloaded
   Airwallex exports that were short. See "FEES vs THE ISSUED INVOICES" in the
   header of `App/Modules/Invoices/Data/InvoiceInputRepository.cs`.

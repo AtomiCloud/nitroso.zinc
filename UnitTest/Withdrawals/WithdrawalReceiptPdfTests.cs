@@ -176,7 +176,10 @@ public class WithdrawalReceiptPdfTests
     var line = C(w).Lines.Single();
     line.Amount.Should().Be("100.00");
     line.Details.Should().NotContain(d => d.Label.StartsWith("Airwallex"));
-    line.Details.Should().Contain(d => d.Label == "Transfer" && d.Value.Contains("by our team"));
+    line.Kind.Should().Be("manual");
+    line.Status.Should().Be("Paid by hand");
+    line.Details.Should().Contain(d => d.Label == "Payment" && d.Value.Contains("by our team"));
+    C(w).Notes.Should().NotContain(WithdrawalReceiptBuilder.PayNowNote, "a hand payment was not sent through Airwallex");
   }
 
   [Fact]
@@ -221,7 +224,10 @@ public class WithdrawalReceiptPdfTests
     };
     var c = C(w);
     c.Lines.Should().HaveCount(2);
-    c.Lines[1].Status.Should().Be("Paid by our team");
+    // zinc cannot know how an admin paid by hand (47 of 57 prod ones were PayNow): never "card refund", no statement note
+    c.Lines[1].Kind.Should().Be("manual");
+    c.Lines[1].Title.Should().Be(WithdrawalReceiptBuilder.PaidByHandLabel);
+    c.Lines[1].Status.Should().Be("Paid by hand");
     c.Lines[1].Amount.Should().Be("18.00");
     c.Lines[1].Details.Should().NotContain(d => d.Label == WithdrawalReceiptBuilder.ArnLabel);
   }
@@ -333,6 +339,245 @@ public class WithdrawalReceiptPdfTests
     act.Should().Throw<WithdrawalReceiptUnavailableException>().Which.Code.Should().Be(WithdrawalReceiptBuilder.NothingToReceipt);
   }
 
+  // ---- review fixes ------------------------------------------------------------------------
+
+  [Fact]
+  public void A_hand_completed_classic_card_receipt_never_says_card_refund_or_airwallex_for_the_hand_part()
+  {
+    var w = LegacyCardCompleted();
+    w = w with
+    {
+      Principal = w.Principal with { Complete = w.Principal.Complete! with { CompleterId = "admin-1" } },
+      Refunds = [],
+    };
+    var c = C(w);
+    c.Lines.Should().ContainSingle().Which.Kind.Should().Be("manual");
+    c.Notes.Should().NotContain(WithdrawalReceiptBuilder.CardNote).And.NotContain(WithdrawalReceiptBuilder.PayNowNote);
+    var text = Text(Render(w), out _);
+    text.Should().Contain(WithdrawalReceiptBuilder.PaidByHandLabel).And.NotContain("AIRWALLEX").And.NotContain("Card refund").And.NotContain("ARN");
+  }
+
+  [Fact]
+  public void A_hand_paid_pieces_card_leg_is_neutral_too()
+  {
+    var w = PiecesMixed();
+    w = w with { Principal = w.Principal with { Legs = w.Principal.Legs.Select(l => l.LegNo == 1 ? l with { Receipt = "r1.png" } : l).ToArray() } };
+    var c = C(w);
+    c.Lines[0].Kind.Should().Be("manual");
+    c.Lines[0].Title.Should().Be(WithdrawalReceiptBuilder.PaidByHandLabel);
+    c.Lines[0].Details.Should().NotContain(d => d.Label == WithdrawalReceiptBuilder.ArnLabel || d.Label.StartsWith("Airwallex"));
+    c.Lines[0].Details.Should().NotContain(d => d.Value.Contains("4242"));
+  }
+
+  private const string FailedTransfer = "failed-transfer-0000-aaaa";
+
+  [Fact]
+  public void A_pieces_paynow_leg_paid_by_hand_after_a_failed_transfer_never_shows_the_failed_transfer_as_the_payment()
+  {
+    var w = PiecesMixed();
+    w = w with
+    {
+      Principal = w.Principal with
+      {
+        Legs = w.Principal.Legs.Select(l => l.LegNo == 3
+          ? l with { Receipt = "hand.png", Payout = l.Payout! with { ConfirmationNumber = FailedTransfer, GatewayStatus = "FAILED" } } : l).ToArray(),
+      },
+    };
+    var c = C(w);
+    var line = c.Lines.Single(l => l.Title == "PayNow payout");
+    line.Kind.Should().Be("manual");
+    line.Status.Should().Be("Paid by hand");
+    line.Details.Should().NotContain(d => d.Value.Contains(FailedTransfer) || d.Label.StartsWith("Airwallex"));
+    line.Details.Should().Contain(d => d.Label == "Paid by hand on");
+    c.Notes.Should().NotContain(WithdrawalReceiptBuilder.PayNowNote);
+    Text(Render(w), out _).Should().NotContain(FailedTransfer);
+  }
+
+  [Fact]
+  public void A_classic_paynow_paid_by_hand_after_a_failed_transfer_never_shows_the_failed_transfer()
+  {
+    var w = LegacyPayNow();
+    w = w with
+    {
+      Principal = w.Principal with
+      {
+        Payout = w.Principal.Payout! with { ConfirmationNumber = FailedTransfer, GatewayStatus = "FAILED" },
+        Complete = w.Principal.Complete! with { CompleterId = "admin-1", Receipt = "hand.png" },
+      },
+    };
+    var c = C(w);
+    c.Lines.Should().ContainSingle().Which.Details.Should().NotContain(d => d.Value.Contains(FailedTransfer));
+    c.Lines[0].Status.Should().Be("Paid by hand");
+    Text(Render(w), out _).Should().NotContain(FailedTransfer);
+  }
+
+  [Fact]
+  public void A_force_completed_paynow_keeps_its_real_transfer_id()
+  {
+    var w = LegacyPayNow(); // Receipt null: the transfer really happened
+    w = w with { Principal = w.Principal with { Complete = w.Principal.Complete! with { CompleterId = "admin-1" } } };
+    var line = C(w).Lines.Single();
+    line.Kind.Should().Be("paynow");
+    line.Details.Should().Contain(d => d.Label == "Airwallex transfer ID");
+  }
+
+  [Fact]
+  public void Reconciled_card_refunds_keep_their_arn_whatever_the_method_of_the_row()
+  {
+    var recon = Fragment(0, PayVisa, 30m, RefundFragmentStatus.Settled, ARN) with { RequestId = $"{Id}-recon-rfd_9" };
+    // stored as PayNow (most reconciled rows are)
+    var payNow = LegacyPayNow();
+    payNow = payNow with { Refunds = [recon] };
+    var c = C(payNow);
+    c.Lines.Select(l => l.Kind).Should().Equal("card", "paynow");
+    c.Lines[0].Details.Should().Contain(new WithdrawalReceiptDetail(WithdrawalReceiptBuilder.ArnLabel, ARN));
+    c.Lines[1].Amount.Should().Be("66.00", "only what the card refund does not cover stays a PayNow line");
+    // stored as a card refund whose own attempt failed
+    var card = LegacyCardCompleted();
+    card = card with { Refunds = [Fragment(0, PayVisa, 48m, RefundFragmentStatus.Failed, null, attempt: 1), recon with { Amount = 48m }] };
+    var c2 = C(card);
+    c2.Lines.Should().ContainSingle().Which.Details.Should().Contain(new WithdrawalReceiptDetail(WithdrawalReceiptBuilder.ArnLabel, ARN));
+  }
+
+  [Theory]
+  [InlineData("김민수 이")]
+  [InlineData("สมชาย ใจดี")]
+  [InlineData("علي حسن")]
+  public void A_payee_name_no_font_covers_prints_as_dots_instead_of_failing_the_download(string name)
+  {
+    var w = LegacyPayNow();
+    w = w with { Principal = w.Principal with { Record = w.Principal.Record with { PayeeName = name } } };
+    var text = Text(Render(w), out var pages);
+    pages.Should().Be(1);
+    text.Should().Contain("Paid to •••").And.NotContain(name.Split(' ')[0]);
+  }
+
+  [Fact]
+  public void The_fee_percentage_is_of_what_was_paid_plus_the_fee()
+  {
+    var c = C(PiecesMixed());
+    // fee 6.00, paid 75.00: 6 / 81
+    c.FeeLabel.Should().Be("Withdrawal fee (7.41%)");
+    C(LegacyPayNow()).FeeLabel.Should().Be("Withdrawal fee (4%)");
+  }
+
+  [Fact]
+  public void An_old_classic_row_without_a_recorded_fee_says_so_instead_of_stating_zero()
+  {
+    var w = LegacyPayNow();
+    w = w with { Principal = w.Principal with { Payout = null, Complete = w.Principal.Complete! with { CompleterId = "admin-1", Receipt = "r.png" } } };
+    var c = C(w);
+    c.Fee.Should().Be(WithdrawalReceiptBuilder.FeeNotRecorded);
+    c.TotalLabel.Should().Be("Total (fee not recorded)");
+    c.HeroLabel.Should().Be("Amount withdrawn");
+    c.Notes.Should().Contain(WithdrawalReceiptBuilder.FeeUnknownNote);
+    var text = Text(Render(w), out _);
+    text.Should().Contain("not recorded").And.NotContain("Total paid out");
+    // a recorded fee of 0 is still a real 0.00
+    var zero = LegacyPayNow();
+    zero = zero with { Principal = zero.Principal with { Payout = zero.Principal.Payout! with { Fee = 0m } } };
+    C(zero).Fee.Should().Be("0.00");
+  }
+
+  [Fact]
+  public void The_stored_final_fee_wins_over_the_leg_fees_and_the_difference_goes_back_to_the_wallet()
+  {
+    var w = PiecesMixed();
+    w = w with { Principal = w.Principal with { FinalFee = 2.50m } };
+    var c = C(w);
+    c.Fee.Should().Be("-2.50");
+    c.PaidOut.Should().Be("75.00");
+    c.Returned.Should().Be("-22.50", "100 - 2.50 - 75");
+    // the returned leg explains 19.00; the other 3.50 is the fee that was not due
+    c.Lines.Last().Title.Should().Be(WithdrawalReceiptBuilder.FeeReturnedTitle);
+    c.Lines.Last().Amount.Should().Be("3.50");
+  }
+
+  [Fact]
+  public void A_receipt_whose_legs_cannot_add_up_to_the_request_is_refused()
+  {
+    var w = PiecesMixed();
+    w = w with { Principal = w.Principal with { FinalFee = 30m } };
+    var act = () => C(w);
+    act.Should().Throw<WithdrawalReceiptUnavailableException>().Which.Code.Should().Be(WithdrawalReceiptBuilder.NothingToReceipt);
+  }
+
+  [Fact]
+  public void A_leg_that_failed_after_settlement_has_no_receipt_even_when_the_withdrawal_row_is_clean()
+  {
+    var w = PiecesMixed();
+    w = w with { Principal = w.Principal with { Legs = w.Principal.Legs.Select(l => l.LegNo == 3 ? l with { PostSettlementFailure = true } : l).ToArray() } };
+    WithdrawalReceiptBuilder.Unavailable(w).Should().Be(WithdrawalReceiptBuilder.NothingToReceipt);
+    w = PiecesMixed();
+    w = w with { Principal = w.Principal with { Legs = w.Principal.Legs.Select(l => l.LegNo == 3 ? l with { Payout = l.Payout! with { PostSettlementFailure = true } } : l).ToArray() } };
+    WithdrawalReceiptBuilder.Unavailable(w).Should().Be(WithdrawalReceiptBuilder.NothingToReceipt);
+  }
+
+  [Fact]
+  public void Only_the_refunds_of_the_current_payout_attempt_are_listed()
+  {
+    var w = LegacyCardCompleted();
+    // attempt 1 left a stale settled fragment; the payout is on attempt 2 with its own two refunds
+    var stale = Fragment(7, PayVisa, 99m, RefundFragmentStatus.Settled, "STALE-ARN-0000", attempt: 1);
+    var current = w.Refunds.Select(r => r with { RequestId = r.RequestId.Replace($"{Id}-1-", $"{Id}-2-") }).ToList();
+    w = w with { Principal = w.Principal with { Payout = w.Principal.Payout! with { Attempt = 2 } }, Refunds = [stale, .. current] };
+    var c = C(w);
+    c.Lines.Should().HaveCount(2);
+    string.Join(" ", AllText(c)).Should().NotContain("STALE-ARN-0000").And.NotContain("99.00");
+  }
+
+  [Fact]
+  public void A_leg_of_a_google_pay_withdrawal_with_no_recorded_wallet_still_never_prints_a_device_last4()
+  {
+    // an older leg: CardVia was not stored, the source says the money is grouped by Google Pay
+    var w = PiecesMixed();
+    var source = new WithdrawalSource("wallet:googlepay:visa", WithdrawalSourceKind.Card, new PieceCard("visa", null));
+    w = w with
+    {
+      Principal = w.Principal with
+      {
+        Source = source,
+        Legs = w.Principal.Legs.Select(l => l.LegNo == 1 ? l with { CardVia = null, Card = new PieceCard("visa", "7777") } : l).ToArray(),
+      },
+    };
+    var c = C(w);
+    c.Lines[0].Title.Should().Be("Visa via Google Pay");
+    Text(Render(w), out _).Should().NotContain("7777");
+  }
+
+  [Fact]
+  public void No_leg_block_and_no_summary_heading_is_split_across_pages()
+  {
+    // every length from a short receipt to four pages: wherever the page ends, no block is cut
+    var blocks = 0;
+    foreach (var n in Enumerable.Range(5, 28))
+    {
+      var w = PiecesMixed();
+      var legs = Enumerable.Range(1, n).Select(i => Leg(i, WithdrawalLegRail.Card, 5m, 0m) with
+      {
+        Card = new PieceCard("visa", (1000 + i).ToString()), Refund = Fragment(i, PayVisa, 5m, RefundFragmentStatus.Settled, ARN),
+      }).ToArray();
+      w = w with { Principal = w.Principal with { Legs = legs, FinalFee = 0m, Record = w.Principal.Record with { Amount = 5m * n } } };
+      using var doc = PdfDocument.Open(Render(w));
+      var total = 0;
+      foreach (var page in doc.GetPages())
+      {
+        var words = page.GetWords().Select(x => x.Text).ToList();
+        var text = string.Join(" ", words);
+        // every block on the page is whole: its status word, its settled line, its ARN line and its refund id travel together
+        var refunded = words.Count(x => x == "Refunded");
+        Regex.Matches(text, "Refund settled").Count.Should().Be(refunded, $"n={n}");
+        Regex.Matches(text, @"Bank reference \(ARN\):").Count.Should().Be(refunded, $"n={n}");
+        Regex.Matches(text, "Airwallex refund ID").Count.Should().Be(refunded, $"n={n}");
+        total += refunded;
+        if (text.Contains("SUMMARY")) text.Should().Contain("Total paid out", $"n={n}: the summary heading never sits alone at the bottom of a page");
+      }
+      total.Should().Be(n);
+      blocks += doc.NumberOfPages;
+    }
+    blocks.Should().BeGreaterThan(40);
+  }
+
   // ---- the real PDF -----------------------------------------------------------------------
 
   private static string Text(byte[] pdf, out int pages)
@@ -363,7 +608,7 @@ public class WithdrawalReceiptPdfTests
     pages.Should().BeLessThanOrEqualTo(2);
     text.Should().Contain("Withdrawal receipt").And.Contain("PARTLY RETURNED").And.Contain("WR-20261224-5B1F0A523C7E");
     text.Should().Contain("Visa •••• 4242").And.Contain(ARN).And.Contain("Mastercard via Google Pay");
-    text.Should().Contain("Bank reference (ARN) pending").And.Contain("Returned to wallet").And.Contain("Visa •••• 1111");
+    text.Should().Contain("Bank reference (ARN): pending").And.Contain("Returned to wallet").And.Contain("Visa •••• 1111");
     text.Should().Contain("Tan W. M.").And.Contain("•••• 4321").And.Contain("0c3f9e21-5a7b-4c1d-9e8f-112233445566");
     text.Should().Contain("SGD 30.00").And.Contain("SGD 19.00").And.Contain("SGD 25.00");
     text.Should().Contain("20 Dec 2026 10:00:00 SGT").And.Contain("24 Dec 2026 17:30:00 SGT");
@@ -379,7 +624,7 @@ public class WithdrawalReceiptPdfTests
     var text = Text(bytes, out var pages);
     pages.Should().Be(1);
     text.Should().Contain("COMPLETED").And.Contain("Visa •••• 4242").And.Contain(ARN).And.Contain("rfd_0");
-    text.Should().Contain("AIRWALLEX").And.Contain("Bank reference (ARN) " + ARN);
+    text.Should().Contain("AIRWALLEX").And.Contain("Bank reference (ARN): " + ARN);
     text.Should().Contain("Total paid out").And.Contain("48.00");
   }
 

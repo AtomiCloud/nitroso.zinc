@@ -36,6 +36,8 @@ number is stable: `WR-{completion day, SGT}-{first 12 hex of the withdrawal id}`
     a payout made by hand says "Sent by our team" and invents no transfer id;
   * **returned to wallet**: a card refund the card refused (classic: Rejected / Cancelled withdrawal with every refund failed;
     pieces: leg `ReturnedToWallet`), amount back in the wallet, the date, and any part kept as fee.
+* Money lines are the ledger's: fee = the stored final fee (or the classic payout fee; a classic row with no recorded fee says "not recorded"), paid = the paid legs, returned = requested - fee - paid. A fee that was no longer due after a leg was refused is its own line ("Withdrawal fee returned"); a rejected / cancelled withdrawal shows every unsent leg as "Not sent". A receipt whose parts cannot add up to the request is refused (409 receipt_not_available).
+* A payment an admin made by hand reads "Refund processed by our team" / "Paid by hand": never a card refund, and a failed transfer id on the row is never printed as the payment. Card refunds the refund reconciliation attached (`-recon-`) read as card refunds with their ARN.
 * Summary: amount withdrawn, fee, returned to the wallet, total paid out. Status pill `COMPLETED`, `PARTLY RETURNED` or `RETURNED TO WALLET`.
 * Notes (card statement text, PayNow, returned money).
 

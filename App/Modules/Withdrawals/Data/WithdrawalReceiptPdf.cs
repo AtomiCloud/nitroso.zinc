@@ -1,3 +1,4 @@
+using System.Text;
 using App.StartUp.Options;
 using Microsoft.Extensions.Options;
 using MigraDoc.DocumentObjectModel;
@@ -138,43 +139,52 @@ public class WithdrawalReceiptPdf(IOptionsMonitor<DomainOptions>? domain = null)
     badge.Format.Borders.Distance = Unit.FromPoint(4);
   }
 
+  // A masked name in a script none of the embedded fonts covers (Korean, Thai, Arabic...) prints as dots:
+  // a receipt must never be impossible to download because of one letter.
+  public static string Printable(string value) =>
+    value.EnumerateRunes().All(r => Rune.IsWhiteSpace(r) || Covered(r.Value, FontFamilyFor(r.Value))) ? value : "•••";
+
   private static void Lines(Section section, WithdrawalReceiptContent c)
   {
     Gap(section, 12);
-    Eyebrow(section.AddParagraph(c.AllReturned ? "WHERE THE MONEY WENT BACK" : "WHERE THE MONEY WENT")).Format.SpaceAfter = Unit.FromPoint(4);
+    var heading = Eyebrow(section.AddParagraph(c.AllReturned ? "WHERE THE MONEY WENT BACK" : "WHERE THE MONEY WENT"));
+    heading.Format.SpaceAfter = Unit.FromPoint(4);
+    heading.Format.KeepWithNext = true;
     foreach (var line in c.Lines)
     {
-      var head = Grid(section, 9.2, 4.6, 3.2);
-      head.TopPadding = head.BottomPadding = Unit.FromPoint(6);
-      Inset(head, 8);
-      var row = head.AddRow();
+      // ONE table per leg (header row + detail rows), kept on one page
+      var t = Grid(section, 4.6, 4.6, 4.6, 3.2);
+      t.TopPadding = t.BottomPadding = Unit.FromPoint(3);
+      Inset(t, 8);
+      var row = t.AddRow();
+      row.TopPadding = row.BottomPadding = Unit.FromPoint(6);
+      row.KeepWith = line.Details.Count;
       row.Shading.Color = Soft;
       row.Borders.Bottom.Width = Unit.FromPoint(0.75);
       row.Borders.Bottom.Color = Line;
+      row.Cells[0].MergeRight = 1;
       var title = row.Cells[0].AddParagraph(line.Title);
       title.Format.Font.Bold = true;
       title.Format.Font.Size = 10.5;
-      var status = row.Cells[1].AddParagraph(line.Status);
+      var status = row.Cells[2].AddParagraph(line.Status);
       status.Format.Font.Size = 8.5;
       status.Format.Font.Bold = true;
       status.Format.Font.Color = line.Kind == WithdrawalReceiptLine.Returned ? ReturnedInk : PaidInk;
-      var amount = row.Cells[2].AddParagraph($"{c.Currency} {line.Amount}");
+      var amount = row.Cells[3].AddParagraph($"{c.Currency} {line.Amount}");
       amount.Format.Alignment = ParagraphAlignment.Right;
       amount.Format.Font.Bold = true;
       amount.Format.Font.Size = 10.5;
-
-      var details = Grid(section, 4.6, 12.4);
-      details.TopPadding = details.BottomPadding = Unit.FromPoint(3);
-      Inset(details, 8);
-      foreach (var d in line.Details)
+      for (var i = 0; i < line.Details.Count; i++)
       {
-        var r = details.AddRow();
+        var d = line.Details[i];
+        var r = t.AddRow();
+        r.KeepWith = line.Details.Count - 1 - i;
         r.Borders.Bottom.Width = Unit.FromPoint(0.5);
         r.Borders.Bottom.Color = Line;
-        var l = r.Cells[0].AddParagraph(d.Label);
-        Small(l);
+        r.Cells[1].MergeRight = 2;
+        Small(r.Cells[0].AddParagraph(d.Label));
         var v = r.Cells[1].AddParagraph();
-        Runs(v, d.Value);
+        Runs(v, Printable(d.Value));
         v.Format.Font.Size = 9;
       }
       Gap(section, 6);
@@ -189,6 +199,7 @@ public class WithdrawalReceiptPdf(IOptionsMonitor<DomainOptions>? domain = null)
     Inset(t, 10);
 
     var head = t.AddRow();
+    head.KeepWith = c.Returned != null ? 4 : 3;
     head.Shading.Color = Soft;
     head.Borders.Bottom.Width = Unit.FromPoint(0.75);
     head.Borders.Bottom.Color = Line;
@@ -200,7 +211,7 @@ public class WithdrawalReceiptPdf(IOptionsMonitor<DomainOptions>? domain = null)
     SummaryRow(t, "Amount withdrawn", c.AmountRequested, bold: false);
     SummaryRow(t, c.FeeLabel, c.Fee, bold: false);
     if (c.Returned != null) SummaryRow(t, "Returned to your wallet", c.Returned, bold: false);
-    var total = SummaryRow(t, "Total paid out", c.PaidOut, bold: true);
+    var total = SummaryRow(t, c.TotalLabel, c.PaidOut, bold: true);
     total.Shading.Color = BrandSoft;
     total.Borders.Top.Width = Unit.FromPoint(1);
     total.Borders.Top.Color = Ink;
@@ -224,7 +235,9 @@ public class WithdrawalReceiptPdf(IOptionsMonitor<DomainOptions>? domain = null)
   private static void References(Section section, WithdrawalReceiptContent c)
   {
     Gap(section, 12);
-    Eyebrow(section.AddParagraph("DETAILS")).Format.SpaceAfter = Unit.FromPoint(4);
+    var details = Eyebrow(section.AddParagraph("DETAILS"));
+    details.Format.SpaceAfter = Unit.FromPoint(4);
+    details.Format.KeepWithNext = true;
     var t = Grid(section, 5.0, 12.0);
     t.TopPadding = t.BottomPadding = Unit.FromPoint(3);
     foreach (var (label, value) in new[]

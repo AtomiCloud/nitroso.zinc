@@ -10,18 +10,22 @@ namespace App.Modules.Withdrawals.Data;
 // to a device token), exactly like the customer page and the emails.
 public record ReceiptCardInfo(string? Brand, string? Last4, string? Method)
 {
+  // Apple Pay is stored as Method "card" (PaymentMethods.Normalise), so only Google Pay is told apart here:
+  // an Apple Pay payment prints like a plain card (its last 4 are a device token's). Known gap, same as the page.
   public string? Via => Method?.Trim().ToLowerInvariant() is "googlepay" or "applepay" ? Method!.Trim().ToLowerInvariant() : null;
 }
 
 public record WithdrawalReceiptDetail(string Label, string Value);
 
 // One place the money went (or came back from): a card refund, a PayNow payout,
-// or a card refund that went back to the wallet.
+// a payment made by hand, or money that went back to the wallet.
 public record WithdrawalReceiptLine
 {
   public const string Card = "card";
   public const string PayNow = "paynow";
   public const string Returned = "returned";
+  // paid by an admin by hand: zinc does not know how, so it is never called a card refund or a transfer
+  public const string Manual = "manual";
 
   public required string Kind { get; init; }
   public required string Title { get; init; }
@@ -62,6 +66,7 @@ public record WithdrawalReceiptContent
   // null when nothing went back to the wallet
   public string? Returned { get; init; }
   public required string PaidOut { get; init; }
+  public required string TotalLabel { get; init; }
 
   public required IReadOnlyList<string> Notes { get; init; }
 }
@@ -72,18 +77,33 @@ public class WithdrawalReceiptUnavailableException(string code, string message) 
 }
 
 // Pure builder: withdrawal (+ the funding payments of its legacy card fragments) -> content.
+//
+// The money lines are the ENGINE's figures, never a recomputation of them: the fee is the stored
+// final fee (or the legacy payout fee), what was paid is the sum of the paid legs, and what went
+// back to the wallet is the rest of the request (requested - fee - paid). Whatever the listed legs
+// do not explain of that (a fee that was no longer due after a leg was refused) is shown as its own
+// line, and a receipt whose parts cannot add up to the request is refused instead of printed.
 public static class WithdrawalReceiptBuilder
 {
   public const string NotFinal = "receipt_not_final";
   public const string NothingToReceipt = "receipt_not_available";
 
   public const string ReturnedWhy = "The refund to this card could not be completed, so the money is back in your wallet.";
+  public const string NotSentWhy = "This part was not sent, so the money is back in your wallet.";
+  public const string FeeReturnedWhy = "The withdrawal fee is charged on what was paid out. The part of the fee that was no longer due is back in your wallet.";
+  public const string RestReturnedWhy = "The rest of this withdrawal was not sent, so the money is back in your wallet.";
   public const string CardNote =
     "Card refunds show on your statement as AIRWALLEX. If a card was cancelled, the bank still credits the account it belonged to. Your bank can trace each card refund with its ARN (acquirer reference number).";
   public const string PayNowNote = "PayNow payouts were sent through Airwallex.";
   public const string ReturnedNote = "Money returned to your wallet is back in your balance.";
+  public const string FeeUnknownNote = "The withdrawal fee was not recorded for this older withdrawal, so the amount sent may be lower than the amount withdrawn.";
   public const string ArnPending = "pending";
-  public const string ArnLabel = "Bank reference (ARN)";
+  public const string ArnLabel = "Bank reference (ARN):";
+  public const string FeeNotRecorded = "not recorded";
+  // the neutral wording the completion email already uses for a payment an admin made by hand
+  public const string PaidByHandLabel = WithdrawalCompletedEmailModel.PaidByHandLabel;
+  public const string FeeReturnedTitle = "Withdrawal fee returned";
+  public const string RestReturnedTitle = "Returned to your wallet";
 
   public static string? ReceiptNumber(Withdrawal withdrawal)
   {
@@ -125,6 +145,11 @@ public static class WithdrawalReceiptBuilder
     }
   }
 
+  private static decimal R(decimal v) => Math.Round(v, 2, MidpointRounding.ToEven);
+
+  private static bool IsPaid(WithdrawalReceiptLine l) =>
+    l.Kind is WithdrawalReceiptLine.Card or WithdrawalReceiptLine.PayNow or WithdrawalReceiptLine.Manual;
+
   public static WithdrawalReceiptContent Content(
     Withdrawal withdrawal,
     IReadOnlyDictionary<Guid, ReceiptCardInfo> payments,
@@ -134,19 +159,41 @@ public static class WithdrawalReceiptBuilder
     if (Unavailable(withdrawal) is { } problem)
       throw new WithdrawalReceiptUnavailableException(problem, "A receipt can only be issued once the withdrawal is final.");
     var p = withdrawal.Principal;
-    var lines = p.Flow == WithdrawalFlow.Pieces ? PiecesLines(p) : LegacyLines(withdrawal, payments);
+    var pieces = p.Flow == WithdrawalFlow.Pieces;
+    var completed = p.Status.Status == WithdrawStatus.Completed;
+    var lines = (pieces ? PiecesLines(p) : LegacyLines(withdrawal, payments)).ToList();
     if (lines.Count == 0)
       throw new WithdrawalReceiptUnavailableException(NothingToReceipt, "No money moved for this withdrawal, so there is no receipt.");
 
-    var paid = lines.Where(l => l.Kind is WithdrawalReceiptLine.Card or WithdrawalReceiptLine.PayNow).Sum(l => Parse(l.Amount));
-    var returned = lines.Where(l => l.Kind == WithdrawalReceiptLine.Returned).Sum(l => Parse(l.Amount));
-    var requested = p.Record.Amount;
-    var fee = Fee(p);
+    var requested = R(p.Record.Amount);
+    var paid = R(lines.Where(IsPaid).Sum(l => Parse(l.Amount)));
+    // null = the fee was never recorded (an old classic row paid by hand)
+    decimal? fee = !completed ? 0m : pieces ? R(PiecesFee(p)) : p.Payout is { } po ? R(po.Fee) : null;
+    // what went back to the wallet: the rest of the request. Classic completed rows pay everything out.
+    var returned = !completed ? requested : pieces ? R(requested - (fee ?? 0m) - paid) : 0m;
+    if (returned < 0)
+      throw new WithdrawalReceiptUnavailableException(NothingToReceipt, "The legs of this withdrawal do not add up to its amount.");
+    var explained = R(lines.Where(l => l.Kind == WithdrawalReceiptLine.Returned).Sum(l => Parse(l.Amount)));
+    var gap = returned - explained;
+    if (gap < 0)
+      throw new WithdrawalReceiptUnavailableException(NothingToReceipt, "The legs of this withdrawal do not add up to its amount.");
+    if (gap > 0)
+      lines.Add(new WithdrawalReceiptLine
+      {
+        Kind = WithdrawalReceiptLine.Returned,
+        Title = completed ? FeeReturnedTitle : RestReturnedTitle,
+        Status = "Returned to wallet",
+        Amount = PayNowPayoutReceipt.Money(gap),
+        Details = [new("What happened", completed ? FeeReturnedWhy : RestReturnedWhy)],
+      });
+
+    var feeKnown = fee != null;
     var allReturned = paid == 0 && returned > 0;
     var anyReturned = returned > 0;
     var closed = ClosedAtUtc(withdrawal);
-    var dash = "—";
-    var plural = lines.Count(l => l.Kind is WithdrawalReceiptLine.Card or WithdrawalReceiptLine.PayNow) > 1;
+    var plural = lines.Count(IsPaid) > 1;
+    var notes = Notes(lines);
+    if (!feeKnown) notes.Add(FeeUnknownNote);
 
     return new WithdrawalReceiptContent
     {
@@ -160,7 +207,7 @@ public static class WithdrawalReceiptBuilder
       Currency = "SGD",
       Outcome = allReturned ? "RETURNED TO WALLET" : anyReturned ? "PARTLY RETURNED" : "COMPLETED",
       AllReturned = allReturned,
-      HeroLabel = allReturned ? "Returned to your wallet" : "Total paid out",
+      HeroLabel = allReturned ? "Returned to your wallet" : feeKnown ? "Total paid out" : "Amount withdrawn",
       HeroAmount = PayNowPayoutReceipt.Money(allReturned ? returned : paid),
       HeroNote = allReturned
         ? "No money left BunnyBooker for this withdrawal."
@@ -169,18 +216,20 @@ public static class WithdrawalReceiptBuilder
           : plural ? "Sent in several parts, listed below." : "Sent in one part, listed below.",
       RequestedAt = PayNowPayoutReceipt.DateSgt(p.CreatedAt),
       ClosedLabel = allReturned ? "Returned on" : "Completed on",
-      ClosedAt = closed is { } c ? PayNowPayoutReceipt.DateSgt(c) : dash,
+      ClosedAt = closed is { } c ? PayNowPayoutReceipt.DateSgt(c) : "—",
       Lines = lines,
       AmountRequested = PayNowPayoutReceipt.Money(requested),
-      FeeLabel = fee == 0 ? "Withdrawal fee" : $"Withdrawal fee ({PayNowTransferFields.FeePercent(requested, fee)}%)",
-      Fee = fee == 0 ? PayNowPayoutReceipt.Money(0) : "-" + PayNowPayoutReceipt.Money(fee),
+      // the rate of what was paid out: paid + fee (the email says the same)
+      FeeLabel = fee is > 0 && paid + fee > 0 ? $"Withdrawal fee ({PayNowTransferFields.FeePercent(paid + fee.Value, fee.Value)}%)" : "Withdrawal fee",
+      Fee = fee == null ? FeeNotRecorded : fee == 0 ? PayNowPayoutReceipt.Money(0) : "-" + PayNowPayoutReceipt.Money(fee.Value),
       Returned = anyReturned ? "-" + PayNowPayoutReceipt.Money(returned) : null,
       PaidOut = PayNowPayoutReceipt.Money(paid),
-      Notes = Notes(lines),
+      TotalLabel = feeKnown ? "Total paid out" : "Total (fee not recorded)",
+      Notes = notes,
     };
   }
 
-  private static IReadOnlyList<string> Notes(IReadOnlyList<WithdrawalReceiptLine> lines)
+  private static List<string> Notes(IReadOnlyList<WithdrawalReceiptLine> lines)
   {
     var notes = new List<string>();
     if (lines.Any(l => l.Kind == WithdrawalReceiptLine.Card)) notes.Add(CardNote);
@@ -192,90 +241,105 @@ public static class WithdrawalReceiptBuilder
   private static decimal Parse(string money) =>
     decimal.Parse(money.Replace(",", ""), CultureInfo.InvariantCulture);
 
-  // What the withdrawal cost: the fee collected at settlement when there is one, else the fees
-  // of every leg that was paid, swallowed by the fee or switched to PayNow, plus what returned
-  // legs left in the reserve.
-  private static decimal Fee(WithdrawalPrincipal p)
+  // The fee the settlement charged: the stored final fee, else (a row settled before the fair-share
+  // fee) the fees of the legs that were paid, swallowed by the fee or switched to PayNow, plus what
+  // returned legs held back.
+  private static decimal PiecesFee(WithdrawalPrincipal p)
   {
-    if (p.Flow != WithdrawalFlow.Pieces) return p.Status.Status == WithdrawStatus.Completed ? p.Payout?.Fee ?? 0m : 0m;
     if (p.FinalFee is { } final) return final;
-    return p.Legs.Where(l => l.Status is WithdrawalLegStatus.Completed or WithdrawalLegStatus.SwitchedToPayNow || l.AbsorbedByFee)
+    return p.Legs.Where(l => l.Status is WithdrawalLegStatus.Completed or WithdrawalLegStatus.SwitchedToPayNow
+        || l is { AbsorbedByFee: true, Status: not WithdrawalLegStatus.ReturnedToWallet })
       .Sum(l => l.Fee) + p.Legs.Where(l => l.Status == WithdrawalLegStatus.ReturnedToWallet).Sum(l => l.FeeRetained);
   }
 
   // ---- old-style (classic) withdrawals -------------------------------------------------------
 
+  private static bool IsRecon(WithdrawalRefundFragment r) => r.RequestId.Contains("-recon-", StringComparison.Ordinal);
+
   private static IReadOnlyList<WithdrawalReceiptLine> LegacyLines(Withdrawal w, IReadOnlyDictionary<Guid, ReceiptCardInfo> payments)
   {
     var p = w.Principal;
-    if (p.Record.Method != WithdrawalMethod.CardRefund) return LegacyPayNow(p);
+    // card refunds attached by the refund reconciliation ("{id}-recon-{refund}") are card refunds whatever
+    // the Method of the row says (most were stored as PayNow)
+    var recon = w.Refunds.Where(r => IsRecon(r) && r.Status == RefundFragmentStatus.Settled)
+      .OrderBy(r => r.RequestId, StringComparer.Ordinal)
+      .Select(r => CardLine(CardTitle(r.PaymentId, payments), r.Amount, r.SettledAt ?? p.Complete?.CompletedAt, r.AcquirerReferenceNumber, r.AirwallexRefundId)).ToList();
+    if (p.Record.Method != WithdrawalMethod.CardRefund) return LegacyPayNow(p, recon);
     return LegacyCard(w, payments);
   }
 
-  private static IReadOnlyList<WithdrawalReceiptLine> LegacyPayNow(WithdrawalPrincipal p)
+  private static IReadOnlyList<WithdrawalReceiptLine> LegacyPayNow(WithdrawalPrincipal p, List<WithdrawalReceiptLine> recon)
   {
     if (p.Status.Status != WithdrawStatus.Completed) return [];
-    var fee = p.Payout?.Fee ?? 0m;
-    var details = new List<WithdrawalReceiptDetail>
-    {
-      new("Paid to", PayNowTransferFields.MaskPayeeName(p.Record.PayeeName)),
-      new("PayNow mobile", "ending " + PayNowTransferFields.MaskMobile(p.Record.PayNowNumber)),
-      new("Paid on", p.Complete is { } done ? PayNowPayoutReceipt.DateSgt(done.CompletedAt) : "—"),
-    };
-    AddTransfer(details, p.Payout?.ConfirmationNumber,
-      p.Payout is { Attempt: > 0 } po ? FormattableString.Invariant($"{p.Id}-{po.Attempt}") : null, p.Payout?.Reference);
-    return
-    [
-      new WithdrawalReceiptLine
-      {
-        Kind = WithdrawalReceiptLine.PayNow,
-        Title = "PayNow payout",
-        Status = "Paid out",
-        Amount = PayNowPayoutReceipt.Money(p.Record.Amount - fee),
-        Details = details,
-      },
-    ];
+    var net = R(p.Record.Amount - (p.Payout?.Fee ?? 0m));
+    var left = R(net - recon.Sum(l => Parse(l.Amount)));
+    var lines = new List<WithdrawalReceiptLine>(recon);
+    if (left > 0)
+      lines.Add(PayNowLine(p.Record.PayeeName, p.Record.PayNowNumber, left, p.Complete?.CompletedAt,
+        byHand: p.Complete?.Receipt != null || p.Payout?.ConfirmationNumber == null,
+        transferId: p.Payout?.ConfirmationNumber,
+        requestId: p.Payout is { Attempt: > 0 } po ? FormattableString.Invariant($"{p.Id}-{po.Attempt}") : null,
+        reference: p.Payout?.Reference));
+    return lines;
   }
 
-  private static void AddTransfer(List<WithdrawalReceiptDetail> details, string? transferId, string? requestId, string? reference)
+  private static WithdrawalReceiptLine PayNowLine(string? payee, string? phone, decimal amount, DateTime? at, bool byHand,
+    string? transferId, string? requestId, string? reference)
   {
-    if (transferId == null)
+    var details = new List<WithdrawalReceiptDetail>
     {
-      details.Add(new("Transfer", "Sent by our team (not through the automatic payout)"));
-      return;
+      new("Paid to", PayNowTransferFields.MaskPayeeName(payee)),
+      new("PayNow mobile", "ending " + PayNowTransferFields.MaskMobile(phone)),
+      new(byHand ? "Paid by hand on" : "Paid on", at is { } t ? PayNowPayoutReceipt.DateSgt(t) : "—"),
+    };
+    // a payment an admin made by hand never shows a transfer id: the one on the row can be a FAILED transfer
+    if (byHand) details.Add(new("Payment", "Sent by our team (not through the automatic payout)"));
+    else
+    {
+      if (transferId != null) details.Add(new("Airwallex transfer ID", transferId));
+      if (requestId != null) details.Add(new("Airwallex request ID", requestId));
+      if (!string.IsNullOrWhiteSpace(reference)) details.Add(new("Bank reference (as sent)", reference));
     }
-    details.Add(new("Airwallex transfer ID", transferId));
-    if (requestId != null) details.Add(new("Airwallex request ID", requestId));
-    if (!string.IsNullOrWhiteSpace(reference)) details.Add(new("Bank reference (as sent)", reference));
+    return new WithdrawalReceiptLine
+    {
+      Kind = byHand ? WithdrawalReceiptLine.Manual : WithdrawalReceiptLine.PayNow,
+      Title = "PayNow payout",
+      Status = byHand ? "Paid by hand" : "Paid out",
+      Amount = PayNowPayoutReceipt.Money(amount),
+      Details = details,
+    };
   }
+
+  // A payment an admin made by hand whose way zinc does not know (it was often PayNow): never a "card refund".
+  private static WithdrawalReceiptLine ManualLine(decimal amount, DateTime? at) => new()
+  {
+    Kind = WithdrawalReceiptLine.Manual,
+    Title = PaidByHandLabel,
+    Status = "Paid by hand",
+    Amount = PayNowPayoutReceipt.Money(amount),
+    Details = [new("Paid by hand on", at is { } t ? PayNowPayoutReceipt.DateSgt(t) : "—")],
+  };
 
   private static IReadOnlyList<WithdrawalReceiptLine> LegacyCard(Withdrawal w, IReadOnlyDictionary<Guid, ReceiptCardInfo> payments)
   {
     var p = w.Principal;
-    // the refunds of the CURRENT payout attempt (request id "{withdrawalId}-{attempt}-{index}");
-    // evidence attached by an older reconciliation may not follow that shape: then every fragment counts
+    // the refunds of the CURRENT payout attempt (request id "{withdrawalId}-{attempt}-{index}") plus the ones
+    // the reconciliation attached; when neither exists every fragment counts
     var prefix = FormattableString.Invariant($"{p.Id}-{p.Payout?.Attempt ?? 0}-");
-    var current = w.Refunds.Where(r => r.RequestId.StartsWith(prefix, StringComparison.Ordinal)).ToList();
+    var current = w.Refunds.Where(r => r.RequestId.StartsWith(prefix, StringComparison.Ordinal) || IsRecon(r)).ToList();
     if (current.Count == 0) current = w.Refunds.ToList();
     current = current.OrderBy(r => r.RequestId, StringComparer.Ordinal).ToList();
 
     if (p.Status.Status == WithdrawStatus.Completed)
     {
       var lines = current.Where(r => r.Status == RefundFragmentStatus.Settled)
-        .Select(r => CardLine(r, payments, r.Amount, p.Complete?.CompletedAt)).ToList();
+        .Select(r => CardLine(CardTitle(r.PaymentId, payments), r.Amount, r.SettledAt ?? p.Complete?.CompletedAt, r.AcquirerReferenceNumber, r.AirwallexRefundId)).ToList();
       // An admin who completed the withdrawal BY HAND attests the whole net reached the customer: what the
-      // settled refunds do not cover is one extra line (zinc cannot know the card of a hand payment).
-      var net = Math.Round(p.Record.Amount - (p.Payout?.Fee ?? 0m), 2);
-      var remainder = net - Math.Round(lines.Sum(l => Parse(l.Amount)), 2);
+      // settled refunds do not cover is one neutral line (zinc cannot know how a hand payment was made).
+      var net = R(p.Record.Amount - (p.Payout?.Fee ?? 0m));
+      var remainder = net - R(lines.Sum(l => Parse(l.Amount)));
       if (p.Complete?.CompleterId != null && remainder > 0)
-        lines.Add(new WithdrawalReceiptLine
-        {
-          Kind = WithdrawalReceiptLine.Card,
-          Title = "Card refund",
-          Status = "Paid by our team",
-          Amount = PayNowPayoutReceipt.Money(remainder),
-          Details = [new("Refund", "Processed by our team"), new("Date", PayNowPayoutReceipt.DateSgt(p.Complete.CompletedAt))],
-        });
+        lines.Add(ManualLine(remainder, p.Complete.CompletedAt));
       return lines;
     }
 
@@ -299,36 +363,29 @@ public static class WithdrawalReceiptBuilder
   private static string CardTitle(Guid paymentId, IReadOnlyDictionary<Guid, ReceiptCardInfo> payments) =>
     payments.TryGetValue(paymentId, out var c) ? WithdrawalCompletedEmailModel.CardLabel(c.Brand, c.Last4, c.Via) : "Card";
 
-  private static WithdrawalReceiptLine CardLine(WithdrawalRefundFragment r, IReadOnlyDictionary<Guid, ReceiptCardInfo> payments, decimal amount, DateTime? fallbackDate) =>
-    CardLine(CardTitle(r.PaymentId, payments), amount, r.SettledAt ?? fallbackDate, r.AcquirerReferenceNumber, r.AirwallexRefundId, byHand: false);
-
-  private static WithdrawalReceiptLine CardLine(string title, decimal amount, DateTime? settled, string? arn, string? refundId, bool byHand)
+  private static WithdrawalReceiptLine CardLine(string title, decimal amount, DateTime? settled, string? arn, string? refundId)
   {
     var details = new List<WithdrawalReceiptDetail>
     {
       new("Refund settled", settled is { } at ? PayNowPayoutReceipt.DateSgt(at) : "—"),
+      new(ArnLabel, string.IsNullOrWhiteSpace(arn) ? ArnPending : arn.Trim()),
     };
-    if (!byHand)
-    {
-      details.Add(new(ArnLabel, string.IsNullOrWhiteSpace(arn) ? ArnPending : arn.Trim()));
-      if (!string.IsNullOrWhiteSpace(refundId)) details.Add(new("Airwallex refund ID", refundId));
-    }
-    else details.Add(new("Refund", "Processed by our team"));
+    if (!string.IsNullOrWhiteSpace(refundId)) details.Add(new("Airwallex refund ID", refundId));
     return new WithdrawalReceiptLine
     {
       Kind = WithdrawalReceiptLine.Card,
       Title = title,
-      Status = byHand ? "Paid by our team" : "Refunded",
+      Status = "Refunded",
       Amount = PayNowPayoutReceipt.Money(amount),
       Details = details,
     };
   }
 
-  private static WithdrawalReceiptLine ReturnedLine(string title, decimal amount, DateTime? at, string? refundId, decimal feeKept)
+  private static WithdrawalReceiptLine ReturnedLine(string title, decimal amount, DateTime? at, string? refundId, decimal feeKept, string why = ReturnedWhy, string status = "Returned to wallet")
   {
     var details = new List<WithdrawalReceiptDetail>
     {
-      new("What happened", ReturnedWhy),
+      new("What happened", why),
       new("Returned on", at is { } t ? PayNowPayoutReceipt.DateSgt(t) : "—"),
     };
     if (feeKept > 0) details.Add(new("Kept as withdrawal fee", PayNowPayoutReceipt.Money(feeKept)));
@@ -337,7 +394,7 @@ public static class WithdrawalReceiptBuilder
     {
       Kind = WithdrawalReceiptLine.Returned,
       Title = title,
-      Status = "Returned to wallet",
+      Status = status,
       Amount = PayNowPayoutReceipt.Money(amount),
       Details = details,
     };
@@ -348,48 +405,38 @@ public static class WithdrawalReceiptBuilder
   private static IReadOnlyList<WithdrawalReceiptLine> PiecesLines(WithdrawalPrincipal p)
   {
     var lines = new List<WithdrawalReceiptLine>();
+    var rejected = p.Status.Status is WithdrawStatus.Rejected or WithdrawStatus.Cancel;
+    string Title(WithdrawalLeg leg) => leg.Rail == WithdrawalLegRail.Card
+      ? WithdrawalCompletedEmailModel.CardLabel(leg.Card?.Brand, leg.Card?.Last4, leg.ViaFor(p.Source))
+      : "PayNow payout";
     foreach (var leg in p.Legs.OrderBy(l => l.LegNo))
     {
-      if (leg.AbsorbedByFee) continue; // the fee swallowed it: nothing was paid, the fee line says so
-      switch (leg.Status)
+      // a switched leg's money is its replacement PayNow leg: never counted twice
+      if (leg.Status == WithdrawalLegStatus.SwitchedToPayNow) continue;
+      // a returned leg is listed whatever else it was (a fee-absorbed leg can be returned too)
+      if (leg.Status == WithdrawalLegStatus.ReturnedToWallet)
       {
-        case WithdrawalLegStatus.Completed when leg.Net > 0 && leg.Rail == WithdrawalLegRail.Card:
-          lines.Add(CardLine(
-            WithdrawalCompletedEmailModel.CardLabel(leg.Card?.Brand, leg.Card?.Last4, leg.ViaFor(p.Source)),
-            leg.Net, leg.Refund?.SettledAt ?? leg.CompletedAt, leg.Refund?.AcquirerReferenceNumber, leg.Refund?.AirwallexRefundId,
-            byHand: leg.Receipt != null));
-          break;
-        case WithdrawalLegStatus.Completed when leg.Net > 0 && leg.Rail == WithdrawalLegRail.PayNow:
-          lines.Add(PayNowLeg(p, leg));
-          break;
-        case WithdrawalLegStatus.ReturnedToWallet:
-          lines.Add(ReturnedLine(
-            leg.Rail == WithdrawalLegRail.Card
-              ? WithdrawalCompletedEmailModel.CardLabel(leg.Card?.Brand, leg.Card?.Last4, leg.ViaFor(p.Source))
-              : "PayNow payout",
-            leg.Gross - leg.FeeRetained, leg.ReturnedAt, leg.Refund?.AirwallexRefundId, leg.FeeRetained));
-          break;
+        lines.Add(ReturnedLine(Title(leg), leg.Gross - leg.FeeRetained, leg.ReturnedAt, leg.Refund?.AirwallexRefundId, leg.FeeRetained));
+        continue;
       }
+      if (rejected)
+      {
+        // rejecting / cancelling puts every leg that was not sent back in the wallet
+        if (leg.Status == WithdrawalLegStatus.Cancelled)
+          lines.Add(ReturnedLine(Title(leg), leg.Gross, p.Complete?.CompletedAt, null, 0m, NotSentWhy, "Not sent"));
+        continue;
+      }
+      if (leg.AbsorbedByFee) continue; // the fee swallowed it: nothing was paid, the fee line says so
+      if (leg.Status != WithdrawalLegStatus.Completed || leg.Net <= 0) continue;
+      if (leg.Rail == WithdrawalLegRail.Card)
+        lines.Add(leg.Receipt != null
+          ? ManualLine(leg.Net, leg.CompletedAt)
+          : CardLine(Title(leg), leg.Net, leg.Refund?.SettledAt ?? leg.CompletedAt, leg.Refund?.AcquirerReferenceNumber, leg.Refund?.AirwallexRefundId));
+      else
+        lines.Add(PayNowLine(leg.PayNowFullName ?? p.Record.PayeeName, leg.PayNowPhone ?? p.Record.PayNowNumber, leg.Net, leg.CompletedAt,
+          byHand: leg.Receipt != null || leg.Payout?.ConfirmationNumber == null,
+          transferId: leg.Payout?.ConfirmationNumber, requestId: leg.RequestId, reference: leg.Payout?.Reference));
     }
     return lines;
-  }
-
-  private static WithdrawalReceiptLine PayNowLeg(WithdrawalPrincipal p, WithdrawalLeg leg)
-  {
-    var details = new List<WithdrawalReceiptDetail>
-    {
-      new("Paid to", PayNowTransferFields.MaskPayeeName(leg.PayNowFullName ?? p.Record.PayeeName)),
-      new("PayNow mobile", "ending " + PayNowTransferFields.MaskMobile(leg.PayNowPhone ?? p.Record.PayNowNumber)),
-      new("Paid on", leg.CompletedAt is { } at ? PayNowPayoutReceipt.DateSgt(at) : "—"),
-    };
-    AddTransfer(details, leg.Receipt != null ? null : leg.Payout?.ConfirmationNumber, leg.RequestId, leg.Payout?.Reference);
-    return new WithdrawalReceiptLine
-    {
-      Kind = WithdrawalReceiptLine.PayNow,
-      Title = "PayNow payout",
-      Status = leg.Receipt != null ? "Paid by our team" : "Paid out",
-      Amount = PayNowPayoutReceipt.Money(leg.Net),
-      Details = details,
-    };
   }
 }

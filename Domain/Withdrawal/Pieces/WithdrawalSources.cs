@@ -79,9 +79,9 @@ public static class WithdrawalSources
   public static string? MethodVia(string? method) =>
     method?.Trim().ToLowerInvariant() is { } m && WalletMethods.Contains(m) ? m : null;
 
-  // Read-only label for the admin card-refund preview: is a funding payment a CARD payment (plain card,
-  // Google Pay or Apple Pay over a card)? "card" / "pay_now" / "unknown" (no method stored, or any other
-  // method). Display only: the refund planner does not read it.
+  // Is a funding payment a CARD payment (plain card, Google Pay or Apple Pay over a card)? "card" / "pay_now" /
+  // "unknown" (no method stored, or any other method). It decides the legacy refund pool (IsCardRefundable, used
+  // by WithdrawalService.ComputePool) and labels each fragment of the admin card-refund preview.
   public const string PaymentSourceCard = "card";
   public const string PaymentSourcePayNow = "pay_now";
   public const string PaymentSourceUnknown = "unknown";

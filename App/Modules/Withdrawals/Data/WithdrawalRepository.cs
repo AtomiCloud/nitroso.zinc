@@ -136,7 +136,8 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
         .ThenInclude(x => x.User)
         .Include(x => x.Completer)
         .Include(x => x.Refunds)
-        .Include(x => x.Legs).ThenInclude(x => x.Slices)
+        // the slice's lot (same statement, one join): the original top-up amount
+        .Include(x => x.Legs).ThenInclude(x => x.Slices).ThenInclude(x => x.Lot)
         .Include(x => x.Legs).ThenInclude(x => x.Refund)
         .Where(x => x.Id == id && (userId == null || userId == x.Wallet.UserId))
         .FirstOrDefaultAsync();

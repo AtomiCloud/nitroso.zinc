@@ -136,7 +136,7 @@ public static class WithdrawalPiecesMapper
 {
   public static decimal Money(decimal d) => decimal.Round(d, 2, MidpointRounding.ToEven);
 
-  private static DateTime Utc(DateTime t) =>
+  public static DateTime Utc(DateTime t) =>
     DateTime.SpecifyKind(new DateTime(t.Ticks - t.Ticks % TimeSpan.TicksPerSecond), DateTimeKind.Utc);
 
   private static DateTime? Utc(DateTime? t) => t == null ? null : Utc(t.Value);

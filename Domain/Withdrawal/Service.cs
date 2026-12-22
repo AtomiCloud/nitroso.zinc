@@ -785,33 +785,18 @@ public class WithdrawalService(
               }
               var payoutR = redrive
                 ? Task.FromResult((Result<WithdrawalPayout>)(w.Principal.Payout! with { ReconcileAttempts = 0 }))
-                : feeCalculator
-                  .Compute(FeeType.Withdrawal, w.Principal.Record.Amount)
-                  .ThenAwait(fee =>
-                  {
-                    // a flat fee can swallow a small withdrawal whole; never
-                    // send a zero-net transfer to the gateway — the admin
-                    // should reject the withdrawal instead
-                    if (fee >= w.Principal.Record.Amount)
-                      return Task.FromResult<Result<WithdrawalPayout>>(
-                        new InvalidWithdrawalOperationException(
-                          $"The fee (SGD {fee:0.00}) equals or exceeds the withdrawal amount, leaving nothing to pay out — reject the withdrawal instead",
-                          status,
-                          WithdrawalOperations.Approve
-                        )
-                      );
-                    return Task.FromResult<Result<WithdrawalPayout>>(
-                      new WithdrawalPayout
-                      {
-                        ConfirmationNumber = null,
-                        Reference = PayNowTransferFields.Build(id, w.Principal.Record.Amount, fee).Reference,
-                        Remarks = PayNowTransferFields.Build(id, w.Principal.Record.Amount, fee).Remarks,
-                        RequestedAt = DateTime.UtcNow,
-                        Fee = fee,
-                        Attempt = (w.Principal.Payout?.Attempt ?? 0) + 1,
-                      }
-                    );
-                  });
+                : this.ApprovalFee(w.Principal)
+                  .ThenAwait(fee => Task.FromResult<Result<WithdrawalPayout>>(
+                    new WithdrawalPayout
+                    {
+                      ConfirmationNumber = null,
+                      Reference = PayNowTransferFields.Build(id, w.Principal.Record.Amount, fee).Reference,
+                      Remarks = PayNowTransferFields.Build(id, w.Principal.Record.Amount, fee).Remarks,
+                      RequestedAt = DateTime.UtcNow,
+                      Fee = fee,
+                      Attempt = (w.Principal.Payout?.Attempt ?? 0) + 1,
+                    }
+                  ));
               return payoutR.ThenAwait(payout =>
                 repo.Update(
                     null,
@@ -949,6 +934,82 @@ public class WithdrawalService(
     return persisted;
   }
 
+  // The fee a FIRST approval charges. A flat fee can swallow a small withdrawal
+  // whole; never send a zero-net transfer to the gateway — the admin should
+  // reject the withdrawal instead. Shared by Approve and PreviewCardRefund.
+  private async Task<Result<decimal>> ApprovalFee(WithdrawalPrincipal p)
+  {
+    var feeR = await feeCalculator.Compute(FeeType.Withdrawal, p.Record.Amount);
+    if (feeR.IsFailure())
+      return feeR.FailureOrDefault();
+    var fee = feeR.SuccessOrDefault();
+    if (fee >= p.Record.Amount)
+      return new InvalidWithdrawalOperationException(
+        $"The fee (SGD {fee:0.00}) equals or exceeds the withdrawal amount, leaving nothing to pay out — reject the withdrawal instead",
+        p.Status.Status,
+        WithdrawalOperations.Approve
+      );
+    return fee;
+  }
+
+  // Which funding payments a legacy card withdrawal's net is refunded to, right
+  // now. The ONE planning step: Approve persists and sends exactly this,
+  // PreviewCardRefund only shows it. Reads the database and the gateway's
+  // refund list; writes nothing.
+  private async Task<Result<List<(RefundablePayment Payment, decimal Amount)>>> PlanCardRefund(
+    Withdrawal withdrawal,
+    decimal fee,
+    int refundWindowDays
+  )
+  {
+    var net = withdrawal.Principal.Record.Amount - fee;
+    var poolR = await this.ComputePool(withdrawal.Wallet.Id, refundWindowDays);
+    return poolR.Then(pool => RefundPlanner.Plan(net, pool));
+  }
+
+  // Read-only: no transaction, no send lock, no audit row, no gateway write.
+  // The refusals an admin would meet on Approve (frozen wallet, promotional
+  // credit, odd stored amount, fee, short pool) come back as the same errors.
+  public async Task<Result<CardRefundPreview>> PreviewCardRefund(
+    Guid id,
+    int refundWindowDays = DefaultRefundWindowDays
+  )
+  {
+    var read = await repo.Get(id, null).NullToError(id.ToString());
+    if (read.IsFailure())
+      return read.FailureOrDefault();
+    var w = read.SuccessOrDefault()!;
+    var p = w.Principal;
+    if (p.Flow != WithdrawalFlow.Legacy || p.Record.Method != WithdrawalMethod.CardRefund)
+      return new InvalidWithdrawalOperationException(
+        "Only an old-style back-to-card withdrawal has a card refund preview",
+        p.Status.Status,
+        WithdrawalOperations.PreviewCardRefund
+      );
+    if (p.Status.Status != WithdrawStatus.Pending)
+      return new InvalidWithdrawalOperationException(
+        "The card refund preview requires the withdrawal to be 'Pending' — once approved, its refunds are listed on the withdrawal",
+        p.Status.Status,
+        WithdrawalOperations.PreviewCardRefund
+      );
+    if (await this.Frozen(w.Wallet.Id) is { } frozen)
+      return frozen;
+    var promo = await this.GuardLegacyPromoApprove(w);
+    if (promo.IsFailure())
+      return promo.FailureOrDefault();
+    var storedAmount = Pieces.WithdrawalSources.CheckAmount(p.Record.Amount);
+    if (storedAmount.IsFailure())
+      return storedAmount.FailureOrDefault()!;
+    var feeR = await this.ApprovalFee(p);
+    if (feeR.IsFailure())
+      return feeR.FailureOrDefault();
+    var fee = feeR.SuccessOrDefault();
+    var planR = await this.PlanCardRefund(w, fee, refundWindowDays);
+    if (planR.IsFailure())
+      return planR.FailureOrDefault();
+    return new CardRefundPreview(id, p.Record.Amount, fee, p.Record.Amount - fee, planR.SuccessOrDefault());
+  }
+
   // Card-refund phase 2: plan the net amount into refund fragments against
   // the wallet's funding payments (oldest first), persist the evidence rows,
   // then create one gateway refund per fragment. Request ids are
@@ -994,9 +1055,7 @@ public class WithdrawalService(
       // plan fresh: the pool may have shrunk since creation (other card
       // withdrawals settled against the same payments), so re-check before
       // any money-adjacent action
-      var net = withdrawal.Principal.Record.Amount - claimed.Fee;
-      var poolR = await this.ComputePool(withdrawal.Wallet.Id, refundWindowDays);
-      var planR = poolR.Then(pool => RefundPlanner.Plan(net, pool));
+      var planR = await this.PlanCardRefund(withdrawal, claimed.Fee, refundWindowDays);
       if (planR.IsFailure())
       {
         // Insufficient pool, or a pool that could not be computed (e.g. the

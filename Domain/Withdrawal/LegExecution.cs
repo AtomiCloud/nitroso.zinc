@@ -567,6 +567,7 @@ public partial class WithdrawalLegService
       pending.Length > 0 ? "approved" : "redrive", new Dictionary<string, string?>
       {
         ["legs"] = string.Join(";", sending.Select(l => $"{l.Id}:{l.LegNo}:{l.Rail}:{AdminAuditEntry.Money(l.Gross)}:{AdminAuditEntry.Money(l.Net)}:{l.Attempt}")),
+        ["legDetail"] = AdminAuditPass.LegDetail(sending),
         ["legCount"] = sending.Length.ToString(),
         ["redriveCount"] = redrive.Length.ToString(),
         ["sendingGross"] = AdminAuditEntry.Money(sending.Sum(l => l.Gross)),

@@ -75,6 +75,10 @@ public static class WithdrawalSources
   // that payment.
   public static readonly IReadOnlySet<string> WalletMethods = new HashSet<string>(StringComparer.Ordinal) { "googlepay", "applepay" };
 
+  // the phone wallet of a Payments.Method value; null for a plain card or any other method
+  public static string? MethodVia(string? method) =>
+    method?.Trim().ToLowerInvariant() is { } m && WalletMethods.Contains(m) ? m : null;
+
   public const string WalletKeyPrefix = "wallet:";
 
   // "Back to card" (additive, after contract v2.0): ONE choice over the card part of EVERY card
@@ -89,8 +93,7 @@ public static class WithdrawalSources
   // Plain cards are NEVER merged across fingerprints.
   public static string CardKey(string? fingerprint, string? brand, string? last4, string intentId, string? method = null)
   {
-    var m = method?.Trim().ToLowerInvariant();
-    if (m != null && WalletMethods.Contains(m))
+    if (MethodVia(method) is { } m)
       return string.IsNullOrWhiteSpace(brand) ? $"{WalletKeyPrefix}{m}" : $"{WalletKeyPrefix}{m}:{brand.Trim().ToLowerInvariant()}";
     if (!string.IsNullOrWhiteSpace(fingerprint)) return $"card:{fingerprint.Trim()}";
     if (!string.IsNullOrWhiteSpace(brand) && !string.IsNullOrWhiteSpace(last4))

@@ -291,6 +291,65 @@ public class WithdrawalCardRefundTests
     pool.SuccessOrDefault().Should().Be(40m + 50m);
   }
 
+  // ---- Preview (read-only; the real-Postgres side is CardRefundPreviewLiveTests) ----
+
+  [Fact]
+  public async Task Preview_shows_the_plan_approve_then_sends_and_changes_nothing()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    var h = Make(w);
+    h.Refunds.FundingPayments =
+    [
+      Payment(100m, 5, "int_new"),
+      Payment(50m, 90, "int_old") with { Method = "googlepay", CardBrand = "visa", CardLast4 = "2267" },
+    ];
+
+    var preview = (await h.Service.PreviewCardRefund(w.Principal.Id)).Get();
+
+    (preview.Gross, preview.Fee, preview.Net).Should().Be((Amount, Fee, Net));
+    preview.Fragments.Select(f => (f.Payment.PaymentIntentId, f.Amount)).Should().Equal(("int_old", 50m), ("int_new", 46m));
+    var res = App.Modules.Withdrawals.API.V1.CardRefundPreviewMapper.ToRes(preview);
+    res.Fragments.Select(f => (f.Card?.Brand, f.Card?.Last4, f.Via)).Should().Equal(("visa", "2267", "googlepay"), (null, null, null));
+    h.Gateway.Requests.Should().BeEmpty();
+    h.Repo.StatusWrites.Should().BeEmpty();
+    h.Refunds.Fragments.Should().BeEmpty();
+
+    (await h.Service.Approve(w.Principal.Id)).IsSuccess().Should().BeTrue();
+    h.Gateway.Requests.Select(r => (r.PaymentIntentId, r.Amount)).Should().Equal(preview.Fragments.Select(f => (f.Payment.PaymentIntentId, f.Amount)));
+  }
+
+  [Theory]
+  [InlineData(WithdrawStatus.Processing, WithdrawalMethod.CardRefund, WithdrawalFlow.Legacy)]
+  [InlineData(WithdrawStatus.Completed, WithdrawalMethod.CardRefund, WithdrawalFlow.Legacy)]
+  [InlineData(WithdrawStatus.RequireManualIntervention, WithdrawalMethod.CardRefund, WithdrawalFlow.Legacy)]
+  [InlineData(WithdrawStatus.Pending, WithdrawalMethod.PayNow, WithdrawalFlow.Legacy)]
+  [InlineData(WithdrawStatus.Pending, WithdrawalMethod.Pieces, WithdrawalFlow.Pieces)]
+  public async Task Preview_refuses_anything_but_a_pending_legacy_card_refund(WithdrawStatus status, WithdrawalMethod method, WithdrawalFlow flow)
+  {
+    var w = WithdrawalWith(status, method);
+    w = w with { Principal = w.Principal with { Flow = flow } };
+    var h = Make(w);
+    h.Refunds.FundingPayments = [Payment(200m, 10)];
+
+    var result = await h.Service.PreviewCardRefund(w.Principal.Id);
+
+    result.FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>()
+      .Which.Operation.Should().Be(WithdrawalOperations.PreviewCardRefund);
+    h.Gateway.ListedIntents.Should().BeEmpty("refused before the gateway is asked anything");
+  }
+
+  [Fact]
+  public async Task Preview_reports_a_silent_gateway_instead_of_a_guessed_plan()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    var h = Make(w);
+    h.Refunds.FundingPayments = [Payment(200m, 10)];
+    h.Gateway.ListFailing = true;
+
+    (await h.Service.PreviewCardRefund(w.Principal.Id)).FailureOrDefault().Should().BeOfType<RefundGatewayUnavailableException>();
+    h.Repo.StatusWrites.Should().BeEmpty();
+  }
+
   // ---- Create (pool pre-check) ----
 
   [Fact]

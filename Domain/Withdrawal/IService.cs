@@ -73,6 +73,13 @@ public interface IWithdrawalService
   Task<Result<WithdrawalPrincipal>> Approve(Guid id, int refundWindowDays, string? payeeName,
     IReadOnlyList<ExpectedWithdrawalLeg>? expectedLegs, bool byMachine = false) => Approve(id, refundWindowDays, payeeName, byMachine);
 
+  // Admin only, READ-ONLY: which funding payments Approve would refund for a
+  // Pending legacy card-refund withdrawal, from the same fee and plan code.
+  // Fails with the error Approve would raise (e.g. the pool no longer covers
+  // the net). Takes no lock, writes nothing and sends nothing; like Approve it
+  // asks the gateway which refunds already exist (GET only).
+  Task<Result<CardRefundPreview>> PreviewCardRefund(Guid id, int refundWindowDays = DefaultRefundWindowDays);
+
   Task<Result<WithdrawalPrincipal>> RecordPayoutProgress(Guid id, int? attempt, string? transferId,
     string? gatewayStatus, string? lastError = null) => throw new NotImplementedException();
 

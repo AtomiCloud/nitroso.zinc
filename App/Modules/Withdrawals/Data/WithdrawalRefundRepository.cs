@@ -43,6 +43,9 @@ public class WithdrawalRefundRepository(
           x.ExternalReference,
           x.CreatedAt,
           x.CapturedAmount,
+          x.Method,
+          x.CardBrand,
+          x.CardLast4,
         })
         .ToArrayAsync();
       return payments
@@ -52,6 +55,9 @@ public class WithdrawalRefundRepository(
           PaymentIntentId = x.ExternalReference,
           CreatedAt = x.CreatedAt,
           CapturedAmount = x.CapturedAmount,
+          Method = x.Method,
+          CardBrand = x.CardBrand,
+          CardLast4 = x.CardLast4,
         })
         .ToList();
     }

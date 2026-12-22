@@ -128,7 +128,7 @@ public record AdminAuditEntry
   // the admin's own reason / note for the action
   public string? Reason { get; init; }
   public IReadOnlyList<PayNowBeneficiary> Beneficiaries { get; init; } = [];
-  // ids, amounts and enum words only — never a name, phone, email or card detail
+  // ids, amounts and enum words only (a card brand is one) — never a name, phone, email, card last4 or fingerprint
   public IReadOnlyDictionary<string, string?> Details { get; init; } = new Dictionary<string, string?>();
   // a self-service call (the owning user cancelling, or editing their own PayNow details) is not an
   // admin action: recorded only when the caller is an admin or tin
@@ -214,6 +214,26 @@ public static class AdminAuditPass
     if (r.IsFailure()) return r.FailureOrDefault()!;
     return value;
   }
+
+  // details["legDetail"] of a pieces approve: where each sent leg's money goes, in the order of details["legs"].
+  // One entry per leg joined by ';', eight '|'-separated fields each (';' and '|' never occur inside a field):
+  //   legNo|rail|cardBrand|paymentId|topUpAt|gross|fee|net
+  // rail is Card / PayNow; topUpAt is the leg's oldest top-up, ISO 8601 UTC whole seconds; money as in "legs".
+  // An unknown field is empty. cardBrand and paymentId (the payment the leg refunds) are always empty on a PayNow
+  // leg. Never here: the card's last4 (read it from the withdrawal's own legs) and the PayNow beneficiary (it
+  // stays the entry's keyed hash).
+  public static string LegDetail(IEnumerable<Domain.Withdrawal.WithdrawalLeg> legs) =>
+    string.Join(";", legs.Select(l =>
+    {
+      var card = l.Rail == Domain.Withdrawal.WithdrawalLegRail.Card;
+      DateTime? topUpAt = l.Slices.Count == 0 ? null : l.Slices.Min(s => s.PieceCreatedAt);
+      return string.Join("|",
+        l.LegNo.ToString(CultureInfo.InvariantCulture), l.Rail,
+        card ? (l.Card?.Brand ?? "").Replace('|', ' ').Replace(';', ' ').Trim() : "",
+        card ? l.Slices.FirstOrDefault()?.PaymentId : null,
+        topUpAt?.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture),
+        AdminAuditEntry.Money(l.Gross), AdminAuditEntry.Money(l.Fee), AdminAuditEntry.Money(l.Net));
+    }));
 
   // the common fields of a withdrawal decision: ids, the requested amount, method and flow (no PII)
   public static AdminAuditEntry ForWithdrawal(Domain.Withdrawal.Withdrawal w, string type, string outcome,

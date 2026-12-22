@@ -21,4 +21,6 @@ public static class WithdrawalOperations
   public const string Reconcile = "Reconcile";
 
   public const string Requeue = "Requeue";
+
+  public const string PreviewCardRefund = "PreviewCardRefund";
 }

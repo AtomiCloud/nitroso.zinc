@@ -249,6 +249,11 @@ public record FundingPayment
   public required DateTime CreatedAt { get; init; }
 
   public required decimal CapturedAmount { get; init; }
+
+  // display only (never used to plan): how the payment was made
+  public string? Method { get; init; }
+  public string? CardBrand { get; init; }
+  public string? CardLast4 { get; init; }
 }
 
 // Who a gateway payment intent belongs to, resolved from the payment row the
@@ -307,4 +312,19 @@ public record RefundablePayment
   public required DateTime CreatedAt { get; init; }
 
   public required decimal Refundable { get; init; }
+
+  // display only (never used to plan): how the payment was made
+  public string? Method { get; init; }
+  public string? CardBrand { get; init; }
+  public string? CardLast4 { get; init; }
 }
+
+// Read-only: the refunds approving this Pending legacy card withdrawal would
+// create right now, oldest payment first (WithdrawalService.PlanCardRefund)
+public record CardRefundPreview(
+  Guid WithdrawalId,
+  decimal Gross,
+  decimal Fee,
+  decimal Net,
+  IReadOnlyList<(RefundablePayment Payment, decimal Amount)> Fragments
+);

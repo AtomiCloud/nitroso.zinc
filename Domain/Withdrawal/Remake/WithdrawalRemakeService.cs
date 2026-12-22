@@ -36,6 +36,14 @@ public interface IRemakeUnit
 
   // the "upgraded" notice of this cancelled withdrawal was already claimed (sent, or at least attempted)
   Task<bool> NoticeClaimed(Guid withdrawalId);
+
+  // a late settlement of a card leg of this wallet is still open (the create refuses such a wallet)
+  Task<bool> HasOpenLateSettlement(Guid walletId);
+
+  // For a withdrawal this tool already cancelled: did the customer act on that money since the cancel's ledger row?
+  // Returns the reason in words when money left Usable on a released piece, or the wallet has a newer withdrawal or
+  // booking (or the cancel's ledger row cannot be found), null when nothing moved. Read-only.
+  Task<string?> MovedSinceCancel(Withdrawal cancelled);
 }
 
 public interface IRemakeScope
@@ -163,6 +171,14 @@ public class WithdrawalRemakeService(
         var existing = await unit.FindByClientRequest(w.Wallet.Id, CardRequestId(id));
         if (existing != null) return new Plan(id, Kind.Done, w, Existing: existing);
         if (await unit.NoticeClaimed(id)) return new Plan(id, Kind.Done, w);
+        // The customer may have used the money since the cancel (withdrawn it themselves, booked a ticket): the
+        // planner only sees the wallet as it is now, so it would reserve it a second time or tell them it is "back in
+        // your wallet". Refuse, with no email and no create: the owner looks at the wallet by hand.
+        if (await unit.MovedSinceCancel(w) is { } moved)
+          return new Plan(id, Kind.NotEligible, w,
+            $"cancelled earlier by this tool, but the wallet moved since: {moved}. Check the wallet by hand; nothing was changed");
+        if (await unit.HasOpenLateSettlement(w.Wallet.Id))
+          return new Plan(id, Kind.Failed, w, LateSettlementReason);
         var resumed = await unit.Quote(w, true, false);
         if (resumed.IsFailure()) return new Plan(id, Kind.Failed, w, resumed.FailureOrDefault()!.Message);
         // already cancelled: never tell the customer "add your PayNow details" for money that is blocked right now
@@ -182,6 +198,9 @@ public class WithdrawalRemakeService(
       if (!wallet.Activated) return new Plan(id, Kind.NotEligible, w, "the wallet's pieces are not activated");
       if (await IsAmbiguous(unit.Withdrawals, w))
         return new Plan(id, Kind.Ambiguous, w, WithdrawalUpgradeCancelService.AmbiguousReason);
+      // the create refuses such a wallet, so the tool must not cancel first and fail after
+      if (await unit.HasOpenLateSettlement(w.Wallet.Id))
+        return new Plan(id, Kind.NotEligible, w, LateSettlementReason);
 
       var quote = await unit.Quote(w, false, false);
       if (quote.IsFailure()) return new Plan(id, Kind.Failed, w, quote.FailureOrDefault()!.Message);
@@ -192,17 +211,27 @@ public class WithdrawalRemakeService(
     catch (Exception ex) { return new Plan(id, Kind.Failed, Reason: ex.Message); }
   }
 
+  public const string LateSettlementReason =
+    "the wallet has an open late settlement of a card refund: resolve that first; nothing was changed";
+
   // Money that is blocked right now (a frozen or reversed funding, a gateway read that could not be verified, promotional
   // credit) is neither card money nor something "add your PayNow details" would release: the customer would be told
   // the wrong thing and the old withdrawal cancelled for nothing. Such an id is left exactly as it is.
   private static readonly string[] BlockingReasons =
     [PieceReason.FundingUnverified, PieceReason.FundingReversed, PieceReason.FundingFrozen, PieceReason.Promo];
 
+  // The rule is by RAIL, not by reason: what stays in the wallet must be held by the PayNow rail of its piece
+  // (RemakePlan.RemainderPayNowable), whatever the reason code says. That covers the reasons known today (an unknown
+  // source younger than 177 days, PayNow off, older card money first, below the minimum or the fee, a piece that is
+  // not withdrawable) and any future one.
   private static string? Blocked(RemakePlan plan)
   {
     var reasons = plan.RemainderReasons.Intersect(BlockingReasons).ToArray();
     if (reasons.Length > 0)
       return $"part of the money is blocked ({string.Join(", ", reasons)}): resolve that first; nothing was changed";
+    if (!plan.RemainderPayNowable)
+      return $"part of the money that would stay in the wallet cannot be withdrawn with PayNow ({string.Join(", ", plan.RemainderReasons)}): "
+        + "\"add your PayNow details\" would be wrong for it; resolve that first; nothing was changed";
     return plan.Verified ? null : "the gateway reads behind the card part are not verified right now: try again later; nothing was changed";
   }
 
@@ -271,14 +300,19 @@ public class WithdrawalRemakeService(
         return p.Existing == null ? done : await this.Notify(done, p, DonePlan(p)!);
       }
 
-      if (p.Kind == Kind.Eligible)
+      if (p.Kind is Kind.Eligible or Kind.Resume)
       {
-        // (a0) the plan is read again immediately before any money moves: a customer who cancelled, or a gateway
-        // fact that moved, since the plan was read stops this id here with nothing changed
+        // (a0) the plan is read again immediately before any money moves: a customer who cancelled, or used the money
+        // of an earlier cancel, or a gateway fact that moved, since the plan was read stops this id here with nothing
+        // changed
         var current = await scope.Run(unit => this.Load(unit, p.Id));
         if (!Same(p, current))
           return Describe(p, RemakeOutcome.Changed, "the withdrawal or its plan changed since the dry run; nothing was changed",
             current.Split);
+      }
+
+      if (p.Kind == Kind.Eligible)
+      {
 
         // (a) the NORMAL legacy cancel: the reserved money returns to the same pieces (audited, no email). It
         // re-checks Pending under its own transaction, so a concurrent approve or customer cancel fails here.
@@ -286,11 +320,20 @@ public class WithdrawalRemakeService(
         if (cancelled.IsFailure())
         {
           var now = await scope.Run(unit => this.Load(unit, p.Id));
-          return now.Kind is Kind.Resume or Kind.Done
-            ? Describe(p, RemakeOutcome.Changed, "the withdrawal was cancelled by someone else before this tool did; nothing was changed")
-            : now.W?.Principal.Status.Status != WithdrawStatus.Pending
-              ? Describe(p, RemakeOutcome.Changed, $"the withdrawal is no longer Pending (status {now.W?.Principal.Status.Status}); nothing was changed")
-              : Describe(p, RemakeOutcome.Failed, cancelled.FailureOrDefault()!.Message);
+          // Our own note on the cancel can only come from this tool (the customer cancel refuses it): another run of
+          // it, or this run whose answer was lost. The old withdrawal IS cancelled, so never say nothing changed.
+          var byThisTool = now.W is { } nw && nw.Principal.Status.Status == WithdrawStatus.Cancel && nw.Principal.Complete?.Note == Note;
+          if (now.Kind == Kind.Done)
+            return Describe(p, RemakeOutcome.Changed, "another run of this tool already re-made this withdrawal; this run changed nothing",
+              DonePlan(now)) with { NewWithdrawalId = now.Existing?.Principal.Id };
+          if (byThisTool)
+            return Describe(p, RemakeOutcome.CancelledNotRemade,
+              "the withdrawal is cancelled by this tool (a concurrent run, or an answer that was lost) and its money is back in the wallet, "
+              + "but the new card withdrawal is not created yet: re-run the tool (dry run first) to finish it"
+              + (now.Kind == Kind.Resume ? string.Empty : $" [{now.Reason}]"), p.Split);
+          return now.W?.Principal.Status.Status != WithdrawStatus.Pending
+            ? Describe(p, RemakeOutcome.Changed, $"the withdrawal is no longer Pending (status {now.W?.Principal.Status.Status}); nothing was changed")
+            : Describe(p, RemakeOutcome.Failed, cancelled.FailureOrDefault()!.Message);
         }
       }
 
@@ -426,7 +469,8 @@ public class WithdrawalRemakeService(
       foreach (var l in s.Legs)
         sb.Append(l.Brand).Append(':').Append(l.Last4).Append(':').Append(l.Via).Append(':').Append(D(l.Gross)).Append(':')
           .Append(D(l.Fee)).Append(':').Append(D(l.Net)).Append(':').Append(l.TopUpAt?.ToString("O", CultureInfo.InvariantCulture)).Append(',');
-      sb.Append('|').Append(string.Join(',', s.RemainderReasons.OrderBy(x => x, StringComparer.Ordinal)));
+      sb.Append('|').Append(string.Join(',', s.RemainderReasons.OrderBy(x => x, StringComparer.Ordinal)))
+        .Append('|').Append(s.RemainderPayNowable ? '1' : '0');
     }
     return sb.ToString();
   }

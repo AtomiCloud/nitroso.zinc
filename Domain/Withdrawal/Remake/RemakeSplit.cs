@@ -3,7 +3,8 @@ using Domain.Withdrawal.Pieces;
 
 namespace Domain.Withdrawal;
 
-public record RemakeRemainderPart(Guid LotId, decimal Amount, string Reason);
+// PayNowable: the PayNow rail of that piece covers this part (PayNowAmount), so "add your PayNow details" really releases it
+public record RemakeRemainderPart(Guid LotId, decimal Amount, string Reason, bool PayNowable);
 
 public record RemakeChain(decimal CardAmount, IReadOnlyList<RemakeRemainderPart> Remainder);
 
@@ -52,7 +53,9 @@ public static class RemakeSplit
       if (!byLot.TryGetValue(lot, out var p) || p.Available <= 0m) reason = RemakeReasons.NotWithdrawable;
       else if (p.CardAmount < mine) reason = p.PayNowReason ?? p.BlockedReason ?? RemakeReasons.NotOnCardRail;
       else reason = RemakeReasons.OtherCardMoneyFirst;
-      rest.Add(new RemakeRemainderPart(lot, left1, reason));
+      // decided by RAIL, never by reason: only money the PayNow rail of its piece holds can be released by PayNow details
+      var payNowable = byLot.TryGetValue(lot, out var q) && q.Available > 0m && q.PayNowAmount >= left1;
+      rest.Add(new RemakeRemainderPart(lot, left1, reason, payNowable));
     }
     return new RemakeChain(taken.Values.Sum(), rest);
   }

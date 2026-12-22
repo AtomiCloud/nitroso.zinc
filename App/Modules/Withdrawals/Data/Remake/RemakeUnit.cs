@@ -2,6 +2,7 @@ using App.Modules.Wallets.Data.Lots;
 using App.StartUp.Database;
 using CSharp_Result;
 using Domain.Exceptions;
+using Domain.Transaction;
 using Domain.Wallet.Lots;
 using Domain.Withdrawal;
 using Domain.Withdrawal.Pieces;
@@ -44,6 +45,43 @@ public sealed class RemakeUnit(
   public Task<bool> NoticeClaimed(Guid withdrawalId) =>
     db.Withdrawals.AsNoTracking().AnyAsync(x => x.Id == withdrawalId && x.RemadeEmailClaimedAt != null);
 
+  // the same predicate as WithdrawalLegRepository.HasOpenLateSettlement (that one needs the wallet lock of a create)
+  public Task<bool> HasOpenLateSettlement(Guid walletId) =>
+    db.WithdrawalLegs.AsNoTracking()
+      .AnyAsync(l => l.Withdrawal.WalletId == walletId && l.LateSettledAt != null && l.LateResolvedAt == null);
+
+  private static readonly short[] BookingTypes =
+    [(short)TransactionType.BookingRequest, (short)TransactionType.BookingDuplicate, (short)TransactionType.PriorityFee];
+
+  public async Task<string?> MovedSinceCancel(Withdrawal cancelled)
+  {
+    var id = cancelled.Principal.Id;
+    var walletId = cancelled.Wallet.Id;
+    var cancelType = (short)TransactionType.WithdrawCancelled;
+    var rows = await db.Transactions.AsNoTracking()
+      .Where(t => t.WalletId == walletId && t.WithdrawalId == id && t.TransactionType == cancelType)
+      .Select(t => new { t.Id, t.CreatedAt }).ToArrayAsync();
+    if (rows.Length == 0) return "the cancel's ledger row was not found";
+    var at = rows.Min(r => r.CreatedAt);
+    var cancelIds = rows.Select(r => r.Id).ToArray();
+
+    // money that left Usable on one of the released pieces after the cancel (a withdrawal, a booking, anything)
+    var lots = (await RemakeSlices.Released(db, walletId, id, CancellationToken.None)).Select(s => s.LotId).ToArray();
+    var usable = (short)LotContainer.Usable;
+    if (await db.LotMovements.AsNoTracking().AnyAsync(m => lots.Contains(m.LotId) && m.FromContainer == usable
+        && m.Transaction.CreatedAt >= at && !cancelIds.Contains(m.TransactionId)))
+      return "money of this withdrawal was used after the cancel";
+
+    // any withdrawal or booking of the wallet since, even on other pieces
+    var request = WithdrawalRemakeService.CardRequestId(id);
+    if (await db.Withdrawals.AsNoTracking().AnyAsync(x => x.WalletId == walletId && x.Id != id && x.CreatedAt >= at
+        && (x.ClientRequestId == null || x.ClientRequestId != request)))
+      return "the wallet has a newer withdrawal";
+    if (await db.Transactions.AsNoTracking().AnyAsync(t => t.WalletId == walletId && t.CreatedAt >= at && BookingTypes.Contains(t.TransactionType)))
+      return "the wallet has a newer booking";
+    return null;
+  }
+
   // refusals of the card source that mean "this part cannot go to a card" (the money stays in the wallet);
   // any other problem is a failure to plan, never a quiet "wallet only"
   private static readonly string[] Refusals =
@@ -72,6 +110,7 @@ public sealed class RemakeUnit(
 
     var chain = RemakeSplit.Chain(view.Get().Pieces, slices, original);
     if (chain.CardAmount <= 0m) return new RemakeQuote(NoCard(original, chain, null, view.Get().Verified), null);
+    var payNowable = chain.Remainder.All(r => r.PayNowable);
 
     // fresh: false: the Pieces read above just read the gateway (cached 60 s), so this quote reuses it
     var quote = await pieces.QuoteSource(userId, WithdrawalRemakeService.CardSource, chain.CardAmount, false);
@@ -99,12 +138,15 @@ public sealed class RemakeUnit(
       Remainder = original - chain.CardAmount,
       RemainderReasons = chain.Remainder.Select(r => r.Reason).Distinct().OrderBy(r => r, StringComparer.Ordinal).ToArray(),
       Verified = q.Verified,
+      RemainderPayNowable = payNowable,
     }, q.QuoteHash);
   }
 
   private static RemakePlan NoCard(decimal original, RemakeChain chain, string? refusal, bool verified) => new()
   {
     CardAmount = 0m, Legs = [], Fee = 0m, Net = 0m, Remainder = original, CardRefusal = refusal, Verified = verified,
+    // a refused card part (minimum, fee) is card money: PayNow details would not release it
+    RemainderPayNowable = refusal == null && chain.Remainder.All(r => r.PayNowable),
     RemainderReasons = (refusal != null ? [refusal] : chain.Remainder.Select(r => r.Reason))
       .Distinct().OrderBy(r => r, StringComparer.Ordinal).ToArray(),
   };

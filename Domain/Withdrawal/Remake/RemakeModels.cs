@@ -44,6 +44,10 @@ public record RemakePlan
   public required decimal Remainder { get; init; }
   // why part of it stays (distinct reason codes: paynow_deposit, too_old, no_refund_room, ...)
   public required IReadOnlyList<string> RemainderReasons { get; init; }
+  // every part that stays in the wallet is held by the PayNow rail of its piece: "add your PayNow details" really
+  // releases it. false = some of it is card money (older card money first, a closed minimum or fee) or blocked
+  // (an unknown source younger than 177 days, PayNow off): the notice would tell the customer the wrong thing
+  public bool RemainderPayNowable { get; init; } = true;
   // the card source refused the whole card part (code of the refusal), when it did
   public string? CardRefusal { get; init; }
   // the gateway reads behind the card part were fresh

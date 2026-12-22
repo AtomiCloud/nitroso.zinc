@@ -38,7 +38,7 @@ immutable row in `AdminAuditEvents`. Read access is owner-only (!A174).
 | `POST withdrawals/{userId}/{id}/cancel`, `POST withdrawals/{id}/cancel` (admin caller) | `withdrawal.cancel`                                    |
 | `POST admin/withdrawals/cancel-for-upgrade` (each cancelled withdrawal)                | `withdrawal.cancel`                                    |
 | `POST admin/withdrawals/remake-as-pieces` (each cancelled legacy withdrawal)           | `withdrawal.cancel`                                    |
-| `POST admin/withdrawals/remake-as-pieces` (the new card withdrawal)                    | `withdrawal.create_for_user` (legs, fee, net)          |
+| `POST admin/withdrawals/remake-as-pieces` (the new card withdrawal)                    | `withdrawal.create_for_user` (legs `n gross fee net`)  |
 | `POST withdrawals/{id}/complete` (manual, receipt)                                     | `withdrawal.manual_complete` (debit)                   |
 | `POST withdrawals/{id}/complete-payout` (legacy)                                       | `withdrawal.force_complete_payout` (debit)             |
 | `POST withdrawals/{id}/requeue`                                                        | `withdrawal.requeue`                                   |

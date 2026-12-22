@@ -61,7 +61,7 @@ public class WithdrawalRemakeTests
       [Piece(L1, 1, 0, payNow: 30, payNowReason: PieceReason.TooOld), Piece(L2, 2, 40), Piece(L3, 3, 0, payNow: 10, payNowReason: PieceReason.PayNowDeposit, isCard: false)],
       [new(L1, 30), new(L2, 40), new(L3, 10)], 80);
     chain.CardAmount.Should().Be(40);
-    chain.Remainder.Should().BeEquivalentTo([new RemakeRemainderPart(L1, 30, PieceReason.TooOld), new RemakeRemainderPart(L3, 10, PieceReason.PayNowDeposit)]);
+    chain.Remainder.Should().BeEquivalentTo([new RemakeRemainderPart(L1, 30, PieceReason.TooOld, true), new RemakeRemainderPart(L3, 10, PieceReason.PayNowDeposit, true)]);
   }
 
   [Fact]
@@ -70,7 +70,7 @@ public class WithdrawalRemakeTests
     // L1 is older card money the withdrawal never reserved: the card source would draw it first
     var chain = RemakeSplit.Chain([Piece(L1, 1, 50), Piece(L2, 2, 40)], [new(L2, 40)], 40);
     chain.CardAmount.Should().Be(0);
-    chain.Remainder.Should().BeEquivalentTo([new RemakeRemainderPart(L2, 40, RemakeReasons.OtherCardMoneyFirst)]);
+    chain.Remainder.Should().BeEquivalentTo([new RemakeRemainderPart(L2, 40, RemakeReasons.OtherCardMoneyFirst, false)]);
   }
 
   [Fact]
@@ -79,7 +79,7 @@ public class WithdrawalRemakeTests
     // L1 holds 50 of card money but the withdrawal only reserved 20 of it: take 20 and stop (L2 would need the other 30 first)
     var chain = RemakeSplit.Chain([Piece(L1, 1, 50), Piece(L2, 2, 40)], [new(L1, 20), new(L2, 40)], 60);
     chain.CardAmount.Should().Be(20);
-    chain.Remainder.Should().BeEquivalentTo([new RemakeRemainderPart(L2, 40, RemakeReasons.OtherCardMoneyFirst)]);
+    chain.Remainder.Should().BeEquivalentTo([new RemakeRemainderPart(L2, 40, RemakeReasons.OtherCardMoneyFirst, false)]);
   }
 
   [Fact]
@@ -96,6 +96,26 @@ public class WithdrawalRemakeTests
     var chain = RemakeSplit.Chain([Piece(L1, 1, 0, blocked: PieceReason.FundingUnverified, blockedAmount: 25)], [new(L1, 25), new(L2, 5)], 30);
     chain.CardAmount.Should().Be(0);
     chain.Remainder.Select(r => r.Reason).Should().BeEquivalentTo([PieceReason.FundingUnverified, RemakeReasons.NotWithdrawable]);
+  }
+
+  [Fact]
+  public void The_rail_flag_follows_what_the_PayNow_rail_of_the_piece_holds_whatever_the_reason_says()
+  {
+    // the same reason code "unknown_source" on two pieces: an old one PayNow can pay, a young one it cannot
+    var oldUnknown = Piece(L1, 1, 0, payNow: 30, payNowReason: PieceReason.UnknownSource);
+    var youngUnknown = Piece(L2, 2, 0, blocked: PieceReason.UnknownSource, blockedAmount: 30);
+    var chain = RemakeSplit.Chain([oldUnknown, youngUnknown], [new(L1, 30), new(L2, 30)], 60);
+    chain.Remainder.Select(r => (r.LotId, r.Reason, r.PayNowable)).Should().Equal(
+      (L1, PieceReason.UnknownSource, true), (L2, PieceReason.UnknownSource, false));
+
+    // PayNow switched off: the piece holds nothing on the PayNow rail
+    RemakeSplit.Chain([Piece(L1, 1, 0, blocked: PieceReason.PayNowDisabled, blockedAmount: 30)], [new(L1, 30)], 30)
+      .Remainder.Should().ContainSingle().Which.PayNowable.Should().BeFalse();
+    // a piece missing from the wallet (not withdrawable) is never PayNow-able
+    RemakeSplit.Chain([], [new(L1, 30)], 30).Remainder.Should().ContainSingle().Which.PayNowable.Should().BeFalse();
+    // PayNow holds less of the piece than the withdrawal's share of it
+    RemakeSplit.Chain([Piece(L1, 1, 0, payNow: 10, payNowReason: PieceReason.TooOld, blocked: PieceReason.FundingFrozen, blockedAmount: 20)], [new(L1, 30)], 30)
+      .Remainder.Should().ContainSingle().Which.PayNowable.Should().BeFalse();
   }
 
   // ----------------------------------------------------------------- the notice text
@@ -181,6 +201,9 @@ public class WithdrawalRemakeTests
     public Action<Guid>? BeforeCancel;
     public int Scopes;
     public string? EmailAfter;
+    // for a withdrawal this tool already cancelled: the reason the customer moved the money since (null = nothing moved)
+    public Func<Withdrawal, string?> Moved = _ => null;
+    public bool LateSettlement;
   }
 
   // every step is one fresh unit of work
@@ -207,6 +230,8 @@ public class WithdrawalRemakeTests
     public Task<Withdrawal?> FindByClientRequest(Guid walletId, Guid clientRequestId) =>
       Task.FromResult(h.Created.TryGetValue(clientRequestId, out var c) ? c : null);
     public Task<bool> NoticeClaimed(Guid withdrawalId) => Task.FromResult(h.Claimed.Contains(withdrawalId));
+    public Task<bool> HasOpenLateSettlement(Guid walletId) => Task.FromResult(h.LateSettlement);
+    public Task<string?> MovedSinceCancel(Withdrawal cancelled) => Task.FromResult(h.Moved(cancelled));
   }
 
   private static TI Proxy<TI, TP>(Harness h) where TP : DispatchProxy, IHarnessProxy
@@ -308,6 +333,8 @@ public class WithdrawalRemakeTests
       Verified = verified,
     }, card > 0m ? "quote-hash" : null);
   }
+
+  private static RemakeQuote NotPayNowable(RemakeQuote q) => q with { Plan = q.Plan with { RemainderPayNowable = false } };
 
   private static Harness Make(params Withdrawal[] ws)
   {
@@ -430,6 +457,124 @@ public class WithdrawalRemakeTests
     applied.Entries.Single().Outcome.Should().Be(RemakeOutcome.NotEligible);
     h.Log.Should().NotContain(l => l.StartsWith("cancel:") || l.StartsWith("create:"));
     h.Notices.Should().BeEmpty();
+  }
+
+  [Theory]
+  [InlineData(PieceReason.UnknownSource)] // a source younger than 177 days: blocked, PayNow holds none
+  [InlineData(PieceReason.PayNowDisabled)]
+  [InlineData(RemakeReasons.OtherCardMoneyFirst)] // card money: the customer needs "Back to card", not PayNow details
+  [InlineData(Domain.Withdrawal.Pieces.PiecesProblem.AmountBelowMinimum)]
+  [InlineData(Domain.Withdrawal.Pieces.PiecesProblem.AmountBelowFee)]
+  [InlineData(RemakeReasons.NotWithdrawable)]
+  [InlineData("a_reason_nobody_has_invented_yet")]
+  public async Task Money_that_PayNow_cannot_pay_leaves_the_withdrawal_untouched_whatever_the_reason(string reason)
+  {
+    var h = Make(W(A, amount: 100));
+    h.Quote = (w, _) => NotPayNowable(PlanOf(100, 60, 0m, reason));
+    var r = await Dry(h, A);
+    r.Entries.Single().Outcome.Should().Be(RemakeOutcome.NotEligible);
+    r.Entries.Single().Reason.Should().Contain(reason).And.Contain("PayNow").And.Contain("nothing was changed");
+    var applied = (await h.Service.Run([A], false, r.ConfirmToken)).SuccessOrDefault()!;
+    applied.Entries.Single().Outcome.Should().Be(RemakeOutcome.NotEligible);
+    h.Log.Should().NotContain(l => l.StartsWith("cancel:") || l.StartsWith("create:"));
+    h.Store[A].Principal.Status.Status.Should().Be(WithdrawStatus.Pending);
+    h.Notices.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task The_PayNow_rail_flag_is_part_of_the_reviewed_plan()
+  {
+    var h = Make(W(A, amount: 100));
+    h.Quote = (w, _) => PlanOf(100, 60, 0m, PieceReason.TooOld);
+    var token = (await Dry(h, A)).ConfirmToken;
+    h.Quote = (w, _) => NotPayNowable(PlanOf(100, 60, 0m, PieceReason.TooOld));
+    (await h.Service.Run([A], false, token)).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
+  }
+
+  [Fact]
+  public async Task A_wallet_with_an_open_late_settlement_is_not_cancelled_and_a_resume_of_it_is_failed_not_emailed()
+  {
+    var h = Make(W(A, amount: 100));
+    h.LateSettlement = true;
+    var dry = await Dry(h, A);
+    dry.Entries.Single().Outcome.Should().Be(RemakeOutcome.NotEligible);
+    dry.Entries.Single().Reason.Should().Contain("late settlement").And.Contain("nothing was changed");
+    (await h.Service.Run([A], false, dry.ConfirmToken)).SuccessOrDefault()!.Entries.Single().Outcome.Should().Be(RemakeOutcome.NotEligible);
+    h.Log.Should().NotContain(l => l.StartsWith("cancel:") || l.StartsWith("create:"));
+
+    var resumed = Make(W(B, WithdrawStatus.Cancel, amount: 100, note: WithdrawalRemakeService.Note));
+    resumed.LateSettlement = true;
+    var e = (await Apply(resumed, B)).Entries.Single();
+    e.Outcome.Should().Be(RemakeOutcome.Failed);
+    e.Reason.Should().Contain("late settlement");
+    resumed.Creates.Should().BeEmpty();
+    resumed.Notices.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task A_resume_after_the_customer_used_the_money_is_refused_with_no_create_and_no_email()
+  {
+    var h = Make(W(A, WithdrawStatus.Cancel, amount: 40, note: WithdrawalRemakeService.Note));
+    h.Moved = _ => "money of this withdrawal was used after the cancel";
+    var dry = (await Dry(h, A)).Entries.Single();
+    dry.Outcome.Should().Be(RemakeOutcome.NotEligible);
+    dry.Reason.Should().Contain("used after the cancel").And.Contain("by hand");
+    var applied = (await h.Service.Run([A], false, (await Dry(h, A)).ConfirmToken)).SuccessOrDefault()!.Entries.Single();
+    applied.Outcome.Should().Be(RemakeOutcome.NotEligible);
+    h.Creates.Should().BeEmpty();
+    h.Notices.Should().BeEmpty();
+    h.Claimed.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task A_resume_whose_wallet_moves_between_the_dry_run_and_the_apply_is_changed_and_nothing_is_created()
+  {
+    var h = Make(W(A, WithdrawStatus.Cancel, amount: 40, note: WithdrawalRemakeService.Note));
+    var token = (await Dry(h, A)).ConfirmToken;
+    h.Moved = _ => "the wallet has a newer withdrawal";
+    // the plan the owner reviewed (a Resume) is no longer the plan: the whole request is refused
+    (await h.Service.Run([A], false, token)).FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
+    h.Creates.Should().BeEmpty();
+    h.Notices.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task A_cancel_this_tool_made_but_never_heard_back_is_reported_cancelled_not_remade_never_nothing_changed()
+  {
+    var h = Make(W(A, amount: 100));
+    var token = (await Dry(h, A)).ConfirmToken;
+    // another run (or this one, with its answer lost) commits the cancel with the tool's own note, then this cancel is refused
+    h.BeforeCancel = id => h.Store[id] = W(id, WithdrawStatus.Cancel, amount: 100, note: WithdrawalRemakeService.Note);
+    var e = (await h.Service.Run([A], false, token)).SuccessOrDefault()!.Entries.Single();
+    e.Outcome.Should().Be(RemakeOutcome.CancelledNotRemade);
+    e.Reason.Should().Contain("re-run").And.NotContain("nothing was changed");
+    h.Creates.Should().BeEmpty("this run does not create: a re-run (with its own dry run) finishes it");
+    h.Notices.Should().BeEmpty();
+
+    // and the re-run finishes it, once
+    h.BeforeCancel = null;
+    (await Apply(h, A)).Entries.Single().Outcome.Should().Be(RemakeOutcome.Remade);
+    h.Notices.Should().Equal(A);
+  }
+
+  [Fact]
+  public async Task A_cancel_refused_because_another_run_already_finished_it_is_changed_and_points_at_the_new_withdrawal()
+  {
+    var h = Make(W(A, amount: 100));
+    var token = (await Dry(h, A)).ConfirmToken;
+    h.BeforeCancel = id =>
+    {
+      h.Store[id] = W(id, WithdrawStatus.Cancel, amount: 100, note: WithdrawalRemakeService.Note);
+      h.Created[WithdrawalRemakeService.CardRequestId(id)] = W(Guid.NewGuid(), WithdrawStatus.Pending, 100, flow: WithdrawalFlow.Pieces, method: WithdrawalMethod.Pieces) with
+      {
+        Principal = W(Guid.NewGuid(), WithdrawStatus.Pending, 100, flow: WithdrawalFlow.Pieces, method: WithdrawalMethod.Pieces).Principal with { Legs = LegsOf(100) },
+      };
+    };
+    var e = (await h.Service.Run([A], false, token)).SuccessOrDefault()!.Entries.Single();
+    e.Outcome.Should().Be(RemakeOutcome.Changed);
+    e.Reason.Should().Contain("already re-made").And.Contain("this run changed nothing");
+    e.NewWithdrawalId.Should().NotBeNull();
+    h.Creates.Should().BeEmpty();
   }
 
   [Fact]

@@ -285,7 +285,16 @@ public class WithdrawalRemakeLiveTests(WalletPiecesLivePostgres postgres)
     (created.WithdrawalId, created.SubjectId, created.Amount, created.Fee).Should().Be((made.Id, old, 100m, 2.5m));
     var details = JsonSerializer.Deserialize<Dictionary<string, string>>(created.Details)!;
     details["remadeFrom"].Should().Be(old.ToString());
-    details["legs"].Should().Be("visa 4242 40.00; mastercard 5555 60.00");
+    // per leg: legNo gross fee net. Never a card brand, last4 or fingerprint: the table is append-only
+    details["legs"].Should().Be("1 40.00 0.00 40.00; 2 60.00 2.50 57.50");
+    // (the whole row holds random ids and timestamps that could contain any four digits: look at the free-text column,
+    // and at words that cannot appear in a uuid or a timestamp)
+    created.Details.Should().NotContain("4242").And.NotContain("5555").And.NotContain("visa").And.NotContain("mastercard");
+    await using (var rawDb = pg.Context())
+    {
+      var raw = await UnitTest.Admin.AdminAuditKit.RawText(rawDb, env.Wallet, old);
+      raw.Should().NotContain("visa").And.NotContain("mastercard").And.NotContain("fp_a").And.NotContain("fp_b");
+    }
     (details["net"], details["fee"], details["source"], details["flow"]).Should().Be(("97.50", "2.50", "card", "Pieces"));
     (await Audits(env.Wallet)).Select(x => x.Type).Should().Equal(AdminAuditTypes.WithdrawalCancel, AdminAuditTypes.WithdrawalCreateForUser);
 
@@ -515,9 +524,344 @@ public class WithdrawalRemakeLiveTests(WalletPiecesLivePostgres postgres)
     var dry = (await Dry(env, old)).Entries.Single();
     dry.Plan!.CardAmount.Should().Be(0);
     dry.Plan.RemainderReasons.Should().Equal(RemakeReasons.OtherCardMoneyFirst);
+    // it is card money: "add your PayNow details" would be the wrong email, so the id is left exactly as it is
+    dry.Outcome.Should().Be(RemakeOutcome.NotEligible);
+    dry.Plan.RemainderPayNowable.Should().BeFalse();
+    var before = await Fingerprint(env.Wallet);
     var applied = (await Apply(env, old)).Entries.Single();
-    applied.Outcome.Should().Be(RemakeOutcome.WalletOnly);
-    (await kit.Books(env.Wallet)).Wallet.Usable.Should().Be(80m);
+    applied.Outcome.Should().Be(RemakeOutcome.NotEligible);
+    (await Fingerprint(env.Wallet)).Should().Be(before);
+    (await kit.Books(env.Wallet)).Wallet.WithdrawReserve.Should().Be(40m, "the legacy withdrawal is still open");
+    env.Mail.Messages.Should().BeEmpty();
+    await P1(env);
+  }
+
+  [LocalPostgresFact]
+  public async Task A_card_top_up_that_is_too_old_and_a_PayNow_deposit_are_still_cancelled_with_the_PayNow_notice()
+  {
+    var env = await NewEnv();
+    var oldCard = await env.Rig.Card(30, fingerprint: "fp_old");
+    await env.Rig.PayNow(20);
+    var old = await SeedLegacy(env, 50);
+    await Age(oldCard.Lot, 178);
+    var dry = (await Dry(env, old)).Entries.Single();
+    dry.Outcome.Should().Be(RemakeOutcome.WouldRemake);
+    dry.Plan!.RemainderPayNowable.Should().BeTrue();
+    dry.Plan.RemainderReasons.Should().BeEquivalentTo([PieceReason.TooOld, PieceReason.PayNowDeposit]);
+    (await Apply(env, old)).Entries.Single().Outcome.Should().Be(RemakeOutcome.WalletOnly);
+    env.Mail.Messages.Should().ContainSingle();
+    await P1(env);
+  }
+
+  // a top-up whose card details are unknown (the gateway answered 404 for it): an Unknown piece
+  private async Task<LegLiveKit.Fund> UnknownCard(Env env, decimal amount)
+  {
+    var fund = await env.Rig.Card(amount, fingerprint: "fp_unknown");
+    await using var db = pg.Context();
+    await db.Payments.Where(x => x.Id == fund.Payment).ExecuteUpdateAsync(p => p
+      .SetProperty(x => x.Method, (string?)null).SetProperty(x => x.CardBrand, (string?)null)
+      .SetProperty(x => x.CardLast4, (string?)null).SetProperty(x => x.CardFingerprint, (string?)null));
+    await db.WalletLots.Where(l => l.Id == fund.Lot).ExecuteUpdateAsync(p => p.SetProperty(l => l.Source, (short)LotSource.Unknown));
+    return fund;
+  }
+
+  [LocalPostgresFact]
+  public async Task An_unknown_source_younger_than_177_days_is_blocked_and_one_older_is_PayNow_money()
+  {
+    // the SAME reason code for two pieces: only the rail tells them apart
+    var young = await NewEnv();
+    var y = await UnknownCard(young, 40);
+    var oldY = await SeedLegacy(young, 40);
+    var dryY = (await Dry(young, oldY)).Entries.Single();
+    dryY.Plan!.RemainderReasons.Should().Contain(PieceReason.UnknownSource);
+    dryY.Plan.RemainderPayNowable.Should().BeFalse();
+    dryY.Outcome.Should().Be(RemakeOutcome.NotEligible);
+    var before = await Fingerprint(young.Wallet);
+    (await Apply(young, oldY)).Entries.Single().Outcome.Should().Be(RemakeOutcome.NotEligible);
+    (await Fingerprint(young.Wallet)).Should().Be(before);
+    young.Mail.Messages.Should().BeEmpty();
+
+    var aged = await NewEnv();
+    var a = await UnknownCard(aged, 40);
+    var oldA = await SeedLegacy(aged, 40);
+    await Age(a.Lot, 200);
+    var dryA = (await Dry(aged, oldA)).Entries.Single();
+    dryA.Plan!.RemainderReasons.Should().Contain(PieceReason.UnknownSource);
+    dryA.Plan.RemainderPayNowable.Should().BeTrue();
+    dryA.Outcome.Should().Be(RemakeOutcome.WouldRemake);
+    await P1(young);
+    await P1(aged);
+  }
+
+  [LocalPostgresFact]
+  public async Task PayNow_switched_off_leaves_the_withdrawal_untouched()
+  {
+    var env = await NewEnv();
+    await env.Rig.PayNow(40);
+    var old = await SeedLegacy(env, 40);
+    env.Rig.Settings = new() { CardRefundEnabled = true, PayNowMode = PayNowMode.Disabled, SweepEnabled = false };
+    var dry = (await Dry(env, old)).Entries.Single();
+    dry.Plan!.RemainderReasons.Should().Contain(PieceReason.PayNowDisabled);
+    dry.Outcome.Should().Be(RemakeOutcome.NotEligible);
+    var before = await Fingerprint(env.Wallet);
+    (await Apply(env, old)).Entries.Single().Outcome.Should().Be(RemakeOutcome.NotEligible);
+    (await Fingerprint(env.Wallet)).Should().Be(before);
+    env.Mail.Messages.Should().BeEmpty();
+  }
+
+  [LocalPostgresFact]
+  public async Task A_card_part_below_the_minimum_is_card_money_and_the_id_is_left_alone()
+  {
+    var env = await NewEnv();
+    await env.Rig.Card(5, fingerprint: "fp_tiny");
+    var old = await SeedLegacy(env, 0.4m); // a PART of the card piece under the S$1 minimum: the card source refuses it
+    var dry = (await Dry(env, old)).Entries.Single();
+    dry.Plan!.CardAmount.Should().Be(0);
+    dry.Plan.CardRefusal.Should().Be(PiecesProblem.AmountBelowMinimum);
+    dry.Plan.RemainderPayNowable.Should().BeFalse();
+    dry.Outcome.Should().Be(RemakeOutcome.NotEligible);
+    var before = await Fingerprint(env.Wallet);
+    (await Apply(env, old)).Entries.Single().Outcome.Should().Be(RemakeOutcome.NotEligible);
+    (await Fingerprint(env.Wallet)).Should().Be(before);
+    env.Mail.Messages.Should().BeEmpty();
+  }
+
+  // ------------------------------------------------------------------ finding 2: a re-run after cancelled_not_remade
+
+  private async Task<(Env Env, Guid Old, LegLiveKit.Fund Piece)> CancelledNotRemade(decimal pieceAmount, decimal oldAmount)
+  {
+    var env = await NewEnv();
+    var piece = await env.Rig.Card(pieceAmount, fingerprint: "fp_resume");
+    var old = await SeedLegacy(env, oldAmount);
+    var token = (await Dry(env, old)).ConfirmToken;
+    env.Scope.FailCreate = true;
+    (await env.Service.Run([old], false, token)).Get().Entries.Single().Outcome.Should().Be(RemakeOutcome.CancelledNotRemade);
+    env.Scope.FailCreate = false;
+    return (env, old, piece);
+  }
+
+  [LocalPostgresFact]
+  public async Task Resume_after_the_customer_withdrew_the_money_themselves_does_not_reserve_it_a_second_time()
+  {
+    var (env, old, _) = await CancelledNotRemade(pieceAmount: 100, oldAmount: 40);
+    // the customer asks for the 40 again themselves (a card withdrawal of their own)
+    var theirs = await env.Rig.CreateSource("card", 40);
+    var books = await kit.Books(env.Wallet);
+    (books.Wallet.Usable, books.Wallet.WithdrawReserve).Should().Be((60m, 40m));
+    var before = await Fingerprint(env.Wallet);
+
+    var dry = (await Dry(env, old)).Entries.Single();
+    dry.Outcome.Should().Be(RemakeOutcome.NotEligible);
+    dry.Reason.Should().Contain("moved").And.Contain("by hand");
+    var applied = (await Apply(env, old)).Entries.Single();
+    applied.Outcome.Should().Be(RemakeOutcome.NotEligible);
+
+    (await Fingerprint(env.Wallet)).Should().Be(before, "no second reserve, nothing written");
+    var after = await kit.Books(env.Wallet);
+    (after.Wallet.Usable, after.Wallet.WithdrawReserve).Should().Be((60m, 40m), "ONE 40 reserved, the customer's own");
+    (await AllWithdrawals(env.Wallet)).Where(w => w.Principal.Flow == WithdrawalFlow.Pieces).Should().ContainSingle().Which.Principal.Id.Should().Be(theirs.Id);
+    env.Mail.Messages.Should().BeEmpty();
+    await P1(env);
+  }
+
+  [LocalPostgresFact]
+  public async Task Resume_after_the_customer_used_the_money_does_not_send_the_back_in_your_wallet_email()
+  {
+    var (env, old, _) = await CancelledNotRemade(pieceAmount: 40, oldAmount: 40);
+    await env.Rig.CreateSource("card", 40); // all of it: usable is 0 now
+    (await kit.Books(env.Wallet)).Wallet.Usable.Should().Be(0m);
+
+    var dry = (await Dry(env, old)).Entries.Single();
+    dry.Outcome.Should().Be(RemakeOutcome.NotEligible);
+    var applied = (await Apply(env, old)).Entries.Single();
+    applied.Outcome.Should().NotBe(RemakeOutcome.WalletOnly);
+    applied.Outcome.Should().Be(RemakeOutcome.NotEligible);
+    applied.Email.Should().BeNull();
+    env.Mail.Messages.Should().BeEmpty();
+    env.Mail.Rendered.Should().BeEmpty();
+    await using var db = pg.Context();
+    (await db.Withdrawals.AsNoTracking().SingleAsync(x => x.Id == old)).RemadeEmailClaimedAt.Should().BeNull("the notice claim stays free");
+    await P1(env);
+  }
+
+  [LocalPostgresFact]
+  public async Task Resume_is_refused_when_the_customer_withdrew_other_money_of_the_wallet_since()
+  {
+    var (env, old, _) = await CancelledNotRemade(pieceAmount: 40, oldAmount: 40);
+    var other = await env.Rig.Card(30, fingerprint: "fp_other_piece");
+    await env.Rig.Create((other, 30)); // a withdrawal of a different piece only
+    var dry = (await Dry(env, old)).Entries.Single();
+    dry.Outcome.Should().Be(RemakeOutcome.NotEligible);
+    dry.Reason.Should().Contain("newer withdrawal");
+    (await Apply(env, old)).Entries.Single().Outcome.Should().Be(RemakeOutcome.NotEligible);
+    env.Mail.Messages.Should().BeEmpty();
+    (await AllWithdrawals(env.Wallet)).Count(w => w.Principal.Flow == WithdrawalFlow.Pieces).Should().Be(1);
+  }
+
+  [LocalPostgresFact]
+  public async Task Resume_is_refused_when_the_wallet_has_a_newer_booking()
+  {
+    var (env, old, _) = await CancelledNotRemade(pieceAmount: 40, oldAmount: 40);
+    // a booking request of the wallet after the cancel's ledger row (a copy of that row, as a booking)
+    await using (var db = pg.Context())
+      await db.Database.ExecuteSqlInterpolatedAsync($@"
+        CREATE TEMP TABLE t_clone AS SELECT * FROM ""Transactions"" WHERE ""WithdrawalId"" = {old} AND ""TransactionType"" = {(short)TransactionType.WithdrawCancelled} LIMIT 1;
+        UPDATE t_clone SET ""Id"" = gen_random_uuid(), ""TransactionType"" = {(short)TransactionType.BookingRequest}, ""WithdrawalId"" = NULL, ""CreatedAt"" = now() + interval '5 second';
+        INSERT INTO ""Transactions"" SELECT * FROM t_clone;
+        DROP TABLE t_clone;");
+    var dry = (await Dry(env, old)).Entries.Single();
+    dry.Outcome.Should().Be(RemakeOutcome.NotEligible);
+    dry.Reason.Should().Contain("newer booking");
+    (await Apply(env, old)).Entries.Single().Outcome.Should().Be(RemakeOutcome.NotEligible);
+    env.Mail.Messages.Should().BeEmpty();
+  }
+
+  // ------------------------------------------------------------------ finding 4: an open late settlement
+
+  [LocalPostgresFact]
+  public async Task A_wallet_with_an_open_late_settlement_is_left_alone_by_the_planner()
+  {
+    var env = await NewEnv();
+    var first = await env.Rig.Card(10, fingerprint: "fp_late");
+    var theirs = await env.Rig.Create((first, 10)); // reserves all of the first piece
+    await env.Rig.Card(40, fingerprint: "fp_late2");
+    var old = await SeedLegacy(env, 40);
+    await using (var db = pg.Context())
+      await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE \"WithdrawalLegs\" SET \"Status\" = {(int)WithdrawalLegStatus.Failed}, \"LateSettledAt\" = now(), \"LateResolvedAt\" = NULL WHERE \"WithdrawalId\" = {theirs.Id}");
+    var dry = (await Dry(env, old)).Entries.Single();
+    dry.Outcome.Should().Be(RemakeOutcome.NotEligible);
+    dry.Reason.Should().Contain("late settlement");
+    var before = await Fingerprint(env.Wallet);
+    (await Apply(env, old)).Entries.Single().Outcome.Should().Be(RemakeOutcome.NotEligible);
+    (await Fingerprint(env.Wallet)).Should().Be(before, "not cancelled, so no cancelled_not_remade and no PayNow email");
+    env.Mail.Messages.Should().BeEmpty();
+    // once resolved the same id goes through
+    await using (var db = pg.Context())
+      await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE \"WithdrawalLegs\" SET \"LateResolvedAt\" = now() WHERE \"WithdrawalId\" = {theirs.Id}");
+    (await Apply(env, old)).Entries.Single().Outcome.Should().Be(RemakeOutcome.Remade);
+  }
+
+  // ------------------------------------------------------------------ races and failures the review found missing
+
+  [LocalPostgresFact]
+  public async Task Two_applies_at_once_with_one_token_make_one_withdrawal_one_cancel_and_one_email()
+  {
+    for (var round = 0; round < 4; round++)
+    {
+      var env = await NewEnv();
+      await env.Rig.Card(40, fingerprint: $"fp_race_{round}");
+      await env.Rig.Card(60, fingerprint: $"fp_race2_{round}");
+      var old = await SeedLegacy(env, 100);
+      var token = (await Dry(env, old)).ConfirmToken;
+      var runs = await Task.WhenAll(
+        Task.Run(() => env.Service.Run([old], false, token)),
+        Task.Run(() => env.Service.Run([old], false, token))).WaitAsync(TimeSpan.FromSeconds(90));
+      // a run that loads its plan after the other has moved the withdrawal is refused whole (token mismatch): also fine
+      foreach (var refused in runs.Where(r => r.IsFailure()))
+        refused.FailureOrDefault().Should().BeOfType<UpgradeCancelConfirmMismatchException>();
+      var entries = runs.Where(r => r.IsSuccess()).Select(r => r.Get().Entries.Single()).ToArray();
+      entries.Should().NotBeEmpty("the run that started first always gets through");
+      entries.Count(e => e.Outcome == RemakeOutcome.Remade).Should().BeLessThanOrEqualTo(1, string.Join(" | ", entries.Select(e => e.Outcome + ": " + e.Reason)));
+      entries.Should().OnlyContain(e => e.Outcome != RemakeOutcome.RemadeCardOnly && e.Outcome != RemakeOutcome.WalletOnly);
+
+      // whatever the losers reported, one run of the tool finishes it; the money and the mail never double
+      (await Apply(env, old)).Entries.Single().Outcome.Should().BeOneOf(RemakeOutcome.AlreadyRemade, RemakeOutcome.Remade);
+      var all = await AllWithdrawals(env.Wallet);
+      all.Count(w => w.Principal.Flow == WithdrawalFlow.Pieces).Should().Be(1, "one new withdrawal");
+      all.Count(w => w.Principal.Status.Status == WithdrawStatus.Cancel).Should().Be(1);
+      var books = await kit.Books(env.Wallet);
+      books.Rows.Count(t => t.TransactionType == (short)TransactionType.WithdrawCancelled).Should().Be(1, "one cancel");
+      (books.Wallet.Usable, books.Wallet.WithdrawReserve).Should().Be((0m, 100m));
+      (await Audits(env.Wallet, AdminAuditTypes.WithdrawalCreateForUser)).Should().ContainSingle();
+      env.Mail.Messages.Should().ContainSingle("one email");
+      await P1(env);
+    }
+  }
+
+  [LocalPostgresFact]
+  public async Task An_approve_that_wins_the_race_with_the_cancel_step_leaves_the_withdrawal_alone()
+  {
+    var env = await NewEnv();
+    await env.Rig.Card(40, fingerprint: "fp_approve");
+    var old = await SeedLegacy(env, 40);
+    var token = (await Dry(env, old)).ConfirmToken;
+    // the approve commits first (the withdrawal is Processing: its refunds are with the gateway)
+    env.Scope.BeforeCancel = async id =>
+    {
+      await using var db = pg.Context();
+      await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE \"Withdrawals\" SET \"Status\" = {(byte)WithdrawStatus.Processing} WHERE \"Id\" = {id}");
+    };
+    var e = (await env.Service.Run([old], false, token)).Get().Entries.Single();
+    e.Outcome.Should().Be(RemakeOutcome.Changed, e.Reason);
+    e.Reason.Should().Contain("Processing").And.Contain("nothing was changed");
+    var books = await kit.Books(env.Wallet);
+    (books.Wallet.Usable, books.Wallet.WithdrawReserve).Should().Be((0m, 40m), "the reserve stays with the approved withdrawal");
+    books.Rows.Count(t => t.TransactionType == (short)TransactionType.WithdrawCancelled).Should().Be(0);
+    (await AllWithdrawals(env.Wallet)).Should().ContainSingle();
+    env.Mail.Messages.Should().BeEmpty();
+    await using var db2 = pg.Context();
+    (await db2.AdminAuditEvents.AsNoTracking().CountAsync(a => a.WalletId == env.Wallet)).Should().Be(0);
+  }
+
+  [LocalPostgresFact]
+  public async Task An_SMTP_failure_is_reported_the_money_stays_done_and_a_re_run_does_not_send_it_again()
+  {
+    var env = await NewEnv();
+    await env.Rig.Card(40, fingerprint: "fp_smtp");
+    var old = await SeedLegacy(env, 40);
+    env.Mail.FailSend = true;
+    var e = (await Apply(env, old)).Entries.Single();
+    e.Outcome.Should().Be(RemakeOutcome.Remade, "the money side is done and final");
+    e.Email.Should().BeNull();
+    e.EmailError.Should().Be(WithdrawalRemakeService.DeliveryFailed, "no address or provider detail in the report");
+    env.Mail.Messages.Should().BeEmpty();
+    (await AllWithdrawals(env.Wallet)).Count(w => w.Principal.Flow == WithdrawalFlow.Pieces).Should().Be(1);
+    await P1(env);
+
+    // at most once: the claim was taken, so a re-run neither sends nor creates again (the owner contacts this customer by hand)
+    env.Mail.FailSend = false;
+    var again = (await Apply(env, old)).Entries.Single();
+    again.Outcome.Should().Be(RemakeOutcome.AlreadyRemade);
+    again.Email.Should().Be(EmailSendOutcome.SkippedAlreadySent);
+    env.Mail.Messages.Should().BeEmpty();
+    (await AllWithdrawals(env.Wallet)).Should().HaveCount(2);
+  }
+
+  [LocalPostgresFact]
+  public async Task A_create_whose_audit_row_cannot_be_written_rolls_everything_back_and_a_re_run_writes_one_audit_row()
+  {
+    var env = await NewEnv();
+    await env.Rig.Card(40, fingerprint: "fp_audit");
+    var old = await SeedLegacy(env, 40);
+    var token = (await Dry(env, old)).ConfirmToken;
+    // the audit store refuses the create's row (a trigger on the real table)
+    await using (var db = pg.Context())
+      await db.Database.ExecuteSqlRawAsync(@"
+        CREATE FUNCTION remake_audit_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+          IF NEW.""Type"" = 'withdrawal.create_for_user' THEN RAISE EXCEPTION 'audit store down'; END IF; RETURN NEW; END $$;
+        CREATE TRIGGER remake_audit_refuse BEFORE INSERT ON ""AdminAuditEvents"" FOR EACH ROW EXECUTE FUNCTION remake_audit_refuse();");
+    try
+    {
+      var failed = (await env.Service.Run([old], false, token)).Get().Entries.Single();
+      failed.Outcome.Should().Be(RemakeOutcome.CancelledNotRemade, failed.Reason);
+      // the create's own transaction rolled back: no new withdrawal row, no reserve, no ledger row, no audit row
+      (await AllWithdrawals(env.Wallet)).Should().ContainSingle().Which.Principal.Status.Status.Should().Be(WithdrawStatus.Cancel);
+      var books = await kit.Books(env.Wallet);
+      (books.Wallet.Usable, books.Wallet.WithdrawReserve).Should().Be((40m, 0m));
+      books.Rows.Count(t => t.TransactionType == (short)TransactionType.WithdrawRequest).Should().Be(1, "only the legacy request");
+      (await Audits(env.Wallet, AdminAuditTypes.WithdrawalCreateForUser)).Should().BeEmpty();
+      env.Mail.Messages.Should().BeEmpty();
+      await P1(env);
+    }
+    finally
+    {
+      await using var db = pg.Context();
+      await db.Database.ExecuteSqlRawAsync(@"DROP TRIGGER remake_audit_refuse ON ""AdminAuditEvents""; DROP FUNCTION remake_audit_refuse();");
+    }
+
+    (await Apply(env, old)).Entries.Single().Outcome.Should().Be(RemakeOutcome.Remade);
+    (await Audits(env.Wallet, AdminAuditTypes.WithdrawalCreateForUser)).Should().ContainSingle();
+    (await AllWithdrawals(env.Wallet)).Should().HaveCount(2);
     await P1(env);
   }
 
@@ -587,5 +931,10 @@ public class WithdrawalRemakeLiveTests(WalletPiecesLivePostgres postgres)
     await using var db = pg.Context();
     var raw = await UnitTest.Admin.AdminAuditKit.RawText(db, env.Wallet, old);
     raw.Should().NotContain("@example.com").And.NotContain("+65");
+    // card details stay on the new withdrawal's legs, never in the immutable audit row
+    raw.Should().NotContain("fp_p").And.NotContain("visa", "the audit row has no card brand either");
+    var row = (await Audits(env.Wallet, AdminAuditTypes.WithdrawalCreateForUser)).Single();
+    row.Details.Should().NotContain("4242");
+    JsonSerializer.Deserialize<Dictionary<string, string>>(row.Details)!["legs"].Should().Be("1 40.00 1.00 39.00");
   }
 }

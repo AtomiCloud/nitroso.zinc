@@ -281,14 +281,15 @@ public partial class WithdrawalLegService(
     });
   }
 
-  // ids, amounts and enum words, plus each card leg as "brand last4 gross" (what the customer sees on their own
-  // receipt), as the owner asked for the trail of a re-made withdrawal
+  // ids, amounts and enum words, plus each card leg as "legNo gross fee net". Never a card brand, last4 or fingerprint
+  // (docs/admin-audit-trail.md: the table is append-only, so a stored card detail could never be removed). The new
+  // withdrawal's own legs, found by its id, hold the card.
   private static AdminAuditEntry RemadeAudit(WalletPrincipal wallet, string userId, WithdrawalPrincipal principal,
     Guid remadeFrom, Guid ledgerId)
   {
     var inv = System.Globalization.CultureInfo.InvariantCulture;
-    var legs = principal.Legs.Where(l => l.Rail == WithdrawalLegRail.Card).Select(l =>
-      $"{l.Card?.Brand ?? "card"} {l.Card?.Last4 ?? "----"} {l.Gross.ToString("0.00", inv)}").ToArray();
+    var legs = principal.Legs.Where(l => l.Rail == WithdrawalLegRail.Card).OrderBy(l => l.LegNo).Select(l =>
+      $"{l.LegNo} {l.Gross.ToString("0.00", inv)} {l.Fee.ToString("0.00", inv)} {l.Net.ToString("0.00", inv)}").ToArray();
     var fee = principal.Legs.Sum(l => l.Fee);
     return new AdminAuditEntry
     {

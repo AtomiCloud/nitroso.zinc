@@ -167,6 +167,9 @@ public static class DomainServices
     s.AddScoped<IWithdrawalPayoutDeliveryRepository>(sp => sp.GetRequiredService<WithdrawalPayoutDeliveryRepository>());
     s.AddScoped<IWithdrawalPayoutLock>(sp => sp.GetRequiredService<WithdrawalPayoutDeliveryRepository>());
     s.AddSingleton<IPayNowPayoutReceipt, PayNowPayoutReceipt>();
+    s.AddSingleton<IWithdrawalReceiptPdf, WithdrawalReceiptPdf>();
+    s.AddScoped<IReceiptCardReader, ReceiptCardReader>();
+    s.AddScoped<IWithdrawalReceiptService, WithdrawalReceiptService>();
     s.AddScoped<WithdrawalCompletedEmail>();
     s.AddScoped<IWithdrawalEmailClaimRepository, WithdrawalEmailClaimRepository>();
     s.AddScoped<IWithdrawalEmailService, WithdrawalEmailService>();

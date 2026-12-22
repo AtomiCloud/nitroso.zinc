@@ -3,6 +3,7 @@ using System.Net.Mime;
 using System.Text;
 using App.Error.V1;
 using App.Modules.Common;
+using App.Modules.Withdrawals.Data;
 using App.StartUp.Options;
 using App.StartUp.Registry;
 using App.StartUp.Services.Auth;
@@ -288,6 +289,25 @@ public partial class WithdrawalController(
       wallet,
       new EntityNotFound("Wallet Not Found", typeof(Wallet), id.ToString())
     );
+  }
+
+  // ONE PDF receipt for a FINAL withdrawal, covering every leg (card refunds with their ARN, PayNow payouts,
+  // money that went back to the wallet), old-style and new-style alike. Rendered on demand from the current
+  // state, so an ARN published later shows up on the next download. Auth: the withdrawal's owner, or staff
+  // (admin / owner role). Anyone else gets 404 (never 403: the id must not leak). 409 receipt_not_final while
+  // the withdrawal is still open, 409 receipt_not_available when no money moved or a payout later failed.
+  [Authorize, EnableRateLimiting(RateLimitPolicies.Read), HttpGet("{id:guid}/receipt")]
+  [Produces("application/pdf")]
+  public async Task<ActionResult> Receipt(Guid id, [FromServices] IWithdrawalReceiptService receipts)
+  {
+    // a caller without a user id can only ever match nothing (never "staff")
+    var onlyUser = this.CanSeePayoutDiagnostics ? null : this.Sub() ?? string.Empty;
+    var file = await receipts.Get(id, onlyUser);
+    if (file.IsFailure())
+      return this.ReturnUnitResult((Result<Unit>)file.FailureOrDefault());
+    this.Response.Headers.CacheControl = "no-store";
+    this.Response.Headers["Access-Control-Expose-Headers"] = "Content-Disposition";
+    return this.File(file.SuccessOrDefault().Pdf, "application/pdf", file.SuccessOrDefault().FileName);
   }
 
   [Authorize, EnableRateLimiting(RateLimitPolicies.Create), HttpPost("{userId}")]

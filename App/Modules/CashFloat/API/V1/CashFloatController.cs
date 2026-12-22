@@ -12,7 +12,9 @@ using Microsoft.AspNetCore.Mvc;
 
 namespace App.Modules.CashFloat.API.V1;
 
-public record CashFloatTotalsRes(int WalletCount, decimal Usable, decimal WithdrawReserve, decimal BookingReserve, decimal Total);
+public record CashFloatTotalsRes(
+  int WalletCount, decimal Usable, decimal WithdrawReserve, decimal BookingReserve, decimal Total,
+  int UsableWallets, int WithdrawingWallets, int InBookingsWallets, int AnyMoneyWallets);
 
 public record CashFloatExclusionRes(
   string UserId, string? Username, string? Email, string Note, string AddedBy, DateTime AddedAt, Guid? WalletId,
@@ -35,7 +37,8 @@ public record ExcludeWalletReq(string? Identifier, string? Note);
 public static class CashFloatMapper
 {
   public static CashFloatTotalsRes ToRes(this CashFloatTotals t) =>
-    new(t.WalletCount, t.Usable, t.WithdrawReserve, t.BookingReserve, t.Total);
+    new(t.WalletCount, t.Usable, t.WithdrawReserve, t.BookingReserve, t.Total, t.UsableWallets, t.WithdrawingWallets,
+      t.InBookingsWallets, t.AnyMoneyWallets);
 
   public static CashFloatExclusionRes ToRes(this CashFloatExclusion e) =>
     new(e.UserId, e.Username, e.Email, e.Note, e.AddedBy, e.AddedAt, e.WalletId, e.Usable, e.WithdrawReserve, e.BookingReserve);

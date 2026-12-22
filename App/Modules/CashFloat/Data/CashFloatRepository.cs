@@ -60,10 +60,16 @@ public class CashFloatRepository(MainDbContext db, IAdminAuditLog audit, ILogger
     var g = await wallets.GroupBy(_ => 1).Select(x => new
     {
       Count = x.Count(), Usable = x.Sum(w => w.Usable), Withdraw = x.Sum(w => w.WithdrawReserve), Booking = x.Sum(w => w.BookingReserve),
+      // wallets holding a non-zero amount in each part, and in any part (COUNT(*) FILTER in SQL)
+      UsableN = x.Count(w => w.Usable != 0), WithdrawN = x.Count(w => w.WithdrawReserve != 0),
+      BookingN = x.Count(w => w.BookingReserve != 0),
+      AnyN = x.Count(w => w.Usable != 0 || w.WithdrawReserve != 0 || w.BookingReserve != 0),
     }).FirstOrDefaultAsync(ct);
     return new CashFloatTotals
     {
       WalletCount = g?.Count ?? 0, Usable = g?.Usable ?? 0, WithdrawReserve = g?.Withdraw ?? 0, BookingReserve = g?.Booking ?? 0,
+      UsableWallets = g?.UsableN ?? 0, WithdrawingWallets = g?.WithdrawN ?? 0, InBookingsWallets = g?.BookingN ?? 0,
+      AnyMoneyWallets = g?.AnyN ?? 0,
     };
   }
 
@@ -139,7 +145,7 @@ public class CashFloatRepository(MainDbContext db, IAdminAuditLog audit, ILogger
       var recorded = await audit.Record(new AdminAuditEntry
       {
         Type = AdminAuditTypes.CashFloatInclude, UserId = userId, WalletId = wallet?.Id, SubjectKind = "CashFloatExclusion",
-        Reason = row.Note,
+        // no Reason: the old exclusion note says why it was left out, not why it is back (and Details is ids only)
       });
       if (recorded.IsFailure())
       {

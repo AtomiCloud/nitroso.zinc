@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text;
+using App.Modules.CashFloat.API.V1;
 using App.Modules.CashFloat.Data;
 using App.Modules.Payments.Airwallex;
 using App.Modules.Users.Data;
@@ -56,11 +57,13 @@ public class AirwallexBalanceSourceTests
   private sealed class Stub(Func<HttpResponseMessage> answer) : HttpMessageHandler
   {
     public int Calls;
+    public TaskCompletionSource<HttpResponseMessage>? Hang;
     public string? Path;
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {
       Interlocked.Increment(ref this.Calls);
       this.Path = request.RequestUri!.AbsolutePath;
+      if (this.Hang != null) return this.Hang.Task;
       return Task.FromResult(answer());
     }
   }
@@ -75,13 +78,13 @@ public class AirwallexBalanceSourceTests
     public Task<Result<string>> GetToken() => Task.FromResult("token".ToResult());
   }
 
-  private static (AirwallexBalanceSource Src, Stub Http, FakeClock Clock) Make(Func<HttpResponseMessage> answer)
+  private static (AirwallexBalanceSource Src, Stub Http, FakeClock Clock) Make(Func<HttpResponseMessage> answer, TimeSpan? timeout = null)
   {
     AirwallexBalanceSource.ResetCache();
     var http = new Stub(answer);
     var clock = new FakeClock(new DateTimeOffset(2026, 12, 21, 0, 0, 0, TimeSpan.Zero));
     var client = new AirWallexClient(new Factory(http), new Auth(), NullLogger<AirWallexClient>.Instance);
-    return (new AirwallexBalanceSource(client, clock, NullLogger<AirwallexBalanceSource>.Instance), http, clock);
+    return (new AirwallexBalanceSource(client, clock, NullLogger<AirwallexBalanceSource>.Instance, timeout), http, clock);
   }
 
   private static HttpResponseMessage Json(string body, HttpStatusCode code = HttpStatusCode.OK) =>
@@ -118,6 +121,38 @@ public class AirwallexBalanceSourceTests
     r.Balances.Should().BeEmpty();
     await src.Current();
     http.Calls.Should().Be(1);
+  }
+
+  [Fact]
+  public async Task A_hanging_gateway_degrades_to_unavailable_after_the_timeout_and_is_cached()
+  {
+    var (src, http, _) = Make(() => Json(Body), TimeSpan.FromMilliseconds(150));
+    http.Hang = new TaskCompletionSource<HttpResponseMessage>();
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    var r = await src.Current();
+    sw.Stop();
+    r.Available.Should().BeFalse();
+    r.Balances.Should().BeEmpty();
+    sw.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(5));
+    await src.Current();
+    http.Calls.Should().Be(1, "the failure is cached like any other");
+    http.Hang.TrySetException(new HttpRequestException("late")); // a late failure is observed, not thrown
+  }
+
+  [Fact]
+  public void The_default_timeout_is_short()
+  {
+    AirwallexBalanceSource.DefaultCallTimeout.Should().BeLessThanOrEqualTo(TimeSpan.FromSeconds(10));
+  }
+}
+
+public class CashFloatProblemTests
+{
+  [Fact]
+  public void A_refused_change_has_its_own_title_and_keeps_the_code_and_detail()
+  {
+    var p = new App.Error.V1.CashFloatProblem(CashFloatCodes.AlreadyExcluded, "already there");
+    (p.Id, p.Title, p.Code, p.Detail).Should().Be((CashFloatCodes.AlreadyExcluded, "Cash float change refused", CashFloatCodes.AlreadyExcluded, "already there"));
   }
 }
 
@@ -194,6 +229,39 @@ public class CashFloatLiveTests(WalletPiecesLivePostgres pg) : IClassFixture<Wal
   }
 
   [LocalPostgresFact]
+  public async Task Counts_are_per_part_non_zero_wallets_and_walletCount_stays_every_row()
+  {
+    var u = await Seed(
+      ("a", 10m, 0m, 0m, null),     // usable only
+      ("b", 0m, 5m, 0m, null),      // withdrawing only
+      ("c", 1m, 2m, 3m, null),      // all three
+      ("d", 0m, 0m, 4m, null),      // in bookings only
+      ("e", 0m, 0m, 0m, null),      // empty wallet: counted in WalletCount only
+      ("own", 0m, 7m, 8m, null));   // will be excluded
+
+    await using (var db = pg.Context())
+      (await Repo(db, "o").Exclude(u["own"], "owner wallet", "o")).IsSuccess().Should().BeTrue();
+
+    var o = await Overview();
+    var c = o.Customers;
+    (c.WalletCount, c.UsableWallets, c.WithdrawingWallets, c.InBookingsWallets, c.AnyMoneyWallets).Should().Be((5, 2, 2, 2, 4));
+    var x = o.Excluded;
+    (x.WalletCount, x.UsableWallets, x.WithdrawingWallets, x.InBookingsWallets, x.AnyMoneyWallets).Should().Be((1, 0, 1, 1, 1));
+
+    // the wire shape carries the new numbers and still the old walletCount
+    var res = c.ToRes();
+    (res.WalletCount, res.UsableWallets, res.WithdrawingWallets, res.InBookingsWallets, res.AnyMoneyWallets).Should().Be((5, 2, 2, 2, 4));
+  }
+
+  [LocalPostgresFact]
+  public async Task No_wallets_means_every_count_is_zero()
+  {
+    await Seed();
+    var o = await Overview();
+    (o.Customers.WalletCount, o.Customers.UsableWallets, o.Customers.AnyMoneyWallets, o.Excluded.AnyMoneyWallets).Should().Be((0, 0, 0, 0));
+  }
+
+  [LocalPostgresFact]
   public async Task Every_change_writes_one_audit_row_and_refusals_write_none()
   {
     var u = await Seed(("a", 1m, 0m, 0m, "a@x.test"), ("b", 2m, 0m, 0m, null));
@@ -215,7 +283,7 @@ public class CashFloatLiveTests(WalletPiecesLivePostgres pg) : IClassFixture<Wal
     var rows = await AdminAuditKit.Rows(read, q => q.Where(x => x.Type.StartsWith("cash_float.")));
     rows.Select(r => (r.Type, r.ActorId, r.UserId, r.Reason)).Should().Equal(
       (AdminAuditTypes.CashFloatExclude, "owner-9", u["a"], "test account"),
-      (AdminAuditTypes.CashFloatInclude, "owner-9", u["a"], "test account"),
+      (AdminAuditTypes.CashFloatInclude, "owner-9", u["a"], null),
       (AdminAuditTypes.CashFloatExclude, "owner-9", u["b"], "n"));
   }
 

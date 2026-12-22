@@ -7,7 +7,13 @@ namespace Domain.CashFloat;
 // Usable + WithdrawReserve is cash a customer can ask back; BookingReserve is cash tied to open bookings.
 public record CashFloatTotals
 {
+  // every wallet row in the group, empty wallets included
   public required int WalletCount { get; init; }
+  // wallets holding a NON-ZERO amount in that part (Any = at least one of the three parts non-zero)
+  public int UsableWallets { get; init; }
+  public int WithdrawingWallets { get; init; }
+  public int InBookingsWallets { get; init; }
+  public int AnyMoneyWallets { get; init; }
   public required decimal Usable { get; init; }
   public required decimal WithdrawReserve { get; init; }
   public required decimal BookingReserve { get; init; }

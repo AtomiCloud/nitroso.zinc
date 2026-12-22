@@ -13,6 +13,11 @@ public record WalletPiecesBackfillRequest
 {
   public bool DryRun { get; init; } = true;
   public Guid[]? WalletIds { get; init; }
+  // A wallet with no pieces that a money operation marked PiecesBroken (with pieces ON, every money
+  // operation on a wallet the replay refused marks it) is skipped ("broken"), unless this is set: then it
+  // is activated like any other wallet (and PiecesBroken cleared) once the replay converts it exactly and
+  // none of its withdrawals is still in flight ("broken-withdrawal-open" otherwise: run it again later).
+  public bool ReactivateBroken { get; init; }
 }
 public record WalletPiecesBackfillWallet(Guid WalletId, string Status, WalletRecord Expected,
   WalletRecord Replayed, int Lots, int Movements, int NullMethodDeposits, IReadOnlyList<ReplayIssue> Issues);
@@ -23,6 +28,14 @@ public record WalletPiecesBackfillReport(bool DryRun, IReadOnlyList<WalletPieces
 // explicitly by an admin; it never runs on startup.
 public class WalletPiecesBackfill(MainDbContext db, Domain.Audit.IAdminAuditLog? audit = null)
 {
+  // Completed, Rejected, Cancel: the withdrawal holds no reserve any more. (A Completed payout that fails
+  // after settlement goes to RequireManualIntervention; its wallet then waits for a human to resolve it.)
+  public static readonly byte[] FinalWithdrawalStatuses =
+  [
+    (byte)Domain.Withdrawal.WithdrawStatus.Completed, (byte)Domain.Withdrawal.WithdrawStatus.Rejected,
+    (byte)Domain.Withdrawal.WithdrawStatus.Cancel,
+  ];
+
   public async Task<Result<WalletPiecesBackfillReport>> Run(WalletPiecesBackfillRequest request, CancellationToken ct = default)
   {
     var query = db.Wallets.AsNoTracking().AsQueryable();
@@ -65,17 +78,34 @@ public class WalletPiecesBackfill(MainDbContext db, Domain.Audit.IAdminAuditLog?
         reports.Add(new(id, existingStatus, expected, actual, existing.Length, 0, nullMethods, existingIssues));
         continue;
       }
+      // Never activated but marked broken: its pieces were never written, so the ledger replay below is its
+      // whole truth, exactly as for a wallet never marked. Writing lots while it stays broken would leave
+      // them stale (broken wallets move money without pieces), so it is skipped unless asked to reactivate;
+      // a withdrawal still in flight waits until it is final.
+      if (wallet.PiecesBroken)
+      {
+        var open = request.ReactivateBroken && (wallet.WithdrawReserve != 0
+          || await db.Withdrawals.AnyAsync(w => w.WalletId == id && !FinalWithdrawalStatuses.Contains(w.Status), ct));
+        if (!request.ReactivateBroken || open)
+        {
+          reports.Add(new(id, open ? "broken-withdrawal-open" : "broken", expected,
+            new WalletRecord { Usable = 0, BookingReserve = 0, WithdrawReserve = 0 }, 0, 0, 0, []));
+          continue;
+        }
+      }
       var loaded = await WalletPiecesReplay.Load(db, id, ct);
       var (replay, ledger, bookings, nullMethodDeposits, metadataIssues) = loaded;
       var valid = WalletPiecesReplay.CanActivate(loaded) && LotEngine.Matches(replay.State, expected);
-      var status = valid ? request.DryRun ? "would-apply" : "applied" : !WalletPiecesReplay.CanActivate(loaded) ? "ambiguous" : "mismatch";
+      var status = !valid ? !WalletPiecesReplay.CanActivate(loaded) ? "ambiguous" : "mismatch"
+        : wallet.PiecesBroken ? request.DryRun ? "would-reactivate" : "reactivated"
+        : request.DryRun ? "would-apply" : "applied";
       reports.Add(new(id, status, expected, replay.State.Balance, replay.State.Lots.Length, replay.Movements.Length, nullMethodDeposits, replay.Issues.AddRange(metadataIssues)));
       if (!valid || request.DryRun) continue;
       // A physical wallet UPDATE is required in addition to the row lock. A
       // RepeatableRead live request that took its snapshot before this bulk
       // commit must get 40001, rather than replaying an invisible set of lots.
       await db.Wallets.Where(w => w.Id == id).ExecuteUpdateAsync(
-        setters => setters.SetProperty(w => w.PiecesVersion, 1), ct);
+        setters => setters.SetProperty(w => w.PiecesVersion, 1).SetProperty(w => w.PiecesBroken, false), ct);
       db.WalletLots.AddRange(replay.State.Lots.Select(l => l.ToData()));
       db.LotMovements.AddRange(replay.Movements.Select(m => m.ToData()));
       var links = replay.Links.ToDictionary(l => l.TransactionId);
@@ -93,7 +123,8 @@ public class WalletPiecesBackfill(MainDbContext db, Domain.Audit.IAdminAuditLog?
       // in the wallet's own transaction
       var recorded = await Domain.Audit.AdminAuditExtensions.RecordOrSkip(audit, new Domain.Audit.AdminAuditEntry
       {
-        Type = Domain.Audit.AdminAuditTypes.WalletPiecesBackfill, Outcome = "applied", WalletId = id, UserId = wallet.UserId,
+        Type = Domain.Audit.AdminAuditTypes.WalletPiecesBackfill, Outcome = wallet.PiecesBroken ? "reactivated" : "applied",
+        WalletId = id, UserId = wallet.UserId,
         Amount = expected.Usable + expected.BookingReserve + expected.WithdrawReserve,
         Details = new Dictionary<string, string?>
         {

@@ -30,7 +30,9 @@ public class PiecesConversionCountCommand(ITestOutputHelper output)
   {
     await using var db = new ReadOnlyDb(ConnectionString(Environment.GetEnvironmentVariable("ZINC_PIECES_COUNT_PG")!, Environment.GetEnvironmentVariable));
     var started = DateTime.UtcNow;
-    var report = await new WalletPiecesConversionCount(db).Run(progress: output.WriteLine);
+    // ZINC_PIECES_COUNT_ALL=1: replay every wallet, those that already have pieces too (both replays)
+    var report = await new WalletPiecesConversionCount(db).Run(progress: output.WriteLine,
+      replayAll: Environment.GetEnvironmentVariable("ZINC_PIECES_COUNT_ALL") == "1");
     var json = JsonSerializer.Serialize(new { report, seconds = (int)(DateTime.UtcNow - started).TotalSeconds },
       new JsonSerializerOptions { WriteIndented = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
     var path = Environment.GetEnvironmentVariable("ZINC_PIECES_COUNT_OUT") ?? "pieces-conversion-count.json";

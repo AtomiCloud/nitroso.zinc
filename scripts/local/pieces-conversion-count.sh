@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# D1: READ-ONLY wallet-pieces conversion count, before vs after the Bookings-table linking.
+# READ-ONLY wallet-pieces conversion count, before vs after a replay change.
 # Counts and money totals only (no ids, names or ledger text). Every read is in a READ ONLY
 # transaction that is rolled back, on a session opened with default_transaction_read_only=on.
 # Point it at a COPY (a Neon branch), never at prod.
@@ -9,6 +9,8 @@
 #     scripts/local/pieces-conversion-count.sh [out.json]
 # or with libpq variables already exported (PGHOST, PGPORT, PGDATABASE, PGUSER, PGPASSWORD):
 #   scripts/local/pieces-conversion-count.sh [out.json]
+# ZINC_PIECES_COUNT_ALL=1 also replays the wallets that already have pieces (compare both replays over every wallet).
+# "before" = the previous release's replay (no twins rule), "after" = this one.
 set -euo pipefail
 if [ -z "${ZINC_PIECES_COUNT_PG:-}" ]; then
   : "${PGHOST:?set ZINC_PIECES_COUNT_PG, or PGHOST/PGDATABASE/PGUSER/PGPASSWORD}" "${PGDATABASE:?}" "${PGUSER:?}" "${PGPASSWORD:?}"
@@ -31,4 +33,7 @@ jq '{wallets: .report.wallets, alreadyHasLots: .report.alreadyHasLots,
   before: {convertible: .report.before.convertible, refused: .report.before.refused},
   after: {convertible: .report.after.convertible, refused: .report.after.refused},
   newlyConvertible: .report.newlyConvertible, newlyRefused: .report.newlyRefused,
-  afterRefusedByReason: .report.after.refusedByReason, refusedShapes: .report.refusedShapes, seconds}' "$ZINC_PIECES_COUNT_OUT"
+  convertibleViaIdentical: .report.convertibleViaIdentical, twinChoiceDiffers: .report.twinChoiceDiffers,
+  newlyConvertibleBroken: .report.newlyConvertibleBroken, newlyConvertibleOpenWithdrawal: .report.newlyConvertibleOpenWithdrawal,
+  afterRefusedByReason: .report.after.refusedByReason, refusedShapes: .report.refusedShapes,
+  shapesBefore: .report.shapesBefore, seconds}' "$ZINC_PIECES_COUNT_OUT"

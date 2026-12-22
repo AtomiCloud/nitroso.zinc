@@ -58,6 +58,9 @@ public static class DomainServices
     // zinc-managed staff roles (!A174)
     s.AddScoped<IRoleGrantRepository, RoleGrantRepository>().AutoTrace<IRoleGrantRepository>();
 
+    s.AddScoped<Domain.CashFloat.ICashFloatRepository, App.Modules.CashFloat.Data.CashFloatRepository>();
+    s.AddScoped<Domain.CashFloat.IAirwallexBalanceSource, App.Modules.CashFloat.Data.AirwallexBalanceSource>();
+
     s.AddScoped<IPartnerEconomicsRepository, PartnerEconomicsRepository>()
       .AutoTrace<IPartnerEconomicsRepository>();
 

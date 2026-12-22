@@ -433,6 +433,30 @@ namespace App.Migrations
                     b.ToTable("PrioritySettings");
                 });
 
+            modelBuilder.Entity("App.Modules.CashFloat.Data.CashFloatExclusionData", b =>
+                {
+                    b.Property<string>("UserId")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<DateTime>("AddedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("AddedBy")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("Note")
+                        .IsRequired()
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.HasKey("UserId");
+
+                    b.ToTable("CashFloatExclusions");
+                });
+
             modelBuilder.Entity("App.Modules.Common.BackgroundJobRunData", b =>
                 {
                     b.Property<string>("JobKey")

@@ -7,7 +7,7 @@ Singapore calendar month). argon's `/partners/invoices` page shows them as
 the months where a gathered figure is known to be wrong, why, and what was
 decided, so nobody has to rediscover it from the numbers.
 
-## Gross deposits are low for Jun–Dec 2026 (137 card top-ups)
+## Gross deposits are low for Jun–Dec 2026 and two earlier months (137 card top-ups)
 
 **Decision: leave it.** Owner ruling `!A344`, 22 Dec 2026. The rows are not
 repaired and the query is not changed. This section is the record of that.
@@ -98,11 +98,25 @@ token is the repair the owner declined.
 ### If the decision changes
 
 Applying that resync (`scope: "credited"`, `dryRun: false` plus the confirm
-token) is the repair. It sets each row back to `SUCCEEDED` with its captured
-amount (`PaymentRepository.RestoreSucceeded`). Then re-gather the month, delete
-this section, and delete the months from the table in argon
-(`src/routes/partners/invoices/known-gaps.ts`), which shows a notice for each
-month listed here.
+token) is the repair. It sets a row back to `SUCCEEDED` with its captured
+amount (`PaymentRepository.RestoreSucceeded`), but only when Airwallex shows
+exactly one paid attempt with that amount (`PaymentSync.RestoreEvidence`). A
+row that fails that check, or that Airwallex no longer knows, is not written.
+It stays in the report with `needsHumanLook` and a reason, so an apply can end
+with rows still wrong.
+
+Do not remove a note because the repair was run. Remove it per month, only
+when that month has no rows left:
+
+1. Run the resync again in report-only mode and check that no row is listed.
+2. Check that `GET api/v1/Admin/payments/resync/credited/count` returns `0`.
+   Anything else means at least one row is still unresolved.
+3. Run the SQL above. If a month still has rows, keep its note and record how
+   they will be followed up.
+
+Then re-gather the month, delete this section, and delete the months from the
+table in argon (`src/routes/partners/invoices/known-gaps.ts`), which shows a
+note for each month listed here.
 
 ## Other caveats
 

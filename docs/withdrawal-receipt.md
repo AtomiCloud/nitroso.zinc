@@ -30,8 +30,11 @@ number is stable: `WR-{completion day, SGT}-{first 12 hex of the withdrawal id}`
 
 * Header: issuer, receipt number, completed / returned date, requested date, withdrawal id.
 * One block per leg:
-  * **card refund**: `Visa •••• 4242` (phone-wallet payments read `Mastercard via Google Pay` and never show the
-    device token's last 4, same rule as the customer page and the emails), amount, refund settled date, **`Bank reference (ARN)`**, Airwallex refund id;
+  * **card refund**: `Visa •••• 4242` (a Google Pay payment reads `Mastercard via Google Pay` and never shows the
+    device token's last 4, same rule as the customer page and the emails). KNOWN GAP: Apple Pay is stored as Method
+    `card` (PaymentMethods.Normalise), so zinc cannot tell it from a plain card and an Apple Pay payment prints the
+    device token's last 4 like a card does, here and everywhere else in the app. Amount, refund settled date,
+    **`Bank reference (ARN)`**, Airwallex refund id;
   * **PayNow payout**: masked payee (`Jane A. T.`), mobile `•••• 4567`, amount, paid date, Airwallex transfer id, request id, bank reference;
     a payout made by hand says "Sent by our team" and invents no transfer id;
   * **returned to wallet**: a card refund the card refused (classic: Rejected / Cancelled withdrawal with every refund failed;

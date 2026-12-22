@@ -1,3 +1,10 @@
+## [1.106.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.106.0...v1.106.1) (2026-12-22)
+
+
+### 🐛 Bug Fixes 🐛
+
+* **wallets:** convert refused wallets whose twins hold identical pieces ([811c084](https://github.com/AtomiCloud/nitroso.zinc/commit/811c084310f611bd4c53cbdb91eb2f4cd83a54e2))
+
 ## [1.106.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.105.2...v1.106.0) (2026-12-22)
 
 

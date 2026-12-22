@@ -534,3 +534,7 @@ public record BookingKtmbCheckResultReq(
   Guid? ClaimedByBookingId,
   string? Error
 );
+
+// GET Booking/availability: the wind-down kill switch (Booking:NewBookingsEnabled).
+// false = POST Booking/{userId}/purchase answers 409 bookings_disabled for customers.
+public record BookingAvailabilityRes(bool NewBookingsEnabled);

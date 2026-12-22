@@ -24,6 +24,14 @@ public class PaymentOption
   [Range(0.01, 999.99)]
   public decimal? MinDepositAmountPayNow { get; set; }
 
+  // BunnyBooker wind-down kill switch (Payment:DepositsEnabled). Default true: nothing changes
+  // until radon sets it to false. When false, POST Payment/{walletId} (the only way to start a
+  // top-up: card, Google Pay, Apple Pay and PayNow all go through it) answers 409
+  // deposits_disabled. Payments started earlier still complete: webhook, sync, reconcile and
+  // auto-credit never read this. Withdrawals and admin routes are untouched.
+  // Exposed to clients by GET Payment/limits (depositsEnabled).
+  public bool DepositsEnabled { get; set; } = true;
+
   public decimal CardMinimum() => this.MinDepositAmountCard ?? this.MinDepositAmount;
 
   public decimal PayNowMinimum() => this.MinDepositAmountPayNow ?? this.MinDepositAmount;

@@ -222,6 +222,12 @@ Payment:
     BaseAddress: https://api.airwallex.com
   # smallest top-up a customer can create (SGD); staging lowers it in radon values.<landscape>.yaml
   MinDepositAmount: 5.00
+  # pause switch: false refuses every NEW top-up (409 deposits_disabled); earlier payments still credit
+  DepositsEnabled: true
+
+Booking:
+  # pause switch: false refuses every NEW customer booking (409 bookings_disabled); cancel, refund, tin and admin keep working
+  NewBookingsEnabled: true
 
 Terminator:
   QueueName: terminator

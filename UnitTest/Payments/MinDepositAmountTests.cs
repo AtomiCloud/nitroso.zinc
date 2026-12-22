@@ -64,8 +64,8 @@ public class MinDepositAmountTests
   public void GET_limits_answers_the_same_minimum_the_validator_enforces(double min)
   {
     var controller = new PaymentController(null!, null!, new SearchPaymentQueryValidator(), Validator((decimal)min), null!, null!);
-    var res = controller.Limits().Result.Should().BeOfType<OkObjectResult>().Subject.Value.Should().BeOfType<PaymentLimitsRes>().Subject;
-    res.Should().Be(new PaymentLimitsRes((decimal)min, "SGD", (decimal)min, (decimal)min));
+    var res = controller.Limits(new PauseSwitchTests.Snap<PaymentOption>(new PaymentOption())).Result.Should().BeOfType<OkObjectResult>().Subject.Value.Should().BeOfType<PaymentLimitsRes>().Subject;
+    res.Should().Be(new PaymentLimitsRes((decimal)min, "SGD", (decimal)min, (decimal)min, true));
   }
 
   [Fact]
@@ -74,8 +74,8 @@ public class MinDepositAmountTests
     var options = new PaymentOption { MinDepositAmount = 1m, MinDepositAmountCard = 5m, MinDepositAmountPayNow = 1m };
     var validator = new CreatePaymentReqValidator(Options.Create(options));
     var controller = new PaymentController(null!, null!, new SearchPaymentQueryValidator(), validator, null!, null!);
-    var res = ((OkObjectResult)controller.Limits().Result!).Value;
-    res.Should().Be(new PaymentLimitsRes(1m, "SGD", 5m, 1m));
+    var res = ((OkObjectResult)controller.Limits(new PauseSwitchTests.Snap<PaymentOption>(new PaymentOption())).Result!).Value;
+    res.Should().Be(new PaymentLimitsRes(1m, "SGD", 5m, 1m, true));
     // Accepted limitation: the hosted method is chosen later in the browser.
     validator.Validate(new CreatePaymentReq(1m, "SGD")).IsValid.Should().BeTrue();
     validator.Validate(new CreatePaymentReq(0.99m, "SGD")).IsValid.Should().BeFalse();

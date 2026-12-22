@@ -5,7 +5,8 @@ Three read-only additions for the admin page. None of them changes what Approve 
 ## 1. Approve audit: `details.legDetail`
 
 `withdrawal.approve` of a pieces withdrawal (`GET admin/audit`, see `admin-audit-trail.md`) has two parallel strings
-in `details`, one entry per leg sent, in leg order, joined by `;`:
+in `details`, one entry per leg selected for this approval (redrive legs included), in leg order, joined by `;`. They are written before the
+gateway is called and do not record the gateway outcome (a leg can still be skipped or refused):
 
 - `legs` (unchanged): `legId:legNo:rail:gross:net:attempt`
 - `legDetail`: `legNo|rail|cardBrand|paymentId|topUpAt|gross|fee|net`

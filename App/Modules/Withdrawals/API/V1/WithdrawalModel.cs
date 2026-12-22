@@ -223,7 +223,7 @@ public record RefundReconciliationApplyRes(
 
 // POST Withdrawal/settings: replace the withdrawal method policy and the tin
 // sweep switch. PayNowMode: "Enabled" | "Disabled" | "FallbackOnly" (PayNow
-// accepted only when the refundable pool cannot cover the amount).
+// accepted only up to the money the card refunds cannot take: LegacyPayNowRoom).
 public record SetWithdrawalSettingsReq(
   bool CardRefundEnabled,
   string PayNowMode,

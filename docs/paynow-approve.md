@@ -10,7 +10,25 @@ Both existing /api/v1/Withdrawal and /api/v1/withdrawals routes are accepted.
 Approve accepts an optional JSON body { "payeeName": "Jane Tan" }. PayNow needs a
 stored or provided legal name (2–140 characters); missing names return a 400
 payee_name_required problem, invalid names payee_name_invalid. Card refunds
-ignore the name. Existing withdrawals can be approved in FallbackOnly mode.
+ignore the name. In FallbackOnly mode a classic (legacy) PayNow withdrawal is re-checked when it is first approved: it must still
+fit the money the cards cannot take (see below), or Approve answers 400 `invalid_withdrawal_operation` and nothing is sent. The
+money stays reserved and the withdrawal stays Pending (reject it to release the reserve). A re-drive is not re-checked.
+
+## FallbackOnly rule (classic PayNow)
+
+A classic PayNow withdrawal may take only money the cards cannot take:
+
+```text
+cardCapacity = max(0, card pool - open card refunds without a plan) + recent top-ups with no / unknown method
+room         = max(0, usable money that is not promotional credit - cardCapacity)      amount <= room
+```
+
+- card pool: card / Google Pay / Apple Pay top-ups inside the 180 day window, minus refunds (`insufficient_refundable_pool` rules).
+- open card refunds: the net of Pending / Processing card refunds that have no fragments yet (their amount already left the usable
+  money but does not shrink the pool until approved).
+- recent unknown: top-ups with no or an unrecognised method younger than the card rail (180 - 3 days) may be card money, like the
+  pieces engine (`WithdrawalQuoter`). Older ones, and PayNow top-ups, are PayNow-able.
+- Enabled and Disabled are unchanged. Money a card already refused stays PayNow-able (it is not in the pool).
 
 Principal responses add payeeName and payoutReceipt { key, url }. The signed PDF
 URL lasts one hour. The payout adds attempt, transferId, gatewayStatus,

@@ -273,9 +273,9 @@ public class WithdrawalService(
 
   // Method policy for NEW withdrawals, from the admin-configured settings
   // (defaults when never configured): CardRefund requires the rail to be
-  // enabled; PayNow is accepted when Enabled, or under FallbackOnly only
-  // when the refundable pool cannot cover the requested amount (the pool is
-  // computed once, only when FallbackOnly makes it relevant). Rejections are
+  // enabled; PayNow is accepted when Enabled, or under FallbackOnly only up
+  // to the money the card rail cannot take (LegacyPayNowRoom: computed only when
+  // FallbackOnly makes it relevant). Rejections are
   // distinguishable invalid-operation errors so the UI can explain why.
   // Returns how much of a PayNow withdrawal the card-refusal allowance
   // carries (0 for card refunds): any PayNow withdrawal uses the allowance
@@ -324,23 +324,113 @@ public class WithdrawalService(
         // allowance; no other card money is unlocked by it
         if (record.Amount <= allowance)
           return share;
-        var poolR = await this.ComputePool(w.Principal.Id, refundWindowDays);
-        if (poolR.IsFailure())
-          return poolR.FailureOrDefault();
-        var pool = poolR.SuccessOrDefault().Sum(x => x.Refundable);
-        // the pool no longer holds the refused money, so it is compared with
-        // the part of the request the allowance does NOT carry: other card
-        // money is PayNow-able only when the card rail cannot cover it
-        if (pool < record.Amount - allowance)
+        var fundingR = await repo.LegacyFunding(w.Principal.Id, null);
+        if (fundingR.IsFailure())
+          return fundingR.FailureOrDefault();
+        var roomR = await this.PayNowRoom(w.Principal.Id, LegacyPromoRule.MaxNewReserve(fundingR.SuccessOrDefault()!), refundWindowDays);
+        if (roomR.IsFailure())
+          return roomR.FailureOrDefault();
+        var room = roomR.SuccessOrDefault();
+        // PayNow may carry only the money the cards cannot take (refused money is part of that room: the pool
+        // no longer holds it); no other card money is unlocked by a small non-card top-up
+        if (LegacyPayNowRoom.Fits(record.Amount, room.Room))
           return share;
         return new InvalidWithdrawalOperationException(
           allowance > 0m
-            ? $"A card refund can cover this amount (refundable pool SGD {pool:0.00}) — PayNow is available for up to SGD {Math.Floor(allowance * 100) / 100:0.00} (card refunds that could not be completed), or as a fallback when card refunds cannot cover the withdrawal"
-            : $"A card refund can cover this amount (refundable pool SGD {pool:0.00}) — PayNow is available only as a fallback when card refunds cannot cover the withdrawal",
+            ? $"PayNow can carry up to SGD {Math.Floor(room.Room * 100) / 100:0.00} of this wallet (money card refunds cannot take: card refunds can still take SGD {room.CardCapacity:0.00}), or the SGD {Math.Floor(allowance * 100) / 100:0.00} of card refunds that could not be completed — use a card refund for the rest"
+            : $"PayNow can carry up to SGD {Math.Floor(room.Room * 100) / 100:0.00} of this wallet (money card refunds cannot take: card refunds can still take SGD {room.CardCapacity:0.00}) — PayNow is available only as a fallback when card refunds cannot cover the withdrawal",
           WithdrawStatus.Pending,
           WithdrawalOperations.Create
         );
     }
+  }
+
+  // What a classic PayNow withdrawal may take under FallbackOnly (see LegacyPayNowRoom for the arithmetic).
+  private record PayNowRoomInfo(decimal Room, decimal CardCapacity);
+
+  private async Task<Result<PayNowRoomInfo>> PayNowRoom(Guid walletId, decimal cashUsable, int refundWindowDays)
+  {
+    var now = DateTime.UtcNow;
+    var paymentsR = await refundRepo.ListFundingPayments(walletId, now.AddDays(-refundWindowDays));
+    if (paymentsR.IsFailure())
+      return paymentsR.FailureOrDefault();
+    var payments = paymentsR.SuccessOrDefault();
+    var poolR = await this.ComputePool(walletId, refundWindowDays, default, payments);
+    if (poolR.IsFailure())
+      return poolR.FailureOrDefault();
+    var pool = poolR.SuccessOrDefault().Sum(x => x.Refundable);
+
+    // young unknown money (no / unrecognised method): may be card money, so it is not PayNow-able yet
+    var cardWindow = new Pieces.PieceSettings
+    {
+      CardRefundMaxAgeDays = piecesConfig?.CardRefundMaxAgeDays ?? new Pieces.PieceSettings().CardRefundMaxAgeDays,
+      CardRefundSafetyDays = piecesConfig?.CardRefundSafetyDays ?? new Pieces.PieceSettings().CardRefundSafetyDays,
+    }.CardRailWindow;
+    var youngUnknown = payments
+      .Where(p => Pieces.WithdrawalSources.PaymentSourceOf(p.Method) == Pieces.WithdrawalSources.PaymentSourceUnknown
+        && now < p.CreatedAt + cardWindow)
+      .Sum(p => p.CapturedAmount);
+
+    // card refunds still waiting for their plan: their amount already left the usable money, the pool has not shrunk yet
+    var candidatesR = await refundRepo.ListCandidatesByWallets([walletId]);
+    if (candidatesR.IsFailure())
+      return candidatesR.FailureOrDefault();
+    var openCardNet = 0m;
+    foreach (var c in candidatesR.SuccessOrDefault().Where(c =>
+               c.Method == WithdrawalMethod.CardRefund && c.Status is WithdrawStatus.Pending or WithdrawStatus.Processing))
+    {
+      decimal fee;
+      if (c.Fee is { } stored)
+        fee = stored;
+      else
+      {
+        var feeR = await feeCalculator.Compute(FeeType.Withdrawal, c.Amount);
+        if (feeR.IsFailure())
+          return feeR.FailureOrDefault();
+        fee = feeR.SuccessOrDefault();
+      }
+      // fragments of this withdrawal are already out of the pool
+      openCardNet += Math.Max(0m, c.Amount - fee - c.AttachedRefundTotal);
+    }
+
+    var capacity = LegacyPayNowRoom.CardCapacity(pool, openCardNet, youngUnknown);
+    return new PayNowRoomInfo(LegacyPayNowRoom.Room(cashUsable, capacity), capacity);
+  }
+
+  // Approve of a classic PayNow withdrawal (first send only; a re-drive resends an approved payout): under
+  // FallbackOnly the rule of create must still hold, or nothing is claimed or sent. The money stays reserved and the
+  // withdrawal stays Pending, so an admin can reject it (releasing the reserve) or reconsider once the card refunds
+  // ahead of it are done. Enabled / Disabled are not looked at here (unchanged).
+  private async Task<Result<bool>> GuardLegacyPayNowApprove(Guid id, int refundWindowDays)
+  {
+    var read = await repo.Get(id, null).NullToError(id.ToString());
+    if (read.IsFailure())
+      return read.FailureOrDefault();
+    var w = read.SuccessOrDefault()!;
+    var p = w.Principal;
+    if (p.Flow != WithdrawalFlow.Legacy || p.Record.Method != WithdrawalMethod.PayNow || p.Status.Status != WithdrawStatus.Pending)
+      return true;
+    var settingsR = await settingsRepo.GetCurrent();
+    if (settingsR.IsFailure())
+      return settingsR.FailureOrDefault();
+    if ((settingsR.SuccessOrDefault()?.Record ?? WithdrawalSettingsRecord.Default).PayNowMode != PayNowMode.FallbackOnly)
+      return true;
+    var fundingR = await repo.LegacyFunding(w.Wallet.Id, id);
+    if (fundingR.IsFailure())
+      return fundingR.FailureOrDefault();
+    // the withdrawal's own reserve is out of the usable money: add it back, as at create
+    var cash = LegacyPromoRule.MaxNewReserve(fundingR.SuccessOrDefault()!) + p.Record.Amount;
+    var roomR = await this.PayNowRoom(w.Wallet.Id, cash, refundWindowDays);
+    if (roomR.IsFailure())
+      return roomR.FailureOrDefault();
+    var room = roomR.SuccessOrDefault();
+    if (LegacyPayNowRoom.Fits(p.Record.Amount, room.Room))
+      return true;
+    return new InvalidWithdrawalOperationException(
+      $"PayNow can no longer carry this amount: only SGD {Math.Floor(room.Room * 100) / 100:0.00} of this wallet is money card refunds cannot take (card refunds can still take SGD {room.CardCapacity:0.00}). The money stays reserved; reject the withdrawal to release it",
+      p.Status.Status,
+      WithdrawalOperations.Approve
+    );
   }
 
   // The wallet's refundable pool: captured Airwallex CARD payments (card / Google Pay /
@@ -354,11 +444,14 @@ public class WithdrawalService(
   // fails rather than falling back to zinc's partial view — planning against
   // a number that ignores hand-issued refunds is how a withdrawal ends up
   // carving a refund the gateway can never create.
-  private Task<Result<List<RefundablePayment>>> ComputePool(Guid walletId, int refundWindowDays, CancellationToken ct = default)
+  // `listed`: the window's payments when the caller already read them (one read serves the pool and the PayNow room)
+  private Task<Result<List<RefundablePayment>>> ComputePool(
+    Guid walletId, int refundWindowDays, CancellationToken ct = default, List<FundingPayment>? listed = null)
   {
     var since = DateTime.UtcNow.AddDays(-refundWindowDays);
-    return refundRepo
-      .ListFundingPayments(walletId, since)
+    return (listed != null
+        ? Task.FromResult<Result<List<FundingPayment>>>(listed)
+        : refundRepo.ListFundingPayments(walletId, since))
       // card payments only (WithdrawalSources.IsCardRefundable): PayNow and no-method payments are not
       // refundable to a card, so they are neither planned nor counted in the pool
       .Then(all => all.Where(p => Pieces.WithdrawalSources.IsCardRefundable(p.Method)).ToList(), Errors.MapNone)
@@ -727,6 +820,10 @@ public class WithdrawalService(
     bool redrive;
     await using (var held = await this.SendLock(id))
     {
+      // a classic PayNow withdrawal is approved only while it is still money the cards cannot take (FallbackOnly)
+      var stillNonCard = await this.GuardLegacyPayNowApprove(id, refundWindowDays);
+      if (stillNonCard.IsFailure())
+        return stillNonCard.FailureOrDefault();
       claim = await transactionManager.Start(
         () =>
           repo.Get(id, null)

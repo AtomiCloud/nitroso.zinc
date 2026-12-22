@@ -56,7 +56,7 @@ public class WithdrawalEmailRetrier(
     var key = row.Key;
     if (!WithdrawalEmailRetryPolicy.Retries(key.Kind))
     {
-      await store.Close(key, WithdrawalEmailDeliveryState.Dropped, "never_retried_kind");
+      await store.Close(key, WithdrawalEmailDeliveryState.Dropped, "never_retried_kind", row.UpdatedAt);
       return "dropped";
     }
     Withdrawal? w;
@@ -72,7 +72,7 @@ public class WithdrawalEmailRetrier(
     var gone = w == null ? "withdrawal_missing" : WithdrawalEmailOwed.NotOwedReason(key, w);
     if (gone != null)
     {
-      await store.Close(key, WithdrawalEmailDeliveryState.Dropped, gone);
+      await store.Close(key, WithdrawalEmailDeliveryState.Dropped, gone, row.UpdatedAt);
       logger.LogWarning("Withdrawal money email {Kind} for {WithdrawalId} leg {LegId} is no longer owed ({Reason}); not sent, retries stopped",
         key.Kind, key.WithdrawalId, key.LegId, gone);
       return "dropped";
@@ -80,7 +80,7 @@ public class WithdrawalEmailRetrier(
     // somebody (an old pod, an admin retry, a webhook) delivered it meanwhile
     if (await store.IsClaimed(key))
     {
-      await store.Close(key, WithdrawalEmailDeliveryState.Sent, "claimed_elsewhere");
+      await store.Close(key, WithdrawalEmailDeliveryState.Sent, "claimed_elsewhere", row.UpdatedAt);
       logger.LogInformation("Withdrawal money email {Kind} for {WithdrawalId} leg {LegId} was claimed by another path; retries stopped",
         key.Kind, key.WithdrawalId, key.LegId);
       return "claimed_elsewhere";

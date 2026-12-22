@@ -39,7 +39,8 @@ public interface IWithdrawalEmailDeliveryStore
   // Sending rows older than `olderThan`: the pod that claimed them died (or lost its answer) -> Uncertain + audit
   Task<IReadOnlyList<WithdrawalEmailKey>> FlagStale(DateTime olderThan, int limit);
   // close a Retry row: Sent (somebody else delivered it) or Dropped (no longer owed); `reason` is a short code
-  Task<bool> Close(WithdrawalEmailKey key, WithdrawalEmailDeliveryState state, string reason);
+  // `ifUpdatedAt`: only the row exactly as the caller read it (an attempt that moved it since is left alone)
+  Task<bool> Close(WithdrawalEmailKey key, WithdrawalEmailDeliveryState state, string reason, DateTime? ifUpdatedAt = null);
   Task<bool> IsClaimed(WithdrawalEmailKey key);
 }
 
@@ -213,9 +214,16 @@ public class WithdrawalEmailClaimRepository(
 
     if (result == EmailAttemptResult.Uncertain)
     {
-      await this.Rows(key).ExecuteUpdateAsync(s => s.SetProperty(x => x.State, nameof(WithdrawalEmailDeliveryState.Uncertain))
-        .SetProperty(x => x.LastError, failure).SetProperty(x => x.UpdatedAt, now).SetProperty(x => x.FlaggedAt, now)
-        .SetProperty(x => x.NextAttemptAt, (DateTime?)null));
+      // the ownership is part of the write itself: a row somebody else moved since the read is left alone
+      var flaggedRows = await this.Rows(key).Where(x => x.State == nameof(WithdrawalEmailDeliveryState.Sending) && x.ClaimedAt == claimedAt)
+        .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, nameof(WithdrawalEmailDeliveryState.Uncertain))
+          .SetProperty(x => x.LastError, failure).SetProperty(x => x.UpdatedAt, now).SetProperty(x => x.FlaggedAt, now)
+          .SetProperty(x => x.NextAttemptAt, (DateTime?)null));
+      if (flaggedRows != 1)
+      {
+        if (tx != null) await tx.RollbackAsync();
+        return null;
+      }
       await this.Flag(key, AdminAuditTypes.WithdrawalEmailUncertain, "uncertain", row!.Attempts, row.FirstFailedAt, failure);
       if (tx != null) await tx.CommitAsync();
       logger?.LogError("Withdrawal money email {Kind} for {WithdrawalId} leg {LegId}: the send's outcome is UNKNOWN ({Error}); the claim is kept and nothing is resent: a human must check",
@@ -223,8 +231,7 @@ public class WithdrawalEmailClaimRepository(
       return new EmailSettled(WithdrawalEmailDeliveryState.Uncertain, row.Attempts, null);
     }
 
-    // a definite failure: the claim goes free (only if it is still ours) and the next try is scheduled
-    if (claimedAt is { } mine) await this.Release(key, mine);
+    // a definite failure: the next try is scheduled and the claim goes free (only if it is still ours)
     var attempts = (row?.Attempts ?? 0) + 1;
     var first = row?.FirstFailedAt ?? now;
     var next = WithdrawalEmailRetryPolicy.NextAttempt(key.Kind, attempts, first, now);
@@ -232,13 +239,37 @@ public class WithdrawalEmailClaimRepository(
     var flagged = next == null ? (DateTime?)now : null;
     var leg = key.LegId ?? Guid.Empty;
     var kind = key.Kind.ToString();
-    await db.Database.ExecuteSqlInterpolatedAsync($@"
-      INSERT INTO ""WithdrawalEmailDeliveries"" (""WithdrawalId"", ""Kind"", ""LegId"", ""State"", ""Attempts"", ""ClaimedAt"", ""NextAttemptAt"",
-        ""FirstFailedAt"", ""LastError"", ""CreatedAt"", ""UpdatedAt"", ""FlaggedAt"")
-      VALUES ({key.WithdrawalId}, {kind}, {leg}, {state}, {attempts}, NULL, {next}, {first}, {failure}, {now}, {now}, {flagged})
-      ON CONFLICT (""WithdrawalId"", ""Kind"", ""LegId"")
-      DO UPDATE SET ""State"" = {state}, ""Attempts"" = {attempts}, ""ClaimedAt"" = NULL, ""NextAttemptAt"" = {next},
-        ""FirstFailedAt"" = {first}, ""LastError"" = {failure}, ""UpdatedAt"" = {now}, ""FlaggedAt"" = {flagged}");
+    // The ownership is part of the write itself (not only of the read above): a claimed attempt only moves the Sending row
+    // that still holds ITS claim value; a pre-claim failure only moves the Retry row it read (same UpdatedAt) or creates the
+    // row when there is none. If anything else moved the row since: nothing is written, released, flagged or logged.
+    int written;
+    if (claimedAt != null)
+      written = await this.Rows(key).Where(x => x.State == nameof(WithdrawalEmailDeliveryState.Sending) && x.ClaimedAt == claimedAt)
+        .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, state).SetProperty(x => x.Attempts, attempts)
+          .SetProperty(x => x.ClaimedAt, (DateTime?)null).SetProperty(x => x.NextAttemptAt, next)
+          .SetProperty(x => x.FirstFailedAt, first).SetProperty(x => x.LastError, failure)
+          .SetProperty(x => x.UpdatedAt, now).SetProperty(x => x.FlaggedAt, flagged));
+    else if (row != null)
+    {
+      var before = row.UpdatedAt;
+      written = await this.Rows(key).Where(x => x.State == nameof(WithdrawalEmailDeliveryState.Retry) && x.UpdatedAt == before)
+        .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, state).SetProperty(x => x.Attempts, attempts)
+          .SetProperty(x => x.NextAttemptAt, next).SetProperty(x => x.FirstFailedAt, first).SetProperty(x => x.LastError, failure)
+          .SetProperty(x => x.UpdatedAt, now).SetProperty(x => x.FlaggedAt, flagged));
+    }
+    else
+      written = await db.Database.ExecuteSqlInterpolatedAsync($@"
+        INSERT INTO ""WithdrawalEmailDeliveries"" (""WithdrawalId"", ""Kind"", ""LegId"", ""State"", ""Attempts"", ""ClaimedAt"", ""NextAttemptAt"",
+          ""FirstFailedAt"", ""LastError"", ""CreatedAt"", ""UpdatedAt"", ""FlaggedAt"")
+        VALUES ({key.WithdrawalId}, {kind}, {leg}, {state}, {attempts}, NULL, {next}, {first}, {failure}, {now}, {now}, {flagged})
+        ON CONFLICT (""WithdrawalId"", ""Kind"", ""LegId"") DO NOTHING");
+    if (written != 1)
+    {
+      if (tx != null) await tx.RollbackAsync();
+      return null;
+    }
+    // only now, with the row ours, the claim goes free (and only while it still holds our claim value)
+    if (claimedAt is { } mine) await this.Release(key, mine);
     if (next == null) await this.Flag(key, AdminAuditTypes.WithdrawalEmailGaveUp, "gave_up", attempts, first, failure);
     if (tx != null) await tx.CommitAsync();
     if (next == null)
@@ -313,12 +344,12 @@ public class WithdrawalEmailClaimRepository(
     return flagged;
   }
 
-  public async Task<bool> Close(WithdrawalEmailKey key, WithdrawalEmailDeliveryState state, string reason)
+  public async Task<bool> Close(WithdrawalEmailKey key, WithdrawalEmailDeliveryState state, string reason, DateTime? ifUpdatedAt = null)
   {
     var now = this.Stamp();
     var retry = nameof(WithdrawalEmailDeliveryState.Retry);
     var name = state.ToString();
-    return await this.Rows(key).Where(x => x.State == retry)
+    return await this.Rows(key).Where(x => x.State == retry && (ifUpdatedAt == null || x.UpdatedAt == ifUpdatedAt))
       .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, name).SetProperty(x => x.LastError, reason)
         .SetProperty(x => x.UpdatedAt, now).SetProperty(x => x.NextAttemptAt, (DateTime?)null)) == 1;
   }

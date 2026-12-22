@@ -610,6 +610,99 @@ public class WithdrawalEmailRetryLiveTests(WalletPiecesLivePostgres pg) : IClass
     rig.Mail.Sent.Should().BeEmpty();
   }
 
+  // ------------------------------------------------------------------ CodeRabbit: ownership is part of the write
+
+  private sealed class Interleave(Action fire) : ILoggerFactory
+  {
+    private bool armed = true;
+    private Action fire { get; } = fire;
+    public void AddProvider(ILoggerProvider provider) { }
+    public ILogger CreateLogger(string categoryName) => new Hook(this);
+    public void Dispose() { }
+    private sealed class Hook(Interleave owner) : ILogger
+    {
+      public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+      public bool IsEnabled(LogLevel logLevel) => true;
+      public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+      {
+        // right after Settle READ the delivery row, and before it writes
+        if (owner.armed && formatter(state, exception) is var text && text.Contains("Executed DbCommand") && text.Contains("SELECT")
+            && text.Contains("FROM \"WithdrawalEmailDeliveries\""))
+        {
+          owner.armed = false;
+          owner.fire();
+        }
+      }
+    }
+  }
+
+  [LocalPostgresFact]
+  public async Task A_pre_claim_failure_never_overwrites_a_claim_that_won_between_its_read_and_its_write()
+  {
+    await using var rig = new Rig(pg);
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    rig.Mail.Script.Enqueue(Refused());
+    (await rig.Service().SendWithdrawalCompleted(await rig.Load(id), [CardLeg])).IsFailure().Should().BeTrue();
+    (await rig.Row(id, WithdrawalEmailKind.Completed))!.State.Should().Be("Retry");
+
+    DateTime? winner = null;
+    var hook = new Interleave(() =>
+    {
+      // another pod claims the email exactly now
+      using var other = pg.Context();
+      winner = rig.Repo(other).Claim(id, WithdrawalEmailKind.Completed).GetAwaiter().GetResult();
+    });
+    await using var db = pg.Context(hook);
+    var settled = await rig.Repo(db).Settle(new WithdrawalEmailKey(id, WithdrawalEmailKind.Completed), null, EmailAttemptResult.DefinitelyFailed, "IOException");
+    winner.Should().NotBeNull("the interleaved claim ran");
+    settled.Should().BeNull("the stale pre-claim failure must not write");
+    var row = (await rig.Row(id, WithdrawalEmailKind.Completed))!;
+    (row.State, row.Attempts).Should().Be(("Sending", 1));
+    row.ClaimedAt.Should().BeCloseTo(winner!.Value, TimeSpan.FromMilliseconds(1));
+    (await rig.Withdrawal(id)).PayoutEmailClaimedAt.Should().NotBeNull();
+    (await rig.Audit(id)).Should().BeEmpty();
+  }
+
+  [LocalPostgresFact]
+  public async Task A_definite_failure_never_releases_a_claim_the_sweeper_flagged_between_its_read_and_its_write()
+  {
+    await using var rig = new Rig(pg);
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    var key = new WithdrawalEmailKey(id, WithdrawalEmailKind.Completed);
+    var claim = await rig.Repo().Claim(id, WithdrawalEmailKind.Completed);
+    var hook = new Interleave(() =>
+    {
+      // the sweeper decides this send was interrupted, exactly now
+      using var other = pg.Context();
+      rig.Repo(other).FlagStale(rig.Clock.Now.UtcDateTime.AddHours(1), 10).GetAwaiter().GetResult();
+    });
+    await using var db = pg.Context(hook);
+    (await rig.Repo(db).Settle(key, claim, EmailAttemptResult.DefinitelyFailed, "SmtpException")).Should().BeNull();
+    (await rig.Row(id, WithdrawalEmailKind.Completed))!.State.Should().Be("Uncertain");
+    (await rig.Withdrawal(id)).PayoutEmailClaimedAt.Should().NotBeNull("the claim stays: a human decides");
+    (await rig.Audit(id)).Should().ContainSingle().Which.Type.Should().Be(AdminAuditTypes.WithdrawalEmailUncertain);
+  }
+
+  [LocalPostgresFact]
+  public async Task Closing_a_retry_row_only_acts_on_the_row_exactly_as_it_was_read()
+  {
+    await using var rig = new Rig(pg);
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    var key = new WithdrawalEmailKey(id, WithdrawalEmailKind.Completed);
+    rig.Mail.Script.Enqueue(Refused());
+    (await rig.Service().SendWithdrawalCompleted(await rig.Load(id), [CardLeg])).IsFailure().Should().BeTrue();
+    var snapshot = (await rig.Row(id, WithdrawalEmailKind.Completed))!.UpdatedAt;
+    // another attempt claims, fails definitely and re-schedules: the row is a NEW Retry row
+    rig.Clock.Now = rig.Clock.Now.AddSeconds(5);
+    var claim = await rig.Repo().Claim(id, WithdrawalEmailKind.Completed);
+    await rig.Repo().Settle(key, claim, EmailAttemptResult.DefinitelyFailed, "SmtpException");
+    var moved = (await rig.Row(id, WithdrawalEmailKind.Completed))!;
+    (moved.State, moved.Attempts).Should().Be(("Retry", 2));
+    (await rig.Repo().Close(key, WithdrawalEmailDeliveryState.Sent, "claimed_elsewhere", snapshot)).Should().BeFalse();
+    (await rig.Row(id, WithdrawalEmailKind.Completed))!.State.Should().Be("Retry", "the stale close left the newer retry alone");
+    (await rig.Repo().Close(key, WithdrawalEmailDeliveryState.Dropped, "x", moved.UpdatedAt)).Should().BeTrue();
+  }
+
   // ------------------------------------------------------------------ the claim is only released when it is OURS
 
   [LocalPostgresFact]

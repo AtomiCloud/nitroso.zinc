@@ -105,8 +105,8 @@ public class PiecesTwinsLiveTests(WalletPiecesLivePostgres postgres) : IClassFix
     db.ChangeTracker.Clear();
     (await db.WalletLots.CountAsync()).Should().Be(0);
 
-    // --- the read-only count: the previous replay refuses all five; this one converts four
-    var count = await new WalletPiecesConversionCount(postgres.Context()).Run(pageSize: 2);
+    // --- the read-only count: the replay before the twins rule refuses all five; this one converts four
+    var count = await new WalletPiecesConversionCount(postgres.Context()).Run(pageSize: 2, earlier: ReplayRules.Bookings);
     count.Wallets.Should().Be(5);
     count.Before.Refused.Wallets.Should().Be(5);
     count.After.Convertible.Wallets.Should().Be(4);
@@ -127,7 +127,10 @@ public class PiecesTwinsLiveTests(WalletPiecesLivePostgres postgres) : IClassFix
       .Should().Be(new ShapeOutcome { Refused = Bucket(1, 1, 9), NowConvertible = new() });
     count.RefusedShapes.Keys.Should().Equal($"BookingCancel; {shape}; pieces different");
     // and with every wallet replayed (here: the same, nothing has pieces yet)
-    (await new WalletPiecesConversionCount(postgres.Context()).Run(replayAll: true)).NewlyRefused.Wallets.Should().Be(0);
+    (await new WalletPiecesConversionCount(postgres.Context()).Run(replayAll: true, earlier: ReplayRules.Bookings)).NewlyRefused.Wallets.Should().Be(0);
+    // the proof pass changes none of these (no Bookings rows, so nothing to prove)
+    var twins = await new WalletPiecesConversionCount(postgres.Context()).Run();
+    (twins.Before.Convertible.Wallets, twins.ConvertibleViaProofs.Wallets, twins.AcceptedDiffers.Wallets).Should().Be((4, 0, 0));
 
     // --- the backfill, default: twins activate, broken wallets are skipped and nothing is written for them
     var runner = new WalletPiecesBackfill(db, AdminAuditKit.Log(db, new TestAuditActor()));

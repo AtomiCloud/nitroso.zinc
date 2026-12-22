@@ -28,7 +28,11 @@ public record ReplayIssue(Guid TransactionId, string Reason);
 public record BookingFacts(BookStatus Status, DateTime? FinishedAt, string? Key);
 public record ReplayLink(Guid TransactionId, Guid? BookingId, Guid? ReversesTransactionId);
 public record ReplayReport(LotState State, ImmutableArray<LotMovement> Movements,
-  ImmutableArray<ReplayIssue> Issues, ImmutableArray<ReplayLink> Links, bool Succeeded);
+  ImmutableArray<ReplayIssue> Issues, ImmutableArray<ReplayLink> Links, bool Succeeded)
+{
+  // settled by the proof pass (LedgerReplay.WithProofs), not by the plain replay
+  public bool Proven { get; init; }
+}
 
 public static class LedgerReplay
 {
@@ -39,6 +43,15 @@ public static class LedgerReplay
   public const string OutcomeReason = "Legacy close row linked by its booking's recorded outcome";
   // Twins: see Twin() in Replay. Never starts with "Ambiguous" or "Amount-only", so it does not block activation.
   public const string IdenticalReason = "Identical legacy holdings (same train, amount, booking facts and pieces); FIFO match, lineage not persisted";
+  // The proof pass (LedgerProofs). None of these blocks an activation.
+  public const string FeeProofReason = "Legacy fee refund proven: same passenger, and its booking was closed by the same request";
+  public const string PurchaseProofReason = "Legacy completion proven: every other candidate's purchase started after it";
+  public const string EliminationProofReason = "Legacy close row proven: every other candidate's booking ended in another way, and this one has no Bookings row";
+  public const string RestoredProofReason = "Restored booking proven: the only booking on that train an earlier duplicate refund closed";
+  public static readonly ImmutableArray<string> ProofReasons = [FeeProofReason, PurchaseProofReason, EliminationProofReason, RestoredProofReason];
+  private static readonly TransactionType[] FinalRows = [TransactionType.BookingComplete, TransactionType.BookingRefund,
+    TransactionType.BookingCancel, TransactionType.BookingDuplicate, TransactionType.BookingTerminated];
+  private const string ContradictionReason = "Ambiguous: the ledger contradicts what the bookings record";
   // diagnostic only (never blocks, never persisted): why a legacy close row stayed ambiguous, as counts
   // and enum words, no ids or amounts. The read-only conversion count groups refused wallets by it.
   public const string ShapePrefix = "Shape: ";
@@ -50,14 +63,47 @@ public static class LedgerReplay
     return m.Success ? $"{m.Groups[1].Value}|{m.Groups[2].Value}|{m.Groups[3].Value}" : null;
   }
 
+  // a row the replay could only guess, or a replay that stopped: the wallet stays on the classic form
+  public static bool Refuses(ReplayIssue issue) => issue.Reason.StartsWith("Ambiguous", StringComparison.Ordinal)
+    || issue.Reason.StartsWith("Amount-only", StringComparison.Ordinal);
+  public static bool Refused(ReplayReport report) => !report.Succeeded || report.Issues.Any(Refuses);
+  // the type of the last ledger row of a booking with this status; null while it is still open
+  private static TransactionType? FinalRow(BookStatus status) => status switch
+  {
+    BookStatus.Completed => TransactionType.BookingComplete,
+    BookStatus.Refunded => TransactionType.BookingRefund,
+    BookStatus.Cancelled => TransactionType.BookingCancel,
+    BookStatus.Duplicate => TransactionType.BookingDuplicate,
+    BookStatus.Terminated => TransactionType.BookingTerminated,
+    _ => null,
+  };
+  // money the replay could not attribute and credited as an Unknown piece
+  private static bool Unexplained(ReplayIssue issue) => issue.Reason.EndsWith("credited as Unknown", StringComparison.Ordinal);
+
+  // The proof pass: only where the plain replay REFUSES the wallet, replay it again with LedgerProofs. So no
+  // wallet the plain replay accepts can change, by construction. The second replay counts only when it
+  // explains everything: no row guessed, contradicted or credited as Unknown; otherwise the plain replay's
+  // refusal stands as it was. A wallet with a booking that was moved to another train is left refused: its
+  // rows name two trains. rows: the ledger with only the booking ids the database holds.
+  public static ReplayReport WithProofs(ReplayReport plain, Guid walletId, IReadOnlyList<LedgerRow> rows, IReadOnlyDictionary<Guid, PaymentSource> payments,
+    IReadOnlyDictionary<Guid, BookingFacts> facts, IReadOnlyDictionary<Guid, BookingEvidence> evidence, bool twinsNewestFirst = false)
+  {
+    if (!Refused(plain)) return plain;
+    var proofs = new LedgerProofs(rows, facts, evidence);
+    if (proofs.Moved) return plain;
+    var proven = Replay(walletId, proofs.Rows, payments, facts, twinsNewestFirst: twinsNewestFirst, proofs: proofs);
+    return Refused(proven) || proven.Issues.Any(Unexplained) ? plain : proven with { Proven = true };
+  }
+
   // Callers supply ledger order (CreatedAt, Id for the database backfill).
   // Explicit identities win; legacy descriptions match key + amount, then amount.
   // identicalHoldings: false replays exactly as before the twins rule (the read-only conversion count's
   // "before" column). twinsNewestFirst: verification only (tests and the count): settle twins with the
   // NEWEST candidate instead of the oldest; the persisted result (lots, movements, links) must not change.
+  // proofs: only WithProofs passes them.
   public static ReplayReport Replay(Guid walletId, IEnumerable<LedgerRow> rows, IReadOnlyDictionary<Guid, PaymentSource> payments,
     IReadOnlyDictionary<Guid, BookingFacts>? facts = null, IReadOnlySet<Guid>? inferredBookingRows = null,
-    bool identicalHoldings = true, bool twinsNewestFirst = false)
+    bool identicalHoldings = true, bool twinsNewestFirst = false, LedgerProofs? proofs = null)
   {
     var all = rows.ToArray();
     var state = new LotState(walletId);
@@ -68,6 +114,10 @@ public static class LedgerReplay
     var collected = new List<Open>();
     var priority = new List<Open>();
     var withdrawals = new List<Open>();
+    // proof pass: the bookings a duplicate refund closed, until a "Booking Restored" row puts them back
+    var duplicated = new List<Open>();
+    // proof pass: the last row the replay gave to each booking (null: that row names the booking itself)
+    var lastRow = new Dictionary<Guid, TransactionType?>();
     var withdrawalParts = new Dictionary<Guid, TransactionType>();
     var authoritative = true;
     void Taint(List<Open> list, IEnumerable<Open> affected)
@@ -80,7 +130,9 @@ public static class LedgerReplay
       facts != null && o.Row.BookingId is Guid b && facts.TryGetValue(b, out var f) ? f : null;
     // D1: each booking's OWN final row. A booking's final close row (Complete for Completed, Refund for
     // Refunded, Cancel, Duplicate, Terminated) and its Bookings.CompletedAt are written by one request:
-    // the legacy row of that type, same train and amount, nearest its end time (within the tolerance).
+    // the legacy row of that type, same train and amount, nearest its end time (within the tolerance). The
+    // row is written first, so the proof pass never takes one from after the end time: that is the next
+    // booking's.
     var ownRow = new Dictionary<Guid, Guid>();
     var claims = new Dictionary<Guid, int>();
     if (facts != null)
@@ -89,21 +141,14 @@ public static class LedgerReplay
         .GroupBy(r => r.BookingId!.Value).ToDictionary(g => g.Key, g => g.First());
       foreach (var (booking, f) in facts)
       {
-        TransactionType? type = f.Status switch
-        {
-          BookStatus.Completed => TransactionType.BookingComplete,
-          BookStatus.Refunded => TransactionType.BookingRefund,
-          BookStatus.Cancelled => TransactionType.BookingCancel,
-          BookStatus.Duplicate => TransactionType.BookingDuplicate,
-          BookStatus.Terminated => TransactionType.BookingTerminated,
-          _ => null,
-        };
+        var type = FinalRow(f.Status);
         if (type == null || f.FinishedAt is not DateTime at || !requests.TryGetValue(booking, out var request)) continue;
         var requestKey = KeyOf(request.Description);
         var own = all.Where(r => r.Type == type && r.BookingId == null && r.ReversesTransactionId == null
             && (type == TransactionType.BookingTerminated || r.Amount == request.Amount)
             && KeyOf(r.Description) is string k && (k == requestKey || k == f.Key)
-            && (r.CreatedAt - at).Duration() <= FinishTolerance)
+            && (r.CreatedAt - at).Duration() <= (proofs == null ? FinishTolerance : LedgerProofs.RequestTolerance)
+            && (proofs == null || r.CreatedAt <= at))
           .OrderBy(r => (r.CreatedAt - at).Duration()).FirstOrDefault();
         if (own == null) continue;
         ownRow[booking] = own.Id;
@@ -184,23 +229,38 @@ public static class LedgerReplay
     //   2. the one candidate whose own row this is, or the only one left;
     //   3. several, all on the same train with the same amount, final status and kinds of pieces held:
     //      interchangeable, FIFO.
-    // Anything else returns null and the caller keeps today's refusal. Amounts are equal by construction
-    // and the wallet must still match to the cent afterwards: this only decides labels.
+    // Anything else returns null and the caller keeps today's refusal. The proof pass stops at 2: it never
+    // guesses. Amounts are equal by construction and the wallet must still match to the cent afterwards:
+    // this only decides labels.
     (Open Match, string Reason)? Settle(Open[] candidates, LedgerRow row, BookStatus[] outcomes, BookStatus[] final)
     {
-      if (facts == null || candidates.Length == 0 || candidates.Any(o => FactsOf(o) == null)) return null;
+      if (facts == null || candidates.Length == 0) return null;
+      // Proof pass: a hold whose booking was deleted (2024) stays a candidate, so it is matched only once
+      // every booking the table still knows is ruled out. Not for a duplicate refund: a restored booking
+      // ends in another way afterwards.
+      if (candidates.Any(o => FactsOf(o) == null) && (proofs == null || row.Type == TransactionType.BookingDuplicate)) return null;
       var compatible = candidates.Where(o =>
       {
-        var f = FactsOf(o)!;
+        if (FactsOf(o) is not { } f) return true;
         if (!outcomes.Contains(f.Status)) return false;
         if (final.Contains(f.Status) && f.FinishedAt != null)
           return ownRow.TryGetValue(o.Row.BookingId!.Value, out var own) && own == row.Id;
         return f.FinishedAt is not DateTime at || at >= row.CreatedAt - FinishTolerance;
       }).ToArray();
       if (compatible.Length == 0) return null;
-      var owners = compatible.Where(o => ownRow.TryGetValue(o.Row.BookingId!.Value, out var own) && own == row.Id).ToArray();
+      // Proof pass: a completed booking never enters Buying again, so one whose purchase started after this
+      // completion was written was not closed by it. Only when the one left had started by then.
+      if (proofs != null && row.Type == TransactionType.BookingComplete && compatible.Length > 1)
+      {
+        var started = compatible.Where(o => !proofs.PurchaseStartedAfter(o.Row.BookingId, row.CreatedAt)).ToArray();
+        if (started.Length == 1 && proofs.PurchaseStart(started[0].Row.BookingId) != null) return (started[0], PurchaseProofReason);
+        if (started.Length < 2) return null;
+        compatible = started;
+      }
+      var owners = compatible.Where(o => o.Row.BookingId is Guid b && ownRow.TryGetValue(b, out var own) && own == row.Id).ToArray();
       if (owners.Length == 1 && claims.GetValueOrDefault(row.Id) == 1) return (owners[0], OutcomeReason);
-      if (compatible.Length == 1) return (compatible[0], OutcomeReason);
+      if (compatible.Length == 1) return (compatible[0], FactsOf(compatible[0]) == null ? EliminationProofReason : OutcomeReason);
+      if (proofs != null) return null; // (3) is a guess
       var first = compatible[0];
       var firstFacts = FactsOf(first)!;
       var firstHolding = Holding(first);
@@ -220,6 +280,26 @@ public static class LedgerReplay
         return list.FirstOrDefault(o => o.Row.BookingId == row.BookingId && (!amount || o.Row.Amount == row.Amount));
       var key = KeyOf(row.Description);
       var candidates = list.Where(o => key != null && o.Key == key && (!amount || o.Row.Amount == row.Amount)).ToArray();
+      if (proofs?.ChargeOf(row) is Guid charge)
+      {
+        var charged = candidates.FirstOrDefault(o => o.Id == charge);
+        if (charged == null) issues.Add(new(row.Id, ContradictionReason));
+        else
+        {
+          if (candidates.Length > 1) issues.Add(new(row.Id, FeeProofReason));
+          return charged;
+        }
+      }
+      if (proofs != null && candidates.Length == 1)
+      {
+        // the only hold on the row's train: still refused when what its booking records contradicts the row.
+        // (A duplicate refund may since have been restored; a fee is compared by passenger and booking.)
+        var only = candidates[0];
+        if (proofs.Contradicts(row, only.Row)
+          || (outcomes != null && row.Type != TransactionType.BookingDuplicate && FactsOf(only) != null && Settle(candidates, row, outcomes, final ?? outcomes) == null)
+          || (row.Type == TransactionType.BookingComplete && proofs.PurchaseStartedAfter(only.Row.BookingId, row.CreatedAt)))
+          issues.Add(new(row.Id, ContradictionReason));
+      }
       if (candidates.Length > 1 && outcomes != null && Settle(candidates, row, outcomes, final ?? outcomes) is var (settled, why))
       {
         issues.Add(new(row.Id, why));
@@ -294,6 +374,28 @@ public static class LedgerReplay
           break;
         case TransactionType.BookingRequest:
           var booking = new Open(row, key, row.BookingId ?? row.Id);
+          if (proofs != null && LedgerProofs.RestoredTrain(row) is string train)
+          {
+            // it restores the one booking on its train and price that a duplicate refund closed and that did
+            // not end there. An explicit BookingId must be that kind of booking too.
+            var restorable = duplicated.Where(o => o.Key?.EndsWith(train, StringComparison.Ordinal) == true && o.Row.Amount == row.Amount
+              && (row.BookingId == null || o.Row.BookingId == row.BookingId)
+              && !(FactsOf(o) is { Status: BookStatus.Duplicate, FinishedAt: DateTime ended } && ended <= row.CreatedAt)).ToArray();
+            if (restorable.Length == 1 && restorable[0].LineageKnown)
+            {
+              var restored = restorable[0].Row.BookingId!.Value;
+              booking = new Open(row with { BookingId = restored }, restorable[0].Key, restored);
+              duplicated.Remove(restorable[0]);
+              lastRow.Remove(restored);
+              state = state with { CollectedBookings = state.CollectedBookings.Remove(restored) };
+              issues.Add(new(row.Id, RestoredProofReason));
+              if (row.BookingId == null) links.Add(new(row.Id, restored, null));
+            }
+            else issues.Add(new(row.Id, "Ambiguous restored booking"));
+          }
+          // proof pass: a hold without a readable train is never a candidate, so a later row of its booking
+          // would be given to another hold
+          if (proofs != null && booking.Key == null) issues.Add(new(row.Id, "Ambiguous request without a train"));
           change = LotEngine.BookStart(state, row.Id, booking.Id, row.Amount);
           bookings.Add(booking);
           break;
@@ -323,6 +425,8 @@ public static class LedgerReplay
             change = LotEngine.BookEnd(state, row.Id, matched.Id, complete ? 0 : row.Amount, complete ? row.Amount : 0);
             bookings.Remove(matched);
             if (complete) collected.Add(matched with { SettlementId = row.Id, LineageKnown = matched.LineageKnown && authoritative });
+            if (proofs != null && row.Type == TransactionType.BookingDuplicate && matched.Row.BookingId != null)
+              duplicated.Add(matched with { LineageKnown = matched.LineageKnown && authoritative });
           }
           break;
         case TransactionType.BookingTerminated:
@@ -373,11 +477,14 @@ public static class LedgerReplay
           {
             change = LotEngine.ChargePriorityFee(state, row.Id, row.Id, row.Amount);
             priority.Add(new(row, key, row.Id));
+            // proof pass: a proven charge keeps its booking, so a later live cancel of it finds its fee
+            if (proofs?.Charges.TryGetValue(row.Id, out var prioritized) == true) links.Add(new(row.Id, prioritized, null));
           }
           else
           {
             // a priority fee goes back only with its booking's refund, cancel or duplicate
-            matched = Find(priority, row, outcomes: [BookStatus.Refunded, BookStatus.Cancelled, BookStatus.Duplicate], final: []);
+            // (proof pass: the charge must be proven, or be the only one; its booking's outcome is not enough)
+            matched = Find(priority, row, outcomes: proofs != null ? null : [BookStatus.Refunded, BookStatus.Cancelled, BookStatus.Duplicate], final: []);
             // a charge whose booking was only paired by order (no prioritized time): replay it, but do not
             // persist that guess as lineage (the movements still say which pieces came back)
             if (matched != null && inferredBookingRows?.Contains(matched.Row.Id) == true) authoritative = false;
@@ -444,9 +551,23 @@ public static class LedgerReplay
         withdrawalParts[matched.Id] = row.Type;
       withdrawals.RemoveAll(o => !state.Withdrawals.ContainsKey(o.Id));
       movements.AddRange(applied.Movements);
+      if (matched?.Row.BookingId is Guid closed && FinalRows.Contains(row.Type)) lastRow[closed] = row.BookingId == null ? row.Type : null;
       if (matched != null && authoritative && matched.LineageKnown) links.Add(new(row.Id, matched.Row.BookingId,
         row.Type == TransactionType.BookingComplete ? null : row.ReversesTransactionId ?? matched.Row.Id));
     }
+    // Proof pass, at the end: every booking must have ended the way its status says, with its own last row, or
+    // still hold its money when it is open. This finds a row given to the wrong booking when the right one
+    // was hidden, e.g. an admin's complete-without-collect (Completed, but no ledger row and the money still
+    // held). An open booking that paid a priority fee must also have that charge open under its own name: the
+    // live refund finds it by the booking.
+    if (proofs != null && facts != null)
+      foreach (var (booking, f) in facts)
+      {
+        var final = FinalRow(f.Status);
+        var agrees = lastRow.TryGetValue(booking, out var last) ? last == null || last == final : final == null;
+        var feeOpen = final != null || !proofs.PaidFee(booking) || priority.Any(o => o.Row.BookingId == booking);
+        if (!agrees || !feeOpen) issues.Add(new(proofs.RequestOf(booking), ContradictionReason));
+      }
     return new(state, movements.ToImmutable(), issues.ToImmutable(), links.ToImmutable(), true);
   }
 }

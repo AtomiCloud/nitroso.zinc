@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Globalization;
+using App.Modules.Timings.Data;
 using App.Modules.Transactions.Data;
 using App.StartUp.Database;
 using Domain;
@@ -16,30 +17,31 @@ internal record LoadedPiecesReplay(ReplayReport Replay, TransactionData[] Ledger
 // Everything the replay of one wallet reads, fetched for one wallet (Load) or a page of wallets
 // (the read-only conversion count).
 internal record ReplayBookingRow(Guid WalletId, Guid TransactionId, Guid Id, byte Status, DateTime? CompletedAt, int Direction,
-  DateOnly Date, TimeOnly Time, bool Priority, decimal? PriorityFee, DateTime? PrioritizedAt, DateTime CreatedAt);
+  DateOnly Date, TimeOnly Time, bool Priority, decimal? PriorityFee, DateTime? PrioritizedAt, DateTime CreatedAt, DateTime? LastBuyingAt);
 internal record ReplayPaymentRow(Guid WalletId, Guid Id, string? Method, string ExternalReference);
 internal record ReplayWithdrawalRow(Guid WalletId, Guid Id, decimal Amount, DateTime CreatedAt, byte Status, DateTime? CompletedAt);
 internal record ReplayInputs(Guid WalletId, TransactionData[] Dated, IReadOnlyDictionary<Guid, DateTime> Credits,
   ReplayBookingRow[] Bookings, ReplayPaymentRow[] Payments, ReplayWithdrawalRow[] Withdrawals);
 
+// The replay's rules by release: the Bookings links (#133), the twins rule (#137), the proof pass.
+public enum ReplayRules { Bookings, Twins, Proofs }
+
 internal static class WalletPiecesReplay
 {
   public static bool CanActivate(LoadedPiecesReplay loaded) =>
-    loaded.MetadataIssues.Count == 0 && loaded.Replay.Succeeded
-    && !loaded.Replay.Issues.Any(i => i.Reason.StartsWith("Ambiguous", StringComparison.Ordinal)
-      || i.Reason.StartsWith("Amount-only", StringComparison.Ordinal))
-    && HydrationAgrees(loaded);
+    loaded.MetadataIssues.Count == 0 && !LedgerReplay.Refused(loaded.Replay) && HydrationAgrees(loaded);
 
   // Twins (LedgerReplay.Twin) persist no link, so after activation the live code finds which hold an
   // unlinked close released from the persisted movements alone (LotStateHydrator). A wallet settled by
-  // the twins rule activates only if that read-back gives the same open booking reserves (ids and
+  // the twins rule or by the proof pass (whose "Booking Restored" holds the hydrator reads as a second
+  // start of one booking) activates only if that read-back gives the same open booking reserves (ids and
   // pieces), the same completed bookings (ids only: an unlinked termination is not read back) and the
   // same live-refundable fee charges (those that name their booking) as the replay; otherwise a later
   // live operation on one of them would find the wrong hold. Other wallets are not checked (unchanged).
   public static bool HydrationAgrees(LoadedPiecesReplay loaded)
   {
     var replay = loaded.Replay;
-    if (!replay.Succeeded || !replay.Issues.Any(i => i.Reason == LedgerReplay.IdenticalReason)) return true;
+    if (!replay.Succeeded || !(replay.Proven || replay.Issues.Any(i => i.Reason == LedgerReplay.IdenticalReason))) return true;
     // the ledger as the activation leaves it (WalletPiecesWriter.ApplyLinks / WalletPiecesBackfill), on copies
     var links = replay.Links.ToDictionary(l => l.TransactionId);
     var rows = loaded.Ledger.ToDictionary(t => t.Id, t =>
@@ -77,7 +79,7 @@ internal static class WalletPiecesReplay
       .Select(g => $"{g.Key}:{g.Sum(s => s.Amount).ToString(CultureInfo.InvariantCulture)}"));
     static bool Same(IReadOnlyDictionary<Guid, ImmutableArray<LotSlice>> a, IReadOnlyDictionary<Guid, ImmutableArray<LotSlice>> b) =>
       a.Count == b.Count && a.All(e => b.TryGetValue(e.Key, out var other) && Pieces(e.Value) == Pieces(other));
-    var refundable = loaded.Ledger.Where(t => t.TransactionType == (short)TransactionType.PriorityFee && t.BookingId != null)
+    var refundable = rows.Values.Where(t => t.TransactionType == (short)TransactionType.PriorityFee && t.BookingId != null)
       .Select(t => t.Id).ToHashSet();
     // the engine keeps every ENDED booking in CollectedBookings (a cancelled one with no slices); the
     // hydrator keeps the completed ones. Every hydrated completion must be an ended booking of the replay,
@@ -103,7 +105,7 @@ internal static class WalletPiecesReplay
         .ToDictionaryAsync(c => c.PaymentId, c => c.CreatedAt, ct);
     var bookings = await db.Bookings.AsNoTracking().Where(b => ids.Contains(b.Transaction.WalletId))
       .Select(b => new ReplayBookingRow(b.Transaction.WalletId, b.TransactionId, b.Id, b.Status, b.CompletedAt, b.Direction,
-        b.Date, b.Time, b.Priority, b.PriorityFee, b.PrioritizedAt, b.CreatedAt)).ToArrayAsync(ct);
+        b.Date, b.Time, b.Priority, b.PriorityFee, b.PrioritizedAt, b.CreatedAt, b.LastBuyingAt)).ToArrayAsync(ct);
     var payments = await db.Payments.AsNoTracking().Where(p => ids.Contains(p.WalletId))
       .Select(p => new ReplayPaymentRow(p.WalletId, p.Id, p.Method, p.ExternalReference)).ToArrayAsync(ct);
     var withdrawals = await db.Withdrawals.AsNoTracking().Where(w => ids.Contains(w.WalletId))
@@ -114,17 +116,23 @@ internal static class WalletPiecesReplay
       withdrawals.Where(w => w.WalletId == id).ToArray()));
   }
 
-  // D1: the train key of a booking, built the way the ledger descriptions are (TransactionGenerator), so
-  // it matches a close row's text even when the request row's own text was written in an older format.
+  // The train key of a booking, built the way the ledger descriptions are (TransactionGenerator), so it
+  // matches a close row's text even when the request row's own text was written in an older format.
+  private static string? TrainOfBooking(int direction, DateOnly date, TimeOnly time) =>
+    Enum.GetValues<TrainDirection>().Where(d => d.ToData() == direction).Select(d => $"{d.ToHuman()}|{date.ToHuman()}|{time.ToHuman()}").FirstOrDefault();
+
+  // The plain replay's key (D1), kept exactly as released: it reads the stored direction (1, 2) as the
+  // enum (0, 1), so it names the other direction for 1 and no train for 2, and hardly ever matches a row.
+  // Correcting it here could change how a wallet the plain replay accepts is settled; only the proof pass,
+  // which runs where the plain replay refuses, reads the right train (TrainOfBooking).
   private static string? KeyOfBooking(int direction, DateOnly date, TimeOnly time) =>
     Enum.IsDefined(typeof(TrainDirection), direction)
       ? $"{((TrainDirection)direction).ToHuman()}|{date.ToHuman()}|{time.ToHuman()}" : null;
 
-  // identicalHoldings: false replays exactly as the release before the twins rule (LedgerReplay.Twin);
-  // twinsNewestFirst settles twins with the newest candidate (verification only). Only the read-only
-  // conversion count sets either. Writes the inferred withdrawal identity onto the fetched ledger rows
-  // (the backfill persists it).
-  public static LoadedPiecesReplay Build(ReplayInputs input, bool identicalHoldings = true, bool twinsNewestFirst = false)
+  // rules: replay exactly as an earlier release did; twinsNewestFirst settles twins with the newest
+  // candidate (verification only). Only the read-only conversion count sets either. Writes the inferred
+  // withdrawal identity onto the fetched ledger rows (the backfill persists it).
+  public static LoadedPiecesReplay Build(ReplayInputs input, ReplayRules rules = ReplayRules.Proofs, bool twinsNewestFirst = false)
   {
     var id = input.WalletId;
     var dated = input.Dated;
@@ -182,7 +190,6 @@ internal static class WalletPiecesReplay
     {
       var row = t.ToLedgerRow();
       if (bookings.TryGetValue(t.Id, out var bookingId)) row = row with { BookingId = bookingId };
-      else if (chargeBookings.TryGetValue(t.Id, out var chargeBooking)) row = row with { BookingId = chargeBooking };
       if (row.Type == TransactionType.WithdrawRequest && row.WithdrawalId == null)
       {
         var candidates = withdrawals.Where(w => !usedWithdrawals.Contains(w.Id) && w.Amount == row.Amount
@@ -200,7 +207,13 @@ internal static class WalletPiecesReplay
       t.WithdrawalId = row.WithdrawalId;
       return row;
     }).ToArray();
-    var replay = LedgerReplay.Replay(id, rows, payments, facts, guessedCharges, identicalHoldings, twinsNewestFirst);
+    var paired = rows.Select(r => chargeBookings.TryGetValue(r.Id, out var booking) ? r with { BookingId = booking } : r).ToArray();
+    var replay = LedgerReplay.Replay(id, paired, payments, facts, guessedCharges, rules != ReplayRules.Bookings, twinsNewestFirst);
+    if (rules == ReplayRules.Proofs)
+      replay = LedgerReplay.WithProofs(replay, id, rows, payments,
+        bookingRows.ToDictionary(b => b.Id, b => new BookingFacts((BookStatus)b.Status, b.CompletedAt, TrainOfBooking(b.Direction, b.Date, b.Time))),
+        bookingRows.ToDictionary(b => b.Id, b => new BookingEvidence(b.TransactionId, b.LastBuyingAt, b.PrioritizedAt, b.Priority ? b.PriorityFee : null)),
+        twinsNewestFirst);
     return new(replay, ledger, bookings, nullMethodDeposits, metadataIssues);
   }
 }

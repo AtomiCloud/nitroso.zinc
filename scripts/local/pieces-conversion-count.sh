@@ -10,7 +10,7 @@
 # or with libpq variables already exported (PGHOST, PGPORT, PGDATABASE, PGUSER, PGPASSWORD):
 #   scripts/local/pieces-conversion-count.sh [out.json]
 # ZINC_PIECES_COUNT_ALL=1 also replays the wallets that already have pieces (compare both replays over every wallet).
-# "before" = the previous release's replay (no twins rule), "after" = this one.
+# "before" = the previous release's replay (no proof pass), "after" = this one.
 set -euo pipefail
 if [ -z "${ZINC_PIECES_COUNT_PG:-}" ]; then
   : "${PGHOST:?set ZINC_PIECES_COUNT_PG, or PGHOST/PGDATABASE/PGUSER/PGPASSWORD}" "${PGDATABASE:?}" "${PGUSER:?}" "${PGPASSWORD:?}"
@@ -32,8 +32,9 @@ test -s "$ZINC_PIECES_COUNT_OUT" || {
 jq '{wallets: .report.wallets, alreadyHasLots: .report.alreadyHasLots,
   before: {convertible: .report.before.convertible, refused: .report.before.refused},
   after: {convertible: .report.after.convertible, refused: .report.after.refused},
-  newlyConvertible: .report.newlyConvertible, newlyRefused: .report.newlyRefused,
+  newlyConvertible: .report.newlyConvertible, newlyRefused: .report.newlyRefused, acceptedDiffers: .report.acceptedDiffers,
   convertibleViaIdentical: .report.convertibleViaIdentical, twinChoiceDiffers: .report.twinChoiceDiffers,
+  convertibleViaProofs: .report.convertibleViaProofs, provenBy: .report.provenBy,
   newlyConvertibleBroken: .report.newlyConvertibleBroken, newlyConvertibleOpenWithdrawal: .report.newlyConvertibleOpenWithdrawal,
   afterRefusedByReason: .report.after.refusedByReason, refusedShapes: .report.refusedShapes,
   shapesBefore: .report.shapesBefore, seconds}' "$ZINC_PIECES_COUNT_OUT"

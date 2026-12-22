@@ -97,7 +97,9 @@ public class WithdrawalEmailRetrier(
     }
     // a row that outlived its window (the job was off, or we rolled back) is given up, never sent
     var now = (time ?? TimeProvider.System).GetUtcNow().UtcDateTime;
-    if (row.FirstFailedAt is { } first && now > first + WithdrawalEmailRetryPolicy.Window + WithdrawalEmailRetryPolicy.ExpiryGrace)
+    // a Held row has no failure yet: its window starts where its hold ends (a 2 h outage AT the deadline still sends)
+    var startedAt = row.State == WithdrawalEmailDeliveryState.Held ? row.HoldUntil ?? row.UpdatedAt : row.FirstFailedAt;
+    if (startedAt is { } first && now > first + WithdrawalEmailRetryPolicy.Window + WithdrawalEmailRetryPolicy.ExpiryGrace)
     {
       await store.Flag(row, WithdrawalEmailDeliveryState.GaveUp, "expired");
       return "gave_up";

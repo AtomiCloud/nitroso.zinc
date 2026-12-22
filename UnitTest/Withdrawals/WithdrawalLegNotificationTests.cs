@@ -104,6 +104,34 @@ public class WithdrawalLegNotificationTests
   }
 
   [Fact]
+  public async Task A_failed_refund_paid_by_hand_never_prints_its_arn_and_is_not_waited_for()
+  {
+    var w = Example(); var id = w.Principal.Id;
+    var at = new DateTime(2026, 12, 22, 9, 0, 0, DateTimeKind.Utc);
+    WithdrawalRefundFragment Fragment(RefundFragmentStatus status) => new()
+    {
+      Id = Guid.NewGuid(), WithdrawalId = id, PaymentId = Guid.NewGuid(), PaymentIntentId = "int_x", AirwallexRefundId = "rf_x",
+      AcquirerReferenceNumber = "74FAILED0000000000000001", RequestId = "r", Amount = 10, Status = status, CreatedAt = at, SettledAt = at,
+    };
+    // the refund FAILED (an in-flight event had stored an ARN), then an admin paid the leg by hand: a hand receipt on the leg
+    var byHand = Leg(id, 1, WithdrawalLegRail.Card) with { Receipt = "receipt/1.pdf", Refund = Fragment(RefundFragmentStatus.Failed) };
+    var emails = new Emails();
+    await Adapter(emails).TryNotify(w with { Principal = w.Principal with { Legs = [byHand] } }, new Dictionary<Guid, byte[]>());
+    var sent = emails.Legs!.Single();
+    (sent.PaidByHand, sent.CardArn, sent.SettledAt).Should().Be((true, null, null));
+    // a hand receipt on a leg that also has a settled refund: still a hand payment, never a card ARN
+    var both = Leg(id, 2, WithdrawalLegRail.Card) with { Receipt = "receipt/2.pdf", Refund = Fragment(RefundFragmentStatus.Settled) };
+    var emails2 = new Emails();
+    await Adapter(emails2).TryNotify(w with { Principal = w.Principal with { Legs = [both] } }, new Dictionary<Guid, byte[]>());
+    emails2.Legs!.Single().CardArn.Should().BeNull();
+    // a failed refund with no receipt (returned to the wallet etc.) never shows an ARN either
+    var failed = Leg(id, 3, WithdrawalLegRail.Card) with { Refund = Fragment(RefundFragmentStatus.Failed) };
+    var emails3 = new Emails();
+    await Adapter(emails3).TryNotify(w with { Principal = w.Principal with { Legs = [failed] } }, new Dictionary<Guid, byte[]>());
+    emails3.Legs!.Single().CardArn.Should().BeNull();
+  }
+
+  [Fact]
   public async Task A_card_leg_hands_the_arn_and_settle_time_of_its_refund_to_the_email()
   {
     var w = Example(); var id = w.Principal.Id;

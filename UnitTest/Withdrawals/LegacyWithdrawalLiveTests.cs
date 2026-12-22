@@ -700,6 +700,15 @@ public partial class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres
     row.CardRefundEmailDueAt.Should().NotBeNull();
     (await rig.Books()).Should().Be((0m, 0m));
 
+    // the real select behind the old-style email carries each refund's ARN and settle time (the ARN hold starts at the last settle)
+    var (_, check) = rig.Build();
+    await using (check)
+    {
+      var settled = await new WithdrawalPayoutDeliveryRepository(check).SettledCardRefunds(w.Id, 1);
+      settled.Should().HaveCount(2);
+      settled.Should().OnlyContain(r => r.Arn == "74000000000000000000001" && r.SettledAt != null && r.SettledAt > DateTime.UtcNow.AddMinutes(-5));
+    }
+
     // duplicate deliveries of either settled event, and a second reconcile, send nothing more
     Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-1", RefundId(w.Id, 1, 1), 1, "74000000000000000000001")));
     Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-0", RefundId(w.Id, 1, 0), 1, "74000000000000000000001")));

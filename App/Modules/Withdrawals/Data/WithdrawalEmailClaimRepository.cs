@@ -33,11 +33,12 @@ public interface IWithdrawalEmailClaimRepository
   // The Completed email waits for a card refund ARN (WithdrawalEmailArnHold): nothing is claimed; the delivery row is
   // Held, looked at again at NextAttemptAt and released at `until` at the latest. Never touches a row whose email is
   // being sent or was sent.
-  Task Hold(WithdrawalEmailKey key, DateTime until);
+  // false = nothing was held: the email's claim is already taken (somebody sent it), or its row is Sending / Sent / Uncertain
+  Task<bool> Hold(WithdrawalEmailKey key, DateTime until);
 }
 
 public record WithdrawalEmailDelivery(WithdrawalEmailKey Key, WithdrawalEmailDeliveryState State, int Attempts,
-  DateTime? NextAttemptAt, DateTime? FirstFailedAt, string? LastError, DateTime UpdatedAt);
+  DateTime? NextAttemptAt, DateTime? FirstFailedAt, string? LastError, DateTime UpdatedAt, DateTime? HoldUntil = null);
 
 // What the retry worker needs (reads and closes; the attempts themselves go through IWithdrawalEmailClaimRepository).
 public interface IWithdrawalEmailDeliveryStore
@@ -204,19 +205,24 @@ public class WithdrawalEmailClaimRepository(
     };
   }
 
-  public async Task Hold(WithdrawalEmailKey key, DateTime until)
+  public async Task<bool> Hold(WithdrawalEmailKey key, DateTime until)
   {
     var now = this.Stamp();
     var next = WithdrawalEmailArnHold.NextCheck(now, until);
     var leg = key.LegId ?? Guid.Empty;
     var kind = key.Kind.ToString();
     var held = nameof(WithdrawalEmailDeliveryState.Held);
-    await db.Database.ExecuteSqlInterpolatedAsync($@"
+    // Only while the Completed claim is free: an email somebody already sent (an old pod: claim set, no delivery row) is not
+    // held, and so never turns into a false "needs a human" flag later.
+    var rows = await db.Database.ExecuteSqlInterpolatedAsync($@"
       INSERT INTO ""WithdrawalEmailDeliveries"" (""WithdrawalId"", ""Kind"", ""LegId"", ""State"", ""Attempts"", ""NextAttemptAt"", ""HoldUntil"", ""CreatedAt"", ""UpdatedAt"")
-      VALUES ({key.WithdrawalId}, {kind}, {leg}, {held}, 0, {next}, {until}, {now}, {now})
+      SELECT {key.WithdrawalId}, {kind}, {leg}, {held}, 0, {next}, {until}, {now}, {now}
+      WHERE NOT EXISTS (SELECT 1 FROM ""Withdrawals"" w WHERE w.""Id"" = {key.WithdrawalId} AND w.""PayoutEmailClaimedAt"" IS NOT NULL)
       ON CONFLICT (""WithdrawalId"", ""Kind"", ""LegId"")
       DO UPDATE SET ""State"" = {held}, ""NextAttemptAt"" = {next}, ""HoldUntil"" = {until}, ""UpdatedAt"" = {now}
-      WHERE ""WithdrawalEmailDeliveries"".""State"" IN ('Held', 'Retry', 'GaveUp', 'Dropped')");
+      WHERE ""WithdrawalEmailDeliveries"".""State"" IN ('Held', 'Retry', 'GaveUp', 'Dropped')
+        AND NOT EXISTS (SELECT 1 FROM ""Withdrawals"" w WHERE w.""Id"" = {key.WithdrawalId} AND w.""PayoutEmailClaimedAt"" IS NOT NULL)");
+    return rows > 0;
   }
 
   public async Task<EmailSettled?> Settle(WithdrawalEmailKey key, DateTime? claimedAt, EmailAttemptResult result, string? error)
@@ -416,5 +422,5 @@ public class WithdrawalEmailClaimRepository(
 
   private static WithdrawalEmailDelivery ToDomain(WithdrawalEmailDeliveryData x) => new(
     new WithdrawalEmailKey(x.WithdrawalId, Enum.Parse<WithdrawalEmailKind>(x.Kind), x.LegId == Guid.Empty ? null : x.LegId),
-    Enum.Parse<WithdrawalEmailDeliveryState>(x.State), x.Attempts, x.NextAttemptAt, x.FirstFailedAt, x.LastError, x.UpdatedAt);
+    Enum.Parse<WithdrawalEmailDeliveryState>(x.State), x.Attempts, x.NextAttemptAt, x.FirstFailedAt, x.LastError, x.UpdatedAt, x.HoldUntil);
 }

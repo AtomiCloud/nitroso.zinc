@@ -78,16 +78,20 @@ public static class WithdrawalEmailArnHold
   public static readonly TimeSpan MaxHold = TimeSpan.FromHours(24);
   public static readonly TimeSpan Recheck = TimeSpan.FromMinutes(5);
 
-  private static bool NeedsArn(WithdrawalEmailLeg l) =>
+  // a card refund that SETTLED and has no ARN yet. An amount an admin paid by hand (old style: ManualRemainder; new style: a leg
+  // with a hand receipt, PaidByHand) has no card refund behind it: no ARN will ever come, none is waited for or printed.
+  private static bool IsSettledCardRefund(WithdrawalEmailLeg l) =>
     l.Rail == WithdrawalEmailLegRail.Card && l.Status == WithdrawalEmailLegStatus.Completed && !l.AbsorbedByFee
-    && !l.ManualRemainder && string.IsNullOrWhiteSpace(l.CardArn);
+    && !l.ManualRemainder && !l.PaidByHand;
+
+  public static bool NeedsArn(WithdrawalEmailLeg l) => IsSettledCardRefund(l) && string.IsNullOrWhiteSpace(l.CardArn);
 
   // null = send now. Otherwise the moment the hold ends. `completedAt` stands in for a refund whose settle time is unknown.
   public static DateTime? HoldUntil(IReadOnlyList<WithdrawalEmailLeg> legs, DateTime completedAt, DateTime now)
   {
     if (!legs.Any(NeedsArn)) return null;
     var lastSettle = legs
-      .Where(l => l.Rail == WithdrawalEmailLegRail.Card && l.Status == WithdrawalEmailLegStatus.Completed && !l.AbsorbedByFee && !l.ManualRemainder)
+      .Where(IsSettledCardRefund)
       .Select(l => l.SettledAt ?? completedAt).DefaultIfEmpty(completedAt).Max();
     var until = lastSettle + MaxHold;
     return now < until ? until : null;

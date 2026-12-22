@@ -556,7 +556,7 @@ public class WithdrawalLegEmailTests
     public HashSet<(Guid, WithdrawalEmailKind)> Claimed { get; } = [];
     public List<(WithdrawalEmailKey Key, DateTime? ClaimedAt, EmailAttemptResult Result, string? Error)> Settled { get; } = [];
     public List<(WithdrawalEmailKey Key, DateTime Until)> Held { get; } = [];
-    public Task Hold(WithdrawalEmailKey key, DateTime until) { Held.Add((key, until)); return Task.CompletedTask; }
+    public Task<bool> Hold(WithdrawalEmailKey key, DateTime until) { Held.Add((key, until)); return Task.FromResult(true); }
     public Task<DateTime?> Claim(Guid id, WithdrawalEmailKind kind) => Task.FromResult<DateTime?>(Claimed.Add((id, kind)) ? DateTime.UtcNow : null);
     public Task<DateTime?> ClaimLeg(Guid withdrawalId, Guid legId, WithdrawalEmailKind kind) => Task.FromResult<DateTime?>(Claimed.Add((legId, kind)) ? DateTime.UtcNow : null);
     public Task<EmailSettled?> Settle(WithdrawalEmailKey key, DateTime? claimedAt, EmailAttemptResult result, string? error)

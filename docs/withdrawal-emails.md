@@ -114,9 +114,33 @@ while AFTER the refund settles (the hourly `RefundArnBackfillWorker` fills it in
   (`HoldUntil` = last settle + 24 h, `NextAttemptAt` = look again in 5 minutes), no timer lives in memory. The retry job
   re-reads the withdrawal each time; as soon as every settled card refund has an ARN the email is sent with them;
 - at the latest 24 h after the LAST settle it is sent without the missing ARN;
-- an amount an admin paid by hand has no card and needs none; a completion older than 24 h is never held (history is
+- an amount an admin paid by hand has no card refund behind it and needs no ARN, old style (`ManualRemainder`) and new
+  style (a leg with a hand receipt, `PaidByHand`) alike; it is never waited for, and a FAILED refund's ARN is never printed
+  (only a refund that settled and was not paid by hand shows one); a completion older than 24 h is never held (history is
   sent as before, no row); an opted-out customer is never held (the opt-out check comes first) and a hold whose
-  customer opted out meanwhile is dropped (`opted_out`).
+  customer opted out meanwhile is dropped (`opted_out`);
+- a held row **expires**: past `HoldUntil` + the 3-day window + 1 h grace (the job was off, or we rolled back) it is given up
+  (`GaveUp`, `expired`, audit `withdrawal.email_gave_up`) and never sent, like any other retry row;
+- the email is not held when somebody already sent it (the claim is taken, e.g. by an old pod): no row, no false alert.
 
 Once the claim is taken it is the normal once-only send (definite failure: retry; uncertain: flagged, never resent).
 Migration `AddWithdrawalEmailHold`: one nullable column `HoldUntil` on the new table; old pods ignore the table.
+
+### The switch
+
+`App:EmailRetry:Enabled` stops the retry job, and the job is what releases a held email. So **while it is off nothing is held**:
+the email is sent at once, with the ARN if known, without it otherwise (as before this change). Rows already `Held` when the
+switch is turned off wait; they are sent when it is turned on again, or given up as expired after `HoldUntil` + 3 days.
+
+### After a rollback
+
+Held emails stay **unsent** after a rollback to a version without this change: old pods do not read the table, and after the
+completion there is usually no further trigger (old-style withdrawals email once, at completion; new-style ones only when a
+refund webhook is delivered again). Find them with:
+
+```sql
+SELECT "WithdrawalId", "HoldUntil" FROM "WithdrawalEmailDeliveries" WHERE "State" = 'Held';
+```
+
+and either wait for the roll-forward (the job sends them while they are within `HoldUntil` + 3 days, then gives up) or call
+`payout-receipt` for the withdrawal by hand (the normal once-only claim applies).

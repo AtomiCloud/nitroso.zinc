@@ -16,7 +16,9 @@ public class WithdrawalEmailService(
   IOptionsMonitor<DomainOptions> options,
   IWithdrawalEmailClaimRepository claims,
   ILogger<WithdrawalEmailService>? logger = null,
-  TimeProvider? time = null
+  TimeProvider? time = null,
+  // App:EmailRetry:Enabled = false stops the job that releases a held email, so nothing is held then (it goes out at once)
+  IOptionsMonitor<AppOption>? app = null
 ) : IWithdrawalEmailService
 {
   public const string CompletedTemplate = "withdrawal-completed";
@@ -61,10 +63,13 @@ public class WithdrawalEmailService(
 
       // a settled card refund without its ARN yet: wait (at most 24 h after the last settle), then send without it
       var now = (time ?? TimeProvider.System).GetUtcNow().UtcDateTime;
-      if (WithdrawalEmailArnHold.HoldUntil(legs, withdrawal.Principal.Complete?.CompletedAt ?? now, now) is { } until)
+      var jobOn = app?.CurrentValue.EmailRetry?.Enabled ?? true;
+      if (jobOn && WithdrawalEmailArnHold.HoldUntil(legs, withdrawal.Principal.Complete?.CompletedAt ?? now, now) is { } until)
       {
-        await claims.Hold(new WithdrawalEmailKey(withdrawal.Principal.Id, WithdrawalEmailKind.Completed), until);
-        return EmailSendOutcome.SkippedHeldForArn;
+        // false: somebody already sent it (the claim is taken) or its row is past holding: nothing to hold, nothing to send
+        return await claims.Hold(new WithdrawalEmailKey(withdrawal.Principal.Id, WithdrawalEmailKind.Completed), until)
+          ? EmailSendOutcome.SkippedHeldForArn
+          : EmailSendOutcome.SkippedAlreadySent;
       }
 
       var receipts = legs

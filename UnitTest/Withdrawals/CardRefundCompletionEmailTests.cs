@@ -48,7 +48,7 @@ public class CardRefundCompletionEmailTests
     public Task<bool> SaveReceipt(Guid id, string transferId, string key) => throw new NotImplementedException();
     public Task<DateTime?> ClaimEmail(Guid id, string transferId) => throw new NotImplementedException();
     public Task<EmailSettled?> Settle(WithdrawalEmailKey key, DateTime? claimedAt, EmailAttemptResult result, string? error) => Task.FromResult<EmailSettled?>(null);
-    public Task Hold(WithdrawalEmailKey key, DateTime until) => Task.CompletedTask;
+    public Task<bool> Hold(WithdrawalEmailKey key, DateTime until) => Task.FromResult(true);
     // the real claim: unclaimed, Completed, and (card refund) marked by its own completion
     public Task<DateTime?> Claim(Guid id, WithdrawalEmailKind kind)
     {

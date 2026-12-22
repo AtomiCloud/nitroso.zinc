@@ -828,6 +828,82 @@ public class WithdrawalEmailRetryLiveTests(WalletPiecesLivePostgres pg) : IClass
   }
 
   [LocalPostgresFact]
+  public async Task A_held_row_expires_after_its_hold_plus_the_window_even_if_the_job_was_off_for_weeks()
+  {
+    await using var rig = new Rig(pg) { Arn = null };
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    rig.SettledAt = rig.Clock.Now.UtcDateTime;
+    (await rig.Service().SendWithdrawalCompleted(await rig.Load(id), [WithArn(null, rig.SettledAt)])).SuccessOrDefault().Should().Be(EmailSendOutcome.SkippedHeldForArn);
+    var until = (await rig.Row(id, WithdrawalEmailKind.Completed))!.HoldUntil!.Value;
+    // the job was off (or we rolled back) for 60 days
+    rig.Clock.Now = new DateTimeOffset(until.AddDays(60), TimeSpan.Zero);
+    await rig.Tick();
+    rig.Mail.Sent.Should().BeEmpty("a 60 day old held email is never sent");
+    var row = (await rig.Row(id, WithdrawalEmailKind.Completed))!;
+    (row.State, row.LastError).Should().Be(("GaveUp", "expired"));
+    (await rig.Audit(id)).Should().ContainSingle().Which.Type.Should().Be(AdminAuditTypes.WithdrawalEmailGaveUp);
+    (await rig.Withdrawal(id)).PayoutEmailClaimedAt.Should().BeNull();
+  }
+
+  [LocalPostgresFact]
+  public async Task A_two_hour_outage_at_the_end_of_the_hold_still_sends_the_held_email()
+  {
+    await using var rig = new Rig(pg) { Arn = null };
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    rig.SettledAt = rig.Clock.Now.UtcDateTime;
+    (await rig.Service().SendWithdrawalCompleted(await rig.Load(id), [WithArn(null, rig.SettledAt)])).SuccessOrDefault().Should().Be(EmailSendOutcome.SkippedHeldForArn);
+    var until = (await rig.Row(id, WithdrawalEmailKind.Completed))!.HoldUntil!.Value;
+    rig.Clock.Now = new DateTimeOffset(until.AddHours(2), TimeSpan.Zero);
+    await rig.Tick();
+    rig.Mail.Sent.Should().ContainSingle();
+  }
+
+  [LocalPostgresFact]
+  public async Task A_completed_email_somebody_already_sent_is_not_held_and_never_becomes_a_false_alert()
+  {
+    await using var rig = new Rig(pg) { Arn = null };
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    // an old pod sent it: the claim is set, there is no delivery row
+    await using (var db = pg.Context())
+      await db.Withdrawals.Where(x => x.Id == id).ExecuteUpdateAsync(s => s.SetProperty(x => x.PayoutEmailClaimedAt, DateTime.UtcNow));
+    rig.SettledAt = rig.Clock.Now.UtcDateTime;
+    (await rig.Service().SendWithdrawalCompleted(await rig.Load(id), [WithArn(null, rig.SettledAt)])).SuccessOrDefault().Should().Be(EmailSendOutcome.SkippedAlreadySent);
+    (await rig.Row(id, WithdrawalEmailKind.Completed)).Should().BeNull("nothing is held");
+    rig.Clock.Now = rig.Clock.Now.AddHours(30);
+    await rig.Tick();
+    (await rig.Audit(id)).Should().BeEmpty("no \"needs a human\" alert for an email that was already sent");
+    rig.Mail.Sent.Should().BeEmpty();
+  }
+
+  [LocalPostgresFact]
+  public async Task With_the_retry_job_switched_off_nothing_is_held_the_email_goes_out_at_once()
+  {
+    await using var rig = new Rig(pg) { Arn = null };
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    var off = new Monitor<AppOption>(new AppOption { EmailRetry = new EmailRetryOption { Enabled = false } });
+    var service = new WithdrawalEmailService(rig.Mail, rig.Mail, new Monitor<DomainOptions>(new()), rig.Repo(), NullLogger<WithdrawalEmailService>.Instance, rig.Clock, off);
+    (await service.SendWithdrawalCompleted(await rig.Load(id), [WithArn(null, rig.Clock.Now.UtcDateTime)])).SuccessOrDefault().Should().Be(EmailSendOutcome.Sent);
+    (await rig.Row(id, WithdrawalEmailKind.Completed))!.State.Should().Be("Sent", "no Held row: nobody would release it");
+  }
+
+  [Fact]
+  public void The_hold_starts_at_the_LAST_settle_and_a_hand_paid_leg_is_never_waited_for()
+  {
+    var now = DateTime.UtcNow;
+    var early = CardLeg with { CardArn = null, SettledAt = now.AddHours(-10) };
+    var late = CardLeg with { CardArn = null, SettledAt = now.AddHours(-2) };
+    WithdrawalEmailArnHold.HoldUntil([early, late], now.AddDays(-1), now).Should().Be(late.SettledAt!.Value.AddHours(24), "24 h after the last settle");
+    WithdrawalEmailArnHold.HoldUntil([late, early], now.AddDays(-1), now).Should().Be(late.SettledAt!.Value.AddHours(24));
+    // a refund whose settle time is unknown starts at the completion
+    WithdrawalEmailArnHold.HoldUntil([CardLeg with { CardArn = null, SettledAt = null }], now.AddHours(-1), now).Should().Be(now.AddHours(23));
+    // paid by hand (a new-style leg with a hand receipt): no refund, no ARN, no wait
+    var byHand = CardLeg with { CardArn = null, SettledAt = now.AddHours(-1), PaidByHand = true };
+    WithdrawalEmailArnHold.HoldUntil([byHand], now.AddHours(-1), now).Should().BeNull();
+    // mixed: the hand-paid leg's recent time must not extend the wait of a settled refund
+    WithdrawalEmailArnHold.HoldUntil([early, byHand], now.AddDays(-1), now).Should().Be(early.SettledAt!.Value.AddHours(24));
+  }
+
+  [LocalPostgresFact]
   public async Task A_hold_never_touches_a_row_that_is_sending_sent_or_uncertain()
   {
     await using var rig = new Rig(pg);

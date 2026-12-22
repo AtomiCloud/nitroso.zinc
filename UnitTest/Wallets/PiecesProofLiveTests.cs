@@ -26,7 +26,7 @@ namespace UnitTest.Wallets;
 // LastBuyingAt, PrioritizedAt. Synthetic rows only.
 public class PiecesProofLiveTests(WalletPiecesLivePostgres postgres) : IClassFixture<WalletPiecesLivePostgres>
 {
-  private const string Ann = "ANN TESTER", Ben = "BEN O'TEST";
+  internal const string Ann = "ANN TESTER", Ben = "BEN O'TEST";
 
   internal static async Task Seed(MainDbContext db, LedgerProofTests.Wallet w, bool broken = false)
   {
@@ -223,6 +223,28 @@ public class PiecesProofLiveOperationTests(WalletPiecesLivePostgres postgres) : 
     var run = (await new WalletPiecesBackfill(db).Run(new() { DryRun = false, WalletIds = [w.Ledger.WalletId] })).Get();
     run.Wallets.Single().Status.Should().Be("applied");
     db.ChangeTracker.Clear();
+  }
+
+  [LocalPostgresFact]
+  public async Task A_proven_wallet_whose_row_reads_back_as_a_live_bookings_is_not_activated()
+  {
+    // the safety net (WalletPiecesReplay.HydrationAgrees): a live booking and a later one whose Bookings row is
+    // gone, same train, same top-up, same amount. The proof pass gives the completion to the deleted one (the
+    // live one is still waiting), but there is no booking id to store, so the live hydrator would read it back
+    // as the older, live hold: its next cancel would find no money. Refused instead of activated.
+    await using var db = postgres.Context();
+    var w = new LedgerProofTests.Wallet(815);
+    w.Deposit(20);
+    w.Book(10, LedgerProofTests.Train(Ann));
+    var gone = w.Later(60).Book(10, LedgerProofTests.Train(Ben), deleted: true);
+    w.Later(60).Complete(gone);
+    w.Proven().Proven.Should().BeTrue("the proof pass itself settles it");
+    await Seed(db, w);
+    var run = (await new WalletPiecesBackfill(db).Run(new() { DryRun = false, WalletIds = [w.Ledger.WalletId] })).Get();
+    var wallet = run.Wallets.Single();
+    wallet.Issues.Should().Contain(i => i.Reason == LedgerReplay.EliminationProofReason);
+    wallet.Status.Should().Be("ambiguous");
+    (await db.WalletLots.CountAsync(l => l.WalletId == w.Ledger.WalletId)).Should().Be(0);
   }
 
   [LocalPostgresFact]

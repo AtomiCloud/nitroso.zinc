@@ -130,7 +130,9 @@ public static class LedgerReplay
       facts != null && o.Row.BookingId is Guid b && facts.TryGetValue(b, out var f) ? f : null;
     // D1: each booking's OWN final row. A booking's final close row (Complete for Completed, Refund for
     // Refunded, Cancel, Duplicate, Terminated) and its Bookings.CompletedAt are written by one request:
-    // the legacy row of that type, same train and amount, nearest its end time (within the tolerance).
+    // the legacy row of that type, same train and amount, nearest its end time (within the tolerance). The
+    // row is written first, so the proof pass never takes one from after the end time: that is the next
+    // booking's.
     var ownRow = new Dictionary<Guid, Guid>();
     var claims = new Dictionary<Guid, int>();
     if (facts != null)
@@ -145,7 +147,8 @@ public static class LedgerReplay
         var own = all.Where(r => r.Type == type && r.BookingId == null && r.ReversesTransactionId == null
             && (type == TransactionType.BookingTerminated || r.Amount == request.Amount)
             && KeyOf(r.Description) is string k && (k == requestKey || k == f.Key)
-            && (r.CreatedAt - at).Duration() <= (proofs == null ? FinishTolerance : LedgerProofs.RequestTolerance))
+            && (r.CreatedAt - at).Duration() <= (proofs == null ? FinishTolerance : LedgerProofs.RequestTolerance)
+            && (proofs == null || r.CreatedAt <= at))
           .OrderBy(r => (r.CreatedAt - at).Duration()).FirstOrDefault();
         if (own == null) continue;
         ownRow[booking] = own.Id;
@@ -390,6 +393,9 @@ public static class LedgerReplay
             }
             else issues.Add(new(row.Id, "Ambiguous restored booking"));
           }
+          // proof pass: a hold without a readable train is never a candidate, so a later row of its booking
+          // would be given to another hold
+          if (proofs != null && booking.Key == null) issues.Add(new(row.Id, "Ambiguous request without a train"));
           change = LotEngine.BookStart(state, row.Id, booking.Id, row.Amount);
           bookings.Add(booking);
           break;

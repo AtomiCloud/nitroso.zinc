@@ -543,6 +543,45 @@ public class LedgerProofTests(ITestOutputHelper output)
   }
 
   [Fact]
+  public void A_booking_never_claims_the_completion_written_after_its_own_end_time()
+  {
+    // B's end time lands 0.9 s after its row, and A's row 0.3 s after that: A's row is nearer, but a row is
+    // always written before its booking's end time, so it is not B's
+    var w = new Wallet(779);
+    w.Deposit(10);
+    var a = w.Book(10, Train(Ann));
+    w.Later(5).Deposit(10, "pay_now");
+    var b = w.Book(10, Train(Ben));
+    w.Later(3600).Buy(a);
+    w.Later(1).Buy(b);
+    var first = w.Later(20).Complete(b);
+    b.Finished = first.CreatedAt.AddSeconds(0.9);
+    w.Now = b.Finished.Value;
+    var second = w.Later(0.3).Complete(a);
+    w.Later(86400).Terminate(a);
+    var r = Converts(AndFees(w), LedgerReplay.OutcomeReason);
+    r.Links.Single(l => l.TransactionId == first.Id).BookingId.Should().Be(b.Id);
+    r.Links.Single(l => l.TransactionId == second.Id).BookingId.Should().Be(a.Id);
+  }
+
+  [Fact]
+  public void A_hold_without_a_readable_train_keeps_the_wallet_refused()
+  {
+    // a "Booking Restored" row in other words: nothing says which train its hold is on, so the booking's second
+    // duplicate refund would take the only hold left on the train, a deleted booking's
+    var w = new Wallet(780);
+    w.Deposit(10);
+    var c = w.Book(10, Train(Cat));
+    w.Later(60).Duplicate(c);
+    w.Later(5).Deposit(10, "pay_now");
+    w.Book(10, Train(Ann), deleted: true);
+    var restored = w.Later(3600).Restore(c);
+    w.Ledger.Rows[w.Ledger.Rows.IndexOf(restored)] = restored with { Description = "Your ticket booking is back in the queue." };
+    w.Later(60).Duplicate(c);
+    StaysRefused(AndFees(w));
+  }
+
+  [Fact]
   public void A_row_named_by_hand_is_not_judged_by_its_bookings_status()
   {
     // a completed ticket was refunded once more, out of the money held for a ticket completed by hand: no rule

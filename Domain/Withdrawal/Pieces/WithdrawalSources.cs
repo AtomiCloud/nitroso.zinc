@@ -79,6 +79,24 @@ public static class WithdrawalSources
   public static string? MethodVia(string? method) =>
     method?.Trim().ToLowerInvariant() is { } m && WalletMethods.Contains(m) ? m : null;
 
+  // Read-only label for the admin card-refund preview: is a funding payment a CARD payment (plain card,
+  // Google Pay or Apple Pay over a card)? "card" / "pay_now" / "unknown" (no method stored, or any other
+  // method). Display only: the refund planner does not read it.
+  public const string PaymentSourceCard = "card";
+  public const string PaymentSourcePayNow = "pay_now";
+  public const string PaymentSourceUnknown = "unknown";
+
+  public static string PaymentSourceOf(string? method)
+  {
+    if (MethodVia(method) != null) return PaymentSourceCard;
+    return Domain.Wallet.Lots.PaymentSource.FromMethod(method?.Trim()).Source switch
+    {
+      Domain.Wallet.Lots.LotSource.Card => PaymentSourceCard,
+      Domain.Wallet.Lots.LotSource.PayNow => PaymentSourcePayNow,
+      _ => PaymentSourceUnknown,
+    };
+  }
+
   public const string WalletKeyPrefix = "wallet:";
 
   // "Back to card" (additive, after contract v2.0): ONE choice over the card part of EVERY card

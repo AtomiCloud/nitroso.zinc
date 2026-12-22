@@ -68,7 +68,8 @@ public partial class LegacyWithdrawalLiveTests
     var json = JsonSerializer.SerializeToElement(preview.ToRes(), new JsonSerializerOptions(JsonSerializerDefaults.Web));
     json.EnumerateObject().Select(x => x.Name).Should().Equal("withdrawalId", "gross", "fee", "net", "fragments");
     var fragment = json.GetProperty("fragments")[0];
-    fragment.EnumerateObject().Select(x => x.Name).Should().Equal("paymentId", "paymentRef", "topUpAt", "amount", "card", "via");
+    fragment.EnumerateObject().Select(x => x.Name).Should().Equal("paymentId", "paymentRef", "topUpAt", "amount", "card", "via", "source");
+    fragment.GetProperty("source").GetString().Should().Be("card");
     fragment.GetProperty("card").GetRawText().Should().Be("{\"brand\":\"visa\",\"last4\":\"4242\"}");
     fragment.GetProperty("paymentRef").GetString().Should().Be(preview.Fragments[0].Payment.PaymentId.ToString("N")[..8].ToUpperInvariant());
     fragment.GetProperty("topUpAt").GetString().Should().EndWith("Z");

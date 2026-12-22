@@ -16,13 +16,16 @@ namespace App.Modules.Withdrawals.API.V1;
 // One refund Approve would create: amount goes back to the payment paymentRef (first 8 hex digits of paymentId)
 // made at topUpAt. card is null when zinc has no card stored for the payment. via is "googlepay" / "applepay"
 // for a phone wallet payment (card.last4 is then the device token's, shown to staff like on the legs).
+// source is card (plain card, googlepay, applepay) / pay_now / unknown (no method stored): the legacy refund pool takes any
+// SUCCEEDED Airwallex payment, so a planned "card refund" can sit on a PayNow top-up. Only card is known to be refundable.
 public record CardRefundPreviewFragmentRes(
   Guid PaymentId,
   string PaymentRef,
   DateTime TopUpAt,
   decimal Amount,
   PieceCardRes? Card,
-  string? Via
+  string? Via,
+  string Source
 );
 
 // GET api/v1/admin/withdrawals/{id}/card-refund-preview: gross - fee = net = the sum of the fragments
@@ -48,7 +51,8 @@ public static class CardRefundPreviewMapper
         WithdrawalPiecesMapper.Utc(f.Payment.CreatedAt),
         WithdrawalPiecesMapper.Money(f.Amount),
         f.Payment.CardBrand == null && f.Payment.CardLast4 == null ? null : new PieceCardRes(f.Payment.CardBrand, f.Payment.CardLast4),
-        WithdrawalSources.MethodVia(f.Payment.Method)
+        WithdrawalSources.MethodVia(f.Payment.Method),
+        WithdrawalSources.PaymentSourceOf(f.Payment.Method)
       )).ToArray()
     );
 }

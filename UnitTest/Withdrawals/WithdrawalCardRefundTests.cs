@@ -293,6 +293,33 @@ public class WithdrawalCardRefundTests
 
   // ---- Preview (read-only; the real-Postgres side is CardRefundPreviewLiveTests) ----
 
+  // The legacy pool takes any SUCCEEDED Airwallex payment, so a planned "card refund" can sit on a PayNow top-up:
+  // the preview says which payments are card payments. Display only: the plan itself is unchanged.
+  [Fact]
+  public async Task Preview_labels_each_planned_refund_by_how_its_payment_was_made()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    var h = Make(w);
+    // six payments of 16 = the net of 96, oldest first
+    h.Refunds.FundingPayments =
+    [
+      Payment(16m, 80, "int_paynow") with { Method = "pay_now" },
+      Payment(16m, 70, "int_gpay") with { Method = "googlepay", CardBrand = "visa", CardLast4 = "2267" },
+      Payment(16m, 60, "int_apay") with { Method = "applepay", CardBrand = "visa", CardLast4 = "1111" },
+      Payment(16m, 50, "int_card") with { Method = "card", CardBrand = "visa", CardLast4 = "4242" },
+      Payment(16m, 40, "int_none"),
+      Payment(16m, 30, "int_odd") with { Method = "bank_transfer" },
+    ];
+
+    var preview = (await h.Service.PreviewCardRefund(w.Principal.Id)).Get();
+
+    var res = App.Modules.Withdrawals.API.V1.CardRefundPreviewMapper.ToRes(preview);
+    res.Fragments.Select(f => (f.Source, f.Via)).Should().Equal(
+      ("pay_now", null), ("card", "googlepay"), ("card", "applepay"), ("card", null), ("unknown", null), ("unknown", null));
+    h.Gateway.Requests.Should().BeEmpty();
+    h.Refunds.Fragments.Should().BeEmpty();
+  }
+
   [Fact]
   public async Task Preview_shows_the_plan_approve_then_sends_and_changes_nothing()
   {

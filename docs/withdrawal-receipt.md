@@ -47,17 +47,16 @@ number is stable: `WR-{completion day, SGT}-{first 12 hex of the withdrawal id}`
 Customer data stays inside the PDF the customer owns. Nothing about the card, payee or phone goes to a log or an audit row
 (the service logs the withdrawal id only).
 
-## Follow-up (not in this PR): attach it to the "Withdrawal completed" email
+## Attached to the "Withdrawal completed" email
 
-Another builder changes `WithdrawalEmailService` / `WithdrawalCompletedEmail` / the claim repositories, so this PR leaves them alone.
-After that PR merges, attaching the receipt takes:
+The Completed email attaches this same PDF (`WithdrawalEmailService` asks `IWithdrawalReceiptService.Get(id, null)`, the very render the
+download endpoint uses), next to the older per-PayNow-leg payout receipts, which stay.
 
-1. Inject `IWithdrawalReceiptPdf` (singleton) and `IReceiptCardReader` (scoped) where the completed email is sent, or call
-   `IWithdrawalReceiptService.Get(id, null)` and use `WithdrawalReceiptFile.Pdf` / `.FileName` (it re-reads the withdrawal, so call it AFTER the completion is committed).
-2. Add one `SmtpAttachment(file.FileName, "application/pdf", file.Pdf)` to the message, next to the existing per-PayNow-leg PDFs
-   (or instead of them: this one lists every PayNow leg already). Keep the attachment optional: a failed render must not fail the
-   send (log the withdrawal id, send without it), and the once-only email claim must not depend on it.
-3. A classic card refund completes with the ARN usually still empty (published later). The email PDF will say "Bank reference (ARN): pending";
-   the customer page link gives the fresh one. Say so in the email copy ("Your receipt is attached; the ARN is added to it once your bank's network publishes it").
-4. Same opt-out rule as the email itself; this PR sends nothing and contacts nobody.
-5. Tests: the attached bytes are a PDF whose extracted text holds the leg lines (see `WithdrawalReceiptPdfTests` for the `PdfPig` helper).
+* It is rendered from the committed state, BEFORE the once-only claim, bounded to 10 s. Any failure (a refusal, a render error, a
+  timeout) is logged by withdrawal id only and the email goes out without it: neither the claim nor the send ever depends on it.
+* The email text says the receipt is attached and, when the withdrawal has a card refund, that the bank reference (ARN) is added to it
+  once the bank's network publishes it (download it again from the withdrawal page). A settled refund without an ARN reads
+  "Bank reference (ARN): pending" on the PDF.
+* Same opt-out as the email itself: an opted-out customer's receipt is not even rendered. Nothing is sent to anybody new.
+* Tests: `CardRefundCompletionEmailTests` (attached bytes, asked before the claim, failure / throw / hang, opt-out, registration) and the
+  real template.

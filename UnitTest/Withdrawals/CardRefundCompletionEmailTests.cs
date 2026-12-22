@@ -91,10 +91,11 @@ public class CardRefundCompletionEmailTests
     public IDisposable? OnChange(Action<T, string?> listener) => null;
   }
 
-  private static (WithdrawalSettlementEffects Effects, World World, Smtp Smtp, Renderer Renderer) Harness(Withdrawal w, IReadOnlyList<SettledCardRefund>? refunds = null)
+  private static (WithdrawalSettlementEffects Effects, World World, Smtp Smtp, Renderer Renderer) Harness(Withdrawal w, IReadOnlyList<SettledCardRefund>? refunds = null,
+    IWithdrawalReceiptService? receipt = null, TimeSpan? receiptTimeout = null)
   {
     var world = new World(w, refunds ?? TwoCards); var smtp = new Smtp(); var renderer = new Renderer();
-    var emails = new WithdrawalEmailService(smtp, renderer, new Monitor<DomainOptions>(new()), world);
+    var emails = new WithdrawalEmailService(smtp, renderer, new Monitor<DomainOptions>(new()), world, null, receipt, receiptTimeout);
     // the PayNow-only collaborators (storage, pdf, PayNow email) are never touched by the card branch
     var effects = new WithdrawalSettlementEffects(world, null!, null!, null!, new Monitor<WithdrawalOption>(new()),
       NullLogger<WithdrawalSettlementEffects>.Instance, emails);
@@ -124,6 +125,94 @@ public class CardRefundCompletionEmailTests
       .And.Contain("\"hasReceipts\":false").And.Contain("\"payNowLegs\":[]")
       .And.Contain("18 Dec 2026 02:30:00 SGT");
     h.World.Withdrawal.Principal.PayoutEmailClaimedAt.Should().NotBeNull();
+  }
+
+  private static readonly byte[] ReceiptBytes = "%PDF-the-withdrawal-receipt"u8.ToArray();
+  private const string ReceiptName = "withdrawal-receipt-5b0d3a0e-4f2c-4a58-9d7e-3c1f6a2b9e10.pdf";
+
+  // the same service the download endpoint uses; records whether the claim was already taken when it was asked
+  private sealed class Receipts(Func<Task<Result<WithdrawalReceiptFile>>> answer) : IWithdrawalReceiptService
+  {
+    public int Calls; public bool? ClaimedWhenAsked; public World? World; public string? Caller = "unset";
+    public Task<Result<WithdrawalReceiptFile>> Get(Guid id, string? onlyUserId)
+    {
+      Calls++; Caller = onlyUserId; ClaimedWhenAsked = World?.Withdrawal.Principal.PayoutEmailClaimedAt != null;
+      return answer();
+    }
+  }
+
+  [Fact]
+  public async Task The_completed_email_attaches_the_same_receipt_pdf_the_customer_can_download_asked_before_the_claim()
+  {
+    var receipts = new Receipts(() => Task.FromResult<Result<WithdrawalReceiptFile>>(new WithdrawalReceiptFile(ReceiptBytes, ReceiptName)));
+    var h = Harness(Completed(), TwoCards, receipts);
+    receipts.World = h.World;
+    await h.Effects.TryDeliver(Id);
+    var mail = h.Smtp.Messages.Should().ContainSingle().Subject;
+    var pdf = mail.Attachments.Should().ContainSingle().Subject;
+    (pdf.FileName, pdf.ContentType).Should().Be((ReceiptName, "application/pdf"));
+    pdf.Content.Should().Equal(ReceiptBytes);
+    receipts.Calls.Should().Be(1);
+    receipts.Caller.Should().BeNull("rendered as staff: the customer's own withdrawal, by the system");
+    receipts.ClaimedWhenAsked.Should().BeFalse("the render happens before the claim, so a slow or failing render can never burn it");
+    Vars(h.Renderer).Should().Contain("\"hasReceiptPdf\":true").And.Contain("Your withdrawal receipt (PDF) is attached.");
+  }
+
+  [Fact]
+  public async Task A_card_refund_email_says_the_arn_is_added_to_the_receipt_later()
+  {
+    var receipts = new Receipts(() => Task.FromResult<Result<WithdrawalReceiptFile>>(new WithdrawalReceiptFile(ReceiptBytes, ReceiptName)));
+    var h = Harness(Completed(), TwoCards, receipts);
+    await h.Effects.TryDeliver(Id);
+    h.Smtp.Messages.Should().ContainSingle();
+    Vars(h.Renderer).Should().Contain("once your bank's network publishes it");
+  }
+
+  [Fact]
+  public async Task A_receipt_that_fails_throws_or_hangs_is_logged_and_the_email_still_goes_out_without_it()
+  {
+    var failures = new (string Name, Func<Task<Result<WithdrawalReceiptFile>>> Answer)[]
+    {
+      ("result failure", () => Task.FromResult<Result<WithdrawalReceiptFile>>(new InvalidOperationException("no pdf"))),
+      ("throws", () => throw new IOException("render blew up")),
+      ("hangs", async () => { await Task.Delay(Timeout.Infinite); return new WithdrawalReceiptFile(ReceiptBytes, ReceiptName); }),
+    };
+    foreach (var (name, answer) in failures)
+    {
+      var receipts = new Receipts(answer);
+      var h = Harness(Completed(), TwoCards, receipts, TimeSpan.FromMilliseconds(300));
+      await h.Effects.TryDeliver(Id).WaitAsync(TimeSpan.FromSeconds(20));
+      var mail = h.Smtp.Messages.Should().ContainSingle($"the email goes out when the receipt {name}").Subject;
+      mail.Attachments.Should().BeEmpty();
+      Vars(h.Renderer).Should().Contain("\"hasReceiptPdf\":false");
+      h.World.Withdrawal.Principal.PayoutEmailClaimedAt.Should().NotBeNull();
+    }
+  }
+
+  [Fact]
+  public async Task Without_the_receipt_service_the_email_is_unchanged_and_an_opted_out_customer_is_never_rendered_a_receipt()
+  {
+    var plain = Harness(Completed(), TwoCards);
+    await plain.Effects.TryDeliver(Id);
+    plain.Smtp.Messages.Should().ContainSingle().Subject.Attachments.Should().BeEmpty();
+    var receipts = new Receipts(() => Task.FromResult<Result<WithdrawalReceiptFile>>(new WithdrawalReceiptFile(ReceiptBytes, ReceiptName)));
+    var quiet = Harness(Completed(optIn: false), TwoCards, receipts);
+    await quiet.Effects.TryDeliver(Id);
+    quiet.Smtp.Messages.Should().BeEmpty();
+    receipts.Calls.Should().Be(0, "an opted-out customer's receipt is not even rendered");
+  }
+
+  [Fact]
+  public void The_wiring_gives_the_email_service_the_same_receipt_service_the_download_uses()
+  {
+    // the dependency is optional in the constructor (older tests build the service without it), so a lost registration would
+    // silently send emails with no receipt: the registration and the parameter are pinned here
+    var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection();
+    App.Modules.DomainServices.AddDomainServices(services);
+    services.Should().Contain(d => d.ServiceType == typeof(IWithdrawalReceiptService) && d.ImplementationType == typeof(WithdrawalReceiptService));
+    services.Should().Contain(d => d.ServiceType == typeof(IWithdrawalEmailService) && d.ImplementationType == typeof(WithdrawalEmailService));
+    typeof(WithdrawalEmailService).GetConstructors().Single().GetParameters()
+      .Should().Contain(p => p.ParameterType == typeof(IWithdrawalReceiptService));
   }
 
   [Fact]

@@ -170,6 +170,7 @@ public static class DomainServices
     s.AddSingleton<IWithdrawalReceiptPdf, WithdrawalReceiptPdf>();
     s.AddScoped<IReceiptCardReader, ReceiptCardReader>();
     s.AddScoped<IWithdrawalReceiptService, WithdrawalReceiptService>();
+    s.AddSingleton<IWithdrawalReceiptPdfSource, ScopedWithdrawalReceiptPdfSource>();
     s.AddScoped<WithdrawalCompletedEmail>();
     s.AddScoped(sp => WithdrawalEmailClaimRepository.ForSystem(sp.GetRequiredService<App.StartUp.Database.MainDbContext>(),
       sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<App.StartUp.Options.EncryptionOption>>(),

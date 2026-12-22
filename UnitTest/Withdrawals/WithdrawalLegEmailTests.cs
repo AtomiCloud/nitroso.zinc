@@ -403,6 +403,20 @@ public class WithdrawalLegEmailTests
     @" ([,.)])", "$1");
 
   [EmailTemplateFact]
+  public async Task Template_mentions_the_attached_withdrawal_receipt_only_when_there_is_one_and_the_arn_note_when_pending()
+  {
+    var h = Harness();
+    await h.Service.SendWithdrawalCompleted(W(), [Card(20)]);
+    var vars = ((IReadOnlyDictionary<string, object?>)h.Renderer.LastVariables!).ToDictionary(k => k.Key, v => v.Value);
+    Text(await Render("withdrawal-completed", vars)).Should().NotContain("withdrawal receipt");
+    vars["hasReceiptPdf"] = true;
+    vars["receiptPdfNote"] = WithdrawalCompletedEmailModel.ReceiptPdfNote(false);
+    Text(await Render("withdrawal-completed", vars)).Should().Contain("Your withdrawal receipt (PDF) is attached. Keep it for your records.");
+    vars["receiptPdfNote"] = WithdrawalCompletedEmailModel.ReceiptPdfNote(true);
+    Text(await Render("withdrawal-completed", vars)).Should().Contain("is added to it once your bank's network publishes it");
+  }
+
+  [EmailTemplateFact]
   public async Task Template_card_only()
   {
     var t = Text(await RenderCompleted(W(), Card(20)));

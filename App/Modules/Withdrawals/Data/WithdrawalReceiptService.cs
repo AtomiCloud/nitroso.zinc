@@ -18,6 +18,23 @@ public interface IWithdrawalReceiptService
   Task<Result<WithdrawalReceiptFile>> Get(Guid id, string? onlyUserId);
 }
 
+// Renders the receipt PDF in a DI scope of its own (so its own DbContext and connection). The email must never share
+// the caller's context with a read that can stall: the claim runs on that context.
+public interface IWithdrawalReceiptPdfSource
+{
+  Task<Result<WithdrawalReceiptFile>> Render(Guid withdrawalId);
+}
+
+public class ScopedWithdrawalReceiptPdfSource(IServiceScopeFactory scopes) : IWithdrawalReceiptPdfSource
+{
+  // null user: staff view of the committed state, the same render GET Withdrawal/{id}/receipt serves
+  public async Task<Result<WithdrawalReceiptFile>> Render(Guid withdrawalId)
+  {
+    await using var scope = scopes.CreateAsyncScope();
+    return await scope.ServiceProvider.GetRequiredService<IWithdrawalReceiptService>().Get(withdrawalId, null);
+  }
+}
+
 // The card (brand, last 4, phone wallet) of the funding payments behind a classic card refund.
 public interface IReceiptCardReader
 {

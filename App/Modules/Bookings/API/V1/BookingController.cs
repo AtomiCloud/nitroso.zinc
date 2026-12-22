@@ -1,9 +1,11 @@
+using System.Net;
 using System.Net.Mime;
 using App.Error.V1;
 using App.Modules.Common;
 using App.Modules.Timings.API.V1;
 using App.StartUp.Options;
 using App.StartUp.Registry;
+using App.StartUp.Services;
 using App.StartUp.Services.Auth;
 using App.Utility;
 using Asp.Versioning;
@@ -16,6 +18,7 @@ using Domain.Timings;
 using Domain.User;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Extensions.Options;
 using Utils = App.Utility.Utils;
 
@@ -741,13 +744,33 @@ public class BookingController(
     );
   }
 
+  // Wind-down kill switch (Booking:NewBookingsEnabled), read by the booking UI so it can show a
+  // notice instead of the purchase flow. Any signed-in caller; nothing secret.
+  [Authorize, EnableRateLimiting(RateLimitPolicies.Read), HttpGet("availability")]
+  public ActionResult<BookingAvailabilityRes> Availability(
+    [FromServices] IOptionsSnapshot<BookingOption> bookingOptions
+  ) => this.Ok(new BookingAvailabilityRes(bookingOptions.Value.NewBookingsEnabled));
+
+  // a customer buying for themselves is blocked by the kill switch; an admin buying for ANOTHER
+  // user (staff-assisted purchase) is not a customer route
+  private bool IsStaffPurchaseForOther(string userId) =>
+    this.Sub() != userId && this.HasRoleIgnoreCase(AuthRoles.Admin);
+
   // Purchase
   [Authorize, HttpPost("{userId}/purchase")]
   public async Task<ActionResult<BookingPrincipalRes>> Purchase(
     string userId,
-    [FromBody] CreateBookingReq req
+    [FromBody] CreateBookingReq req,
+    [FromServices] IOptionsSnapshot<BookingOption> bookingOptions
   )
   {
+    // Wind-down kill switch: no NEW booking by a customer (self purchase). Staff buying on a
+    // customer's behalf (an admin acting for another user) is not a customer route and stays
+    // open. Cancel, terminate, refund, prioritize and tin buying pending bookings never come
+    // through here.
+    if (!bookingOptions.Value.NewBookingsEnabled && !this.IsStaffPurchaseForOther(userId))
+      return this.Error<BookingPrincipalRes>(HttpStatusCode.Conflict, ServiceClosed.Bookings());
+
     var p = await this.GuardOrAllAsync(userId, AuthRoles.Field, AuthRoles.Admin)
       .ThenAwait(_ =>
         createBookingReqValidator.ValidateAsyncResult(

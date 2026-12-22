@@ -86,9 +86,11 @@ public record CapturedPaymentRes(
 
 // GET Payment/limits: the hard API minimum plus advertised hosted method minimums.
 // The hosted checkout's method filter is browser-controlled, not server enforcement.
+// DepositsEnabled: the wind-down kill switch (Payment:DepositsEnabled), false = new top-ups refused.
 public record PaymentLimitsRes(
   decimal MinDepositAmount,
   string Currency,
   decimal MinDepositAmountCard,
-  decimal MinDepositAmountPayNow
+  decimal MinDepositAmountPayNow,
+  bool DepositsEnabled
 );

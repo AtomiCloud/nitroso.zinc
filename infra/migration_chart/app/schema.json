@@ -49,6 +49,9 @@
     "Payment": {
       "$ref": "#/definitions/Payment"
     },
+    "Booking": {
+      "$ref": "#/definitions/Booking"
+    },
     "Terminator": {
       "$ref": "#/definitions/Terminator"
     },
@@ -1395,6 +1398,9 @@
           "format": "decimal",
           "maximum": 999.99,
           "minimum": 0.01
+        },
+        "DepositsEnabled": {
+          "type": "boolean"
         }
       },
       "definitions": {
@@ -1430,6 +1436,16 @@
               "type": "boolean"
             }
           }
+        }
+      }
+    },
+    "Booking": {
+      "title": "BookingOption",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "NewBookingsEnabled": {
+          "type": "boolean"
         }
       }
     },

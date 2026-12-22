@@ -59,6 +59,8 @@ public class WithdrawalData
   // at-most-once claims for the pieces-flow notices (see WithdrawalEmailClaimRepository)
   public DateTime? PayNowDetailsEmailClaimedAt { get; set; }
   public DateTime? UpgradeCancelEmailClaimedAt { get; set; }
+  // the once-only claim of the "your withdrawal was upgraded" notice (WithdrawalRemakeService), on the CANCELLED original
+  public DateTime? RemadeEmailClaimedAt { get; set; }
   // legacy card withdrawal whose refund the card refused: the once-only claim
   // of the "money is back, withdraw it by PayNow" email
   public DateTime? CardRefusalEmailClaimedAt { get; set; }

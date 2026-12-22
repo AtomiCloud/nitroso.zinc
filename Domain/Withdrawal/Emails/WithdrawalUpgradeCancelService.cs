@@ -179,7 +179,7 @@ public class WithdrawalUpgradeCancelService(
   // statement reads a single snapshot: a sibling moving between statuses mid-check (Processing ->
   // Pending on a rejected payout or a requeue) is seen in one of them, never missed between two
   // separate reads. Limit 2 is enough: the target plus any one sibling. Fail closed on any error.
-  private static async Task<bool> IsAmbiguous(IWithdrawalService withdrawals, Withdrawal w)
+  public static async Task<bool> IsAmbiguous(IWithdrawalService withdrawals, Withdrawal w)
   {
     if (w.Principal.Status.Status != WithdrawStatus.Pending) return false;
     try

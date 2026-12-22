@@ -20,6 +20,7 @@ public class WithdrawalEmailService(
   public const string CompletedTemplate = "withdrawal-completed";
   public const string DetailsRequiredTemplate = "withdrawal-paynow-details-required";
   public const string CancelledUpgradeTemplate = "withdrawal-cancelled-upgrade";
+  public const string RemadeTemplate = "withdrawal-remade";
 
   private IReadOnlyDictionary<string, object?> Common(Withdrawal w)
   {
@@ -134,6 +135,40 @@ public class WithdrawalEmailService(
         MessageId = $"<withdrawal-upgrade-{withdrawal.Principal.Id}@bunnybooker.com>",
       };
       return await this.ClaimAndSend(withdrawal, WithdrawalEmailKind.CancelledUpgrade, message);
+    }
+    catch (Exception ex) { return ex; }
+  }
+
+  public async Task<Result<EmailSendOutcome>> SendRemade(Withdrawal original, RemadeEmailModel model)
+  {
+    try
+    {
+      var gate = Gate(original, WithdrawalEmailKind.Remade);
+      if (gate != null) return gate.Value;
+      // only the withdrawal the tool cancelled can carry the claim
+      if (original.Principal.Status.Status != WithdrawStatus.Cancel) return EmailSendOutcome.SkippedNothingToSend;
+      var vars = new Dictionary<string, object?>(this.Common(original))
+      {
+        ["amount"] = model.Amount,
+        ["hasCardLegs"] = model.HasCardLegs,
+        ["cardLegs"] = model.CardLegs.Select(c => new { label = c.Label, net = c.Net, gross = c.Gross, fee = c.Fee, hasFee = c.HasFee }).ToArray(),
+        ["hasFee"] = model.HasFee,
+        ["fee"] = model.Fee,
+        ["hasRemainder"] = model.HasRemainder,
+        ["remainder"] = model.Remainder,
+        ["refundTime"] = RemadeEmailModel.CardRefundTime,
+      };
+      var html = await renderer.RenderEmail(RemadeTemplate, vars);
+      if (html.IsFailure()) return html.FailureOrDefault()!;
+      var message = new SmtpEmailMessage
+      {
+        To = original.User.Record.Email!,
+        Subject = "BunnyBooker - Your withdrawal was upgraded",
+        Body = html.SuccessOrDefault(),
+        IsHtml = true,
+        MessageId = $"<withdrawal-remade-{original.Principal.Id}@bunnybooker.com>",
+      };
+      return await this.ClaimAndSend(original, WithdrawalEmailKind.Remade, message);
     }
     catch (Exception ex) { return ex; }
   }

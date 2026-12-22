@@ -17,6 +17,10 @@ public enum WithdrawalEmailKind
   // already rejected by hand); claimed once per withdrawal. Follows the
   // customer's email opt-out.
   CardRefundRejected,
+
+  // an admin re-made a legacy Pending withdrawal as a new-style one (WithdrawalRemakeService); claimed
+  // once per ORIGINAL withdrawal. Always sent: it is about their money.
+  Remade,
 }
 
 public static class WithdrawalEmailPolicy
@@ -31,7 +35,7 @@ public static class WithdrawalEmailPolicy
   // (CardRefundRejected): the money never reached the card (ruling 2026-12-19).
   public static bool AlwaysSent(WithdrawalEmailKind kind) =>
     kind is WithdrawalEmailKind.CancelledUpgrade or WithdrawalEmailKind.CardRefundReturned
-      or WithdrawalEmailKind.CardRefundRejected;
+      or WithdrawalEmailKind.CardRefundRejected or WithdrawalEmailKind.Remade;
 
   public static bool HasAddress(UserRecord user) => !string.IsNullOrWhiteSpace(user.Email);
 

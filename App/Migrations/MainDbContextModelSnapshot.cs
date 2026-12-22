@@ -1771,6 +1771,9 @@ namespace App.Migrations
                     b.Property<int>("ReconcileAttempts")
                         .HasColumnType("integer");
 
+                    b.Property<DateTime?>("RemadeEmailClaimedAt")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<DateTime?>("ReserveCollectedAt")
                         .HasColumnType("timestamp with time zone");
 

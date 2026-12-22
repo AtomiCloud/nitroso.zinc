@@ -174,6 +174,8 @@ public static class DomainServices
     s.AddSingleton<IWithdrawalFlowProbe, WithdrawalPiecesFlowProbe>();
     s.AddSingleton<IUpgradeCancelScope, ServiceScopeUpgradeCancelScope>();
     s.AddScoped<IWithdrawalUpgradeCancelService, WithdrawalUpgradeCancelService>();
+    s.AddSingleton<IRemakeScope, ServiceScopeRemakeScope>();
+    s.AddScoped<IWithdrawalRemakeService, WithdrawalRemakeService>();
     s.AddScoped<WithdrawalSettlementEffects>();
     s.AddScoped<IWithdrawalSettlementEffects>(sp => sp.GetRequiredService<WithdrawalSettlementEffects>());
     // legacy card refunds the card refused (owner ruling: back to the wallet, PayNow-able)

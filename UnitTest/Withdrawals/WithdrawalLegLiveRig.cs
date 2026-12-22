@@ -70,11 +70,9 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
     }
 
     // one fresh DbContext + service graph per call, like one request scope
-    public (IWithdrawalLegService Svc, IWithdrawalPiecesService Pieces, MainDbContext Db) Build()
+    // the fakes behind every pieces service of this rig: the gateway sync, the withdrawal settings, the fee and the funding losses
+    public (FakePiecesSync Sync, IWithdrawalSettingsRepository Settings, App.Modules.Withdrawals.FeeCalculator Fees, App.Modules.Payments.Data.FundingLossRepository Losses) Parts(MainDbContext db)
     {
-      var db = t.pg.Context();
-      var settler = UseSettler ? NewSettler() : null;
-      var piecesRepo = new WithdrawalPiecesRepository(db, NullLogger<WithdrawalPiecesRepository>.Instance, settler);
       var sync = new FakePiecesSync {
         Answer = intents => new PiecesSyncResult {
           SyncedAt = DateTime.UtcNow, Verified = Verified,
@@ -90,6 +88,16 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
       var settings = new HookSettings(this);
       var fees = new App.Modules.Withdrawals.FeeCalculator(FeesFactory?.Invoke(db) ?? new FakeFees(PieceFixtures.TwoAndHalf));
       var losses = new App.Modules.Payments.Data.FundingLossRepository(db, NullLogger<App.Modules.Payments.Data.FundingLossRepository>.Instance);
+      return (sync, settings, fees, losses);
+    }
+
+    // one fresh DbContext + service graph per call, like one request scope
+    public (IWithdrawalLegService Svc, IWithdrawalPiecesService Pieces, MainDbContext Db) Build()
+    {
+      var db = t.pg.Context();
+      var settler = UseSettler ? NewSettler() : null;
+      var piecesRepo = new WithdrawalPiecesRepository(db, NullLogger<WithdrawalPiecesRepository>.Instance, settler);
+      var (sync, settings, fees, losses) = Parts(db);
       var pieces = new WithdrawalPiecesService(piecesRepo, sync, settings, fees, Config, fundingLoss: losses);
       var manager = new App.Modules.System.TransactionManager(NullLogger<App.Modules.System.TransactionManager>.Instance,
         db, Microsoft.Extensions.Options.Options.Create(new App.StartUp.Options.AppOption { WalletPiecesEnabled = Config.Enabled }));

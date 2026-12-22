@@ -38,6 +38,10 @@ public class WithdrawalEmailClaimRepository(MainDbContext db) : IWithdrawalEmail
       WithdrawalEmailKind.CancelledUpgrade => await db.Withdrawals
         .Where(x => x.Id == id && x.UpgradeCancelEmailClaimedAt == null && x.Status == (byte)WithdrawStatus.Cancel)
         .ExecuteUpdateAsync(s => s.SetProperty(x => x.UpgradeCancelEmailClaimedAt, now)),
+      // the re-made notice: once per ORIGINAL withdrawal, which must be the one this tool cancelled
+      WithdrawalEmailKind.Remade => await db.Withdrawals
+        .Where(x => x.Id == id && x.RemadeEmailClaimedAt == null && x.Status == (byte)WithdrawStatus.Cancel)
+        .ExecuteUpdateAsync(s => s.SetProperty(x => x.RemadeEmailClaimedAt, now)),
       // legacy card withdrawal whose money came back because the card refused it
       WithdrawalEmailKind.CardRefundRejected => await db.Withdrawals
         .Where(x => x.Id == id && x.CardRefusalEmailClaimedAt == null && x.Method == (byte)WithdrawalMethod.CardRefund

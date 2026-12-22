@@ -62,5 +62,12 @@ echo "📤 Pushing helm chart..."
 for filename in ./uploads/*.tgz; do
   OCI_REF="$(echo "oci://${DOMAIN}/${GITHUB_REPO_REF}" | tr '[:upper:]' '[:lower:]')"
   echo "📤 Pushing ${filename} to ${OCI_REF}"
-  helm push "$filename" "${OCI_REF}"
+  # GHCR sometimes answers 'failed to perform "Tag" on destination: sha256:...: not found' right after the
+  # upload; pushing the same chart again is safe. Still failing after 4 tries = this script fails.
+  for attempt in 1 2 3 4; do
+    if helm push "$filename" "${OCI_REF}"; then break; fi
+    [ "$attempt" = 4 ] && echo "❌ helm push failed 4 times" && exit 1
+    echo "⚠️ helm push failed (try ${attempt}), retrying in $((attempt * 15)) s..."
+    sleep $((attempt * 15))
+  done
 done

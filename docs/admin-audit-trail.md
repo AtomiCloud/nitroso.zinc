@@ -171,8 +171,11 @@ Response (`AdminAuditPageRes`):
   last error: never an address, a name, a message or a card detail.
 - **`remake-as-pieces` sends no email by default.** The request flag `notifyCustomers` (default `false`) must be `true` for
   the "your withdrawal was upgraded" notice to go out (owner rule 2026-12-22: no customer email from a migration unless the
-  owner approved the email and its wording). With `false` nothing is emailed and no claim is burned, so a later approved
-  run can still send it. The entry's `email` and `emailError` stay empty. The notice is never retried by a background job.
+  owner approved the email and its wording). With `false` nothing is emailed and no claim is burned, so for a re-make that
+  created a card withdrawal a later approved run (`notifyCustomers: true`) can still send it. A WALLET-ONLY re-make that was
+  not announced is marked finished (below) and can never be announced later: set the flag on the first run if it should be.
+  Do not run either migration tool while an old pod (1.107.1 or earlier) is up or after a rollback: it ignores
+  `notifyCustomers` and sends, and it cannot see the finished marker. The entry's `email` and `emailError` stay empty. The notice is never retried by a background job.
   A wallet-only re-make that is not announced writes a durable `Dropped` `Remade` delivery row as its "finished" marker.
 - **`cancel-for-upgrade` has the same flag.** `notifyCustomers` (default `false`): without it the cancellation is applied and
   nobody is emailed, on the first run and on any re-run.

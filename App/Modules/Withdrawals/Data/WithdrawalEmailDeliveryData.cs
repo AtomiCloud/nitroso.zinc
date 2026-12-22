@@ -32,6 +32,9 @@ public class WithdrawalEmailDeliveryData
 
   public DateTime? NextAttemptAt { get; set; }
 
+  // a Held row (Completed email waiting for a card refund ARN): when the hold ends and the email goes out without it
+  public DateTime? HoldUntil { get; set; }
+
   public DateTime? FirstFailedAt { get; set; }
 
   // the exception TYPE or a reason code, never a message (messages can echo the recipient)

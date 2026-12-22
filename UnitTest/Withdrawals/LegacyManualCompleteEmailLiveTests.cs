@@ -28,7 +28,7 @@ public partial class LegacyWithdrawalLiveTests
     Rig.Ok(await rig.Run(s => s.Approve(w.Id)));
     rig.Outcomes[RefundId(w.Id, 1, 0)] = PayoutOutcome.Settled;
     rig.Outcomes[RefundId(w.Id, 1, 1)] = PayoutOutcome.Failed;
-    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-0", RefundId(w.Id, 1, 0), 1)));
+    Rig.Ok(await rig.Run(s => s.SettleRefundFragment(w.Id, $"{w.Id}-1-0", RefundId(w.Id, 1, 0), 1, "74000000000000000000001")));
     Rig.Ok(await rig.Run(s => s.FailRefundFragment(w.Id, $"{w.Id}-1-1", RefundId(w.Id, 1, 1), "declined", 1)))
       .Status.Status.Should().Be(WithdrawStatus.RequireManualIntervention);
     rig.Mail.Messages.Should().BeEmpty("nothing is delivered before the admin completes it");

@@ -1855,6 +1855,9 @@ namespace App.Migrations
                     b.Property<DateTime?>("FlaggedAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<DateTime?>("HoldUntil")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<string>("LastError")
                         .HasMaxLength(128)
                         .HasColumnType("character varying(128)");

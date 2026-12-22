@@ -435,6 +435,16 @@ public class WithdrawalLegEmailTests
   }
 
   [EmailTemplateFact]
+  public async Task Template_lists_the_bank_reference_of_a_card_refund_only_when_it_is_known()
+  {
+    var known = Text(await RenderCompleted(W(), Card(20) with { CardArn = "74123456789012345678901" }, Card(10, "mastercard", "1111")));
+    known.Should().Contain("Bank reference (ARN): 74123456789012345678901");
+    Regex(known, "Bank reference").Should().Be(1, "only the refund that has one");
+    Text(await RenderCompleted(W(), Card(20))).Should().NotContain("Bank reference");
+    Text(await RenderCompleted(W(), PayNow(10m))).Should().NotContain("Bank reference");
+  }
+
+  [EmailTemplateFact]
   public async Task Template_mentions_attached_receipts_only_when_there_are_attachments()
   {
     var byHand = Text(await RenderCompleted(W(), PayNow(10, paidByHand: true)));
@@ -545,6 +555,8 @@ public class WithdrawalLegEmailTests
   {
     public HashSet<(Guid, WithdrawalEmailKind)> Claimed { get; } = [];
     public List<(WithdrawalEmailKey Key, DateTime? ClaimedAt, EmailAttemptResult Result, string? Error)> Settled { get; } = [];
+    public List<(WithdrawalEmailKey Key, DateTime Until)> Held { get; } = [];
+    public Task<bool> Hold(WithdrawalEmailKey key, DateTime until) { Held.Add((key, until)); return Task.FromResult(true); }
     public Task<DateTime?> Claim(Guid id, WithdrawalEmailKind kind) => Task.FromResult<DateTime?>(Claimed.Add((id, kind)) ? DateTime.UtcNow : null);
     public Task<DateTime?> ClaimLeg(Guid withdrawalId, Guid legId, WithdrawalEmailKind kind) => Task.FromResult<DateTime?>(Claimed.Add((legId, kind)) ? DateTime.UtcNow : null);
     public Task<EmailSettled?> Settle(WithdrawalEmailKey key, DateTime? claimedAt, EmailAttemptResult result, string? error)

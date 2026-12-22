@@ -170,6 +170,9 @@ public class AdminWithdrawalListLiveTests(WalletPiecesLivePostgres postgres)
     (await List(new WithdrawalSearch { Limit = 50 }, rig.User.ToUpperInvariant())).Page.Total.Should().Be(2);
     (await List(new WithdrawalSearch { Limit = 50 }, open.ToString())).Page.Rows.Single().Withdrawal.Principal.Id.Should().Be(open);
     (await List(For(rig.User), "55.25")).Page.Total.Should().Be(1);
+    // a new-style payout confirmation sits on the leg (the withdrawal's own ConfirmationNumber stays null)
+    await Exec($"UPDATE \"WithdrawalLegs\" SET \"ConfirmationNumber\" = 'LEGCONF-7781' WHERE \"WithdrawalId\" = {open}");
+    (await List(new WithdrawalSearch { Limit = 50 }, "legconf-7781")).Page.Rows.Single().Withdrawal.Principal.Id.Should().Be(open);
     (await List(For(rig.User), "%")).Page.Total.Should().Be(0);
     (await List(For(rig.User), "no-such-user")).Page.Total.Should().Be(0);
   }

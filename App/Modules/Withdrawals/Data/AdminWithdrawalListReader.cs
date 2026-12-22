@@ -82,6 +82,8 @@ public class AdminWithdrawalListReader(MainDbContext db, IFeeCalculator fees) : 
       (idPart != null && EF.Functions.ILike(x.Id.ToString(), idPart))
       || EF.Functions.ILike(x.PayNowNumber, like)
       || (x.ConfirmationNumber != null && EF.Functions.ILike(x.ConfirmationNumber, like))
+      // a new-style withdrawal keeps its payout confirmation on the LEG, not on the withdrawal
+      || x.Legs.Any(l => l.ConfirmationNumber != null && EF.Functions.ILike(l.ConfirmationNumber, like))
       || (amount != null && x.Amount == amount)
       || EF.Functions.ILike(x.Wallet.User.Username, like)
     );

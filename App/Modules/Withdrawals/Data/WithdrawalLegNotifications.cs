@@ -33,6 +33,8 @@ public class WithdrawalLegNotifications(IWithdrawalEmailService emails, ILogger<
       CardVia = l.ViaFor(p.Source),
       PayNowFullName = l.PayNowFullName ?? p.Record.PayeeName, PayNowPhone = l.PayNowPhone ?? p.Record.PayNowNumber,
       PaidByHand = l.Receipt != null,
+      // card money paid out as PayNow / bank cash is not a card refund of ours: no card, no statement note
+      ManualRemainder = l.Rail == WithdrawalLegRail.Card && l.HandPaidVia is HandPaidVia.PayNow or HandPaidVia.Bank,
       ReceiptPdf = l.Rail == WithdrawalLegRail.PayNow ? receipts.GetValueOrDefault(l.Id) : null,
     }).ToArray();
     var completed = await emails.SendWithdrawalCompleted(withdrawal, legs);

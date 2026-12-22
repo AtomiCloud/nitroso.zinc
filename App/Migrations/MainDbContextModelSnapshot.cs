@@ -1889,6 +1889,10 @@ namespace App.Migrations
                         .HasPrecision(16, 8)
                         .HasColumnType("numeric(16,8)");
 
+                    b.Property<string>("HandPaidVia")
+                        .HasMaxLength(24)
+                        .HasColumnType("character varying(24)");
+
                     b.Property<bool>("HasCard")
                         .HasColumnType("boolean");
 

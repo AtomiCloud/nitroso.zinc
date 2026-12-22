@@ -63,6 +63,10 @@ public record WithdrawalLeg
   public DateTime? CompletedAt { get; init; }
   public string? CompleterId { get; init; }
   public string? Receipt { get; init; }
+  // how an admin paid this leg OUTSIDE Airwallex (HandPaidVia.*): null on every leg paid by the gateway
+  // and on a leg MarkPaid completed. Set together with Receipt, Status Completed and CompleterId.
+  public string? HandPaidVia { get; init; }
+  public bool HandPaid => Status == WithdrawalLegStatus.Completed && HandPaidVia != null;
   public string? PayoutReceipt { get; init; }
   public string? PayNowFullName { get; init; }
   public string? PayNowPhone { get; init; }

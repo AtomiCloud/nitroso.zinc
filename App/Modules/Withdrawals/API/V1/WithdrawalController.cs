@@ -46,6 +46,10 @@ public partial class WithdrawalController(
     .Any(role => role.Equals(AuthRoles.Admin, StringComparison.OrdinalIgnoreCase)
       || role.Equals(AuthRoles.Owner, StringComparison.OrdinalIgnoreCase));
 
+  // the effective owner: the claims transformation always adds the canonical lowercase "owner" role
+  private bool IsOwner => h.FieldToScope(this.User, AuthRoles.Field)
+    .Any(role => role.Equals(AuthRoles.Owner, StringComparison.OrdinalIgnoreCase));
+
   // The machine identity (tin's M2M token carries the tin role) — or anything
   // that is not plainly an admin. Fails closed: only an admin without the tin
   // role counts as a human approver.

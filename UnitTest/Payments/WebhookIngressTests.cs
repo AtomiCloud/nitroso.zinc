@@ -609,7 +609,10 @@ public class WebhookIngressTests
     public Task<Result<List<WithdrawalRefundFragment>>> ListByWithdrawal(Guid withdrawalId) => throw new NotSupportedException();
     public Task<Result<List<WithdrawalRefundFragment>>> CreateMany(IEnumerable<WithdrawalRefundFragment> fragments) => throw new NotSupportedException();
     public Task<Result<List<WithdrawalRefundFragment>>> ListSettledMissingArn(DateTime createdOnOrAfter, IEnumerable<Guid> excludeIds, int max) => throw new NotSupportedException();
-    public Task<Result<List<WithdrawalRefundFragment>>> ListByAirwallexRefundIds(IEnumerable<string> refundIds) => throw new NotSupportedException();
+    // a refund id already on a fragment (pay by hand attaches the refund of a hand-paid card leg this way)
+    public Task<Result<List<WithdrawalRefundFragment>>> ListByAirwallexRefundIds(IEnumerable<string> refundIds) =>
+      Task.FromResult<Result<List<WithdrawalRefundFragment>>>(
+        new List<WithdrawalRefundFragment>(fragment?.AirwallexRefundId is { } id && refundIds.Contains(id) ? [fragment] : []));
     public Task<Result<List<PaymentIntentOwner>>> ListPaymentIntentOwners(IEnumerable<string> paymentIntentIds) => throw new NotSupportedException();
     public Task<Result<List<WithdrawalCandidate>>> ListCandidatesByWallets(IEnumerable<Guid> walletIds) => throw new NotSupportedException();
     public Task<Result<int>> CountUnbackfillableArn(DateTime createdBefore) => throw new NotSupportedException();

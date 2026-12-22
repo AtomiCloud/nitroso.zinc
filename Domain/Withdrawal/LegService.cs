@@ -50,6 +50,8 @@ public interface IWithdrawalLegService
   Task<Result<WithdrawalPrincipal>> SetPayNowDetails(Guid id, string userId, string? name, string? phone);
   Task<Result<WithdrawalPrincipal>> SwitchToPayNow(Guid id, Guid legId);
   Task<Result<WithdrawalPrincipal>> MarkPaid(Guid id, Guid legId, string completerId, Stream receipt);
+  // pay ONE pending leg outside Airwallex (an admin paid the customer, or refunded the card, by hand) with its receipt
+  Task<Result<WithdrawalPrincipal>> PayByHand(Guid id, Guid legId, string adminId, HandPayment payment, Stream receipt);
   // #13: durable admin claim of a failed single-source card leg BEFORE paying it by hand (suppresses the automatic return)
   Task<Result<WithdrawalPrincipal>> ClaimManualResolution(Guid id, Guid legId, string claimedBy, string note);
   Task<Result<WithdrawalPrincipal>> ReleaseManualResolution(Guid id, Guid legId, string releasedBy);

@@ -126,6 +126,11 @@ public interface IFundingLossRepository
 
   Task<Result<IReadOnlyList<FundingLoss>>> List(bool unresolvedOnly, int limit, CancellationToken ct = default);
 
+  // the row of one gateway object (a refund id), resolved or not; null when none was recorded. Default: none
+  // (fakes without a loss table).
+  Task<Result<FundingLoss?>> Find(FundingLossKind kind, string gatewayObjectId, CancellationToken ct = default) =>
+    Task.FromResult<Result<FundingLoss?>>((FundingLoss?)null);
+
   // admin: the loss was handled (debited, recovered, or confirmed harmless)
   Task<Result<FundingLoss?>> Resolve(Guid id, string resolverId, string note, CancellationToken ct = default);
 }

@@ -26,6 +26,8 @@ public static class AdminAuditTypes
   public const string WithdrawalPayoutProvenRetired = "withdrawal.payout_proven_retired";
   public const string WithdrawalPayNowDetails = "withdrawal.paynow_details";
   public const string WithdrawalLegMarkPaid = "withdrawal.leg.mark_paid";
+  // a PENDING leg of a pieces withdrawal paid by an admin outside Airwallex (PayNow / bank, or a card refund made by hand)
+  public const string WithdrawalLegPaidByHand = "withdrawal.leg.paid_by_hand";
   public const string WithdrawalLegSwitchToPayNow = "withdrawal.leg.switch_to_paynow";
   public const string WithdrawalLegClaimManual = "withdrawal.leg.claim_manual";
   public const string WithdrawalLegReleaseManual = "withdrawal.leg.release_manual";

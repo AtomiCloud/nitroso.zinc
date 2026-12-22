@@ -38,6 +38,8 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
     public Dictionary<string, decimal> Captured { get; } = [];
     public WithdrawalSettingsRecord? Settings { get; set; } = new() { CardRefundEnabled = true, PayNowMode = PayNowMode.Enabled, SweepEnabled = false };
     public Func<Task>? BeforeSettings { get; set; }
+    // the same hook for the withdrawal LEG SERVICE's own settings reads (Approve's gateway-read phase, then its claim under the lock)
+    public Func<Task>? BeforeServiceSettings { get; set; }
     public Func<MainDbContext, IWithdrawalLegEffects>? EffectsFactory { get; set; }
     // the fee queue the pieces service reads: null = a fixed 2.5% fake; a real FeeRepository makes the
     // test read the fee exactly as the app does (the newest effective "Fees" row)
@@ -58,6 +60,16 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
       return fund;
     }
     public Task<LegLiveKit.Fund> PayNow(decimal amount) => t.kit.Deposit(Wallet, amount, LotSource.PayNow);
+
+    private sealed class ServiceSettings(Rig rig) : IWithdrawalSettingsRepository
+    {
+      public async Task<Result<WithdrawalSettingsPrincipal?>> GetCurrent()
+      {
+        if (rig.BeforeServiceSettings != null) await rig.BeforeServiceSettings();
+        return await new LegSettings(rig.Settings).GetCurrent();
+      }
+      public Task<Result<WithdrawalSettingsPrincipal>> Create(WithdrawalSettingsRecord record) => throw new NotSupportedException();
+    }
 
     private sealed class HookSettings(Rig rig) : IWithdrawalSettingsRepository
     {
@@ -87,7 +99,8 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
       };
       var settings = new HookSettings(this);
       var fees = new App.Modules.Withdrawals.FeeCalculator(FeesFactory?.Invoke(db) ?? new FakeFees(PieceFixtures.TwoAndHalf));
-      var losses = new App.Modules.Payments.Data.FundingLossRepository(db, NullLogger<App.Modules.Payments.Data.FundingLossRepository>.Instance);
+      var losses = new App.Modules.Payments.Data.FundingLossRepository(db, NullLogger<App.Modules.Payments.Data.FundingLossRepository>.Instance,
+        UnitTest.Admin.AdminAuditKit.Log(db, Actor));
       return (sync, settings, fees, losses);
     }
 
@@ -103,7 +116,7 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
         db, Microsoft.Extensions.Options.Options.Create(new App.StartUp.Options.AppOption { WalletPiecesEnabled = Config.Enabled }));
       var svc = new WithdrawalLegService(t.kit.Legs(db), pieces, piecesRepo, sync, Config, t.kit.Wallets(db), t.kit.Txs(db),
         LegLiveKit.Generator, manager, new WithdrawalRefundRepository(db, NullLogger<WithdrawalRefundRepository>.Instance),
-        Gateway, Gateway, Gateway, new LegSettings(Settings),
+        Gateway, Gateway, Gateway, new ServiceSettings(this),
         new WithdrawalRepository(db, NullLogger<WithdrawalRepository>.Instance), effects: EffectsFactory?.Invoke(db), payoutLock: new WithdrawalPayoutDeliveryRepository(db),
         lateWatch: new LateSettlementWatchRepository(db, NullLogger<LateSettlementWatchRepository>.Instance), fundingLoss: losses,
         audit: UnitTest.Admin.AdminAuditKit.Log(db, Actor), piecesSettler: settler);

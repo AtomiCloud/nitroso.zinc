@@ -41,6 +41,8 @@ public class WithdrawalLegData
   public DateTime? CompletedAt { get; set; }
   public string? CompleterId { get; set; }
   [MaxLength(256)] public string? Receipt { get; set; }
+  // how an admin paid the leg by hand (paynow / bank / card_manual_refund); null otherwise
+  [MaxLength(24)] public string? HandPaidVia { get; set; }
   [MaxLength(256)] public string? PayoutReceipt { get; set; }
   [MaxLength(140)] public string? PayNowFullName { get; set; }
   [MaxLength(64)] public string? PayNowPhone { get; set; }

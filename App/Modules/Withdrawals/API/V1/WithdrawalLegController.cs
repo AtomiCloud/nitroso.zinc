@@ -101,6 +101,25 @@ public partial class WithdrawalController
     return this.ReturnResult(await FullLegResponse(await legs.MarkPaid(id, legId, this.Sub()!, stream)));
   }
 
+  // An admin paid ONE pending part outside Airwallex and uploads its receipt (multipart: file, paidVia, note,
+  // acknowledgeCardCashOut, refundId). No Airwallex call, except ONE read to verify a card refund made by hand.
+  // Paying CARD money out as PayNow / bank cash is OWNER only (the service reads the role, never the body).
+  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/pay-by-hand")]
+  [Consumes(MediaTypeNames.Multipart.FormData)]
+  public async Task<ActionResult<WithdrawalRes>> PayLegByHand(Guid id, Guid legId, IFormFile file,
+    [FromForm] string paidVia, [FromForm] string? note, [FromForm] bool acknowledgeCardCashOut, [FromForm] string? refundId,
+    [FromServices] IWithdrawalLegService legs)
+  {
+    using var stream = new MemoryStream();
+    await file.CopyToAsync(stream);
+    stream.Position = 0;
+    var payment = new HandPayment
+    {
+      PaidVia = paidVia, Note = note, AcknowledgeCardCashOut = acknowledgeCardCashOut, RefundId = refundId, IsOwner = IsOwner,
+    };
+    return this.ReturnResult(await FullLegResponse(await legs.PayByHand(id, legId, this.Sub()!, payment, stream)));
+  }
+
   // #13: claim a failed single-source card leg for manual resolution BEFORE paying it by hand
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/claim-manual")]
   public async Task<ActionResult<WithdrawalRes>> ClaimLegManual(Guid id, Guid legId, [FromBody] LegNoteReq req,

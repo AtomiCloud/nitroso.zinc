@@ -433,7 +433,7 @@ public partial class AirwallexWebhookService(
     // dashboard): the deposit lost that money outside zinc's books. Record it
     // and freeze the wallet behind it (review #3); never ignore it.
     if (withdrawalId == null)
-      return await this.RecordFundingLoss(evt, FundingLossKind.Refund, refundId);
+      return await this.HandAttachedRefund(evt) ?? await this.RecordFundingLoss(evt, FundingLossKind.Refund, refundId);
 
     var result = await (
       outcome switch
@@ -467,6 +467,31 @@ public partial class AirwallexWebhookService(
       return new Unit();
     }
     return result;
+  }
+
+  // A refund an admin made by hand and then attached to a withdrawal leg (pay by hand) is that leg's OWN refund: its
+  // fragment already holds the refund id (request id "hand-<legId>"), so it is not a loss and never freezes the
+  // wallet. Null = not such a refund (the caller records it as a funding loss). A FAILED event is never taken
+  // here: a visible, non-freezing row tells an admin the card was not paid.
+  private async Task<Result<Unit>?> HandAttachedRefund(AirwallexEvent evt)
+  {
+    if (refundRepo == null) return null;
+    var parsed = adapter.ProcessRefundEvent(evt);
+    if (parsed.Outcome == TransferOutcome.Failed || string.IsNullOrWhiteSpace(parsed.RefundId)) return null;
+    var attached = await refundRepo.ListByAirwallexRefundIds([parsed.RefundId]);
+    if (attached.IsFailure())
+      return new PayoutPokeInfraException("attached refund lookup failed: " + attached.FailureOrDefault().GetType().Name);
+    if (attached.Get().FirstOrDefault(f => f.RequestId.StartsWith(WithdrawalLegService.HandFragmentPrefix, StringComparison.Ordinal)) is not { } own)
+      return null;
+    logger.LogInformation("Airwallex refund event '{Name}' (refund '{RefundId}') belongs to the hand-paid leg fragment '{FragmentId}'",
+      evt.Name, parsed.RefundId, own.Id);
+    var arn = parsed.AcquirerReferenceNumber;
+    Result<WithdrawalRefundFragment?>? noted = null;
+    if (parsed.Outcome == TransferOutcome.Settled && own.Status == RefundFragmentStatus.Created)
+      noted = await refundRepo.Update(own.Id, RefundFragmentStatus.Settled, null, DateTime.UtcNow, arn);
+    else if (arn != null && own.AcquirerReferenceNumber == null)
+      noted = await refundRepo.Update(own.Id, null, null, null, arn);
+    return noted is { } done && done.IsFailure() ? done.FailureOrDefault()! : new Unit();
   }
 
   // Airwallex dispute / chargeback lifecycle events (payment_dispute.requires_response, .accepted,

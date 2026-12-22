@@ -161,7 +161,7 @@ public static class WithdrawalMapper
       LastError = data.PayoutLastError, Reference = data.PayoutReference, Remarks = data.PayoutRemarks,
       RequestedAt = data.PayoutRequestedAt,
     },
-    CompletedAt = data.CompletedAt, CompleterId = data.CompleterId, Receipt = data.Receipt, PayoutReceipt = data.PayoutReceipt, PayNowFullName = data.PayNowFullName,
+    CompletedAt = data.CompletedAt, CompleterId = data.CompleterId, Receipt = data.Receipt, HandPaidVia = data.HandPaidVia, PayoutReceipt = data.PayoutReceipt, PayNowFullName = data.PayNowFullName,
     PayNowPhone = data.PayNowPhone, PostSettlementFailure = data.PostSettlementFailure, CreateRefused = data.CreateRefused, DispatchStartedAt = data.DispatchStartedAt,
     ReturnedAt = data.ReturnedAt, FeeRetained = data.FeeRetained,
     ManualClaimedBy = data.ManualClaimedBy, ManualClaimedAt = data.ManualClaimedAt, ManualClaimNote = data.ManualClaimNote,
@@ -195,6 +195,7 @@ public static class WithdrawalMapper
     data.PayoutLastError = leg.Payout?.LastError; data.PayoutReference = leg.Payout?.Reference;
     data.PayoutRemarks = leg.Payout?.Remarks; data.PayoutRequestedAt = leg.Payout?.RequestedAt;
     data.CompletedAt = leg.CompletedAt; data.Receipt = leg.Receipt;
+    data.HandPaidVia = leg.HandPaidVia;
     data.CompleterId = leg.CompleterId;
     data.PayoutReceipt = leg.PayoutReceipt;
     data.PayNowFullName = leg.PayNowFullName; data.PayNowPhone = leg.PayNowPhone;

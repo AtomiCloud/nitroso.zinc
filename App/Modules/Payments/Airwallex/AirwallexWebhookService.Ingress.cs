@@ -167,8 +167,9 @@ public partial class AirwallexWebhookService
     var fragment = read.SuccessOrDefault();
     if (fragment == null)
       // not a fragment of ours: whatever its request id looks like, zinc never sent it
-      // (every fragment is committed before its refund is created at the gateway)
-      return await this.RecordFundingLoss(evt, Domain.Payment.FundingLossKind.Refund, refundId);
+      // (every fragment is committed before its refund is created at the gateway). Unless an admin made it by
+      // hand and attached it to a leg (pay by hand): then it is that leg's own refund, not a loss.
+      return await this.HandAttachedRefund(evt) ?? await this.RecordFundingLoss(evt, Domain.Payment.FundingLossKind.Refund, refundId);
 
     if (fragment.AirwallexRefundId != null)
     {

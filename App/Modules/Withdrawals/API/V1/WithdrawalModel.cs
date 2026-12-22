@@ -137,7 +137,12 @@ public record WithdrawalLegRes(Guid Id, string Rail, string Status, bool Absorbe
   // card legs (additive, display only): the phone wallet the refunded payment was made with ("googlepay" /
   // "applepay"; card.last4 is then null for customers: it would be a device token's), when that payment
   // topped the wallet up, and a short reference of the payment this leg refunds (its own payment only)
-  string? Via = null, DateTime? TopUpAt = null, string? PaymentRef = null);
+  string? Via = null, DateTime? TopUpAt = null, string? PaymentRef = null,
+  // additive: how an admin paid this leg by hand outside Airwallex ("paynow" / "bank" / "card_manual_refund"); null otherwise.
+  // The receipt above is the admin's proof; the note and any card cash-out acknowledgement stay in the audit trail.
+  string? HandPaidVia = null,
+  // admin callers only: the id of the admin who paid it by hand (the leg's CompletedAt says when)
+  string? HandPaidBy = null);
 public record PayNowBeneficiaryRes(string? FullName, string? Phone);
 
 public record PayNowDetailsReq(string? PayNowFullName, string? PayNowPhone);

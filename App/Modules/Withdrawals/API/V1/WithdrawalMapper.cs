@@ -120,7 +120,8 @@ public static class WithdrawalMapper
       WithdrawalPiecesMapper.Money(leg.FeeRetained),
       leg.ManualClaimed, includePayoutDiagnostics ? leg.ManualClaimedBy : null, leg.ManualClaimedAt, includePayoutDiagnostics ? leg.ManualClaimNote : null,
       leg.LateSettledAt, leg.LateSettlementOpen, leg.LateResolvedAt, includePayoutDiagnostics ? leg.LateResolutionNote : null,
-      via, cardSlice?.PieceCreatedAt, WithdrawalPiecesMapper.PaymentRef(cardSlice?.PaymentId));
+      via, cardSlice?.PieceCreatedAt, WithdrawalPiecesMapper.PaymentRef(cardSlice?.PaymentId), leg.HandPaidVia,
+      includePayoutDiagnostics && leg.HandPaid ? leg.CompleterId : null);
   }
 
   private static PayoutReceiptRes? LegReceipt(WithdrawalLeg leg)

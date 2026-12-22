@@ -61,7 +61,21 @@ internal sealed class LegGateway : IRefundGateway, IPayoutGateway, IWithdrawalSt
     return Task.FromResult<Result<RefundConfirmation>>(new RefundConfirmation { Id = RefundId(request.RequestId) });
   }
 
-  public Task<Result<RefundStatus>> GetRefundStatus(string refundId) =>
+  // every refund id read through GetRefundStatus (a hand-pay makes exactly one)
+  public List<string> RefundLookups { get; } = [];
+
+  // runs once the lookup is made (outside every lock): lets a test land another admin action between a hand-pay's first read and its lock
+  public Func<string, Task>? AfterRefundLookup { get; set; }
+
+  public async Task<Result<RefundStatus>> GetRefundStatus(string refundId)
+  {
+    RefundLookups.Add(refundId);
+    var answer = await GetRefundStatusCore(refundId);
+    if (AfterRefundLookup is { } hook) { AfterRefundLookup = null; await hook(refundId); }
+    return answer;
+  }
+
+  private Task<Result<RefundStatus>> GetRefundStatusCore(string refundId) =>
     RefundStatusAnswer?.Invoke(refundId) ?? Task.FromResult<Result<RefundStatus>>(RefundStatuses.TryGetValue(refundId, out var s) ? s
       : new RefundStatus { Outcome = PayoutOutcome.InFlight, ConfirmationNumber = refundId, AcquirerReferenceNumber = null });
 

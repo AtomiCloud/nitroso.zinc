@@ -1379,4 +1379,38 @@ public class WithdrawalEmailRetryLiveTests(WalletPiecesLivePostgres pg) : IClass
     var cancelled = await rig.Seed(WithdrawStatus.Cancel, note: WithdrawalUpgradeCancelService.Note);
     (await rig.Service().SendCancelledUpgrade(await rig.Load(cancelled))).SuccessOrDefault().Should().Be(EmailSendOutcome.Sent);
   }
+
+  // Review #152 D1: a Completed email held once, dropped (customer opted out), and owed again days later must
+  // retry normally after a refused send: the new claim clears the old HoldUntil, so the retrier does not read
+  // the stale hold as expired and give up after ONE refusal.
+  [LocalPostgresFact]
+  public async Task An_email_owed_again_long_after_an_old_hold_retries_normally_after_a_refusal()
+  {
+    await using var rig = new Rig(pg) { Arn = null };
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    rig.SettledAt = rig.Clock.Now.UtcDateTime;
+    (await rig.Service().SendWithdrawalCompleted(await rig.Load(id), [WithArn(null, rig.SettledAt)])).SuccessOrDefault()
+      .Should().Be(EmailSendOutcome.SkippedHeldForArn);
+
+    await using (var db = pg.Context())
+      await db.Users.Where(x => x.Id == rig.User).ExecuteUpdateAsync(s => s.SetProperty(x => x.EmailNotifications, false));
+    rig.Clock.Now = new DateTimeOffset(rig.SettledAt.Value + TimeSpan.FromHours(1), TimeSpan.Zero);
+    await rig.Tick();
+    var dropped = (await rig.Row(id, WithdrawalEmailKind.Completed))!.State;
+
+    await using (var db = pg.Context())
+      await db.Users.Where(x => x.Id == rig.User).ExecuteUpdateAsync(s => s.SetProperty(x => x.EmailNotifications, true));
+    rig.Clock.Now = new DateTimeOffset(rig.SettledAt.Value + TimeSpan.FromDays(6), TimeSpan.Zero);
+    rig.Arn = Arn;
+    rig.Mail.Script.Enqueue(Refused());
+    (await rig.Service().SendWithdrawalCompleted(await rig.Load(id), [WithArn(Arn, rig.SettledAt)])).IsFailure().Should().BeTrue();
+    var afterRefusal = (await rig.Row(id, WithdrawalEmailKind.Completed))!;
+
+    rig.Clock.Now = rig.Clock.Now.AddMinutes(2);
+    await rig.Tick();
+    var end = (await rig.Row(id, WithdrawalEmailKind.Completed))!;
+
+    (dropped, afterRefusal.State, afterRefusal.HoldUntil, rig.Mail.Sent.Count, end.State)
+      .Should().Be(("Dropped", "Retry", (DateTime?)null, 1, "Sent"));
+  }
 }

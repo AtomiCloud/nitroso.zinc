@@ -145,7 +145,7 @@ public class WithdrawalEmailClaimRepository(
       INSERT INTO ""WithdrawalEmailDeliveries"" (""WithdrawalId"", ""Kind"", ""LegId"", ""State"", ""Attempts"", ""ClaimedAt"", ""CreatedAt"", ""UpdatedAt"")
       VALUES ({key.WithdrawalId}, {kind}, {leg}, {sending}, 0, {now}, {now}, {now})
       ON CONFLICT (""WithdrawalId"", ""Kind"", ""LegId"")
-      DO UPDATE SET ""State"" = {sending}, ""ClaimedAt"" = {now}, ""NextAttemptAt"" = NULL, ""UpdatedAt"" = {now}");
+      DO UPDATE SET ""State"" = {sending}, ""ClaimedAt"" = {now}, ""NextAttemptAt"" = NULL, ""HoldUntil"" = NULL, ""UpdatedAt"" = {now}");
     if (tx != null) await tx.CommitAsync();
     return now;
   }

@@ -14,7 +14,8 @@ public class WithdrawalEmailService(
   ISmtpClientFactory smtp,
   IEmailRenderer renderer,
   IOptionsMonitor<DomainOptions> options,
-  IWithdrawalEmailClaimRepository claims
+  IWithdrawalEmailClaimRepository claims,
+  ILogger<WithdrawalEmailService>? logger = null
 ) : IWithdrawalEmailService
 {
   public const string CompletedTemplate = "withdrawal-completed";
@@ -38,8 +39,10 @@ public class WithdrawalEmailService(
     };
   }
 
-  public async Task<Result<EmailSendOutcome>> SendWithdrawalCompleted(
-    Withdrawal withdrawal, IReadOnlyList<WithdrawalEmailLeg> legs)
+  public Task<Result<EmailSendOutcome>> SendWithdrawalCompleted(Withdrawal withdrawal, IReadOnlyList<WithdrawalEmailLeg> legs) =>
+    this.Track(new WithdrawalEmailKey(withdrawal.Principal.Id, WithdrawalEmailKind.Completed), a => this.CompletedCore(withdrawal, legs, a));
+
+  private async Task<Result<EmailSendOutcome>> CompletedCore(Withdrawal withdrawal, IReadOnlyList<WithdrawalEmailLeg> legs, Attempt a)
   {
     try
     {
@@ -92,12 +95,15 @@ public class WithdrawalEmailService(
         MessageId = $"<withdrawal-{withdrawal.Principal.Id}@bunnybooker.com>",
         Attachments = receipts,
       };
-      return await this.ClaimAndSend(withdrawal, WithdrawalEmailKind.Completed, message);
+      return await this.ClaimAndSend(withdrawal, WithdrawalEmailKind.Completed, message, a);
     }
     catch (Exception ex) { return ex; }
   }
 
-  public async Task<Result<EmailSendOutcome>> SendPayNowDetailsRequired(Withdrawal withdrawal)
+  public Task<Result<EmailSendOutcome>> SendPayNowDetailsRequired(Withdrawal withdrawal) =>
+    this.Track(new WithdrawalEmailKey(withdrawal.Principal.Id, WithdrawalEmailKind.PayNowDetailsRequired), a => this.DetailsRequiredCore(withdrawal, a));
+
+  private async Task<Result<EmailSendOutcome>> DetailsRequiredCore(Withdrawal withdrawal, Attempt a)
   {
     try
     {
@@ -113,12 +119,15 @@ public class WithdrawalEmailService(
         IsHtml = true,
         MessageId = $"<withdrawal-details-{withdrawal.Principal.Id}@bunnybooker.com>",
       };
-      return await this.ClaimAndSend(withdrawal, WithdrawalEmailKind.PayNowDetailsRequired, message);
+      return await this.ClaimAndSend(withdrawal, WithdrawalEmailKind.PayNowDetailsRequired, message, a);
     }
     catch (Exception ex) { return ex; }
   }
 
-  public async Task<Result<EmailSendOutcome>> SendCancelledUpgrade(Withdrawal withdrawal)
+  public Task<Result<EmailSendOutcome>> SendCancelledUpgrade(Withdrawal withdrawal) =>
+    this.Track(new WithdrawalEmailKey(withdrawal.Principal.Id, WithdrawalEmailKind.CancelledUpgrade), a => this.CancelledUpgradeCore(withdrawal, a));
+
+  private async Task<Result<EmailSendOutcome>> CancelledUpgradeCore(Withdrawal withdrawal, Attempt a)
   {
     try
     {
@@ -134,12 +143,15 @@ public class WithdrawalEmailService(
         IsHtml = true,
         MessageId = $"<withdrawal-upgrade-{withdrawal.Principal.Id}@bunnybooker.com>",
       };
-      return await this.ClaimAndSend(withdrawal, WithdrawalEmailKind.CancelledUpgrade, message);
+      return await this.ClaimAndSend(withdrawal, WithdrawalEmailKind.CancelledUpgrade, message, a);
     }
     catch (Exception ex) { return ex; }
   }
 
-  public async Task<Result<EmailSendOutcome>> SendRemade(Withdrawal original, RemadeEmailModel model)
+  public Task<Result<EmailSendOutcome>> SendRemade(Withdrawal original, RemadeEmailModel model) =>
+    this.Track(new WithdrawalEmailKey(original.Principal.Id, WithdrawalEmailKind.Remade), a => this.RemadeCore(original, model, a));
+
+  private async Task<Result<EmailSendOutcome>> RemadeCore(Withdrawal original, RemadeEmailModel model, Attempt a)
   {
     try
     {
@@ -172,14 +184,17 @@ public class WithdrawalEmailService(
         IsHtml = true,
         MessageId = $"<withdrawal-remade-{original.Principal.Id}@bunnybooker.com>",
       };
-      return await this.ClaimAndSend(original, WithdrawalEmailKind.Remade, message);
+      return await this.ClaimAndSend(original, WithdrawalEmailKind.Remade, message, a);
     }
     catch (Exception ex) { return ex; }
   }
 
   public const string CardRefundFailedTemplate = "withdrawal-card-refund-failed";
 
-  public async Task<Result<EmailSendOutcome>> SendCardRefundReturned(Withdrawal withdrawal, WithdrawalLeg leg)
+  public Task<Result<EmailSendOutcome>> SendCardRefundReturned(Withdrawal withdrawal, WithdrawalLeg leg) =>
+    this.Track(new WithdrawalEmailKey(withdrawal.Principal.Id, WithdrawalEmailKind.CardRefundReturned, leg.Id), a => this.ReturnedCore(withdrawal, leg, a));
+
+  private async Task<Result<EmailSendOutcome>> ReturnedCore(Withdrawal withdrawal, WithdrawalLeg leg, Attempt a)
   {
     try
     {
@@ -203,21 +218,17 @@ public class WithdrawalEmailService(
         IsHtml = true,
         MessageId = $"<withdrawal-returned-{withdrawal.Principal.Id}-{leg.Id}@bunnybooker.com>",
       };
-      if (!global::System.Net.Mail.MailAddress.TryCreate(message.To, out _))
-        return new FormatException("the recipient address is not a valid email address");
-      var client = smtp.Get(SmtpProviders.Transactional);
-      if (!await claims.ClaimLeg(withdrawal.Principal.Id, leg.Id, WithdrawalEmailKind.CardRefundReturned))
-        return EmailSendOutcome.SkippedAlreadySent;
-      var sent = await client.SendAsync(message);
-      if (sent.IsFailure()) return sent.FailureOrDefault()!;
-      return EmailSendOutcome.Sent;
+      return await this.ClaimAndSend(withdrawal, WithdrawalEmailKind.CardRefundReturned, message, a, leg.Id);
     }
     catch (Exception ex) { return ex; }
   }
 
   public const string CardRefundDeclinedTemplate = "withdrawal-card-refund-declined";
 
-  public async Task<Result<EmailSendOutcome>> SendCardRefundRejected(Withdrawal withdrawal, decimal returned, string cardLabel)
+  public Task<Result<EmailSendOutcome>> SendCardRefundRejected(Withdrawal withdrawal, decimal returned, string cardLabel) =>
+    this.Track(new WithdrawalEmailKey(withdrawal.Principal.Id, WithdrawalEmailKind.CardRefundRejected), a => this.RejectedCore(withdrawal, returned, cardLabel, a));
+
+  private async Task<Result<EmailSendOutcome>> RejectedCore(Withdrawal withdrawal, decimal returned, string cardLabel, Attempt a)
   {
     try
     {
@@ -241,7 +252,7 @@ public class WithdrawalEmailService(
         IsHtml = true,
         MessageId = $"<withdrawal-declined-{withdrawal.Principal.Id}@bunnybooker.com>",
       };
-      return await this.ClaimAndSend(withdrawal, WithdrawalEmailKind.CardRefundRejected, message);
+      return await this.ClaimAndSend(withdrawal, WithdrawalEmailKind.CardRefundRejected, message, a);
     }
     catch (Exception ex) { return ex; }
   }
@@ -253,16 +264,39 @@ public class WithdrawalEmailService(
     return null;
   }
 
-  private async Task<Result<EmailSendOutcome>> ClaimAndSend(Withdrawal w, WithdrawalEmailKind kind, SmtpEmailMessage message)
+  private async Task<Result<EmailSendOutcome>> ClaimAndSend(Withdrawal w, WithdrawalEmailKind kind, SmtpEmailMessage message,
+    Attempt attempt, Guid? legId = null)
   {
     // everything that can fail locally happens BEFORE the once-only claim: a malformed stored
     // address or a missing mailbox must not burn it (after it, delivery may be uncertain)
     if (!global::System.Net.Mail.MailAddress.TryCreate(message.To, out _))
       return new FormatException("the recipient address is not a valid email address");
     var client = smtp.Get(SmtpProviders.Transactional);
-    if (!await claims.Claim(w.Principal.Id, kind)) return EmailSendOutcome.SkippedAlreadySent;
-    var sent = await client.SendAsync(message);
+    var key = new WithdrawalEmailKey(w.Principal.Id, kind, legId);
+    attempt.Reached = true;
+    var claimedAt = legId is { } leg
+      ? await claims.ClaimLeg(w.Principal.Id, leg, kind)
+      : await claims.Claim(w.Principal.Id, kind);
+    if (claimedAt == null) return EmailSendOutcome.SkippedAlreadySent;
+    // from here the claim is ours: a definite failure frees it and schedules a retry, an uncertain one keeps it
+    // and flags it, success marks the row Sent (see WithdrawalEmailSend)
+    var sent = await WithdrawalEmailSend.SendClaimed(claims, key, claimedAt.Value, client, message, logger);
     if (sent.IsFailure()) return sent.FailureOrDefault()!;
     return EmailSendOutcome.Sent;
+  }
+
+  // One send attempt: did it get as far as the claim?
+  private sealed class Attempt { public bool Reached; }
+
+  // A failure that never reached the claim (render, address) is not forgotten: it gets a retry row too.
+  private async Task<Result<EmailSendOutcome>> Track(WithdrawalEmailKey key, Func<Attempt, Task<Result<EmailSendOutcome>>> body)
+  {
+    var attempt = new Attempt();
+    Result<EmailSendOutcome> result;
+    try { result = await body(attempt); }
+    catch (Exception ex) { result = ex; }
+    if (result.IsFailure() && !attempt.Reached)
+      await WithdrawalEmailSend.NoteFailureBeforeClaim(claims, key, result.FailureOrDefault()!, logger);
+    return result;
   }
 }

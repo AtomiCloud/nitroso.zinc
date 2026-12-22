@@ -56,6 +56,11 @@ public static class AdminAuditTypes
   // the automatic reconcile worker stopped watching an open deposit / in-flight payout after GiveUpAfterHours:
   // nothing moved, a human should look (actor: system)
   public const string ReconcileGaveUp = "reconcile.gave_up";
+  // a withdrawal money email whose send outcome is unknown (a pod died between the claim and the send, or the mail
+  // server timed out after the message may have gone): never resent automatically, a human should check (actor: system)
+  public const string WithdrawalEmailUncertain = "withdrawal.email_uncertain";
+  // a withdrawal money email that could not be delivered in the whole retry window (actor: system)
+  public const string WithdrawalEmailGaveUp = "withdrawal.email_gave_up";
   public const string WalletPiecesBackfill = "wallet.pieces_backfill";
 
   // (4) booking money actions an admin or tin performs (the owner's own self-service is not recorded)

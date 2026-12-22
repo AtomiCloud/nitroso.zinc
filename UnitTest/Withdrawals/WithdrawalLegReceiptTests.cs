@@ -245,7 +245,7 @@ public class WithdrawalLegReceiptTests(WalletPiecesLivePostgres postgres)
   private sealed class Notices : IWithdrawalLegNotifications
   {
     public List<(WithdrawStatus Status, int Receipts)> Deliveries { get; } = [];
-    public Task TryNotify(Withdrawal withdrawal, IReadOnlyDictionary<Guid, byte[]> receipts)
+    public Task TryNotify(Withdrawal withdrawal, IReadOnlyDictionary<Guid, byte[]> receipts, WithdrawalEmailKey? only = null)
     {
       Deliveries.Add((withdrawal.Principal.Status.Status, receipts.Count)); return Task.CompletedTask;
     }

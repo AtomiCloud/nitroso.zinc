@@ -1,3 +1,29 @@
+## [1.108.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.107.2...v1.108.0) (2026-12-22)
+
+
+### 📜 Documentation 📜
+
+* **withdrawals:** state the Apple Pay last 4 gap on the receipt ([d56e5c4](https://github.com/AtomiCloud/nitroso.zinc/commit/d56e5c41b5abd472e9cee81af26cee91db116727))
+
+
+### ✨ Features ✨
+
+* one PDF receipt per final withdrawal, all legs, with the ARN ([e9b8f0c](https://github.com/AtomiCloud/nitroso.zinc/commit/e9b8f0c0df9c3903692b47f28d81ca5c65717c9b))
+
+
+### 🐛 Bug Fixes 🐛
+
+* receipt money lines match the ledger, hand payments are neutral ([def5db7](https://github.com/AtomiCloud/nitroso.zinc/commit/def5db762dd0ba5e96e1c4d9a9d0ee867e2537ca))
+
+## [1.107.2](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.107.1...v1.107.2) (2026-12-22)
+
+
+### 🐛 Bug Fixes 🐛
+
+* **withdrawals:** bound every email send and keep migration tools quiet ([ca97d8b](https://github.com/AtomiCloud/nitroso.zinc/commit/ca97d8bc54596daef6cee03b31b8c1953ec5be9a))
+* **withdrawals:** make email delivery writes ownership-conditional ([8a5748f](https://github.com/AtomiCloud/nitroso.zinc/commit/8a5748fcd42b5dea169e0c0ba6293ea622bd0ce4))
+* **withdrawals:** retry lost money emails, never resend uncertain ones ([5267397](https://github.com/AtomiCloud/nitroso.zinc/commit/526739792ef280b02122f1648fc7ac67a4b15431))
+
 ## [1.107.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.107.0...v1.107.1) (2026-12-22)
 
 

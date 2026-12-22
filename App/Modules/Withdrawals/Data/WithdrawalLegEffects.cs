@@ -21,7 +21,7 @@ public class WithdrawalLegEffects(
       "Withdrawal leg receipt/email delivery failed for {WithdrawalId}; money remains committed", withdrawalId);
   }
 
-  public async Task<Result<Unit>> Regenerate(Guid id)
+  public async Task<Result<Unit>> Regenerate(Guid id, WithdrawalEmailKey? only = null)
   {
     try
     {
@@ -58,9 +58,13 @@ public class WithdrawalLegEffects(
       var allReceipts = principal.Legs.Where(l => l.Rail == WithdrawalLegRail.PayNow
         && !l.AbsorbedByFee && l.Status == WithdrawalLegStatus.Completed && l.Receipt == null)
         .All(l => receipts.ContainsKey(l.Id));
-      if (notifications != null && !principal.Legs.Any(l => l.PostSettlementFailure || l.Payout?.PostSettlementFailure == true)
-        && (principal.Status.Status != WithdrawStatus.Completed || allReceipts))
-        await notifications.TryNotify(fresh.Get(), receipts);
+      // The receipts (and the post-settlement guard) belong to the Completed email only: a retry of ONE other email (a returned
+      // card leg) must not wait for an unrelated PayNow receipt.
+      var needsReceipts = only is not { Kind: not WithdrawalEmailKind.Completed };
+      if (notifications != null
+        && (!needsReceipts || (!principal.Legs.Any(l => l.PostSettlementFailure || l.Payout?.PostSettlementFailure == true)
+          && (principal.Status.Status != WithdrawStatus.Completed || allReceipts))))
+        await notifications.TryNotify(fresh.Get(), receipts, only);
       return firstFailure == null ? new Unit() : firstFailure;
     }
     catch (Exception error) { return error; }

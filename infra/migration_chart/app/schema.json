@@ -116,6 +116,9 @@
         "AutoReconcile": {
           "$ref": "#/definitions/AutoReconcileOption"
         },
+        "EmailRetry": {
+          "$ref": "#/definitions/EmailRetryOption"
+        },
         "GenerateConfig": {
           "type": "boolean"
         },
@@ -192,6 +195,28 @@
           "type": "integer",
           "format": "int32",
           "maximum": 86400.0,
+          "minimum": 1.0
+        }
+      }
+    },
+    "EmailRetryOption": {
+      "title": "EmailRetryOption",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "Enabled": {
+          "type": "boolean"
+        },
+        "IntervalSeconds": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 3600.0,
+          "minimum": 10.0
+        },
+        "MaxPerRun": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 500.0,
           "minimum": 1.0
         }
       }

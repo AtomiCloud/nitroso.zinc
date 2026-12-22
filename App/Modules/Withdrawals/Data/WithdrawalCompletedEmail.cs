@@ -8,7 +8,8 @@ using Microsoft.Extensions.Options;
 namespace App.Modules.Withdrawals.Data;
 
 public class WithdrawalCompletedEmail(
-  ISmtpClientFactory smtp, IEmailRenderer renderer, IOptionsMonitor<DomainOptions> options)
+  ISmtpClientFactory smtp, IEmailRenderer renderer, IOptionsMonitor<DomainOptions> options,
+  IWithdrawalEmailClaimRepository? claims = null, ILogger<WithdrawalCompletedEmail>? logger = null)
 {
   public async Task<Result<SmtpEmailMessage>> Prepare(Withdrawal withdrawal, byte[] receipt)
   {
@@ -62,4 +63,16 @@ public class WithdrawalCompletedEmail(
 
   public Task<Result<Unit>> SendPrepared(SmtpEmailMessage message) =>
     smtp.Get(SmtpProviders.Transactional).SendAsync(message);
+
+  // The legacy PayNow payout email after its once-only claim is won: same outcome rules as every withdrawal money
+  // email (a definite failure frees the claim and is retried, an uncertain one keeps it and is flagged).
+  public async Task<Result<Unit>> SendPrepared(SmtpEmailMessage message, WithdrawalEmailKey key, DateTime claimedAt) =>
+    claims == null
+      ? await this.SendPrepared(message)
+      : await WithdrawalEmailSend.SendClaimed(claims, key, claimedAt, smtp.Get(SmtpProviders.Transactional), message, logger);
+
+  public async Task NoteFailureBeforeClaim(WithdrawalEmailKey key, Exception failure)
+  {
+    if (claims != null) await WithdrawalEmailSend.NoteFailureBeforeClaim(claims, key, failure, logger);
+  }
 }

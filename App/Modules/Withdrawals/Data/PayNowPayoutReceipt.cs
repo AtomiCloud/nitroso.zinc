@@ -58,7 +58,7 @@ public class PayNowPayoutReceipt(IOptionsMonitor<DomainOptions>? domain = null) 
   // Embedded font keeps Linux containers independent of OS font installation.
   static PayNowPayoutReceipt() => GlobalFontSettings.FontResolver ??= new ReceiptFontResolver();
 
-  private static readonly TimeZoneInfo Sgt = TimeZoneInfo.FindSystemTimeZoneById("Asia/Singapore");
+  internal static readonly TimeZoneInfo Sgt = TimeZoneInfo.FindSystemTimeZoneById("Asia/Singapore");
 
   public static string DateSgt(DateTime utc) => TimeZoneInfo.ConvertTimeFromUtc(
     DateTime.SpecifyKind(utc, DateTimeKind.Utc), Sgt)
@@ -136,14 +136,14 @@ public class PayNowPayoutReceipt(IOptionsMonitor<DomainOptions>? domain = null) 
 
   // ---- layout ------------------------------------------------------------
 
-  private static readonly Color Ink = new(0x11, 0x18, 0x27);
-  private static readonly Color Muted = new(0x6b, 0x72, 0x80);
-  private static readonly Color Line = new(0xe5, 0xe7, 0xeb);
-  private static readonly Color Soft = new(0xf9, 0xfa, 0xfb);
-  private static readonly Color Brand = new(0xff, 0x6b, 0x35);
-  private static readonly Color BrandSoft = new(0xff, 0xf4, 0xed);
-  private static readonly Color PaidInk = new(0x04, 0x78, 0x57);
-  private static readonly Color PaidSoft = new(0xd1, 0xfa, 0xe5);
+  internal static readonly Color Ink = new(0x11, 0x18, 0x27);
+  internal static readonly Color Muted = new(0x6b, 0x72, 0x80);
+  internal static readonly Color Line = new(0xe5, 0xe7, 0xeb);
+  internal static readonly Color Soft = new(0xf9, 0xfa, 0xfb);
+  internal static readonly Color Brand = new(0xff, 0x6b, 0x35);
+  internal static readonly Color BrandSoft = new(0xff, 0xf4, 0xed);
+  internal static readonly Color PaidInk = new(0x04, 0x78, 0x57);
+  internal static readonly Color PaidSoft = new(0xd1, 0xfa, 0xe5);
 
 
   // Pure document model: deterministic for the same content, which is what
@@ -369,19 +369,19 @@ public class PayNowPayoutReceipt(IOptionsMonitor<DomainOptions>? domain = null) 
 
   // MigraDoc shifts a padded table left by its padding by default; pin the
   // indent to 0 so a shaded box lines up with the page margins.
-  private static void Inset(Table t, double points)
+  internal static void Inset(Table t, double points)
   {
     t.LeftPadding = t.RightPadding = Unit.FromPoint(points);
     t.Rows.LeftIndent = 0;
   }
 
-  private static Table Grid(Section section, params double[] cm)
+  internal static Table Grid(Section section, params double[] cm)
   {
     var t = section.AddTable();
     return Grid(t, cm);
   }
 
-  private static Table Grid(Table t, params double[] cm)
+  internal static Table Grid(Table t, params double[] cm)
   {
     t.Borders.Width = 0;
     t.TopPadding = t.BottomPadding = 0;
@@ -390,7 +390,7 @@ public class PayNowPayoutReceipt(IOptionsMonitor<DomainOptions>? domain = null) 
     return t;
   }
 
-  private static void KeyLine(Cell cell, string key, string value)
+  internal static void KeyLine(Cell cell, string key, string value)
   {
     var p = cell.AddParagraph();
     p.Format.SpaceAfter = Unit.FromPoint(1);
@@ -398,14 +398,14 @@ public class PayNowPayoutReceipt(IOptionsMonitor<DomainOptions>? domain = null) 
     p.AddFormattedText(value, new Font { Bold = true, Size = 8.5 });
   }
 
-  private static Paragraph Small(Paragraph p)
+  internal static Paragraph Small(Paragraph p)
   {
     p.Format.Font.Size = 8.5;
     p.Format.Font.Color = Muted;
     return p;
   }
 
-  private static Paragraph Eyebrow(Paragraph p)
+  internal static Paragraph Eyebrow(Paragraph p)
   {
     p.Format.Font.Size = 7.5;
     p.Format.Font.Bold = true;
@@ -413,7 +413,7 @@ public class PayNowPayoutReceipt(IOptionsMonitor<DomainOptions>? domain = null) 
     return p;
   }
 
-  private static void Gap(Section section, double points)
+  internal static void Gap(Section section, double points)
   {
     var p = section.AddParagraph();
     p.Format.Font.Size = 1;
@@ -423,7 +423,7 @@ public class PayNowPayoutReceipt(IOptionsMonitor<DomainOptions>? domain = null) 
   // Splits a value into runs of the font that covers each script. A value
   // with a code point no embedded font covers is rejected instead of
   // silently issuing a receipt with a corrupted legal name.
-  private static void Runs(Paragraph paragraph, string value)
+  internal static void Runs(Paragraph paragraph, string value)
   {
     var run = new StringBuilder();
     string? family = null;
@@ -446,7 +446,7 @@ public class PayNowPayoutReceipt(IOptionsMonitor<DomainOptions>? domain = null) 
     }
   }
 
-  private static bool Covered(int codepoint, string family) =>
+  internal static bool Covered(int codepoint, string family) =>
     GlyphHelper.GlyphIndexFromCodePoint(codepoint, new XFont(family, 10)) != 0;
 
   public static string FontFamilyFor(int codepoint) => codepoint switch
@@ -457,7 +457,7 @@ public class PayNowPayoutReceipt(IOptionsMonitor<DomainOptions>? domain = null) 
     _ => "Receipt Sans",
   };
 
-  private static readonly Lazy<byte[]> Logo = new(() => Resource("App.Modules.Withdrawals.Assets.bunnybooker-logo.png"));
+  internal static readonly Lazy<byte[]> Logo = new(() => Resource("App.Modules.Withdrawals.Assets.bunnybooker-logo.png"));
 
   private static byte[] Resource(string name)
   {

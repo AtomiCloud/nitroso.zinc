@@ -20,6 +20,10 @@ public record CancelForUpgradeReq
 
   // the confirmToken of a dry run of the same ids (at most 30 minutes old)
   public string? Confirm { get; init; }
+
+  // owner rule: no customer email from this migration tool unless the owner asked for it. Default false: the cancel is applied,
+  // nobody is emailed (a re-run never emails either).
+  public bool NotifyCustomers { get; init; }
 }
 
 public record CancelForUpgradeEntryRes(
@@ -70,14 +74,14 @@ public class WithdrawalUpgradeController(IWithdrawalUpgradeCancelService service
   // FRESH plan: any change since the dry run is refused with 409. Each eligible
   // withdrawal goes through the normal Cancel service path (the reserve returns
   // to the same pieces); one failure does not stop the others; a re-run skips
-  // what is already cancelled and never emails twice. Admin only; apply also
+  // what is already cancelled and never emails twice. NO customer email goes out unless the request has notifyCustomers: true (owner rule: no email from a migration tool unless asked for). Admin only; apply also
   // needs App:WalletPiecesEnabled.
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("cancel-for-upgrade")]
   public async Task<ActionResult<CancelForUpgradeRes>> CancelForUpgrade(
     [FromBody] CancelForUpgradeReq req
   )
   {
-    var x = await service.Run(req.WithdrawalIds.ToArray(), req.DryRun, req.Confirm, this.HttpContext.RequestAborted)
+    var x = await service.Run(req.WithdrawalIds.ToArray(), req.DryRun, req.Confirm, this.HttpContext.RequestAborted, req.NotifyCustomers)
       .Then(r => r.ToRes(), Errors.MapNone);
     return this.ReturnResult(x);
   }

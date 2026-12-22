@@ -43,7 +43,7 @@ public class WithdrawalSettlementEffects(
         if (!await repo.SaveReceipt(id, w.Principal.Payout.ConfirmationNumber, saved.SuccessOrDefault())) return new Unit();
         w = w with { Principal = w.Principal with { PayoutReceipt = saved.SuccessOrDefault() } };
       }
-      // Same opt-out semantics as ordinary booking confirmation email.
+      // Same opt-out semantics as ordinary booking confirmation email (the owner kept it: Completed follows it).
       if (w.User.Record.EmailNotifications && !string.IsNullOrWhiteSpace(w.User.Record.Email)
           && w.Principal.PayoutEmailClaimedAt == null)
       {
@@ -54,8 +54,13 @@ public class WithdrawalSettlementEffects(
           bytes = read.SuccessOrDefault();
         }
         var prepared = await email.Prepare(w, bytes);
-        if (prepared.IsFailure()) return prepared.FailureOrDefault();
-        if (await repo.ClaimEmail(id, w.Principal.Payout!.ConfirmationNumber!)) return await email.SendPrepared(prepared.SuccessOrDefault());
+        if (prepared.IsFailure())
+        {
+          await email.NoteFailureBeforeClaim(new WithdrawalEmailKey(id, WithdrawalEmailKind.Completed), prepared.FailureOrDefault()!);
+          return prepared.FailureOrDefault();
+        }
+        if (await repo.ClaimEmail(id, w.Principal.Payout!.ConfirmationNumber!) is { } claimedAt)
+          return await email.SendPrepared(prepared.SuccessOrDefault(), new WithdrawalEmailKey(id, WithdrawalEmailKind.Completed), claimedAt);
       }
       return new Unit();
     }

@@ -46,17 +46,19 @@ public class CardRefundCompletionEmailTests
     public Task<Withdrawal?> Get(Guid id) => Task.FromResult<Withdrawal?>(Withdrawal);
     public Task<IReadOnlyList<SettledCardRefund>> SettledCardRefunds(Guid id, int attempt) => Task.FromResult(refunds);
     public Task<bool> SaveReceipt(Guid id, string transferId, string key) => throw new NotImplementedException();
-    public Task<bool> ClaimEmail(Guid id, string transferId) => throw new NotImplementedException();
+    public Task<DateTime?> ClaimEmail(Guid id, string transferId) => throw new NotImplementedException();
+    public Task<EmailSettled?> Settle(WithdrawalEmailKey key, DateTime? claimedAt, EmailAttemptResult result, string? error) => Task.FromResult<EmailSettled?>(null);
     // the real claim: unclaimed, Completed, and (card refund) marked by its own completion
-    public Task<bool> Claim(Guid id, WithdrawalEmailKind kind)
+    public Task<DateTime?> Claim(Guid id, WithdrawalEmailKind kind)
     {
       var p = Withdrawal.Principal;
       if (kind != WithdrawalEmailKind.Completed || p.PayoutEmailClaimedAt != null || p.Status.Status != WithdrawStatus.Completed
-          || (p.Record.Method == WithdrawalMethod.CardRefund && p.CardRefundEmailDueAt == null)) return Task.FromResult(false);
-      Withdrawal = Withdrawal with { Principal = p with { PayoutEmailClaimedAt = DateTime.UtcNow } };
-      return Task.FromResult(true);
+          || (p.Record.Method == WithdrawalMethod.CardRefund && p.CardRefundEmailDueAt == null)) return Task.FromResult<DateTime?>(null);
+      var now = DateTime.UtcNow;
+      Withdrawal = Withdrawal with { Principal = p with { PayoutEmailClaimedAt = now } };
+      return Task.FromResult<DateTime?>(now);
     }
-    public Task<bool> ClaimLeg(Guid withdrawalId, Guid legId, WithdrawalEmailKind kind) => Task.FromResult(false);
+    public Task<DateTime?> ClaimLeg(Guid withdrawalId, Guid legId, WithdrawalEmailKind kind) => Task.FromResult<DateTime?>(null);
   }
 
   private sealed class Renderer : IEmailRenderer
@@ -153,7 +155,7 @@ public class CardRefundCompletionEmailTests
 
     await h.Effects.TryDeliver(Id);
     (await h.Effects.Regenerate(Id)).IsFailure().Should().BeTrue("the admin retry endpoint must refuse an old row");
-    (await h.World.Claim(Id, WithdrawalEmailKind.Completed)).Should().BeFalse("not even the claim itself accepts an old row");
+    (await h.World.Claim(Id, WithdrawalEmailKind.Completed) != null).Should().BeFalse("not even the claim itself accepts an old row");
 
     h.Smtp.Messages.Should().BeEmpty();
     h.Renderer.Template.Should().BeNull();

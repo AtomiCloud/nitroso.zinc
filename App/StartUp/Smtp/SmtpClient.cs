@@ -39,7 +39,11 @@ public class NativeSmtpClient(
           attachment.FileName, attachment.ContentType));
 
       logger.LogInformation("Sending email via {Mailbox} to {To} with subject '{Subject}'", this.Mailbox, email.To, email.Subject);
-      await client.SendMailAsync(message, cancellationToken);
+      // SmtpClient.Timeout only bounds the SYNCHRONOUS Send (SendMailAsync ignores it and can hang for ever, or report success
+      // when the connection drops after DATA). Send() off-thread raises SmtpException on a timeout and on a drop after the final
+      // dot, which SmtpSendFailure.Classify reads as UNCERTAIN (flag, never resend).
+      cancellationToken.ThrowIfCancellationRequested();
+      await Task.Run(() => client.Send(message), cancellationToken);
       logger.LogInformation("Email sent successfully via {Mailbox} to {To}", this.Mailbox, email.To);
 
       return new Unit();

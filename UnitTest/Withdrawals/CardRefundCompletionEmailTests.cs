@@ -48,6 +48,7 @@ public class CardRefundCompletionEmailTests
     public Task<bool> SaveReceipt(Guid id, string transferId, string key) => throw new NotImplementedException();
     public Task<DateTime?> ClaimEmail(Guid id, string transferId) => throw new NotImplementedException();
     public Task<EmailSettled?> Settle(WithdrawalEmailKey key, DateTime? claimedAt, EmailAttemptResult result, string? error) => Task.FromResult<EmailSettled?>(null);
+    public Task<bool> Hold(WithdrawalEmailKey key, DateTime until) => Task.FromResult(true);
     // the real claim: unclaimed, Completed, and (card refund) marked by its own completion
     public Task<DateTime?> Claim(Guid id, WithdrawalEmailKind kind)
     {
@@ -123,6 +124,27 @@ public class CardRefundCompletionEmailTests
       .And.Contain("\"hasReceipts\":false").And.Contain("\"payNowLegs\":[]")
       .And.Contain("18 Dec 2026 02:30:00 SGT");
     h.World.Withdrawal.Principal.PayoutEmailClaimedAt.Should().NotBeNull();
+  }
+
+  [Fact]
+  public async Task Each_card_line_carries_the_arn_of_its_refund()
+  {
+    var h = Harness(Completed(), [new(60m, "visa", "4242", "74000000000000000000001"), new(37.5m, "mastercard", "1111", "74000000000000000000002")]);
+    await h.Effects.TryDeliver(Id);
+    h.Smtp.Messages.Should().ContainSingle();
+    Vars(h.Renderer).Should().Contain("\"arn\":\"74000000000000000000001\"").And.Contain("\"arn\":\"74000000000000000000002\"");
+  }
+
+  [Fact]
+  public async Task A_refund_settled_just_now_without_an_arn_holds_the_completion_email_but_an_old_one_does_not()
+  {
+    var fresh = Harness(Completed(), [new(60m, "visa", "4242", null, DateTime.UtcNow), new(37.5m, "mastercard", "1111", "74000000000000000000002", DateTime.UtcNow)]);
+    await fresh.Effects.TryDeliver(Id);
+    fresh.Smtp.Messages.Should().BeEmpty("the first refund has no ARN yet");
+    fresh.World.Withdrawal.Principal.PayoutEmailClaimedAt.Should().BeNull();
+    var old = Harness(Completed(), [new(60m, "visa", "4242", null, DateTime.UtcNow.AddDays(-2)), new(37.5m, "mastercard", "1111", null, DateTime.UtcNow.AddDays(-2))]);
+    await old.Effects.TryDeliver(Id);
+    old.Smtp.Messages.Should().ContainSingle("history is not held");
   }
 
   [Fact]

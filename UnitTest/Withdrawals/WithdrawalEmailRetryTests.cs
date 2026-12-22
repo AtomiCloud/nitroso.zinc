@@ -146,8 +146,12 @@ public class WithdrawalEmailRetryLiveTests(WalletPiecesLivePostgres pg) : IClass
     public List<SmtpEmailMessage> Sent { get; } = [];
     public string Mailbox => "transactional";
     public ISmtpClient Get(string mailbox) => this;
-    public Task<Result<string>> RenderEmail(string id, object variables) =>
-      Task.FromResult<Result<string>>(this.RenderFails != null ? this.RenderFails : "<p>ok</p>");
+    public string LastVariables = "";
+    public Task<Result<string>> RenderEmail(string id, object variables)
+    {
+      this.LastVariables = global::System.Text.Json.JsonSerializer.Serialize(variables);
+      return Task.FromResult<Result<string>>(this.RenderFails != null ? this.RenderFails : "<p>ok</p>");
+    }
 
     public async Task<Result<Unit>> SendAsync(SmtpEmailMessage email, CancellationToken cancellationToken = default)
     {
@@ -186,7 +190,8 @@ public class WithdrawalEmailRetryLiveTests(WalletPiecesLivePostgres pg) : IClass
   }
 
   // re-delivery path of the tests: the same re-read + re-send the real ones do, for the kinds the tests use
-  private sealed class Redelivery(IWithdrawalEmailService emails, IWithdrawalPayoutDeliveryRepository repo, MainDbContext db) : IWithdrawalRedelivery
+  private sealed class Redelivery(IWithdrawalEmailService emails, IWithdrawalPayoutDeliveryRepository repo, MainDbContext db,
+    Func<(string? Arn, DateTime? SettledAt)>? arn = null) : IWithdrawalRedelivery
   {
     public int Calls;
     public async Task<Result<Unit>> Pieces(Guid withdrawalId, WithdrawalEmailKey only) => await this.Legacy(withdrawalId, only);
@@ -207,7 +212,8 @@ public class WithdrawalEmailRetryLiveTests(WalletPiecesLivePostgres pg) : IClass
         sent = await emails.SendCardRefundReturned(w, domain);
       }
       else sent = await emails.SendWithdrawalCompleted(w, [new WithdrawalEmailLeg { Rail = WithdrawalEmailLegRail.Card, CardBrand = "visa",
-        CardLast4 = "4242", Gross = 10, Fee = 0, Net = 10, Status = WithdrawalEmailLegStatus.Completed }]);
+        CardLast4 = "4242", Gross = 10, Fee = 0, Net = 10, Status = WithdrawalEmailLegStatus.Completed,
+        CardArn = arn?.Invoke().Arn, SettledAt = arn?.Invoke().SettledAt }]);
       return sent.IsFailure() ? sent.FailureOrDefault()! : new Unit();
     }
   }
@@ -223,6 +229,9 @@ public class WithdrawalEmailRetryLiveTests(WalletPiecesLivePostgres pg) : IClass
     public readonly Guid Wallet = Guid.NewGuid();
     public readonly bool OptIn;
     public readonly BackgroundJobTests.FakeLock Lock = new();
+    // the ARN of the (single) settled card refund, as the backfill worker would write it, and when it settled
+    public string? Arn = "74999999999999999999999";
+    public DateTime? SettledAt;
 
     public Rig(WalletPiecesLivePostgres pg, bool optIn = true)
     {
@@ -245,7 +254,7 @@ public class WithdrawalEmailRetryLiveTests(WalletPiecesLivePostgres pg) : IClass
     }
 
     public WithdrawalEmailService Service(MainDbContext? db = null) =>
-      new(this.Mail, this.Mail, new Monitor<DomainOptions>(new()), this.Repo(db), this.Logs.For<WithdrawalEmailService>());
+      new(this.Mail, this.Mail, new Monitor<DomainOptions>(new()), this.Repo(db), this.Logs.For<WithdrawalEmailService>(), this.Clock);
 
     public async Task<Guid> Seed(WithdrawStatus status, string? reason = null, string? note = null,
       WithdrawalMethod method = WithdrawalMethod.PayNow, bool legacyCardMarker = false)
@@ -303,7 +312,8 @@ public class WithdrawalEmailRetryLiveTests(WalletPiecesLivePostgres pg) : IClass
         .AddScoped<IWithdrawalEmailService>(sp => this.Service(sp.GetRequiredService<MainDbContext>()))
         .AddScoped<IWithdrawalRepository>(sp => new WithdrawalRepository(sp.GetRequiredService<MainDbContext>(), NullLogger<WithdrawalRepository>.Instance))
         .AddScoped<IWithdrawalRedelivery>(sp => new Redelivery(sp.GetRequiredService<IWithdrawalEmailService>(),
-          new WithdrawalPayoutDeliveryRepository(sp.GetRequiredService<MainDbContext>()), sp.GetRequiredService<MainDbContext>()))
+          new WithdrawalPayoutDeliveryRepository(sp.GetRequiredService<MainDbContext>()), sp.GetRequiredService<MainDbContext>(),
+          () => (this.Arn, this.SettledAt)))
         .AddScoped<IWithdrawalEmailRetrier>(sp => new WithdrawalEmailRetrier(sp.GetRequiredService<IWithdrawalRepository>(),
           sp.GetRequiredService<IWithdrawalEmailDeliveryStore>(), sp.GetRequiredService<IWithdrawalEmailClaimRepository>(),
           sp.GetRequiredService<IWithdrawalEmailService>(), sp.GetRequiredService<IWithdrawalRedelivery>(), this.Logs.For<WithdrawalEmailRetrier>(), this.Clock));
@@ -338,7 +348,7 @@ public class WithdrawalEmailRetryLiveTests(WalletPiecesLivePostgres pg) : IClass
   private static readonly WithdrawalEmailLeg CardLeg = new()
   {
     Rail = WithdrawalEmailLegRail.Card, CardBrand = "visa", CardLast4 = "4242", Gross = 10, Fee = 0, Net = 10,
-    Status = WithdrawalEmailLegStatus.Completed,
+    Status = WithdrawalEmailLegStatus.Completed, CardArn = "74999999999999999999999",
   };
 
   private static SmtpException Refused() => new(SmtpStatusCode.MailboxUnavailable);
@@ -728,6 +738,207 @@ public class WithdrawalEmailRetryLiveTests(WalletPiecesLivePostgres pg) : IClass
     (await rig.Repo().Close(key, WithdrawalEmailDeliveryState.Dropped, "x", moved.UpdatedAt)).Should().BeTrue();
   }
 
+  // ------------------------------------------------------------------ owner !A343: the ARN of each card refund
+
+  private static WithdrawalEmailLeg WithArn(string? arn, DateTime? settledAt) => CardLeg with { CardArn = arn, SettledAt = settledAt };
+  private const string Arn = "74123456789012345678901";
+
+  [LocalPostgresFact]
+  public async Task An_arn_known_at_settle_means_no_hold_and_the_email_lists_it()
+  {
+    await using var rig = new Rig(pg);
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    (await rig.Service().SendWithdrawalCompleted(await rig.Load(id), [WithArn(Arn, rig.Clock.Now.UtcDateTime)])).SuccessOrDefault().Should().Be(EmailSendOutcome.Sent);
+    rig.Mail.Sent.Should().ContainSingle();
+    rig.Mail.LastVariables.Should().Contain(Arn);
+    (await rig.Row(id, WithdrawalEmailKind.Completed))!.State.Should().Be("Sent");
+  }
+
+  [LocalPostgresFact]
+  public async Task A_settled_refund_without_an_arn_holds_the_email_until_the_arn_arrives_at_3_hours()
+  {
+    await using var rig = new Rig(pg) { Arn = null };
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    rig.SettledAt = rig.Clock.Now.UtcDateTime;
+    (await rig.Service().SendWithdrawalCompleted(await rig.Load(id), [WithArn(null, rig.SettledAt)])).SuccessOrDefault().Should().Be(EmailSendOutcome.SkippedHeldForArn);
+    var row = (await rig.Row(id, WithdrawalEmailKind.Completed))!;
+    row.State.Should().Be("Held");
+    row.HoldUntil.Should().BeCloseTo(rig.SettledAt!.Value.AddHours(24), TimeSpan.FromSeconds(1));
+    (await rig.Withdrawal(id)).PayoutEmailClaimedAt.Should().BeNull("a held email claims nothing");
+    rig.Mail.Sent.Should().BeEmpty();
+    foreach (var minutes in new[] { 6, 60, 120 })
+    {
+      rig.Clock.Now = new DateTimeOffset(rig.SettledAt.Value.AddMinutes(minutes), TimeSpan.Zero);
+      await rig.Tick();
+      rig.Mail.Sent.Should().BeEmpty($"still no ARN at {minutes} min");
+      (await rig.Row(id, WithdrawalEmailKind.Completed))!.State.Should().Be("Held");
+    }
+    rig.Arn = Arn;                                                  // the hourly backfill fills it in
+    rig.Clock.Now = new DateTimeOffset(rig.SettledAt.Value.AddHours(3), TimeSpan.Zero);
+    await rig.Tick();
+    rig.Mail.Sent.Should().ContainSingle();
+    rig.Mail.LastVariables.Should().Contain(Arn);
+    (await rig.Row(id, WithdrawalEmailKind.Completed))!.State.Should().Be("Sent");
+    rig.Clock.Now = rig.Clock.Now.AddDays(2);
+    await rig.Tick();
+    rig.Mail.Sent.Should().ContainSingle("exactly once");
+  }
+
+  [LocalPostgresFact]
+  public async Task An_arn_that_never_arrives_is_waited_for_24_hours_after_the_last_settle_then_the_email_goes_without_it()
+  {
+    await using var rig = new Rig(pg) { Arn = null };
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    rig.SettledAt = rig.Clock.Now.UtcDateTime;
+    (await rig.Service().SendWithdrawalCompleted(await rig.Load(id), [WithArn(null, rig.SettledAt)])).SuccessOrDefault().Should().Be(EmailSendOutcome.SkippedHeldForArn);
+    for (var hour = 1; hour <= 23; hour++)
+    {
+      rig.Clock.Now = new DateTimeOffset(rig.SettledAt.Value.AddHours(hour), TimeSpan.Zero);
+      await rig.Tick();
+    }
+    rig.Mail.Sent.Should().BeEmpty("held for the whole 24 hours");
+    rig.Clock.Now = new DateTimeOffset(rig.SettledAt.Value.AddHours(24).AddSeconds(30), TimeSpan.Zero);
+    await rig.Tick();
+    rig.Mail.Sent.Should().ContainSingle();
+    rig.Mail.LastVariables.Should().NotContain("74123").And.Contain("\"arn\":null");
+    (await rig.Row(id, WithdrawalEmailKind.Completed))!.State.Should().Be("Sent");
+    (await rig.Withdrawal(id)).PayoutEmailClaimedAt.Should().NotBeNull();
+  }
+
+  [LocalPostgresFact]
+  public async Task An_opted_out_customer_is_never_held_or_sent_even_if_they_opt_out_during_the_hold()
+  {
+    await using var quiet = new Rig(pg, optIn: false);
+    var qid = await quiet.Seed(WithdrawStatus.Completed);
+    (await quiet.Service().SendWithdrawalCompleted(await quiet.Load(qid), [WithArn(null, quiet.Clock.Now.UtcDateTime)])).SuccessOrDefault().Should().Be(EmailSendOutcome.SkippedOptOut);
+    (await quiet.Row(qid, WithdrawalEmailKind.Completed)).Should().BeNull("no hold row for an opted-out customer");
+
+    await using var rig = new Rig(pg) { Arn = null };
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    rig.SettledAt = rig.Clock.Now.UtcDateTime;
+    (await rig.Service().SendWithdrawalCompleted(await rig.Load(id), [WithArn(null, rig.SettledAt)])).SuccessOrDefault().Should().Be(EmailSendOutcome.SkippedHeldForArn);
+    await using (var db = pg.Context())
+      await db.Users.Where(x => x.Id == rig.User).ExecuteUpdateAsync(s => s.SetProperty(x => x.EmailNotifications, false));
+    rig.Clock.Now = new DateTimeOffset(rig.SettledAt.Value.AddHours(30), TimeSpan.Zero);
+    await rig.Tick();
+    rig.Mail.Sent.Should().BeEmpty();
+    var row = (await rig.Row(id, WithdrawalEmailKind.Completed))!;
+    (row.State, row.LastError).Should().Be(("Dropped", "opted_out"));
+    (await rig.Withdrawal(id)).PayoutEmailClaimedAt.Should().BeNull();
+  }
+
+  [LocalPostgresFact]
+  public async Task A_held_row_expires_after_its_hold_plus_the_window_even_if_the_job_was_off_for_weeks()
+  {
+    await using var rig = new Rig(pg) { Arn = null };
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    rig.SettledAt = rig.Clock.Now.UtcDateTime;
+    (await rig.Service().SendWithdrawalCompleted(await rig.Load(id), [WithArn(null, rig.SettledAt)])).SuccessOrDefault().Should().Be(EmailSendOutcome.SkippedHeldForArn);
+    var until = (await rig.Row(id, WithdrawalEmailKind.Completed))!.HoldUntil!.Value;
+    // the job was off (or we rolled back) for 60 days
+    rig.Clock.Now = new DateTimeOffset(until.AddDays(60), TimeSpan.Zero);
+    await rig.Tick();
+    rig.Mail.Sent.Should().BeEmpty("a 60 day old held email is never sent");
+    var row = (await rig.Row(id, WithdrawalEmailKind.Completed))!;
+    (row.State, row.LastError).Should().Be(("GaveUp", "expired"));
+    (await rig.Audit(id)).Should().ContainSingle().Which.Type.Should().Be(AdminAuditTypes.WithdrawalEmailGaveUp);
+    (await rig.Withdrawal(id)).PayoutEmailClaimedAt.Should().BeNull();
+  }
+
+  [LocalPostgresFact]
+  public async Task A_two_hour_outage_at_the_end_of_the_hold_still_sends_the_held_email()
+  {
+    await using var rig = new Rig(pg) { Arn = null };
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    rig.SettledAt = rig.Clock.Now.UtcDateTime;
+    (await rig.Service().SendWithdrawalCompleted(await rig.Load(id), [WithArn(null, rig.SettledAt)])).SuccessOrDefault().Should().Be(EmailSendOutcome.SkippedHeldForArn);
+    var until = (await rig.Row(id, WithdrawalEmailKind.Completed))!.HoldUntil!.Value;
+    rig.Clock.Now = new DateTimeOffset(until.AddHours(2), TimeSpan.Zero);
+    await rig.Tick();
+    rig.Mail.Sent.Should().ContainSingle();
+  }
+
+  [LocalPostgresFact]
+  public async Task A_completed_email_somebody_already_sent_is_not_held_and_never_becomes_a_false_alert()
+  {
+    await using var rig = new Rig(pg) { Arn = null };
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    // an old pod sent it: the claim is set, there is no delivery row
+    await using (var db = pg.Context())
+      await db.Withdrawals.Where(x => x.Id == id).ExecuteUpdateAsync(s => s.SetProperty(x => x.PayoutEmailClaimedAt, DateTime.UtcNow));
+    rig.SettledAt = rig.Clock.Now.UtcDateTime;
+    (await rig.Service().SendWithdrawalCompleted(await rig.Load(id), [WithArn(null, rig.SettledAt)])).SuccessOrDefault().Should().Be(EmailSendOutcome.SkippedAlreadySent);
+    (await rig.Row(id, WithdrawalEmailKind.Completed)).Should().BeNull("nothing is held");
+    rig.Clock.Now = rig.Clock.Now.AddHours(30);
+    await rig.Tick();
+    (await rig.Audit(id)).Should().BeEmpty("no \"needs a human\" alert for an email that was already sent");
+    rig.Mail.Sent.Should().BeEmpty();
+  }
+
+  [LocalPostgresFact]
+  public async Task With_the_retry_job_switched_off_nothing_is_held_the_email_goes_out_at_once()
+  {
+    await using var rig = new Rig(pg) { Arn = null };
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    var off = new Monitor<AppOption>(new AppOption { EmailRetry = new EmailRetryOption { Enabled = false } });
+    var service = new WithdrawalEmailService(rig.Mail, rig.Mail, new Monitor<DomainOptions>(new()), rig.Repo(), NullLogger<WithdrawalEmailService>.Instance, rig.Clock, off);
+    (await service.SendWithdrawalCompleted(await rig.Load(id), [WithArn(null, rig.Clock.Now.UtcDateTime)])).SuccessOrDefault().Should().Be(EmailSendOutcome.Sent);
+    (await rig.Row(id, WithdrawalEmailKind.Completed))!.State.Should().Be("Sent", "no Held row: nobody would release it");
+  }
+
+  [Fact]
+  public void The_hold_starts_at_the_LAST_settle_and_a_hand_paid_leg_is_never_waited_for()
+  {
+    var now = DateTime.UtcNow;
+    var early = CardLeg with { CardArn = null, SettledAt = now.AddHours(-10) };
+    var late = CardLeg with { CardArn = null, SettledAt = now.AddHours(-2) };
+    WithdrawalEmailArnHold.HoldUntil([early, late], now.AddDays(-1), now).Should().Be(late.SettledAt!.Value.AddHours(24), "24 h after the last settle");
+    WithdrawalEmailArnHold.HoldUntil([late, early], now.AddDays(-1), now).Should().Be(late.SettledAt!.Value.AddHours(24));
+    // a refund whose settle time is unknown starts at the completion
+    WithdrawalEmailArnHold.HoldUntil([CardLeg with { CardArn = null, SettledAt = null }], now.AddHours(-1), now).Should().Be(now.AddHours(23));
+    // paid by hand (a new-style leg with a hand receipt): no refund, no ARN, no wait
+    var byHand = CardLeg with { CardArn = null, SettledAt = now.AddHours(-1), PaidByHand = true };
+    WithdrawalEmailArnHold.HoldUntil([byHand], now.AddHours(-1), now).Should().BeNull();
+    // mixed: the hand-paid leg's recent time must not extend the wait of a settled refund
+    WithdrawalEmailArnHold.HoldUntil([early, byHand], now.AddDays(-1), now).Should().Be(early.SettledAt!.Value.AddHours(24));
+  }
+
+  [LocalPostgresFact]
+  public async Task A_hold_never_touches_a_row_that_is_sending_sent_or_uncertain()
+  {
+    await using var rig = new Rig(pg);
+    var until = rig.Clock.Now.UtcDateTime.AddHours(24);
+    // Sent
+    var sent = await rig.Seed(WithdrawStatus.Completed);
+    (await rig.Service().SendWithdrawalCompleted(await rig.Load(sent), [CardLeg])).SuccessOrDefault().Should().Be(EmailSendOutcome.Sent);
+    await rig.Repo().Hold(new WithdrawalEmailKey(sent, WithdrawalEmailKind.Completed), until);
+    (await rig.Row(sent, WithdrawalEmailKind.Completed))!.State.Should().Be("Sent");
+    // Sending (claimed, send running)
+    var sending = await rig.Seed(WithdrawStatus.Completed);
+    await rig.Repo().Claim(sending, WithdrawalEmailKind.Completed);
+    await rig.Repo().Hold(new WithdrawalEmailKey(sending, WithdrawalEmailKind.Completed), until);
+    (await rig.Row(sending, WithdrawalEmailKind.Completed))!.State.Should().Be("Sending");
+    // Uncertain
+    var unsure = await rig.Seed(WithdrawStatus.Completed);
+    var claim = await rig.Repo().Claim(unsure, WithdrawalEmailKind.Completed);
+    await rig.Repo().Settle(new WithdrawalEmailKey(unsure, WithdrawalEmailKind.Completed), claim, EmailAttemptResult.Uncertain, "IOException");
+    await rig.Repo().Hold(new WithdrawalEmailKey(unsure, WithdrawalEmailKind.Completed), until);
+    (await rig.Row(unsure, WithdrawalEmailKind.Completed))!.State.Should().Be("Uncertain");
+  }
+
+  [LocalPostgresFact]
+  public async Task A_hand_paid_remainder_needs_no_arn_and_an_old_completion_is_never_held()
+  {
+    await using var rig = new Rig(pg);
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    var manual = CardLeg with { ManualRemainder = true, CardBrand = null, CardLast4 = null };
+    (await rig.Service().SendWithdrawalCompleted(await rig.Load(id), [manual])).SuccessOrDefault().Should().Be(EmailSendOutcome.Sent);
+    // history: a refund that settled 3 days ago and never got an ARN: the old behaviour (send), no hold row
+    var old = await rig.Seed(WithdrawStatus.Completed);
+    (await rig.Service().SendWithdrawalCompleted(await rig.Load(old), [WithArn(null, rig.Clock.Now.UtcDateTime.AddDays(-3))])).SuccessOrDefault().Should().Be(EmailSendOutcome.Sent);
+    (await rig.Row(old, WithdrawalEmailKind.Completed))!.State.Should().Be("Sent");
+  }
+
   // ------------------------------------------------------------------ the claim is only released when it is OURS
 
   [LocalPostgresFact]
@@ -804,6 +1015,24 @@ public class WithdrawalEmailRetryLiveTests(WalletPiecesLivePostgres pg) : IClass
     (row.State, row.LastError).Should().Be(("GaveUp", "expired"));
     (await rig.Audit(id)).Should().ContainSingle().Which.Type.Should().Be(AdminAuditTypes.WithdrawalEmailGaveUp);
     (await rig.Withdrawal(id)).PayoutEmailClaimedAt.Should().BeNull();
+  }
+
+  [LocalPostgresFact]
+  public async Task An_old_row_whose_claim_was_taken_by_an_old_pod_is_uncertain_not_expired()
+  {
+    await using var rig = new Rig(pg);
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    rig.Mail.Script.Enqueue(Refused());
+    (await rig.Service().SendWithdrawalCompleted(await rig.Load(id), [CardLeg])).IsFailure().Should().BeTrue();
+    var first = (await rig.Row(id, WithdrawalEmailKind.Completed))!.FirstFailedAt!.Value;
+    // during a rollback an old pod claimed (and may have delivered) it; weeks later the job runs again
+    await using (var db = pg.Context())
+      await db.Withdrawals.Where(x => x.Id == id).ExecuteUpdateAsync(s => s.SetProperty(x => x.PayoutEmailClaimedAt, DateTime.UtcNow));
+    rig.Clock.Now = new DateTimeOffset(first.AddDays(60), TimeSpan.Zero);
+    await rig.Tick();
+    rig.Mail.Sent.Should().BeEmpty();
+    var row = (await rig.Row(id, WithdrawalEmailKind.Completed))!;
+    (row.State, row.LastError).Should().Be(("Uncertain", "claimed_elsewhere"), "it may have been delivered: not \"expired\"");
   }
 
   [LocalPostgresFact]

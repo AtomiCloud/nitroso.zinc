@@ -16,7 +16,7 @@ public interface IWithdrawalPayoutDeliveryRepository
   Task<IReadOnlyList<SettledCardRefund>> SettledCardRefunds(Guid id, int attempt);
 }
 
-public record SettledCardRefund(decimal Amount, string? Brand, string? Last4);
+public record SettledCardRefund(decimal Amount, string? Brand, string? Last4, string? Arn = null, DateTime? SettledAt = null);
 
 public class WithdrawalPayoutDeliveryRepository(MainDbContext db) : IWithdrawalPayoutDeliveryRepository, IWithdrawalPayoutLock
 {
@@ -77,10 +77,10 @@ public class WithdrawalPayoutDeliveryRepository(MainDbContext db) : IWithdrawalP
     var prefix = $"{id}-{attempt}-";
     var rows = await db.WithdrawalRefunds.AsNoTracking()
       .Where(x => x.WithdrawalId == id && x.Status == (byte)RefundFragmentStatus.Settled && x.RequestId.StartsWith(prefix))
-      .Select(x => new { x.RequestId, x.Amount, x.Payment.CardBrand, x.Payment.CardLast4 })
+      .Select(x => new { x.RequestId, x.Amount, x.Payment.CardBrand, x.Payment.CardLast4, x.AcquirerReferenceNumber, x.SettledAt })
       .ToListAsync();
     return rows.OrderBy(x => x.RequestId, StringComparer.Ordinal)
-      .Select(x => new SettledCardRefund(x.Amount, x.CardBrand, x.CardLast4)).ToArray();
+      .Select(x => new SettledCardRefund(x.Amount, x.CardBrand, x.CardLast4, x.AcquirerReferenceNumber, x.SettledAt)).ToArray();
   }
   // Commit the at-most-once SMTP claim BEFORE sending. SMTP has no idempotency
   // protocol: an uncertain delivery must never trigger an automatic duplicate. The claim and the delivery row

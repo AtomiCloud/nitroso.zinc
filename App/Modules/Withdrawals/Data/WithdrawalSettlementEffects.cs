@@ -87,7 +87,7 @@ public class WithdrawalSettlementEffects(
     var legs = settled.Select((x, i) => new WithdrawalEmailLeg
     {
       Id = i.ToString(), Rail = WithdrawalEmailLegRail.Card, Status = WithdrawalEmailLegStatus.Completed,
-      Gross = x.Amount, Fee = 0, Net = x.Amount, CardBrand = x.Brand, CardLast4 = x.Last4,
+      Gross = x.Amount, Fee = 0, Net = x.Amount, CardBrand = x.Brand, CardLast4 = x.Last4, CardArn = x.Arn, SettledAt = x.SettledAt,
     }).ToList();
     // Rule for what the receipt lists: one line per settled refund fragment of the current attempt. An admin
     // who completed the withdrawal BY HAND (Complete.CompleterId set) attests the whole net reached the

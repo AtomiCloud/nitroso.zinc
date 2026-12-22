@@ -37,6 +37,8 @@ public static class LedgerReplay
   public static readonly TimeSpan FinishTolerance = TimeSpan.FromMinutes(2);
   public const string InterchangeableReason = "Interchangeable legacy bookings (same train, amount and outcome); FIFO match";
   public const string OutcomeReason = "Legacy close row linked by its booking's recorded outcome";
+  // Twins: see Twin() in Replay. Never starts with "Ambiguous" or "Amount-only", so it does not block activation.
+  public const string IdenticalReason = "Identical legacy holdings (same train, amount, booking facts and pieces); FIFO match, lineage not persisted";
   // diagnostic only (never blocks, never persisted): why a legacy close row stayed ambiguous, as counts
   // and enum words, no ids or amounts. The read-only conversion count groups refused wallets by it.
   public const string ShapePrefix = "Shape: ";
@@ -50,8 +52,12 @@ public static class LedgerReplay
 
   // Callers supply ledger order (CreatedAt, Id for the database backfill).
   // Explicit identities win; legacy descriptions match key + amount, then amount.
+  // identicalHoldings: false replays exactly as before the twins rule (the read-only conversion count's
+  // "before" column). twinsNewestFirst: verification only (tests and the count): settle twins with the
+  // NEWEST candidate instead of the oldest; the persisted result (lots, movements, links) must not change.
   public static ReplayReport Replay(Guid walletId, IEnumerable<LedgerRow> rows, IReadOnlyDictionary<Guid, PaymentSource> payments,
-    IReadOnlyDictionary<Guid, BookingFacts>? facts = null, IReadOnlySet<Guid>? inferredBookingRows = null)
+    IReadOnlyDictionary<Guid, BookingFacts>? facts = null, IReadOnlySet<Guid>? inferredBookingRows = null,
+    bool identicalHoldings = true, bool twinsNewestFirst = false)
   {
     var all = rows.ToArray();
     var state = new LotState(walletId);
@@ -114,6 +120,49 @@ public static class LedgerReplay
       return string.Join(",", slices.GroupBy(x => state.Lots.FirstOrDefault(l => l.Id == x.LotId)?.Source)
         .OrderBy(g => g.Key).Select(g => $"{g.Key}:{g.Sum(x => x.Amount)}"));
     }
+    // what a candidate holds, piece by piece (lot id and amount): stricter than Holding
+    string Pieces(Open o)
+    {
+      var slices = state.Bookings.TryGetValue(o.Id, out var b) ? b
+        : state.PriorityFees.TryGetValue(o.Id, out var p) ? p
+        : state.CollectedBookings.TryGetValue(o.Id, out var c) ? c : [];
+      return string.Join(",", slices.GroupBy(x => x.LotId).OrderBy(g => g.Key)
+        .Select(g => $"{g.Key}:{g.Sum(x => x.Amount).ToString(CultureInfo.InvariantCulture)}"));
+    }
+    // every identity a close or refund row names explicitly (BookingId, ReversesTransactionId)
+    var named = all.Where(r => r.Type is TransactionType.BookingComplete or TransactionType.BookingRefund
+        or TransactionType.BookingCancel or TransactionType.BookingDuplicate or TransactionType.BookingTerminated
+        || (r.Type == TransactionType.PriorityFee && r.From != Accounts.Usable.DisplayName))
+      .SelectMany(r => new[] { r.BookingId, r.ReversesTransactionId }).OfType<Guid>().ToHashSet();
+    // Twins: an unlinked legacy row whose candidates are indistinguishable. Every candidate has the same
+    // train key, the same amount, the same Bookings facts (all absent, or equal: status, end time, train)
+    // and holds EXACTLY the same pieces (same lot, same amount). Whichever one the row closes, the same
+    // slices move between the same containers of the same lots, so the pieces cannot differ now; and as
+    // the survivors stay indistinguishable (equal facts, key, amount and pieces), no later decision can
+    // tell which one is left, so they cannot differ later either (see LedgerReplayTwinTests). Refused
+    // (null) when any candidate:
+    //   - is named explicitly by some close or refund row (it is not interchangeable: that row needs IT);
+    //   - has a booking that can still move live (Pending, Buying, or Completed and so still terminable):
+    //     a later live operation would name it by its booking id.
+    // The match is FIFO, every candidate's lineage becomes unknown (no link is persisted for any of
+    // them) and a survivor is never FIFO-matched by kind alone later (Settle).
+    Open? Twin(Open[] candidates)
+    {
+      if (!identicalHoldings || facts == null || candidates.Length < 2) return null;
+      var first = candidates[0];
+      var firstFacts = FactsOf(first);
+      var pieces = Pieces(first);
+      if (first.Key == null || !candidates.All(o => o.Key == first.Key && o.Row.Amount == first.Row.Amount
+          && Equals(FactsOf(o), firstFacts) && Pieces(o) == pieces))
+        return null;
+      if (firstFacts != null && firstFacts.Status is not (BookStatus.Cancelled or BookStatus.Refunded
+          or BookStatus.Duplicate or BookStatus.Terminated))
+        return null;
+      if (candidates.Any(o => named.Contains(o.Row.Id) || (o.Row.BookingId is Guid b && named.Contains(b))
+          || (o.SettlementId is Guid s && named.Contains(s))))
+        return null;
+      return twinsNewestFirst ? candidates[^1] : first;
+    }
     void Shape(Open[] candidates, LedgerRow row, BookStatus[]? outcomes)
     {
       if (facts == null) return;
@@ -123,7 +172,9 @@ public static class LedgerReplay
       var compatible = outcomes == null ? "-" : Math.Min(candidates.Count(o => FactsOf(o) is { } f && outcomes.Contains(f.Status)), 5).ToString(CultureInfo.InvariantCulture);
       var owners = Math.Min(candidates.Count(o => o.Row.BookingId is Guid b && ownRow.TryGetValue(b, out var own) && own == row.Id), 5);
       var holdings = candidates.Select(Holding).Distinct().Count() == 1 ? "same" : "different";
-      issues.Add(new(row.Id, $"{ShapePrefix}{row.Type}; candidates {n}; statuses {statuses}; ended {ended}; compatible {compatible}; own row {owners}; holdings {holdings}"));
+      // the twins rule's own test: the same kind of money can still sit on different pieces (lots)
+      var pieces = candidates.Select(Pieces).Distinct().Count() == 1 ? "same" : "different";
+      issues.Add(new(row.Id, $"{ShapePrefix}{row.Type}; candidates {n}; statuses {statuses}; ended {ended}; compatible {compatible}; own row {owners}; holdings {holdings}; pieces {pieces}"));
     }
     // D1: settle a legacy close row (no BookingId, no ReversesTransactionId) among open candidates with
     // the Bookings table. Only when EVERY candidate's booking is known:
@@ -153,7 +204,8 @@ public static class LedgerReplay
       var first = compatible[0];
       var firstFacts = FactsOf(first)!;
       var firstHolding = Holding(first);
-      if (compatible.All(o => FactsOf(o)!.Status == firstFacts.Status && o.Row.Amount == first.Row.Amount
+      // a twin left by an identical-holdings match (lineage unknown) is never matched by kind alone
+      if (compatible.All(o => o.LineageKnown && FactsOf(o)!.Status == firstFacts.Status && o.Row.Amount == first.Row.Amount
           && (FactsOf(o)!.Key ?? o.Key) == (firstFacts.Key ?? first.Key) && (FactsOf(o)!.Key ?? o.Key) != null
           && Holding(o) == firstHolding))
         return (first, InterchangeableReason);
@@ -172,6 +224,13 @@ public static class LedgerReplay
       {
         issues.Add(new(row.Id, why));
         return settled;
+      }
+      if (candidates.Length > 1 && Twin(candidates) is { } twin)
+      {
+        authoritative = false;
+        Taint(list, candidates);
+        issues.Add(new(row.Id, IdenticalReason));
+        return list.First(o => o.Id == twin.Id);
       }
       if (candidates.Length > 1)
       {
@@ -276,6 +335,14 @@ public static class LedgerReplay
           {
             matched = ended;
             issues.Add(new(row.Id, endedWhy));
+          }
+          else if (row.ReversesTransactionId == null && row.BookingId == null && terminable.Length > 1
+            && Twin(terminable) is { } twin)
+          {
+            authoritative = false;
+            Taint(collected, terminable);
+            matched = collected.First(o => o.Id == twin.Id);
+            issues.Add(new(row.Id, IdenticalReason));
           }
           else if (row.ReversesTransactionId == null && row.BookingId == null
             && terminable.Length > 1)

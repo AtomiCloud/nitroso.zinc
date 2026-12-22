@@ -130,21 +130,23 @@ public class PiecesD1BackfillLiveTests(WalletPiecesLivePostgres postgres) : ICla
     // W6: like W1 but its bookings are gone from the Bookings table: nothing to link with, still refused
     var w6 = await D1Seed.TwoSeatsOneCancelled(db, 306, withBookings: false);
 
-    // --- the read-only count: before vs after, and it writes nothing
+    // --- the read-only count: before (the previous release's replay, which has D1 already: the twins
+    // rule changes none of these) vs after, and it writes nothing
     var count = await new WalletPiecesConversionCount(postgres.Context()).Run(pageSize: 4);
     count.Wallets.Should().Be(6);
-    count.Before.Convertible.Wallets.Should().Be(0);
-    count.Before.Refused.Wallets.Should().Be(6);
+    count.Before.Convertible.Wallets.Should().Be(4);
+    count.Before.Refused.Wallets.Should().Be(2);
     count.After.Convertible.Wallets.Should().Be(4);
     count.After.Convertible.Money.Should().Be(new[] { L, l2, l3, l4 }.Sum(l => l.Balance.Usable + l.Balance.BookingReserve));
-    count.NewlyConvertible.Wallets.Should().Be(4);
+    count.NewlyConvertible.Wallets.Should().Be(0);
+    count.ConvertibleViaIdentical.Wallets.Should().Be(0);
     count.NewlyRefused.Wallets.Should().Be(0);
     count.ConvertibleViaInterchangeable.Wallets.Should().Be(1);
     count.After.RefusedByReason.Keys.Should().BeEquivalentTo(
       ["mismatch: usable", "lineage: Ambiguous booking key and amount"]);
     // the lineage-refused wallet (W6) is grouped by its shape: counts and enum words only
     count.RefusedShapes.Should().ContainSingle().Which.Key.Should().Be(
-      "BookingCancel; candidates 2; statuses NoBooking; ended none; compatible 0; own row 0; holdings different");
+      "BookingCancel; candidates 2; statuses NoBooking; ended none; compatible 0; own row 0; holdings different; pieces different");
     count.After.RefusedByReason["mismatch: usable"].Money.Should().Be(w5.L.Balance.Usable + 0.01m + w5.L.Balance.BookingReserve);
     (await db.WalletLots.CountAsync()).Should().Be(0);
     (await db.Transactions.CountAsync(t => t.BookingId != null || t.ReversesTransactionId != null || t.WithdrawalId != null)).Should().Be(0);

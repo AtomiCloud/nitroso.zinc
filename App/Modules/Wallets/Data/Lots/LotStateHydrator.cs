@@ -109,7 +109,13 @@ internal static class LotStateHydrator
           var open =
             (bookings.FirstOrDefault(o => LinksBooking(tx, o))
             // Legacy rows without persisted lineage: the settlement released
-            // exactly one booking's slices. Equal slice sets are interchangeable.
+            // exactly one booking's slices. Equal slice sets are interchangeable,
+            // on the row's own train (by text) first: the replay matched such a
+            // row to a booking on its train (twins: the oldest of identical
+            // holds), so a live booking on another train holding the same slices
+            // keeps its reserve. A match made through the Bookings train when the
+            // texts differ is checked by WalletPiecesReplay.HydrationAgrees.
+            ?? bookings.FirstOrDefault(o => SameTrain(tx, o.Tx) && Same(o.Remaining, released))
             ?? bookings.FirstOrDefault(o => Same(o.Remaining, released))) ?? throw Fail(tx, "booking settlement does not match any open booking reserve");
             if (!Same(open.Remaining, released))
             throw Fail(tx, "booking settlement does not release exactly its reserved slices");
@@ -149,7 +155,11 @@ internal static class LotStateHydrator
             break;
           var open =
             priority.FirstOrDefault(o => tx.ReversesTransactionId == o.Tx.Id)
-            ?? (tx.ReversesTransactionId == null ? priority.FirstOrDefault(o => Same(o.Remaining, restored)) : null);
+            // unlinked: the same train first (as for bookings above)
+            ?? (tx.ReversesTransactionId == null
+              ? priority.FirstOrDefault(o => SameTrain(tx, o.Tx) && Same(o.Remaining, restored))
+                ?? priority.FirstOrDefault(o => Same(o.Remaining, restored))
+              : null);
           // Charged money has left the wallet: an unattributed refund cannot
           // corrupt a container, so it is not fatal.
           if (open != null)
@@ -248,6 +258,9 @@ internal static class LotStateHydrator
     (tx.ReversesTransactionId != null
       && (tx.ReversesTransactionId == o.Tx.Id || tx.ReversesTransactionId == o.SettlementId))
     || (tx.BookingId != null && (tx.BookingId == o.Key || tx.BookingId == o.Tx.BookingId));
+
+  private static bool SameTrain(TransactionData a, TransactionData b) =>
+    LedgerReplay.KeyOf(a.Description) is string key && key == LedgerReplay.KeyOf(b.Description);
 
   private static bool Same(Dictionary<Guid, decimal> a, Dictionary<Guid, decimal> b)
   {

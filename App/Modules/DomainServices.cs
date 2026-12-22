@@ -170,6 +170,7 @@ public static class DomainServices
     s.AddSingleton<IWithdrawalReceiptPdf, WithdrawalReceiptPdf>();
     s.AddScoped<IReceiptCardReader, ReceiptCardReader>();
     s.AddScoped<IWithdrawalReceiptService, WithdrawalReceiptService>();
+    s.AddSingleton<IWithdrawalReceiptPdfSource, ScopedWithdrawalReceiptPdfSource>();
     s.AddScoped<WithdrawalCompletedEmail>();
     s.AddScoped(sp => WithdrawalEmailClaimRepository.ForSystem(sp.GetRequiredService<App.StartUp.Database.MainDbContext>(),
       sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<App.StartUp.Options.EncryptionOption>>(),
@@ -206,6 +207,10 @@ public static class DomainServices
       .AutoTrace<IWithdrawalImageEnricher>();
 
     s.AddScoped<IWithdrawalExporter, WithdrawalExporter>().AutoTrace<IWithdrawalExporter>();
+
+    // the admin withdrawals list (one call, fixed number of SQL commands)
+    s.AddScoped<IAdminWithdrawalListReader, AdminWithdrawalListReader>()
+      .AutoTrace<IAdminWithdrawalListReader>();
 
     s.AddScoped<IFeeCalculator, FeeCalculator>().AutoTrace<IFeeCalculator>();
 

@@ -60,6 +60,16 @@ public class WithdrawalEmailRetrier(
       await store.Close(key, WithdrawalEmailDeliveryState.Dropped, "never_retried_kind", row.UpdatedAt);
       return "dropped";
     }
+    // A row that was ever held outlives its hold + window (the job was off, or we rolled back for days): it is given up WITHOUT
+    // reading the withdrawal first. A failed read must not turn it into a fresh Retry row (that would send an old email), so
+    // this fails closed. A claimed row is left to the check below: an old pod may have sent it ("expired" would say it did not).
+    if (row.HoldUntil is { } held
+        && (time ?? TimeProvider.System).GetUtcNow().UtcDateTime > held + WithdrawalEmailRetryPolicy.Window + WithdrawalEmailRetryPolicy.ExpiryGrace
+        && !await store.IsClaimed(key))
+    {
+      await store.Flag(row, WithdrawalEmailDeliveryState.GaveUp, "expired");
+      return "gave_up";
+    }
     Withdrawal? w;
     try
     {

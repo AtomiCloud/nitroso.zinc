@@ -846,6 +846,59 @@ public class WithdrawalEmailRetryLiveTests(WalletPiecesLivePostgres pg) : IClass
   }
 
   [LocalPostgresFact]
+  public async Task A_very_old_held_row_is_given_up_even_when_the_first_read_of_the_withdrawal_fails()
+  {
+    await using var rig = new Rig(pg) { Arn = null };
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    rig.SettledAt = rig.Clock.Now.UtcDateTime;
+    (await rig.Service().SendWithdrawalCompleted(await rig.Load(id), [WithArn(null, rig.SettledAt)])).SuccessOrDefault().Should().Be(EmailSendOutcome.SkippedHeldForArn);
+    var until = (await rig.Row(id, WithdrawalEmailKind.Completed))!.HoldUntil!.Value;
+    rig.Clock.Now = new DateTimeOffset(until.AddDays(60), TimeSpan.Zero);
+    // the job was off for 60 days and the first read of the withdrawal fails (a null repository throws, like a DB blip)
+    var due = (await rig.Repo().Due(rig.Clock.Now.UtcDateTime, 9)).Single(x => x.Key.WithdrawalId == id);
+    var word = await new WithdrawalEmailRetrier(null!, rig.Repo(), rig.Repo(), rig.Service(), null!, NullLogger<WithdrawalEmailRetrier>.Instance, rig.Clock).Retry(due);
+    word.Should().Be("gave_up", "an old held email fails closed: it is never retried into a fresh window");
+    rig.Clock.Now = rig.Clock.Now.AddMinutes(2);
+    await rig.Tick();
+    rig.Mail.Sent.Should().BeEmpty();
+    (await rig.Row(id, WithdrawalEmailKind.Completed))!.State.Should().Be("GaveUp");
+  }
+
+  [LocalPostgresFact]
+  public async Task A_very_old_held_row_whose_claim_an_old_pod_took_is_flagged_uncertain_not_called_expired()
+  {
+    await using var rig = new Rig(pg) { Arn = null };
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    rig.SettledAt = rig.Clock.Now.UtcDateTime;
+    (await rig.Service().SendWithdrawalCompleted(await rig.Load(id), [WithArn(null, rig.SettledAt)])).SuccessOrDefault().Should().Be(EmailSendOutcome.SkippedHeldForArn);
+    var until = (await rig.Row(id, WithdrawalEmailKind.Completed))!.HoldUntil!.Value;
+    // during a rollback an old pod sent it (the claim is taken); much later the job runs again
+    await using (var db = pg.Context())
+      await db.Withdrawals.Where(x => x.Id == id).ExecuteUpdateAsync(s => s.SetProperty(x => x.PayoutEmailClaimedAt, DateTime.UtcNow));
+    rig.Clock.Now = new DateTimeOffset(until.AddDays(60), TimeSpan.Zero);
+    await rig.Tick();
+    rig.Mail.Sent.Should().BeEmpty();
+    (await rig.Row(id, WithdrawalEmailKind.Completed))!.State.Should().Be("Uncertain", "\"expired\" would read as never delivered");
+  }
+
+  [LocalPostgresFact]
+  public async Task A_held_row_a_failed_read_turned_into_a_retry_still_expires_on_its_hold()
+  {
+    await using var rig = new Rig(pg) { Arn = null };
+    var id = await rig.Seed(WithdrawStatus.Completed);
+    rig.SettledAt = rig.Clock.Now.UtcDateTime;
+    (await rig.Service().SendWithdrawalCompleted(await rig.Load(id), [WithArn(null, rig.SettledAt)])).SuccessOrDefault().Should().Be(EmailSendOutcome.SkippedHeldForArn);
+    var until = (await rig.Row(id, WithdrawalEmailKind.Completed))!.HoldUntil!.Value;
+    // a row an older build already turned into a fresh Retry (FirstFailedAt = now) after its read failed
+    rig.Clock.Now = new DateTimeOffset(until.AddDays(60), TimeSpan.Zero);
+    await rig.Repo().Settle(new WithdrawalEmailKey(id, WithdrawalEmailKind.Completed), null, EmailAttemptResult.DefinitelyFailed, "IOException");
+    rig.Clock.Now = rig.Clock.Now.AddMinutes(2);
+    await rig.Tick();
+    rig.Mail.Sent.Should().BeEmpty("the hold ended 60 days ago");
+    (await rig.Row(id, WithdrawalEmailKind.Completed))!.State.Should().Be("GaveUp");
+  }
+
+  [LocalPostgresFact]
   public async Task A_two_hour_outage_at_the_end_of_the_hold_still_sends_the_held_email()
   {
     await using var rig = new Rig(pg) { Arn = null };

@@ -53,7 +53,8 @@ public class WithdrawalSettingsPolicyTests
       new UnusedPayoutGateway(),
       refunds,
       new UnusedRefundGateway(),
-      settingsRepo
+      settingsRepo,
+      new SequentialRoomReader(repo, refunds)
     );
     return new Harness
     {
@@ -282,15 +283,15 @@ public class WithdrawalSettingsPolicyTests
   public async Task Paynow_fallback_counts_card_refunds_still_waiting_for_their_plan()
   {
     var h = Make(Settings(payNowMode: PayNowMode.FallbackOnly));
-    // card 100 + PayNow 20. A Pending card refund of 60 (net 57.60 at 4%) already took its money out of the usable 60:
-    // the pool still says 100, but only 42.40 of it is left for cards
+    // card 100 + PayNow 20. A Pending card refund of 60 (net 57.60 + fee 2.40 at 4%) already took its money out of the usable 60:
+    // the pool still says 100, but only 40 of it is left for cards (the fee was paid with card money too)
     h.Holds(60m);
     h.Refunds.FundingPayments = [Payment(100m, "card"), Payment(20m, "pay_now")];
     h.Refunds.Candidates.Add(OpenCardWithdrawal(WithdrawStatus.Pending, 60m, fee: null, attached: 0m));
 
-    // 17.60 is non-card money (60 - 42.40)
-    ShouldBeRejectedCreate(await Create(h, Record(WithdrawalMethod.PayNow, 18m)), "PayNow can carry up to SGD 17.60");
-    (await Create(h, Record(WithdrawalMethod.PayNow, 17.6m))).IsSuccess().Should().BeTrue();
+    // 20 is non-card money (60 - 40)
+    ShouldBeRejectedCreate(await Create(h, Record(WithdrawalMethod.PayNow, 21m)), "PayNow can carry up to SGD 20.00");
+    (await Create(h, Record(WithdrawalMethod.PayNow, 20m))).IsSuccess().Should().BeTrue();
   }
 
   [Fact]

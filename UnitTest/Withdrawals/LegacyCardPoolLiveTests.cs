@@ -117,14 +117,14 @@ public partial class LegacyWithdrawalLiveTests
     rig.UseListing();
     var card = await rig.CreateCard(60); // net 58.50 (fee 1.50); usable 60 left, the pool still says 100
 
-    // Pending: cards can still take 100 - 58.50 = 41.50 of the 60, so 18.50 is PayNow-able
-    (await rig.CreatePayNow(19)).FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>().Which.Message.Should().Contain("PayNow can carry up to SGD 18.50");
+    // Pending: the whole 60 (fee included) is card money that left; cards can still take 100 - 60 = 40 of the 60, so 20 is PayNow-able
+    (await rig.CreatePayNow(21)).FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>().Which.Message.Should().Contain("PayNow can carry up to SGD 20.00");
 
-    // Processing (fragments planned, refunds at the gateway): the pool itself shrank by 58.50 — the same room, counted once
+    // Processing (fragments planned, refunds at the gateway): the pool itself shrank by 58.50 and the 1.50 fee is still held — the same room, counted once
     Rig.Ok(await rig.Run(s => s.Approve(card.Id)));
     (await rig.Read(card.Id)).Status.Status.Should().Be(WithdrawStatus.Processing);
-    (await rig.CreatePayNow(19)).FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>().Which.Message.Should().Contain("PayNow can carry up to SGD 18.50");
-    (await rig.CreatePayNow(18.5m)).IsSuccess().Should().BeTrue();
+    (await rig.CreatePayNow(21)).FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>().Which.Message.Should().Contain("PayNow can carry up to SGD 20.00");
+    (await rig.CreatePayNow(20)).IsSuccess().Should().BeTrue();
   }
 
   [LocalPostgresFact]
@@ -233,13 +233,13 @@ public partial class LegacyWithdrawalLiveTests
     var rig = await NewRig();
     await rig.Topup(100, "card");
     await rig.Topup(20, "pay_now");
-    var card = await rig.CreateCard(100); // net 97.50, usable 20 left
+    var card = await rig.CreateCard(100); // net 97.50 + fee 2.50, usable 20 left
     await rig.Execute($"UPDATE \"Withdrawals\" SET \"Status\" = {(byte)WithdrawStatus.RequireManualIntervention} WHERE \"Id\" = {card.Id}");
     rig.Settings = rig.Settings with { PayNowMode = PayNowMode.FallbackOnly };
     rig.UseListing();
 
-    (await rig.CreatePayNow(18)).FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>().Which.Message.Should().Contain("PayNow can carry up to SGD 17.50");
-    (await rig.CreatePayNow(17.5m)).IsSuccess().Should().BeTrue();
+    (await rig.CreatePayNow(21)).FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>().Which.Message.Should().Contain("PayNow can carry up to SGD 20.00");
+    (await rig.CreatePayNow(20)).IsSuccess().Should().BeTrue();
   }
 
   // review H2: GET Withdrawal/refundable exposes the exact room create checks

@@ -3,15 +3,16 @@ namespace Domain.Withdrawal;
 // How much of a wallet's money a CLASSIC (legacy) PayNow withdrawal may take under PayNowMode.FallbackOnly: only
 // the money the cards cannot take. Pure arithmetic; WithdrawalService gathers the inputs.
 //
-//   cardCapacity = max(0, pool - openCardNet) + youngUnknown
+//   cardCapacity = max(0, pool - cardRefundHeld) + youngUnknown
 //   room         = max(0, cashUsable - cardCapacity)
 //
 //   pool          the refundable CARD pool (WithdrawalService.ComputePool): already minus refunds that exist at the
 //                 gateway and minus the fragments of withdrawals that were planned
-//   openCardNet   the net of Pending / Processing / RequireManualIntervention legacy card refunds that has NO fragment yet. Such a withdrawal's
-//                 amount is already out of the wallet's usable money, but it does not shrink the pool until it is
-//                 approved and planned, so without this the pool would count that card money twice
-//   youngUnknown  unknown-method money still HELD (usable, from the ledger replay; the captured amount when the replay cannot be
+//   cardRefundHeld  card money that already left the wallet but that the pool still counts: the GROSS amount (net + fee) of
+//                 open legacy card refunds (Pending / Processing / RequireManualIntervention) minus the fragments already attached
+//                 (those are out of the pool), plus the fee of finished card refunds inside the refund window. The fee is paid
+//                 with card money too, so it is no capacity either; without this the fee stays behind as phantom capacity
+//   youngUnknown  unknown-method money still HELD (usable + withdrawal reserve + what the replay shows paid out of it, as promo is counted; the captured amount when the replay cannot be
 //                 trusted) in lots younger than the card rail window
 //                 (the same age rule as WithdrawalQuoter / Piece: young unknown money may be card money that must go
 //                 back to its card; once old enough a card piece goes PayNow too, so the missing method no longer matters)
@@ -19,8 +20,8 @@ namespace Domain.Withdrawal;
 //                 withdrawal's own reserve is added back first)
 public static class LegacyPayNowRoom
 {
-  public static decimal CardCapacity(decimal pool, decimal openCardNet, decimal youngUnknown) =>
-    Math.Max(0m, pool - Math.Max(0m, openCardNet)) + Math.Max(0m, youngUnknown);
+  public static decimal CardCapacity(decimal pool, decimal cardRefundHeld, decimal youngUnknown) =>
+    Math.Max(0m, pool - Math.Max(0m, cardRefundHeld)) + Math.Max(0m, youngUnknown);
 
   public static decimal Room(decimal cashUsable, decimal cardCapacity) => Math.Max(0m, cashUsable - cardCapacity);
 

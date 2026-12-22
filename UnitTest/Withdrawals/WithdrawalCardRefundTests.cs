@@ -134,6 +134,7 @@ public class WithdrawalCardRefundTests
           SweepEnabled = false,
         }
       ),
+      new SequentialRoomReader(repo, refunds),
       settlementEffects: effects,
       piecesConfig: minimum == null
         ? null

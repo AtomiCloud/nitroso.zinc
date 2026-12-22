@@ -307,6 +307,7 @@ internal static class LegacyFreeze
       new WithdrawalServiceGuardTests.FourPercentFeeCalculator(), gateway, new WithdrawalServiceGuardTests.UnusedRefundRepository(),
       new WithdrawalServiceGuardTests.UnusedRefundGateway(),
       new FakeWithdrawalSettingsRepository(new WithdrawalSettingsRecord { CardRefundEnabled = true, PayNowMode = PayNowMode.Enabled, SweepEnabled = false }),
+      new UnitTest.Withdrawals.SequentialRoomReader(null!, null!),
       fundingLoss: losses);
 
   public static Task<Result<WithdrawalPrincipal>> Create(IFundingLossRepository losses) =>

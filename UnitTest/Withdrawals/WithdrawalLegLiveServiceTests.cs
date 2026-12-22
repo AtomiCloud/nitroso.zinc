@@ -178,7 +178,8 @@ public class WithdrawalLegLiveServiceTests(WalletPiecesLivePostgres postgres)
         Microsoft.Extensions.Options.Options.Create(new App.StartUp.Options.AppOption { WalletPiecesEnabled = false })),
       kit.Txs(db2), LegLiveKit.Generator, edges, kit.Manager,
       new App.Modules.Withdrawals.FeeCalculator(new FakeFees(PieceFixtures.TwoAndHalf)), edges,
-      new WithdrawalRefundRepository(db2, NullLogger<WithdrawalRefundRepository>.Instance), edges, new LegSettings(rig.Settings));
+      new WithdrawalRefundRepository(db2, NullLogger<WithdrawalRefundRepository>.Instance), edges, new LegSettings(rig.Settings),
+      new PayNowRoomReader(db2, NullLogger<WithdrawalRepository>.Instance, NullLogger<WithdrawalRefundRepository>.Instance));
     var created = await legacy.Create(legacyUser, new WithdrawalRecord { Amount = 5, Method = WithdrawalMethod.PayNow, PayNowNumber = "+65-91234567", PayeeName = "Jane Tan" });
     created.IsSuccess().Should().BeTrue(created.FailureOrDefault()?.ToString());
     created.Get().Flow.Should().Be(WithdrawalFlow.Legacy);

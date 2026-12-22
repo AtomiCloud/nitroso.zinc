@@ -39,6 +39,7 @@ public class WithdrawalServiceGuardTests
     var wallet = new FakeWalletRepository();
     var txn = new FakeTransactionRepository();
     var gateway = new FakePayoutGateway(mode);
+    var emptyRefunds = new UnusedRefundRepository();
     var service = new WithdrawalService(
       repo,
       wallet,
@@ -60,7 +61,9 @@ public class WithdrawalServiceGuardTests
           PayNowMode = payNowMode,
           SweepEnabled = false,
         }
-      ), effects
+      ),
+      new SequentialRoomReader(repo, refunds ?? emptyRefunds),
+      effects
     );
     return (service, repo, wallet, txn, gateway);
   }

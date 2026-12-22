@@ -497,10 +497,21 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
           && loaded.Replay.Issues.All(i => i.Reason is Domain.Wallet.Lots.LedgerReplay.OutcomeReason or Domain.Wallet.Lots.LedgerReplay.InterchangeableReason)
           && Domain.Wallet.Lots.LotEngine.Matches(loaded.Replay.State, balance);
       // unknown-method money still held in usable and younger than the card rail (it may be card money)
+      // Counted the way promo is counted below: pieces still in usable or in a reserve, PLUS what the replay shows
+      // leaving them through a withdrawal (oldest-first attribution). A classic withdrawal takes the OLDEST pieces
+      // first, so a PayNow payout of real PayNow money is booked against an older unknown piece; counting only the
+      // usable part would let that piece look gone and open the room again, one split request at a time.
       if (trusted && cardRailWindow > TimeSpan.Zero)
-        youngUnknownHeld = loaded.Replay.State.Lots
+      {
+        var youngUnknown = loaded.Replay.State.Lots
           .Where(l => l.Source == Domain.Wallet.Lots.LotSource.Unknown && !Domain.Withdrawal.Pieces.WithdrawalQuoter.UnknownSourceIsPayNow(l.CreatedAt, cardRailWindow, now))
-          .Sum(l => l.Usable);
+          .ToList();
+        var youngIds = youngUnknown.Select(l => l.Id).ToHashSet();
+        var youngPaidOut = loaded.Replay.Movements
+          .Where(m => youngIds.Contains(m.LotId) && m.From == Domain.Wallet.Lots.LotContainer.WithdrawReserve && m.To == null)
+          .Sum(m => m.Amount);
+        youngUnknownHeld = youngUnknown.Sum(l => l.Usable + l.WithdrawReserve) + youngPaidOut;
+      }
       if (trusted && loaded.Replay.State.Lots.All(l => l.Source != Domain.Wallet.Lots.LotSource.Unknown))
       {
         var promoLots = loaded.Replay.State.Lots.Where(l => l.Source == Domain.Wallet.Lots.LotSource.Promo).ToList();

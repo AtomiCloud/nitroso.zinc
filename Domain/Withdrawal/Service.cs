@@ -19,6 +19,7 @@ public class WithdrawalService(
   IWithdrawalRefundRepository refundRepo,
   IRefundGateway refundGateway,
   IWithdrawalSettingsRepository settingsRepo,
+  IPayNowRoomReader roomReader,
   IWithdrawalSettlementEffects? settlementEffects = null,
   IWithdrawalPayoutLock? payoutLock = null,
   IWithdrawalLegService? legService = null,
@@ -27,8 +28,7 @@ public class WithdrawalService(
   Domain.Audit.IAdminAuditLog? audit = null,
   ICardRefundRefusalRepository? refusals = null,
   IWithdrawalCardRefusalNotifier? refusalNotifier = null,
-  Domain.Withdrawal.Pieces.IWalletPiecesFallback? piecesFallback = null,
-  IPayNowRoomReader? roomReader = null
+  Domain.Withdrawal.Pieces.IWalletPiecesFallback? piecesFallback = null
 ) : IWithdrawalService
 {
   // Review #3: a wallet with an unresolved refund / dispute zinc did not make on its deposits is frozen: no
@@ -344,7 +344,8 @@ public class WithdrawalService(
   // What a classic PayNow withdrawal may take under FallbackOnly (see LegacyPayNowRoom for the arithmetic).
   // CardPart: what the cards can still take of the wallet's money (never more than it holds); Unconfirmed: money
   // whose payment method is not confirmed yet (it may be card money, so it cannot go by PayNow yet).
-  private record PayNowRoomInfo(decimal Room, decimal CardPart, decimal Unconfirmed, decimal Cash);
+  // Pool: the refundable card pool of the same read (what GET refundable shows), so one call serves both numbers
+  private record PayNowRoomInfo(decimal Room, decimal CardPart, decimal Unconfirmed, decimal Cash, decimal Pool);
 
   private static string PayNowRoomMessage(PayNowRoomInfo room, decimal allowance, bool forApprove)
   {
@@ -387,28 +388,10 @@ public class WithdrawalService(
       return poolR.FailureOrDefault();
     var pool = poolR.SuccessOrDefault().Sum(x => x.Refundable);
 
-    LegacyFunding funding;
-    IReadOnlyList<WithdrawalCandidate> candidates;
-    decimal? unknownHeld = null;
-    if (roomReader != null)
-    {
-      var readR = await roomReader.Read(walletId, withdrawalId, cardWindow, now);
-      if (readR.IsFailure())
-        return readR.FailureOrDefault();
-      (funding, candidates, unknownHeld) = readR.SuccessOrDefault()!;
-    }
-    else
-    {
-      // no snapshot reader wired (unit fakes): sequential reads, candidates first and funding last
-      var candidatesR = await refundRepo.ListCandidatesByWallets([walletId]);
-      if (candidatesR.IsFailure())
-        return candidatesR.FailureOrDefault();
-      var fundingR = await repo.LegacyFunding(walletId, withdrawalId);
-      if (fundingR.IsFailure())
-        return fundingR.FailureOrDefault();
-      funding = fundingR.SuccessOrDefault()!;
-      candidates = candidatesR.SuccessOrDefault();
-    }
+    var readR = await roomReader.Read(walletId, withdrawalId, cardWindow, now);
+    if (readR.IsFailure())
+      return readR.FailureOrDefault();
+    var (funding, candidates, unknownHeld) = readR.SuccessOrDefault()!;
 
     // Unknown-method money (no / unrecognised method) younger than the card rail may be card money, so it is not
     // PayNow-able yet. Only money STILL HELD counts (M2 of the #145 review): top-ups already spent or paid out must not
@@ -420,31 +403,29 @@ public class WithdrawalService(
         && now < p.CreatedAt + cardWindow)
       .Sum(p => p.CapturedAmount);
 
-    // card refunds that wait for their plan or for a person: their amount already left the usable money, the pool has
-    // not shrunk yet (Pending / Processing without fragments, and RequireManualIntervention: its money stays reserved)
-    var openCardNet = 0m;
-    foreach (var c in candidates.Where(c => c.Method == WithdrawalMethod.CardRefund
-               && c.Status is WithdrawStatus.Pending or WithdrawStatus.Processing or WithdrawStatus.RequireManualIntervention))
+    // Card money that has left the wallet but is still counted by the pool (N2 of the second #145 review: the fee
+    // stays behind as phantom card capacity otherwise, and a customer who empties a mixed wallet gets a fair PayNow
+    // refused at approve):
+    //  - open card refunds (Pending / Processing / RequireManualIntervention): their GROSS amount already left the usable
+    //    money, the pool has not shrunk by it yet; fragments already attached are out of the pool, so only the rest counts
+    //    (net still to be planned PLUS the fee, which is paid with that card money too)
+    //  - finished card refunds inside the refund window: the pool shrank by their net, but their fee was paid with card
+    //    money that is gone, so the fee is no capacity either
+    var cardRefundHeld = 0m;
+    var windowStart = now.AddDays(-refundWindowDays);
+    foreach (var c in candidates.Where(c => c.Method == WithdrawalMethod.CardRefund))
     {
-      decimal fee;
-      if (c.Fee is { } stored)
-        fee = stored;
-      else
-      {
-        var feeR = await feeCalculator.Compute(FeeType.Withdrawal, c.Amount);
-        if (feeR.IsFailure())
-          return feeR.FailureOrDefault();
-        fee = feeR.SuccessOrDefault();
-      }
-      // fragments of this withdrawal are already out of the pool
-      openCardNet += Math.Max(0m, c.Amount - fee - c.AttachedRefundTotal);
+      if (c.Status is WithdrawStatus.Pending or WithdrawStatus.Processing or WithdrawStatus.RequireManualIntervention)
+        cardRefundHeld += Math.Max(0m, c.Amount - c.AttachedRefundTotal);
+      else if (c.Status == WithdrawStatus.Completed && (c.CompletedAt ?? c.CreatedAt) >= windowStart)
+        cardRefundHeld += Math.Max(0m, c.Fee ?? 0m);
     }
 
     var cash = LegacyPromoRule.MaxNewReserve(funding) + addBack;
-    var capacity = LegacyPayNowRoom.CardCapacity(pool, openCardNet, young);
-    var cardPart = Math.Min(Math.Max(0m, pool - openCardNet), cash);
+    var capacity = LegacyPayNowRoom.CardCapacity(pool, cardRefundHeld, young);
+    var cardPart = Math.Min(Math.Max(0m, pool - cardRefundHeld), cash);
     var unconfirmed = Math.Min(Math.Max(0m, young), Math.Max(0m, cash - cardPart));
-    return new PayNowRoomInfo(LegacyPayNowRoom.Room(cash, capacity), cardPart, unconfirmed, cash);
+    return new PayNowRoomInfo(LegacyPayNowRoom.Room(cash, capacity), cardPart, unconfirmed, cash, pool);
   }
 
   // GET Withdrawal/refundable/{userId}: the exact room a classic PayNow request is checked against at create.
@@ -472,6 +453,38 @@ public class WithdrawalService(
     if (roomR.IsFailure())
       return roomR.FailureOrDefault();
     return roomR.SuccessOrDefault().Room;
+  }
+
+  // GET Withdrawal/refundable/{userId}: the pool and the PayNow room from ONE computation (the pool reads the gateway
+  // once per card top-up, so asking for both separately doubled the Airwallex calls), both describing the same moment.
+  public async Task<Result<RefundableOverview>> RefundableOverview(string userId, int refundWindowDays = DefaultRefundWindowDays)
+  {
+    var walletR = await walletRepo.GetByUserId(userId).NullToError(userId);
+    if (walletR.IsFailure())
+      return walletR.FailureOrDefault();
+    var w = walletR.SuccessOrDefault()!;
+    var settingsR = await settingsRepo.GetCurrent();
+    if (settingsR.IsFailure())
+      return settingsR.FailureOrDefault();
+    var mode = (settingsR.SuccessOrDefault()?.Record ?? WithdrawalSettingsRecord.Default).PayNowMode;
+    if (mode == PayNowMode.FallbackOnly)
+    {
+      var roomR = await this.PayNowRoom(w.Principal.Id, refundWindowDays, null, 0m);
+      if (roomR.IsFailure())
+        return roomR.FailureOrDefault();
+      var info = roomR.SuccessOrDefault();
+      return new RefundableOverview(info.Pool, info.Room);
+    }
+    var poolR = await this.ComputePool(w.Principal.Id, refundWindowDays);
+    if (poolR.IsFailure())
+      return poolR.FailureOrDefault();
+    var pool = poolR.SuccessOrDefault().Sum(x => x.Refundable);
+    if (mode == PayNowMode.Disabled)
+      return new RefundableOverview(pool, 0m);
+    var fundingR = await repo.LegacyFunding(w.Principal.Id, null);
+    if (fundingR.IsFailure())
+      return fundingR.FailureOrDefault();
+    return new RefundableOverview(pool, LegacyPromoRule.MaxNewReserve(fundingR.SuccessOrDefault()!));
   }
 
   // Approve of a classic PayNow withdrawal (first send only; a re-drive resends an approved payout): under

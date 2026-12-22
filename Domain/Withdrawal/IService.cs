@@ -2,6 +2,8 @@ using CSharp_Result;
 
 namespace Domain.Withdrawal;
 
+public record RefundableOverview(decimal Pool, decimal PayNowRoom);
+
 public interface IWithdrawalService
 {
   // How far back captured card payments still count toward the refundable
@@ -32,6 +34,11 @@ public interface IWithdrawalService
   // promotional credit; Disabled: 0; FallbackOnly: the money the cards cannot take, see LegacyPayNowRoom)
   Task<Result<decimal>> PayNowRoom(string userId, int refundWindowDays = DefaultRefundWindowDays) =>
     Task.FromResult<Result<decimal>>(0m);
+
+  // The pool and the PayNow room together, computed ONCE (GET Withdrawal/refundable): the pool reads the gateway once
+  // per card top-up, so two separate calls doubled the Airwallex calls
+  Task<Result<RefundableOverview>> RefundableOverview(string userId, int refundWindowDays = DefaultRefundWindowDays) =>
+    Task.FromResult<Result<RefundableOverview>>(new RefundableOverview(0m, 0m));
 
   // "refundRejectedByCard": refused card-refund money back in the wallet and
   // not yet carried by a PayNow withdrawal (see CardRefundRefusalRules)

@@ -407,10 +407,9 @@ public partial class WithdrawalController(
   public async Task<ActionResult<RefundablePoolRes>> Refundable(string userId)
   {
     var x = await this.GuardOrAllAsync(userId, AuthRoles.Field, AuthRoles.Admin)
-      .ThenAwait(_ => service.RefundablePool(userId, this.RefundWindowDays))
-      .ThenAwait(pool => service.RefundRejectedByCard(userId)
-        .ThenAwait(rejected => service.PayNowRoom(userId, this.RefundWindowDays)
-          .Then(room => new RefundablePoolRes(pool, this.RefundWindowDays, rejected, Math.Floor(room * 100m) / 100m), Errors.MapNone)));
+      .ThenAwait(_ => service.RefundableOverview(userId, this.RefundWindowDays)
+        .ThenAwait(o => service.RefundRejectedByCard(userId)
+          .Then(rejected => new RefundablePoolRes(o.Pool, this.RefundWindowDays, rejected, Math.Floor(o.PayNowRoom * 100m) / 100m), Errors.MapNone)));
     return this.ReturnResult(x);
   }
 

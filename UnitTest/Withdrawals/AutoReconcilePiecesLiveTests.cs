@@ -30,7 +30,8 @@ public class AutoReconcilePiecesLiveTests(WalletPiecesLivePostgres postgres)
       new App.Modules.Transactions.Data.TransactionRepository(db, NullLogger<App.Modules.Transactions.Data.TransactionRepository>.Instance),
       LegLiveKit.Generator, rig.Gateway, manager, new App.Modules.Withdrawals.FeeCalculator(new FakeFees(PieceFixtures.TwoAndHalf)),
       rig.Gateway, new WithdrawalRefundRepository(db, NullLogger<WithdrawalRefundRepository>.Instance), rig.Gateway,
-      new LegSettings(rig.Settings), legService: legs);
+      new LegSettings(rig.Settings),
+      new PayNowRoomReader(db, NullLogger<WithdrawalRepository>.Instance, NullLogger<WithdrawalRefundRepository>.Instance), legService: legs);
     return (svc, db);
   }
 

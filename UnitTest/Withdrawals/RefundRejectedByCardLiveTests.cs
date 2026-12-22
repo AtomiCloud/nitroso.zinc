@@ -66,11 +66,11 @@ public partial class RefundRejectedByCardLiveTests(WalletPiecesLivePostgres post
         withdrawals, Wallets(db), Txs(db), Generator, Gateway,
         Manager(db), new App.Modules.Withdrawals.FeeCalculator(new FakeFees(PieceFixtures.TwoAndHalf)), Gateway,
         new WithdrawalRefundRepository(db, NullLogger<WithdrawalRefundRepository>.Instance), Gateway, new LegSettings(() => Settings),
+        new PayNowRoomReader(db, NullLogger<WithdrawalRepository>.Instance, NullLogger<WithdrawalRefundRepository>.Instance),
         payoutLock: new WithdrawalPayoutDeliveryRepository(db),
         refusals: Feature ? refusals : null,
         refusalNotifier: Feature ? notifier : null,
-        audit: AuditOverride ?? AdminAuditKit.Log(db, Actor),
-        roomReader: new PayNowRoomReader(db, NullLogger<WithdrawalRepository>.Instance, NullLogger<WithdrawalRefundRepository>.Instance));
+        audit: AuditOverride ?? AdminAuditKit.Log(db, Actor));
     }
 
     public async Task<Result<T>> Run<T>(Func<WithdrawalService, Task<Result<T>>> call)

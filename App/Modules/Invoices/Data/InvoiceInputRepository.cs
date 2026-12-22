@@ -158,6 +158,26 @@ public class InvoiceInputRepository(MainDbContext db, ILogger<InvoiceInputReposi
             CAST(0 AS int) AS "PricedCount",
             CAST(0 AS numeric) AS "PricedMyr"
           FROM "Payments" p
+          -- KNOWN GAP, left in place by owner decision (!A344, 22 Dec 2026).
+          -- This filter leaves out 137 card top-ups that were paid and
+          -- credited to wallets, then regressed by an out-of-order webhook to
+          -- REQUIRES_* with CapturedAmount 0 (zinc #83, merged 17 Dec 2026,
+          -- closed that). Their money sits in the Deposit ledger rows, not
+          -- here, so Deposits -> GrossDeposits is LOW by, per SGT month of
+          -- CreatedAt:
+          --   2026-06 S$80 (2)     2026-07 S$215 (11)   2026-08 S$130 (8)
+          --   2026-09 S$148 (8)    2026-10 S$738 (27)   2026-11 S$1,116 (49)
+          --   2026-12 S$762 (30), plus 2024-06 S$24 (1) and 2025-11 S$10 (1).
+          -- Do not loosen the filter to "fix" this: it would add 0 anyway,
+          -- and the owner chose not to repair the rows. NOT affected: KTMB
+          -- top-ups (TopupMyr / TopupSgd) and fees. One side effect: the
+          -- invoice's fee rate (fees / GrossDeposits) is high by
+          -- missing / gathered, at most 1.51% (2026-11). The same rows lower
+          -- Deposits in BookingAnalysisRepository and PartnerEconomicsRepository:
+          -- same filter, same sum.
+          -- To count them: GET api/v1/Admin/payments/resync/credited/count
+          -- (PaymentRepository.CountCreditedCandidates). To list them, the
+          -- per-month table and a read-only SQL: docs/partner-invoice-known-gaps.md
           WHERE p."Status" = 'SUCCEEDED'
             AND p."CreatedAt" >= {afterUtc}
             AND p."CreatedAt" < {beforeUtc}

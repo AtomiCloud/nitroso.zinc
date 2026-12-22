@@ -68,8 +68,16 @@ public partial class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres
           new PayNowPayoutReceipt(), new WithdrawalCompletedEmail(Mail, Mail, new MailMonitor<DomainOptions>(new())),
           new MailMonitor<WithdrawalOption>(new()), NullLogger<WithdrawalSettlementEffects>.Instance,
           new WithdrawalEmailService(Mail, Mail, new MailMonitor<DomainOptions>(new()), new WithdrawalEmailClaimRepository(db))) : null,
-        payoutLock: new WithdrawalPayoutDeliveryRepository(db), audit: AuditOverride ?? UnitTest.Admin.AdminAuditKit.Log(db, Actor));
+        payoutLock: new WithdrawalPayoutDeliveryRepository(db), audit: AuditOverride ?? UnitTest.Admin.AdminAuditKit.Log(db, Actor),
+        roomReader: new PayNowRoomReader(db, NullLogger<WithdrawalRepository>.Instance, NullLogger<WithdrawalRefundRepository>.Instance));
       return (svc, db);
+    }
+
+    public async Task<Result<T>> RunAny<T>(Func<WithdrawalService, Task<Result<T>>> call)
+    {
+      var (svc, db) = Build();
+      await using var _ = db;
+      return await call(svc);
     }
 
     public async Task<Result<WithdrawalPrincipal>> Run(Func<WithdrawalService, Task<Result<WithdrawalPrincipal>>> call)
@@ -133,8 +141,13 @@ public partial class LegacyWithdrawalLiveTests(WalletPiecesLivePostgres postgres
     }
 
     // a funded top-up of any stored method (null = no method recorded), for the card-only pool tests
-    // a captured payment with NO ledger credit: card capacity the wallet's money does not back (a fresh rule check would fail)
-    public async Task Uncredited(decimal amount, string? method) => await Payment(amount, method!);
+    // the top-up behind `intent` happened `days` ago: the payment row AND its ledger credit (the lot is born at the credit)
+    public async Task Backdate(string intent, int days)
+    {
+      var at = DateTime.UtcNow.AddDays(-days);
+      await Execute($"UPDATE \"Transactions\" SET \"CreatedAt\" = {at} WHERE \"PaymentId\" IN (SELECT \"Id\" FROM \"Payments\" WHERE \"ExternalReference\" = {intent})");
+      await Execute($"UPDATE \"Payments\" SET \"CreatedAt\" = {at} WHERE \"ExternalReference\" = {intent}");
+    }
 
     public async Task<string> Topup(decimal amount, string? method)
     {

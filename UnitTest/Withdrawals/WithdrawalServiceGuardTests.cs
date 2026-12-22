@@ -254,6 +254,17 @@ public class WithdrawalServiceGuardTests
     gateway.Requests.Should().ContainSingle();
   }
 
+  // the machine identity (tin's sweep) never approves PayNow: that answer comes before the FallbackOnly re-check reads any pool
+  [Fact]
+  public async Task Machine_approve_of_paynow_is_refused_before_the_fallback_recheck_reads_the_pool()
+  {
+    var w = WithdrawalWith(WithdrawStatus.Pending);
+    var (service, _, _, _, gateway) = Make(w, payNowMode: PayNowMode.FallbackOnly); // the Unused refund repository throws if the pool is read
+
+    (await service.Approve(w.Principal.Id, byMachine: true)).FailureOrDefault().Should().BeOfType<PayNowApprovalRequiresAdminException>();
+    gateway.Requests.Should().BeEmpty();
+  }
+
   [Fact]
   public async Task Double_approve_with_confirmed_transfer_sends_once()
   {

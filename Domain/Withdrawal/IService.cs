@@ -28,6 +28,11 @@ public interface IWithdrawalService
     int refundWindowDays = DefaultRefundWindowDays
   );
 
+  // "payNowRoom": the exact room a classic PayNow request is checked against at create (Enabled: usable money that is not
+  // promotional credit; Disabled: 0; FallbackOnly: the money the cards cannot take, see LegacyPayNowRoom)
+  Task<Result<decimal>> PayNowRoom(string userId, int refundWindowDays = DefaultRefundWindowDays) =>
+    Task.FromResult<Result<decimal>>(0m);
+
   // "refundRejectedByCard": refused card-refund money back in the wallet and
   // not yet carried by a PayNow withdrawal (see CardRefundRefusalRules)
   Task<Result<decimal>> RefundRejectedByCard(string userId) => Task.FromResult<Result<decimal>>(0m);

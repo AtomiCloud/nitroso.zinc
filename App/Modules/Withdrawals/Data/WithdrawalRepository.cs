@@ -444,6 +444,15 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
 
   public async Task<Result<LegacyFunding>> LegacyFunding(Guid walletId, Guid? withdrawalId)
   {
+    var read = await this.LegacyFundingWithUnknown(walletId, withdrawalId, TimeSpan.Zero, DateTime.UtcNow);
+    return read.IsFailure() ? read.FailureOrDefault() : read.SuccessOrDefault().Funding;
+  }
+
+  // The legacy funding plus, from the SAME ledger replay, the usable money still held in lots whose payment method is
+  // unknown and that are younger than `cardRailWindow` (null when the replay cannot be trusted; always null for a zero window)
+  public async Task<Result<(LegacyFunding Funding, decimal? YoungUnknownHeld)>> LegacyFundingWithUnknown(
+    Guid walletId, Guid? withdrawalId, TimeSpan cardRailWindow, DateTime now)
+  {
     try
     {
       var promotional = (short)TransactionType.Promotional;
@@ -480,13 +489,19 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
       // above stands (the conservative fallback).
       var balance = new WalletRecord { Usable = wallet.Usable, BookingReserve = wallet.BookingReserve, WithdrawReserve = wallet.WithdrawReserve };
       var fromPieces = false;
+      decimal? youngUnknownHeld = null;
       var loaded = await App.Modules.Wallets.Data.Lots.WalletPiecesReplay.Load(db, walletId);
       // D1's two informational reasons (a legacy close row linked by its booking's outcome, or matched
       // among interchangeable bookings holding the same kinds of pieces) do not weaken the lineage
-      if (loaded.Replay.Succeeded && loaded.MetadataIssues.Count == 0
+      var trusted = loaded.Replay.Succeeded && loaded.MetadataIssues.Count == 0
           && loaded.Replay.Issues.All(i => i.Reason is Domain.Wallet.Lots.LedgerReplay.OutcomeReason or Domain.Wallet.Lots.LedgerReplay.InterchangeableReason)
-          && loaded.Replay.State.Lots.All(l => l.Source != Domain.Wallet.Lots.LotSource.Unknown)
-          && Domain.Wallet.Lots.LotEngine.Matches(loaded.Replay.State, balance))
+          && Domain.Wallet.Lots.LotEngine.Matches(loaded.Replay.State, balance);
+      // unknown-method money still held in usable and younger than the card rail (it may be card money)
+      if (trusted && cardRailWindow > TimeSpan.Zero)
+        youngUnknownHeld = loaded.Replay.State.Lots
+          .Where(l => l.Source == Domain.Wallet.Lots.LotSource.Unknown && !Domain.Withdrawal.Pieces.WithdrawalQuoter.UnknownSourceIsPayNow(l.CreatedAt, cardRailWindow, now))
+          .Sum(l => l.Usable);
+      if (trusted && loaded.Replay.State.Lots.All(l => l.Source != Domain.Wallet.Lots.LotSource.Unknown))
       {
         var promoLots = loaded.Replay.State.Lots.Where(l => l.Source == Domain.Wallet.Lots.LotSource.Promo).ToList();
         var promoIds = promoLots.Select(l => l.Id).ToHashSet();
@@ -496,7 +511,7 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
         promo = promoLots.Sum(l => l.Usable + l.BookingReserve + l.WithdrawReserve) + paidOut;
         fromPieces = true;
       }
-      return new LegacyFunding(promo, wallet.Usable, wallet.WithdrawReserve, reservedFromPromo, fromPieces);
+      return (new LegacyFunding(promo, wallet.Usable, wallet.WithdrawReserve, reservedFromPromo, fromPieces), youngUnknownHeld);
     }
     catch (Exception e)
     {

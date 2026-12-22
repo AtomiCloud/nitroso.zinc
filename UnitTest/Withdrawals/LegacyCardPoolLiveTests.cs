@@ -9,10 +9,10 @@ namespace UnitTest.Withdrawals;
 // the one filter (WithdrawalService.ComputePool). Synthetic rows only; the gateway is a fake.
 public partial class LegacyWithdrawalLiveTests
 {
-  // a wallet funded by every kind of top-up, oldest first: PayNow 40, no method 15, card 20, Google Pay 10, Apple Pay 5
+  // a wallet funded by every kind of top-up, oldest first: PayNow 40, no method 15, card 20, Google Pay 10, Apple Pay (stored as card) 5
   private static async Task<(string PayNow, string None, string Card, string GPay, string APay)> MixedWallet(Rig rig) =>
     (await rig.Topup(40, "pay_now"), await rig.Topup(15, null), await rig.Topup(20, "card"),
-      await rig.Topup(10, "googlepay"), await rig.Topup(5, "applepay"));
+      await rig.Topup(10, "googlepay"), await rig.Topup(5, "card"));
 
   [LocalPostgresFact]
   public async Task The_pool_holds_card_and_wallet_payments_only()
@@ -97,12 +97,12 @@ public partial class LegacyWithdrawalLiveTests
     (await rig.CreatePayNow(60)).FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>().Which.Message.Should().Contain("PayNow can carry up to SGD 0.00");
 
     // 178 days old: inside the 180 day pool window but past the 177 day card rail, so it may go PayNow
-    await rig.Execute($"UPDATE \"Payments\" SET \"CreatedAt\" = {DateTime.UtcNow.AddDays(-178)} WHERE \"ExternalReference\" = {recent}");
+    await rig.Backdate(recent, 178);
     (await rig.CreatePayNow(30)).IsSuccess().Should().BeTrue();
 
     // a card top-up past the 180 day window is not in the pool at all: PayNow-able
     var oldCard = await rig.Topup(40, "card");
-    await rig.Execute($"UPDATE \"Payments\" SET \"CreatedAt\" = {DateTime.UtcNow.AddDays(-200)} WHERE \"ExternalReference\" = {oldCard}");
+    await rig.Backdate(oldCard, 200);
     (await rig.CreatePayNow(40)).IsSuccess().Should().BeTrue();
   }
 
@@ -155,7 +155,7 @@ public partial class LegacyWithdrawalLiveTests
   {
     var rig = await NewRig();
     var recent = await rig.Topup(60, null);
-    await rig.Execute($"UPDATE \"Payments\" SET \"CreatedAt\" = {DateTime.UtcNow.AddDays(-10)} WHERE \"ExternalReference\" = {recent}");
+    await rig.Backdate(recent, 10);
     rig.Settings = rig.Settings with { PayNowMode = PayNowMode.FallbackOnly };
     rig.UseListing();
     var request = new WithdrawalRecord { Amount = 60, Method = WithdrawalMethod.PayNow, PayNowNumber = "+65-91234567", PayeeName = "Jane Tan" };
@@ -164,6 +164,132 @@ public partial class LegacyWithdrawalLiveTests
     var refused = await rig.Run(s => s.Create(rig.User, request, 5));
 
     refused.FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>().Which.Message.Should().Contain("PayNow can carry up to SGD 0.00");
+  }
+
+  // review M3 of #145: the promo exclusion at create (plain Usable would make PayNow 50 look like non-card room)
+  [LocalPostgresFact]
+  public async Task Fallback_only_never_treats_promotional_credit_as_money_the_cards_cannot_take()
+  {
+    var rig = await NewRig();
+    await rig.Topup(100, "card");
+    await rig.Promo(50);
+    rig.Settings = rig.Settings with { PayNowMode = PayNowMode.FallbackOnly };
+    rig.UseListing();
+
+    (await rig.CreatePayNow(50)).FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>().Which.Message.Should().Contain("PayNow can carry up to SGD 0.00");
+    (await rig.RunAny(s => s.PayNowRoom(rig.User))).Get().Should().Be(0m);
+  }
+
+  // ... and at approve
+  [LocalPostgresFact]
+  public async Task Approve_never_treats_promotional_credit_as_money_the_cards_cannot_take()
+  {
+    var rig = await NewRig();
+    await rig.Topup(100, "card");
+    await rig.Promo(50);
+    var id = await rig.Seed(50, WithdrawalMethod.PayNow);
+    rig.Settings = rig.Settings with { PayNowMode = PayNowMode.FallbackOnly };
+    rig.UseListing();
+
+    (await rig.Run(s => s.Approve(id))).FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>().Which.Message.Should().Contain("PayNow can no longer carry this amount");
+    rig.Gateway.PayoutCalls.Should().BeEmpty();
+  }
+
+  // review M2: unknown-method money that was spent must not block real PayNow money (the pieces engine blocks only what is still held)
+  [LocalPostgresFact]
+  public async Task Fallback_only_counts_only_unknown_money_that_is_still_held()
+  {
+    var rig = await NewRig();
+    await rig.Topup(500, null);
+    await rig.Outflow(500); // spent
+    await rig.Topup(100, "pay_now");
+    rig.Settings = rig.Settings with { PayNowMode = PayNowMode.FallbackOnly };
+    rig.UseListing();
+
+    (await rig.CreatePayNow(100)).IsSuccess().Should().BeTrue("the no-method 500 is gone; the PayNow 100 is not card money");
+  }
+
+  // review L3: what the cards "can still take" is capped by what the wallet holds, unconfirmed money is its own sentence
+  [LocalPostgresFact]
+  public async Task The_refusal_message_separates_card_money_from_money_whose_method_is_not_confirmed()
+  {
+    var rig = await NewRig();
+    await rig.Topup(100, "card");
+    await rig.Topup(60, null);
+    rig.Settings = rig.Settings with { PayNowMode = PayNowMode.FallbackOnly };
+    rig.UseListing();
+
+    var message = (await rig.CreatePayNow(160)).FailureOrDefault()!.Message;
+
+    message.Should().Contain("PayNow can carry up to SGD 0.00")
+      .And.Contain("Card refunds can still take SGD 100.00 of it")
+      .And.Contain("SGD 60.00 comes from top-ups whose payment method is not confirmed yet");
+  }
+
+  // review L4: a card refund parked for a person still holds its reserve and its share of the pool
+  [LocalPostgresFact]
+  public async Task Fallback_only_counts_a_card_refund_waiting_for_manual_intervention()
+  {
+    var rig = await NewRig();
+    await rig.Topup(100, "card");
+    await rig.Topup(20, "pay_now");
+    var card = await rig.CreateCard(100); // net 97.50, usable 20 left
+    await rig.Execute($"UPDATE \"Withdrawals\" SET \"Status\" = {(byte)WithdrawStatus.RequireManualIntervention} WHERE \"Id\" = {card.Id}");
+    rig.Settings = rig.Settings with { PayNowMode = PayNowMode.FallbackOnly };
+    rig.UseListing();
+
+    (await rig.CreatePayNow(18)).FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>().Which.Message.Should().Contain("PayNow can carry up to SGD 17.50");
+    (await rig.CreatePayNow(17.5m)).IsSuccess().Should().BeTrue();
+  }
+
+  // review H2: GET Withdrawal/refundable exposes the exact room create checks
+  [LocalPostgresFact]
+  public async Task The_paynow_room_is_what_create_accepts_in_every_mode()
+  {
+    var rig = await NewRig();
+    await rig.Topup(100, "card");
+    await rig.Topup(5, "pay_now");
+    await rig.Promo(10);
+    rig.UseListing();
+
+    rig.Settings = rig.Settings with { PayNowMode = PayNowMode.FallbackOnly };
+    (await rig.RunAny(s => s.PayNowRoom(rig.User))).Get().Should().Be(5m);
+    (await rig.CreatePayNow(5.01m)).IsFailure().Should().BeTrue();
+    // Enabled: the usable money that is not promotional credit; Disabled: nothing
+    rig.Settings = rig.Settings with { PayNowMode = PayNowMode.Enabled };
+    (await rig.RunAny(s => s.PayNowRoom(rig.User))).Get().Should().Be(105m);
+    rig.Settings = rig.Settings with { PayNowMode = PayNowMode.Disabled };
+    (await rig.RunAny(s => s.PayNowRoom(rig.User))).Get().Should().Be(0m);
+
+    var json = System.Text.Json.JsonSerializer.SerializeToElement(new App.Modules.Withdrawals.API.V1.RefundablePoolRes(100m, 180, 0m, 5m),
+      new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
+    json.GetProperty("payNowRoom").GetDecimal().Should().Be(5m);
+  }
+
+  // review M1: a card refund created while approve is reading the gateway must be seen with the usable money that left for it
+  [LocalPostgresFact]
+  public async Task Approve_sees_a_card_refund_created_during_its_gateway_reads()
+  {
+    var rig = await NewRig();
+    await rig.Topup(150, "card");
+    var id = await rig.Seed(50, WithdrawalMethod.PayNow); // room 0 for it already; the point is the pair of reads below
+    // an Enabled-era request that fits, then the rule turns on and a card refund lands during the pool's gateway reads
+    rig.Settings = rig.Settings with { PayNowMode = PayNowMode.FallbackOnly };
+    var landed = false;
+    rig.Gateway.ListRefundsAnswer = async intent =>
+    {
+      if (!landed)
+      {
+        landed = true;
+        rig.Settings = rig.Settings with { PayNowMode = PayNowMode.Enabled };
+        Rig.Ok(await rig.Run(s => s.Create(rig.User, new WithdrawalRecord { Amount = 100, Method = WithdrawalMethod.CardRefund, PayNowNumber = null })));
+        rig.Settings = rig.Settings with { PayNowMode = PayNowMode.FallbackOnly };
+      }
+      return rig.Listing(intent);
+    };
+
+    (await rig.Run(s => s.Approve(id))).FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>();
+    rig.Gateway.PayoutCalls.Should().BeEmpty();
   }
 
   [LocalPostgresFact]
@@ -180,8 +306,9 @@ public partial class LegacyWithdrawalLiveTests
     (await rig.Run(s => s.Approve(id))).IsFailure().Should().BeTrue();
     (await rig.Read(id)).Status.Status.Should().Be(WithdrawStatus.Processing, "the first send was claimed");
 
-    // a fresh check would now refuse (the cards could take 520 of the 100 the wallet holds), but a re-drive resends an approved payout
-    await rig.Uncredited(500, "card");
+    // money leaves the wallet (a spend): a fresh check would now refuse (room 100 - 60 - 20 = 20 < 60), but a re-drive resends an approved payout
+    await rig.Outflow(40);
+    (await rig.Books()).Should().Be((0m, 60m));
     rig.Gateway.PayoutBehavior = null;
     Rig.Ok(await rig.Run(s => s.Approve(id)));
     rig.Gateway.PayoutCalls.Should().HaveCount(2);

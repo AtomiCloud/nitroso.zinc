@@ -418,7 +418,14 @@ public class WithdrawalService(
     foreach (var c in candidates.Where(c => c.Method == WithdrawalMethod.CardRefund))
     {
       if (c.Status is WithdrawStatus.Pending or WithdrawStatus.Processing or WithdrawStatus.RequireManualIntervention)
-        cardRefundHeld += Math.Max(0m, c.Amount - c.AttachedRefundTotal);
+      {
+        // no fragment yet: the whole gross will be drawn from the current pool. With fragments: the net still to be planned
+        // is drawn from the pool, but the fee (still part of Amount - Attached) belongs to the payments of the fragments
+        if (c.FragmentsByPayment.Count == 0)
+          cardRefundHeld += Math.Max(0m, c.Amount - c.AttachedRefundTotal);
+        else
+          cardRefundHeld += Math.Max(0m, c.Amount - Math.Max(0m, c.Fee ?? 0m) - c.AttachedRefundTotal) + FeeOnPooledPayments(c, pooledIds);
+      }
       else if (c.Status == WithdrawStatus.Completed && (c.CompletedAt ?? c.CreatedAt) >= windowStart)
         cardRefundHeld += FeeOnPooledPayments(c, pooledIds);
     }

@@ -24,7 +24,7 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
         .Include(x => x.Legs).ThenInclude(x => x.Refund).AsQueryable();
       if (!string.IsNullOrWhiteSpace(search.UserId))
         query = query.Include(x => x.Wallet);
-      query = this.Filter(query, search);
+      query = Filter(query, search);
 
       var result = await query
         .OrderByDescending(x => x.CreatedAt)
@@ -51,7 +51,7 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
     try
     {
       logger.LogInformation("Exporting Withdrawals with '{@Search}'", search.ToJson());
-      var query = this.Filter(db.Withdrawals.AsNoTracking(), search);
+      var query = Filter(db.Withdrawals.AsNoTracking(), search);
       if (cursor is not null)
         query = query.Where(x =>
           x.CreatedAt > cursor.CreatedAt
@@ -84,7 +84,7 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
     }
   }
 
-  private IQueryable<WithdrawalData> Filter(
+  internal static IQueryable<WithdrawalData> Filter(
     IQueryable<WithdrawalData> query,
     WithdrawalSearch search
   )

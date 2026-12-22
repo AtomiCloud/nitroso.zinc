@@ -1,3 +1,10 @@
+## [1.110.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.110.0...v1.110.1) (2026-12-22)
+
+
+### 🐛 Bug Fixes 🐛
+
+* **withdrawals:** a new email claim clears the old hold ([44aa3b5](https://github.com/AtomiCloud/nitroso.zinc/commit/44aa3b5aab6135c1d5d8180714885d80ad6957ea))
+
 ## [1.110.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.109.0...v1.110.0) (2026-12-22)
 
 

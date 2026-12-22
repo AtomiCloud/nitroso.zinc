@@ -1,3 +1,22 @@
+## [1.107.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.107.0...v1.107.1) (2026-12-22)
+
+
+### 📜 Documentation 📜
+
+* **withdrawals:** fix the paynow-approve note placement ([9a9b6c1](https://github.com/AtomiCloud/nitroso.zinc/commit/9a9b6c1251e2790557810c5cb375133c3861b37e))
+* **withdrawals:** open card refund fee is pro rata on window payments ([13a962f](https://github.com/AtomiCloud/nitroso.zinc/commit/13a962ff5aa07a1cab7d40652d5bf97c629a016c))
+
+
+### 🐛 Bug Fixes 🐛
+
+* **withdrawals:** card refund fee counts on all window card payments ([250d4d4](https://github.com/AtomiCloud/nitroso.zinc/commit/250d4d4347ba85cd58ac5604e0ae8d487f3b41a0)), closes [#145](https://github.com/AtomiCloud/nitroso.zinc/issues/145)
+* **withdrawals:** card refund fee counts on pooled payments only ([47926cf](https://github.com/AtomiCloud/nitroso.zinc/commit/47926cf0faabb807a511bacd3ec41b9d01f76e9c)), closes [#145](https://github.com/AtomiCloud/nitroso.zinc/issues/145)
+* **withdrawals:** classic PayNow under FallbackOnly takes only non-card money ([dc19a2e](https://github.com/AtomiCloud/nitroso.zinc/commit/dc19a2e4e2f9b66017b7ea1c76b9aaf15feee9fb)), closes [#141](https://github.com/AtomiCloud/nitroso.zinc/issues/141)
+* **withdrawals:** PayNow room counts young unknown money past a short refund window ([cb67a94](https://github.com/AtomiCloud/nitroso.zinc/commit/cb67a946da607707db3f1819e123edf568075bee)), closes [#145](https://github.com/AtomiCloud/nitroso.zinc/issues/145)
+* **withdrawals:** PayNow room review fixes (allowance at approve, payNowRoom, one snapshot) ([b09b42c](https://github.com/AtomiCloud/nitroso.zinc/commit/b09b42ce6724bf998a87b9b2f2653dda9ddd227b)), closes [#145](https://github.com/AtomiCloud/nitroso.zinc/issues/145)
+* **withdrawals:** PayNow room second review fixes (N1, N2, N3, N5) ([1b80c06](https://github.com/AtomiCloud/nitroso.zinc/commit/1b80c06977ab8dee01d71058a06a8f2453907f0c)), closes [#145](https://github.com/AtomiCloud/nitroso.zinc/issues/145)
+* **withdrawals:** processing card refund fee counts on pooled payments ([9ff3808](https://github.com/AtomiCloud/nitroso.zinc/commit/9ff38083e10153f0706a0810a1c1c555a6edebe7)), closes [#145](https://github.com/AtomiCloud/nitroso.zinc/issues/145)
+
 ## [1.107.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.106.1...v1.107.0) (2026-12-22)
 
 

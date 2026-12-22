@@ -41,6 +41,7 @@ export default function WithdrawalCompleted({
   feeLabel = '{{ feeLabel }}',
   feeLine = '{{ feeLine }}',
   receiptsNote = '{{ receiptsNote }}',
+  receiptPdfNote = '{{ receiptPdfNote }}',
   date = '{{ date }}',
   withdrawalId = '{{ withdrawalId }}',
   total = '{{ total }}',
@@ -176,6 +177,9 @@ export default function WithdrawalCompleted({
 
       {'{{#if hasReceipts}}'}
       <Text style={{ margin: '20px 0 0 0', color: ink }}>{receiptsNote}</Text>
+      {'{{/if}}'}
+      {'{{#if hasReceiptPdf}}'}
+      <Text style={{ margin: '20px 0 0 0', color: ink }}>{receiptPdfNote}</Text>
       {'{{/if}}'}
       <Text style={{ ...small, margin: '12px 0 0 0' }}>
         Questions? Email {supportEmail} and quote your withdrawal ID.

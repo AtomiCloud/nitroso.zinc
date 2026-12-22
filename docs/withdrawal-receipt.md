@@ -47,17 +47,25 @@ number is stable: `WR-{completion day, SGT}-{first 12 hex of the withdrawal id}`
 Customer data stays inside the PDF the customer owns. Nothing about the card, payee or phone goes to a log or an audit row
 (the service logs the withdrawal id only).
 
-## Follow-up (not in this PR): attach it to the "Withdrawal completed" email
+## Attached to the "Withdrawal completed" email
 
-Another builder changes `WithdrawalEmailService` / `WithdrawalCompletedEmail` / the claim repositories, so this PR leaves them alone.
-After that PR merges, attaching the receipt takes:
+The Completed email attaches this same PDF: `WithdrawalEmailService` asks `IWithdrawalReceiptPdfSource`, which opens a DI scope of its
+own and calls `IWithdrawalReceiptService.Get(id, null)`, the very render the download endpoint uses. It sits next to the older
+per-PayNow-leg payout receipts, which stay.
 
-1. Inject `IWithdrawalReceiptPdf` (singleton) and `IReceiptCardReader` (scoped) where the completed email is sent, or call
-   `IWithdrawalReceiptService.Get(id, null)` and use `WithdrawalReceiptFile.Pdf` / `.FileName` (it re-reads the withdrawal, so call it AFTER the completion is committed).
-2. Add one `SmtpAttachment(file.FileName, "application/pdf", file.Pdf)` to the message, next to the existing per-PayNow-leg PDFs
-   (or instead of them: this one lists every PayNow leg already). Keep the attachment optional: a failed render must not fail the
-   send (log the withdrawal id, send without it), and the once-only email claim must not depend on it.
-3. A classic card refund completes with the ARN usually still empty (published later). The email PDF will say "Bank reference (ARN): pending";
-   the customer page link gives the fresh one. Say so in the email copy ("Your receipt is attached; the ARN is added to it once your bank's network publishes it").
-4. Same opt-out rule as the email itself; this PR sends nothing and contacts nobody.
-5. Tests: the attached bytes are a PDF whose extracted text holds the leg lines (see `WithdrawalReceiptPdfTests` for the `PdfPig` helper).
+* **Its own scope, never the caller's.** The receipt read runs on a DbContext (and connection) of its own, inside `Task.Run`, bounded to
+  10 s. The claim and the send run on the caller's context, which the receipt never touches, so a slow read cannot break the claim or
+  hang the scope. Any failure (a refusal, a render error, a stall, a timeout) is logged by withdrawal id only and the email goes out
+  without the PDF: neither the claim nor the send ever depends on it. An abandoned read ends later and disposes its own scope.
+* **Order: hold (ARN, see withdrawal-emails.md) -> render -> claim -> send.** A held email renders nothing; the PDF is made at send time,
+  so it contains the ARN the email shows; a retry renders again.
+* The email text says the receipt is attached. Only when a settled card refund still has no ARN (sent after the 24 h wait) does it add
+  that the bank reference (ARN) is added to the PDF once the bank's network publishes it; that refund reads
+  "Bank reference (ARN): pending" on the PDF. Amounts paid by hand never wait for an ARN.
+* Same opt-out as the email itself: an opted-out customer's receipt is not even rendered. Nothing is sent to anybody new.
+* **Old-style PayNow Completed emails** (`WithdrawalCompletedEmail`) get no receipt PDF, only their own payout receipt (owner/lead decision:
+  no old-style PayNow withdrawal is pending on prod; the PDF stays downloadable on the withdrawal page). Old-style card refunds and
+  new-style withdrawals get it.
+* Tests: `CardRefundCompletionEmailTests` (attached bytes, asked before the claim, failure / throw / hang, opt-out, registration, held ->
+  one email), `WithdrawalReceiptAttachLiveTests` / `WithdrawalReceiptAttachPiecesLiveTests` (live PostgreSQL: same text as the download,
+  a stalled read, a slow render, held -> ARN -> one email with the ARN in the PDF) and the real template.

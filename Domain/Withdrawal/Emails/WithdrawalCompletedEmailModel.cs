@@ -97,6 +97,11 @@ public record WithdrawalCompletedEmailModel
     ? "Your PayNow payout receipt (PDF) is attached. Keep it for your records."
     : $"Your {count} PayNow payout receipts (PDFs) are attached, one per transfer. Keep them for your records.";
 
+  // the withdrawal receipt (one PDF, every leg). The ARN of a card refund the network has not published yet reads "pending" on it
+  public static string ReceiptPdfNote(bool cardRefund) => cardRefund
+    ? "Your withdrawal receipt (PDF) is attached. The bank reference (ARN) of a card refund is added to it once your bank's network publishes it: download the receipt again from your withdrawal page to see it."
+    : "Your withdrawal receipt (PDF) is attached. Keep it for your records.";
+
   public static string Money(decimal v) =>
     Math.Round(v, 2, MidpointRounding.ToEven).ToString("0.00", CultureInfo.InvariantCulture);
 

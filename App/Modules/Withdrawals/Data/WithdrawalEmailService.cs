@@ -18,7 +18,11 @@ public class WithdrawalEmailService(
   ILogger<WithdrawalEmailService>? logger = null,
   TimeProvider? time = null,
   // App:EmailRetry:Enabled = false stops the job that releases a held email, so nothing is held then (it goes out at once)
-  IOptionsMonitor<AppOption>? app = null
+  IOptionsMonitor<AppOption>? app = null,
+  // the withdrawal receipt PDF: the SAME render the customer can download, made in its OWN DI scope (own DbContext);
+  // null in tests that do not exercise it
+  IWithdrawalReceiptPdfSource? receiptPdf = null,
+  TimeSpan? receiptPdfTimeout = null
 ) : IWithdrawalEmailService
 {
   public const string CompletedTemplate = "withdrawal-completed";
@@ -61,7 +65,8 @@ public class WithdrawalEmailService(
             && !l.AbsorbedByFee && !l.PaidByHand && l.ReceiptPdf is not { Length: > 0 }))
         return EmailSendOutcome.SkippedReceiptPending;
 
-      // a settled card refund without its ARN yet: wait (at most 24 h after the last settle), then send without it
+      // a settled card refund without its ARN yet: wait (at most 24 h after the last settle), then send without it.
+      // The hold comes BEFORE the PDF render: nothing is rendered while held, and the PDF is made at send time, with the ARN.
       var now = (time ?? TimeProvider.System).GetUtcNow().UtcDateTime;
       var jobOn = app?.CurrentValue.EmailRetry?.Enabled ?? true;
       if (jobOn && WithdrawalEmailArnHold.HoldUntil(legs, withdrawal.Principal.Complete?.CompletedAt ?? now, now) is { } until)
@@ -72,22 +77,30 @@ public class WithdrawalEmailService(
           : EmailSendOutcome.SkippedAlreadySent;
       }
 
+      // the withdrawal receipt PDF: rendered from the committed state in its own scope, BEFORE the claim and bounded in time.
+      // Whatever goes wrong here (no source, a render failure, a slow read, a timeout) is logged by withdrawal id only and the
+      // email goes out without it: neither the claim nor the send ever depends on it.
+      var receiptFile = await this.ReceiptPdf(withdrawal.Principal.Id);
       var receipts = legs
         .Where(l => l.Rail == WithdrawalEmailLegRail.PayNow && l.Status == WithdrawalEmailLegStatus.Completed
           && !l.AbsorbedByFee && l.ReceiptPdf is { Length: > 0 })
         .Select((l, i) => new SmtpAttachment(
           $"withdrawal-{withdrawal.Principal.Id}-paynow-{i + 1}.pdf", "application/pdf", l.ReceiptPdf!))
-        .ToArray();
+        .ToList();
+      var payNowReceipts = receipts.Count;
+      if (receiptFile != null) receipts.Add(new SmtpAttachment(receiptFile.FileName, "application/pdf", receiptFile.Pdf));
       var vars = new Dictionary<string, object?>(this.Common(withdrawal))
       {
         ["hasLegs"] = true,
         ["hasLines"] = model.HasLegs,
         ["feeLabel"] = model.FeeLabel,
         ["feeLine"] = WithdrawalCompletedEmailModel.FeeLine(model.Fee),
-        ["receiptsNote"] = WithdrawalCompletedEmailModel.ReceiptsNote(receipts.Length),
+        ["receiptsNote"] = WithdrawalCompletedEmailModel.ReceiptsNote(payNowReceipts),
         ["feeOnly"] = model.FeeOnly,
         // the email only mentions attached receipts when there really are some
-        ["hasReceipts"] = receipts.Length > 0,
+        ["hasReceipts"] = payNowReceipts > 0,
+        ["hasReceiptPdf"] = receiptFile != null,
+        ["receiptPdfNote"] = WithdrawalCompletedEmailModel.ReceiptPdfNote(legs.Any(WithdrawalEmailArnHold.NeedsArn)),
         ["hasCardLegs"] = model.CardLegs.Count > 0,
         ["cardLegs"] = model.CardLegs.Select(c => new { label = c.Label, amount = c.Amount, statementNote = c.StatementNote, arn = c.Arn }).ToArray(),
         ["hasPayNow"] = model.PayNowLegs.Count > 0,
@@ -112,6 +125,29 @@ public class WithdrawalEmailService(
       return await this.ClaimAndSend(withdrawal, WithdrawalEmailKind.Completed, message, a);
     }
     catch (Exception ex) { return ex; }
+  }
+
+  public static readonly TimeSpan DefaultReceiptPdfTimeout = TimeSpan.FromSeconds(10);
+
+  private async Task<WithdrawalReceiptFile?> ReceiptPdf(Guid withdrawalId)
+  {
+    if (receiptPdf == null) return null;
+    try
+    {
+      // Task.Run: the render (and its DB read) runs off the caller's thread in its own scope, so a stall can neither block this
+      // call nor touch the caller's DbContext; on a timeout the work is abandoned (it ends and disposes its own scope later)
+      var got = await Task.Run(() => receiptPdf.Render(withdrawalId)).WaitAsync(receiptPdfTimeout ?? DefaultReceiptPdfTimeout);
+      if (got.IsSuccess()) return got.SuccessOrDefault();
+      // a refusal (not final, nothing to receipt) or a render failure: ids only
+      logger?.LogWarning("Withdrawal {WithdrawalId}: the receipt PDF is not attached to the completed email ({Failure})",
+        withdrawalId, got.FailureOrDefault()!.GetType().Name);
+    }
+    catch (Exception e)
+    {
+      logger?.LogWarning("Withdrawal {WithdrawalId}: the receipt PDF is not attached to the completed email ({Failure})",
+        withdrawalId, e.GetType().Name);
+    }
+    return null;
   }
 
   public Task<Result<EmailSendOutcome>> SendPayNowDetailsRequired(Withdrawal withdrawal) =>

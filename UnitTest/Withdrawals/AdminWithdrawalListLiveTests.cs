@@ -27,7 +27,7 @@ public class AdminWithdrawalListLiveTests(WalletPiecesLivePostgres postgres)
     public Task<Result<decimal>> Compute(FeeType type, decimal amount) => Task.FromResult<Result<decimal>>(fee);
   }
 
-  private sealed class Commands : ILoggerProvider, ILogger
+  internal sealed class CommandCounter : ILoggerProvider, ILogger
   {
     public List<string> Sql { get; } = [];
     public ILogger CreateLogger(string categoryName) => this;
@@ -42,7 +42,7 @@ public class AdminWithdrawalListLiveTests(WalletPiecesLivePostgres postgres)
 
   private async Task<(AdminListPage Page, int Commands)> List(WithdrawalSearch search, string? text = null)
   {
-    using var commands = new Commands();
+    using var commands = new CommandCounter();
     using var logging = LoggerFactory.Create(b => b.AddProvider(commands));
     await using var db = pg.Context(logging);
     var page = await new AdminWithdrawalListReader(db, new NoFee()).List(search, text, 180, CancellationToken.None);

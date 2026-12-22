@@ -6,7 +6,7 @@ instead of one withdrawal read per row.
 Query: the filters of `GET Withdrawal` (`id`, `userId`, `completerId`, `min`, `max`, `status`, `before`, `after`,
 `limit` <= 100 (default 20), `skip`) plus `inProgress=true` (Pending + Processing + RequireManualIntervention, replaces
 `status`) and `q` (free text, case-insensitive: withdrawal id, PayNow number, payout confirmation, amount, the customer's
-username; at most 100 characters, `%` and `_` are literal).
+username; at most 100 characters, `%` and `_` are literal). A part of an id needs 4+ hex characters, and 6+ when the text is only digits (so an amount or a year like `1234` does not pull in ids by accident).
 
 Order: Pending first and oldest first (the queue to work through), then everything else newest first.
 

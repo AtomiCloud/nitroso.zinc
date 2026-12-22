@@ -75,8 +75,9 @@ public class AdminWithdrawalListReader(MainDbContext db, IFeeCalculator fees) : 
       t = t[..MaxText];
     var like = "%" + t.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%";
     var amount = decimal.TryParse(t, global::System.Globalization.NumberStyles.Number, global::System.Globalization.CultureInfo.InvariantCulture, out var a) ? a : (decimal?)null;
-    // a withdrawal id: whole, or any part of it (hex and dashes only)
-    var idPart = t.Length >= 4 && t.All(c => Uri.IsHexDigit(c) || c == '-') ? like : null;
+    // a withdrawal id: whole, or any part of it (hex and dashes only, 4+ characters). A text that is ONLY digits (an amount,
+    // a PayNow number, a year) must be 6+ characters to count as an id part, or "1234" would pull in ids by accident
+    var idPart = t.Length >= 4 && t.All(c => Uri.IsHexDigit(c) || c == '-') && (t.Length >= 6 || !t.All(char.IsAsciiDigit)) ? like : null;
     return query.Where(x =>
       (idPart != null && EF.Functions.ILike(x.Id.ToString(), idPart))
       || EF.Functions.ILike(x.PayNowNumber, like)
@@ -123,17 +124,14 @@ public class AdminWithdrawalListReader(MainDbContext db, IFeeCalculator fees) : 
         .Select(g => new { Intent = g.Key, Amount = g.Sum(r => r.ReturnedAmount) })
         .ToArrayAsync(ct))
       .ToDictionary(x => x.Intent, x => x.Amount, StringComparer.Ordinal);
-    var feeFor = new Dictionary<decimal, decimal>();
-    foreach (var amount in open.Select(w => w.Principal.Record.Amount).Distinct())
-    {
-      var f = await fees.Compute(FeeType.Withdrawal, amount);
-      // an unknown fee is shown as no fee (Approve refuses a fee that eats the amount; the dialog shows the exact plan)
-      feeFor[amount] = f.IsSuccess() ? f.SuccessOrDefault() : 0m;
-    }
+    // the fee spec is read ONCE per list call (one SQL command), then applied per row: spec.Fee(amount)
+    // an unknown fee is shown as no fee (Approve refuses a fee that eats the amount; the dialog shows the exact plan)
+    var spec = await fees.Current(FeeType.Withdrawal);
+    var feeSpec = spec.IsSuccess() ? spec.SuccessOrDefault() : FeeSpec.None;
     foreach (var w in open)
     {
       var amount = w.Principal.Record.Amount;
-      var remaining = amount - feeFor[amount];
+      var remaining = amount - feeSpec.Fee(amount);
       var refusedLeft = new Dictionary<string, decimal>(refused, StringComparer.Ordinal);
       var cards = new List<PlannedCard>();
       foreach (var p in cardPayments.Where(p => p.WalletId == w.Wallet.Id))

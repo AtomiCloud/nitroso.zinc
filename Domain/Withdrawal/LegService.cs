@@ -5,6 +5,7 @@ using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using CSharp_Result;
 using Domain.Exceptions;
+using Domain.Audit;
 using Domain.Transaction;
 using Domain.Wallet;
 using Domain.Wallet.Lots;
@@ -23,6 +24,11 @@ public record CreatePiecesWithdrawal(IReadOnlyList<QuotePick> Picks, string? Quo
   // A v1 picks body (contract v2.0): it may only REPLAY a withdrawal created before the
   // upgrade under the same clientRequestId; anything else is refused with use_sources.
   public bool ReplayOnly { get; init; }
+
+  // set only by the remake tool (WithdrawalRemakeService): the legacy withdrawal this one replaces. The create then
+  // writes the `withdrawal.create_for_user` audit row INSIDE its own money transaction (a pieces create by an
+  // admin otherwise leaves none), with the original id, the legs, the fee and the net.
+  public Guid? RemadeFrom { get; init; }
 
   public static CreatePiecesWithdrawal FromSource(string? source, decimal amount, string? quoteHash,
     string? payNowFullName, string? payNowPhone, Guid? clientRequestId) =>
@@ -263,8 +269,42 @@ public partial class WithdrawalLegService(
       if (reserved.IsFailure()) return reserved.FailureOrDefault();
       var recorded = await transactions.Create(wallet.Id, ledger);
       if (recorded.IsFailure()) return recorded.FailureOrDefault();
-      return (await legsRepo.Create(wallet.Id, principal)).Then(p => new CreatedPiecesWithdrawal(p, false), Errors.MapNone);
+      var stored = await legsRepo.Create(wallet.Id, principal);
+      if (stored.IsFailure()) return stored.FailureOrDefault();
+      // same transaction as the reserve and the row: the trail commits with the withdrawal or not at all
+      if (request.RemadeFrom is Guid remadeFrom)
+      {
+        var audited = await audit.RecordOrSkip(RemadeAudit(wallet, userId, principal, remadeFrom, recorded.Get().Id));
+        if (audited.IsFailure()) return audited.FailureOrDefault()!;
+      }
+      return new CreatedPiecesWithdrawal(stored.Get(), false);
     });
+  }
+
+  // ids, amounts and enum words, plus each card leg as "legNo gross fee net". Never a card brand, last4 or fingerprint
+  // (docs/admin-audit-trail.md: the table is append-only, so a stored card detail could never be removed). The new
+  // withdrawal's own legs, found by its id, hold the card.
+  private static AdminAuditEntry RemadeAudit(WalletPrincipal wallet, string userId, WithdrawalPrincipal principal,
+    Guid remadeFrom, Guid ledgerId)
+  {
+    var inv = System.Globalization.CultureInfo.InvariantCulture;
+    var legs = principal.Legs.Where(l => l.Rail == WithdrawalLegRail.Card).OrderBy(l => l.LegNo).Select(l =>
+      $"{l.LegNo} {l.Gross.ToString("0.00", inv)} {l.Fee.ToString("0.00", inv)} {l.Net.ToString("0.00", inv)}").ToArray();
+    var fee = principal.Legs.Sum(l => l.Fee);
+    return new AdminAuditEntry
+    {
+      Type = AdminAuditTypes.WithdrawalCreateForUser, Outcome = "created", WithdrawalId = principal.Id,
+      WalletId = wallet.Id, UserId = userId, Amount = principal.Record.Amount, Fee = fee, LedgerTransactionId = ledgerId,
+      SubjectId = remadeFrom, SubjectKind = "withdrawal",
+      StaffOnly = true, SelfServiceUserId = userId,
+      Details = new Dictionary<string, string?>
+      {
+        ["method"] = principal.Record.Method.ToString(), ["flow"] = WithdrawalFlow.Pieces.ToString(),
+        ["remadeFrom"] = remadeFrom.ToString(), ["source"] = principal.Source?.Key,
+        ["net"] = principal.Legs.Sum(l => l.AbsorbedByFee ? 0m : l.Net).ToString("0.00", inv),
+        ["fee"] = fee.ToString("0.00", inv), ["legs"] = string.Join("; ", legs),
+      },
+    };
   }
 
   private static string CreateBodyHash(IReadOnlyList<QuotePick> picks, string? name, string? phone) =>

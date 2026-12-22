@@ -123,6 +123,12 @@ public class CancelWithdrawalReqValidator : AbstractValidator<CancelWithdrawalRe
       .Must(n => !(n ?? string.Empty).Trim().StartsWith(
         Domain.Withdrawal.WithdrawalUpgradeCancelService.Note, StringComparison.OrdinalIgnoreCase))
       .WithMessage("This note is reserved for the system");
+    // the remake tool recognises its own cancellations by this note (it then creates a new withdrawal and
+    // sends its notice): customers must not be able to forge it either
+    this.RuleFor(x => x.Note)
+      .Must(n => !(n ?? string.Empty).Trim().StartsWith(
+        Domain.Withdrawal.WithdrawalRemakeService.Note, StringComparison.OrdinalIgnoreCase))
+      .WithMessage("This note is reserved for the system");
   }
 }
 

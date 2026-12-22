@@ -102,6 +102,12 @@ public interface IWithdrawalEmailService
   // PayNow. Once per withdrawal; respects the opt-out.
   Task<CSharp_Result.Result<EmailSendOutcome>> SendCardRefundRejected(Withdrawal withdrawal, decimal returned, string cardLabel) =>
     Task.FromResult<CSharp_Result.Result<EmailSendOutcome>>(EmailSendOutcome.SkippedNothingToSend);
+
+  // A legacy withdrawal was re-made as a new-style withdrawal by an admin: the card legs that go
+  // back to the cards and the money that stayed in the wallet. Sent for the CANCELLED original
+  // (the once-only claim lives on its row). Always sent (it is about their money).
+  Task<CSharp_Result.Result<EmailSendOutcome>> SendRemade(Withdrawal original, RemadeEmailModel model) =>
+    Task.FromResult<CSharp_Result.Result<EmailSendOutcome>>(EmailSendOutcome.SkippedNothingToSend);
 }
 
 // Is this withdrawal a legacy-flow (single-method) one? The pieces flow (Z6)

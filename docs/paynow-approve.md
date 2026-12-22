@@ -24,9 +24,10 @@ room         = max(0, usable money that is not promotional credit - cardCapacity
 ```
 
 - card pool: card / Google Pay / Apple Pay top-ups inside the refund window, minus refunds (`insufficient_refundable_pool` rules). The payments are listed again after the snapshot: a card top-up credited during the gateway reads counts in full.
-- card money that left but the pool still counts: the GROSS amount (net + fee) of Pending, Processing and RequireManualIntervention
-  card refunds, less the fragments already planned (those are out of the pool), plus the fee of Completed card refunds inside the
-  refund window, only the part on card payments inside the refund window, even ones the refund emptied (pro rata to its fragments; a refund with no fragment counts nothing). The fee is paid with card money too, so it is no card capacity either; without this a customer who empties a mixed
+- card money that left but the pool still counts: for Pending, Processing and RequireManualIntervention card refunds with NO fragment yet,
+  the GROSS amount (net + fee); with fragments on record, the net still to be planned (gross - fee - planned fragments, those are out of the pool)
+  in full plus the fee pro rata to its fragments, only the part on card payments inside the refund window; plus the fee of Completed card
+  refunds inside the refund window, on the same terms. Payments inside the window count even when the refund emptied them (a refund with no fragment on record counts nothing). The fee is paid with card money too, so it is no card capacity either; without this a customer who empties a mixed
   wallet (card 100 + PayNow 20, then a card refund of 100) would see the PayNow 20 refused at approve.
 - unknown-method money: top-ups with no or an unrecognised method may be card money, like the pieces engine
   (`WithdrawalQuoter`). Only what is **still held** in lots younger than the card rail (180 - 3 days) counts: spent unknown

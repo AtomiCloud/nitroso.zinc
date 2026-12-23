@@ -1424,6 +1424,8 @@ public sealed class WalletPiecesLivePostgres : IAsyncLifetime
   private readonly string? bin = Environment.GetEnvironmentVariable("ZINC_TEST_POSTGRES_BIN");
   private readonly string root = Path.Combine(Path.GetTempPath(), $"zinc-live-{Guid.NewGuid():N}");
   private bool started;
+  // pg_ctl start was attempted: even a failed or timed-out start may have left its own postmaster running
+  private bool startAttempted;
 
   public MainDbContext Context() => Context(NullLoggerFactory.Instance);
 
@@ -1437,6 +1439,7 @@ public sealed class WalletPiecesLivePostgres : IAsyncLifetime
     try
     {
       await Run("initdb", "-D", Path.Combine(root, "data"), "-U", "live_test", "-A", "trust", "--no-locale", "--encoding=UTF8");
+      startAttempted = true;
       await Run("pg_ctl", "-D", Path.Combine(root, "data"), "-l", Path.Combine(root, "postgres.log"),
         "-o", $"-h '' -k {root}", "-w", "start");
       started = true;
@@ -1458,10 +1461,23 @@ public sealed class WalletPiecesLivePostgres : IAsyncLifetime
       await Run("pg_ctl", "-D", Path.Combine(root, "data"), "-m", "immediate", "-w", "stop");
       started = false;
     }
+    else if (startAttempted)
+    {
+      // a start that failed or timed out: stop whatever postmaster it left on OUR data dir (by its own data dir, never by name)
+      // before the directory is deleted; "no server running" is the normal answer here, so the result is not checked
+      try
+      {
+        await RunTool("pg_ctl", false, ["-D", Path.Combine(root, "data"), "-m", "immediate", "-w", "stop"]);
+      }
+      catch (Exception) { }
+    }
+    startAttempted = false;
     if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
   }
 
-  private async Task Run(string command, params string[] args)
+  private Task Run(string command, params string[] args) => RunTool(command, true, args);
+
+  private async Task RunTool(string command, bool expectSuccess, string[] args)
   {
     var start = new ProcessStartInfo(Path.Combine(bin!, command))
     {
@@ -1471,8 +1487,27 @@ public sealed class WalletPiecesLivePostgres : IAsyncLifetime
     using var process = Process.Start(start)!;
     var output = process.StandardOutput.ReadToEndAsync();
     var error = process.StandardError.ReadToEndAsync();
-    await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
-    process.ExitCode.Should().Be(0, await output + await error);
+    // a bound only against a hung postgres tool: initdb / pg_ctl take a minute on a loaded runner, so it is NOT a speed check
+    try
+    {
+      await process.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(5));
+    }
+    catch (TimeoutException)
+    {
+      // the tool hung: stop the process tree THIS fixture started (by its own handle, never by name), wait for it to go and
+      // drain its streams, then report
+      try
+      {
+        process.Kill(entireProcessTree: true);
+      }
+      catch (InvalidOperationException) { } // it exited meanwhile
+      await process.WaitForExitAsync();
+      throw new TimeoutException($"{command} hung for 5 minutes and was stopped. {await output}{await error}");
+    }
+    if (expectSuccess)
+      process.ExitCode.Should().Be(0, await output + await error);
+    else
+      await Task.WhenAll(output, error);
   }
 
   private sealed class LocalOptions(string socket) : IOptionsMonitor<Dictionary<string, DatabaseOption>>

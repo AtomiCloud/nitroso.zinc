@@ -26,7 +26,8 @@ public class AirwallexPaymentSyncSource(
   AirWallexClient client,
   IMemoryCache cache,
   ILogger<AirwallexPaymentSyncSource> logger,
-  TimeSpan? callTimeout = null
+  TimeSpan? callTimeout = null,
+  TimeProvider? clock = null
 ) : IPaymentSyncSource
 {
   public static readonly TimeSpan DefaultCallTimeout = TimeSpan.FromSeconds(5);
@@ -34,9 +35,16 @@ public class AirwallexPaymentSyncSource(
   private static readonly TimeSpan LastKnownFor = TimeSpan.FromHours(24);
 
   private static readonly SemaphoreSlim Gate = new(4);
+
+  // permits not held by a call (a stalled call holds its permit until it REALLY ends): lets a test observe that instead of sleeping
+  public const int MaxInFlight = 4;
+  public static int FreeGateSlots => Gate.CurrentCount;
   private static readonly ConcurrentDictionary<Guid, SemaphoreSlim> WalletLocks = new();
 
   private TimeSpan Timeout => callTimeout ?? DefaultCallTimeout;
+
+  // the call deadline runs on this clock (tests pass a virtual one: no real timer, no sleeping)
+  private TimeProvider Time => clock ?? TimeProvider.System;
 
   private static string FreshKey(string intentId) => $"payment-sync:fresh:{intentId}";
 
@@ -213,32 +221,70 @@ public class AirwallexPaymentSyncSource(
     where T : class
   {
     await Gate.WaitAsync(ct);
-    var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+    // true while THIS call holds the permit and has not yet handed it to the completion continuation: the finally below frees it
+    var owned = true;
+    CancellationTokenSource? deadline = null;
+    CancellationTokenSource? cts = null;
     Task<Result<T>> work;
     try
     {
-      cts.CancelAfter(this.Timeout);
-      work = Task.Run(() => call(cts.Token), cts.Token);
+      // everything built after the permit is taken runs inside this guarded scope
+      deadline = new CancellationTokenSource(this.Timeout, this.Time);
+      cts = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
+      var callToken = cts.Token;
+      work = Task.Run(() => call(callToken), callToken);
+      var linked = cts;
+      var timer = deadline;
+      _ = work.ContinueWith(
+        t =>
+        {
+          _ = t.Exception; // observed: a call abandoned by the timeout may still fault
+          try
+          {
+            try
+            {
+              linked.Dispose();
+            }
+            finally
+            {
+              timer.Dispose();
+            }
+          }
+          finally
+          {
+            Gate.Release();
+          }
+        },
+        TaskScheduler.Default
+      );
+      // the continuation is attached: it owns the permit and the timers now
+      owned = false;
     }
-    catch
+    finally
     {
-      cts.Dispose();
-      Gate.Release();
-      throw;
-    }
-    _ = work.ContinueWith(
-      t =>
+      if (owned)
       {
-        _ = t.Exception; // observed: a call abandoned by the timeout may still fault
-        cts.Dispose();
-        Gate.Release();
-      },
-      TaskScheduler.Default
-    );
+        try
+        {
+          try
+          {
+            cts?.Dispose();
+          }
+          finally
+          {
+            deadline?.Dispose();
+          }
+        }
+        finally
+        {
+          Gate.Release();
+        }
+      }
+    }
 
     try
     {
-      var r = await work.WaitAsync(this.Timeout, ct);
+      var r = await work.WaitAsync(this.Timeout, this.Time, ct);
       if (!r.IsSuccess())
       {
         // GatewayFailure messages carry only the HTTP status and request id

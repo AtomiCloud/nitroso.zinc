@@ -58,7 +58,7 @@ public class AirwallexBalanceSource(
       var call = client.GetCurrentBalances();
       _ = call.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
       // the client call takes no token: stop waiting after the timeout (the late answer is dropped, errors observed)
-      var r = await call.WaitAsync(this.timeout).ConfigureAwait(false);
+      var r = await call.WaitAsync(this.timeout, clock).ConfigureAwait(false);
       if (r.IsFailure())
       {
         logger.LogWarning("Airwallex balances unavailable: {Reason}", r.FailureOrDefault()?.Message);

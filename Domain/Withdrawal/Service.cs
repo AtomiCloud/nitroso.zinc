@@ -780,7 +780,8 @@ public class WithdrawalService(
     Guid id,
     string completerId,
     string note,
-    Stream receipt
+    Stream receipt,
+    HandPayment? cashOut = null
   )
   {
     var routed = await RouteLegs(id, _ => RefuseWholePieces("Use mark-paid on the definitively failed leg."));
@@ -791,6 +792,14 @@ public class WithdrawalService(
     if (read.IsFailure())
       return read.FailureOrDefault();
     var current = read.SuccessOrDefault();
+    // a back-to-card withdrawal holds CARD money: paying it by hand is a cash-out, owner only (+ the acknowledgement and a reason)
+    var cardCashOut = current.Principal.Record.Method == WithdrawalMethod.CardRefund;
+    if (cardCashOut)
+    {
+      if (WithdrawalLegService.CashOutRefusal(cashOut?.IsOwner == true, cashOut?.AcknowledgeCardCashOut == true, cashOut?.Note) is { } notAllowed)
+        return notAllowed;
+      note = cashOut!.Note!.Trim();
+    }
 
     // a stored amount that is not whole positive cents cannot be paid out: reject it instead,
     // before any gateway read or fragment release (the amount of a withdrawal never changes)
@@ -885,7 +894,9 @@ public class WithdrawalService(
                   .NullToError(id.ToString())
               )
               .ThenAwait(p => audit.Pass(p, AdminAuditPass.ForWithdrawal(w, AdminAuditTypes.WithdrawalManualComplete, "completed",
-                new Dictionary<string, string?> { ["releasedFragments"] = (release?.Count ?? 0).ToString() }) with
+                new Dictionary<string, string?> { ["releasedFragments"] = (release?.Count ?? 0).ToString() }
+                  .Concat(cardCashOut ? new Dictionary<string, string?> { ["cardCashOutAcknowledged"] = "true", ["actorRole"] = "owner" } : new Dictionary<string, string?>())
+                  .ToDictionary(x => x.Key, x => x.Value)) with
                 {
                   Fee = fee, Direction = AdminAuditDirections.Debit, Reason = string.IsNullOrEmpty(note) ? null : note,
                   Beneficiaries = w.Principal.Record.Method == WithdrawalMethod.PayNow

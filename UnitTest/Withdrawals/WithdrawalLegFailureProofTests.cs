@@ -40,7 +40,7 @@ public class WithdrawalLegFailureProofTests
     (await w.Approve(p.Id)).IsFailure().Should().BeTrue();
     var failed = w.Now_(p.Id).Legs.Single(); failed.CreateRefused.Should().BeTrue();
     w.Gateway.PayoutStatusAnswer = (_, _) => Task.FromResult<Result<PayoutStatus>>(new PayoutStatus { Outcome = PayoutOutcome.NotFound, ConfirmationNumber = null });
-    var paid = await w.Ok(w.Svc.MarkPaid(p.Id, failed.Id, "paying-admin", new MemoryStream([1])));
+    var paid = await w.Ok(w.Svc.MarkPaid(p.Id, failed.Id, "paying-admin", new MemoryStream([1]), HandPayments.CashOut));
     paid.Legs.Single().CompleterId.Should().Be("paying-admin");
     paid.Legs.Single().DefinitivelyFailed.Should().BeFalse(); w.AssertPieces();
   }
@@ -61,8 +61,8 @@ public class WithdrawalLegFailureProofTests
     var (w, p, leg) = await FailedCard();
     // The callback says Failed, but a fresh authoritative read is still live.
     foreach (var result in new[] {
-      await w.Svc.SwitchToPayNow(p.Id, leg.Id), await w.Svc.Reject(p.Id, "admin", "no"),
-      await w.Svc.MarkPaid(p.Id, leg.Id, "admin", new MemoryStream([1])),
+      await w.Svc.SwitchToPayNow(p.Id, leg.Id, true, "owner switches the card money"), await w.Svc.Reject(p.Id, "admin", "no"),
+      await w.Svc.MarkPaid(p.Id, leg.Id, "admin", new MemoryStream([1]), HandPayments.CashOut),
     })
       result.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Which.Code.Should().Be("leg_not_failed");
     w.Gateway.PayoutCalls.Should().BeEmpty(); w.Gateway.Saved.Should().Be(0);
@@ -81,7 +81,7 @@ public class WithdrawalLegFailureProofTests
     // The same request still exists at the gateway: missing local id is no proof.
     (await w.Svc.MarkPaid(p.Id, leg.Id, "admin", new MemoryStream([1]))).IsFailure().Should().BeTrue();
     w.Gateway.Refunds.Clear();
-    var paid = await w.Ok(w.Svc.MarkPaid(p.Id, leg.Id, "admin", new MemoryStream([1])));
+    var paid = await w.Ok(w.Svc.MarkPaid(p.Id, leg.Id, "admin", new MemoryStream([1]), HandPayments.CashOut));
     paid.Status.Status.Should().Be(WithdrawStatus.Completed);
     paid.Legs.Single().DefinitivelyFailed.Should().BeFalse();
     w.Sum(TransactionType.WithdrawComplete).Should().Be(29.25m);
@@ -97,7 +97,7 @@ public class WithdrawalLegFailureProofTests
     var card = w.Now_(p.Id).Legs.Single(l => l.Rail == WithdrawalLegRail.Card);
     await w.Ok(w.Svc.ObserveRefund(p.Id, card.LegNo, card.Attempt, card.Refund!.AirwallexRefundId!, PayoutOutcome.Failed, "FAILED"));
     w.Gateway.ConfirmFailedRefund(card.Refund!.AirwallexRefundId!);
-    await w.Ok(w.Svc.SwitchToPayNow(p.Id, card.Id));
+    await w.Ok(w.Svc.SwitchToPayNow(p.Id, card.Id, true, "owner switches the card money"));
     var result = await w.Approve(p.Id, "OTHER PERSON");
     result.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Which.Status.Should().Be(400);
     w.Gateway.PayoutCalls.Should().ContainSingle();

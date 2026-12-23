@@ -272,7 +272,7 @@ public class SingleSourceLiveTests(WalletPiecesLivePostgres postgres)
     await rig.ApproveOk(p.Id);
     await rig.FailCard(p.Id, 1, proven: false);
     var leg = (await rig.Read(p.Id)).Legs.Single();
-    Code(await rig.Run(s => s.SwitchToPayNow(p.Id, leg.Id))).Should().Be("not_supported_for_single_source");
+    Code(await rig.Run(s => s.SwitchToPayNow(p.Id, leg.Id, true, "owner switches the card money"))).Should().Be("not_supported_for_single_source");
     (await rig.Read(p.Id)).Legs.Should().ContainSingle();
 
     rig.Config.Enabled = false;

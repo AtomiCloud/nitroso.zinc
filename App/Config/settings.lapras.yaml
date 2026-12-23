@@ -4,6 +4,8 @@ App:
   Landscape: lapras
   EnableSwagger: true
   GenerateConfig: true
+  PayByHand:
+    Enabled: false
 Swagger:
   Title: Lapras Nitroso Zinc API
 Domain:

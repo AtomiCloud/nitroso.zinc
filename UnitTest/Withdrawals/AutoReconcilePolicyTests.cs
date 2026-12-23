@@ -240,7 +240,7 @@ public class AutoReconcileAllRailsTests
     await w.Ok(w.Svc.ObserveRefund(p.Id, 1, leg.Attempt, RefundOf(leg), PayoutOutcome.Failed, "FAILED"));
     // the admin checks the gateway (it now proves the failure) and claims the leg to pay it by hand
     w.Gateway.ConfirmFailedRefund(RefundOf(leg));
-    await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by hand"));
+    await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by hand", true));
     // ...and then the same refund shows up alive again at the gateway
     w.Gateway.RefundStatuses[RefundOf(leg)] = new RefundStatus
     {

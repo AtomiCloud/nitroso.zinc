@@ -16,6 +16,7 @@ internal sealed class FixedClock(DateTime now) : TimeProvider
 internal sealed class FakePiecesConfig : IWithdrawalPiecesConfig
 {
   public bool Enabled { get; set; } = true;
+  public bool PayByHandEnabled { get; set; } = true;
   public int CardRefundMaxAgeDays { get; set; } = 180;
   public int CardRefundSafetyDays { get; set; } = 3;
   public decimal MinWithdrawalAmount { get; set; } = 1.00m;

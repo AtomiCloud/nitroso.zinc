@@ -47,6 +47,10 @@ public partial class WithdrawalController(
     .Any(role => role.Equals(AuthRoles.Admin, StringComparison.OrdinalIgnoreCase)
       || role.Equals(AuthRoles.Owner, StringComparison.OrdinalIgnoreCase));
 
+  // the effective owner: the claims transformation always adds the canonical lowercase "owner" role
+  private bool IsOwner => h.FieldToScope(this.User, AuthRoles.Field)
+    .Any(role => role.Equals(AuthRoles.Owner, StringComparison.OrdinalIgnoreCase));
+
   // The machine identity (tin's M2M token carries the tin role) — or anything
   // that is not plainly an admin. Fails closed: only an admin without the tin
   // role counts as a human approver.
@@ -402,7 +406,7 @@ public partial class WithdrawalController(
     [FromServices] IWithdrawalPiecesConfig config
   )
   {
-    var x = await service.GetCurrentSettings().Then(s => s.ToRes() with { MinWithdrawalAmount = WithdrawalPiecesMapper.Money(config.MinWithdrawalAmount) }, Errors.MapNone);
+    var x = await service.GetCurrentSettings().Then(s => s.ToRes() with { MinWithdrawalAmount = WithdrawalPiecesMapper.Money(config.MinWithdrawalAmount), PayByHandEnabled = config.PayByHandEnabled }, Errors.MapNone);
     return this.ReturnResult(x);
   }
 
@@ -416,7 +420,7 @@ public partial class WithdrawalController(
     var x = await setWithdrawalSettingsReqValidator
       .ValidateAsyncResult(req, "Invalid SetWithdrawalSettingsReq")
       .ThenAwait(r => service.CreateSettings(r.ToDomain()))
-      .Then(s => s.Record.ToRes() with { MinWithdrawalAmount = WithdrawalPiecesMapper.Money(config.MinWithdrawalAmount) }, Errors.MapNone);
+      .Then(s => s.Record.ToRes() with { MinWithdrawalAmount = WithdrawalPiecesMapper.Money(config.MinWithdrawalAmount), PayByHandEnabled = config.PayByHandEnabled }, Errors.MapNone);
     return this.ReturnResult(x);
   }
 
@@ -482,14 +486,17 @@ public partial class WithdrawalController(
   [Authorize(Policy = AuthPolicies.OnlyAdmin)]
   [HttpPost("{id:guid}/complete")]
   [Consumes(MediaTypeNames.Multipart.FormData)]
-  public async Task<ActionResult<WithdrawalPrincipalRes>> Complete(Guid id, IFormFile file)
+  public async Task<ActionResult<WithdrawalPrincipalRes>> Complete(Guid id, IFormFile file,
+    [FromForm] string? note, [FromForm] bool acknowledgeCardCashOut)
   {
     var userId = this.Sub();
     using var stream = new MemoryStream();
 
     await file.CopyToAsync(stream);
     var x = await service
-      .Complete(id, userId!, "", stream)
+      .Complete(id, userId!, "", stream,
+        // a back-to-card withdrawal holds card money: owner only + acknowledgement + reason (the role is read from the claims)
+        new HandPayment { PaidVia = HandPaidVia.PayNow, Note = note, AcknowledgeCardCashOut = acknowledgeCardCashOut, IsOwner = IsOwner })
       .Then(x => x.ToRes(this.CanSeePayoutDiagnostics), Errors.MapNone)
       .ThenAwait(enrich.Enrich);
     return this.ReturnResult(x);

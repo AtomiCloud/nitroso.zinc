@@ -11,6 +11,10 @@ public class AppOption
   // the automatic reconcile of in-flight payouts (ReconcileWorker); on unless switched off
   public AutoReconcileOption AutoReconcile { get; set; } = new();
 
+  // pay a part of a new withdrawal BY HAND (hold + receipt). OFF until every zinc pod is new and argon is live: an old
+  // pod ignores a hold, so an old Approve would send a part an admin is paying by hand
+  public PayByHandOption PayByHand { get; set; } = new();
+
   // the durable retry of the withdrawal money emails (WithdrawalEmailRetryWorker); on unless switched off
   public EmailRetryOption EmailRetry { get; set; } = new();
 
@@ -40,6 +44,13 @@ public class AppOption
 
   [Required, AllowedValues("Server", "Migration")]
   public string Mode { get; set; } = string.Empty;
+}
+
+// App:PayByHand:Enabled (default FALSE): Start / submit / release of a hand payment answer pay_by_hand_disabled while off.
+// Turn it off BEFORE a rollback, and release or finish every hold first (see docs/admin-audit-trail.md).
+public class PayByHandOption
+{
+  public bool Enabled { get; set; } = false;
 }
 
 // App:EmailRetry: the WithdrawalEmailRetryWorker. One pod runs a pass every IntervalSeconds (fleet-wide) and sends at

@@ -41,6 +41,23 @@ public class WithdrawalLegNotificationTests
   }
 
   [Fact]
+  public async Task A_card_part_paid_out_as_cash_by_hand_is_not_described_as_a_card_refund_but_a_hand_refund_to_the_card_is()
+  {
+    var w = Example(); var id = w.Principal.Id;
+    var cashOut = Leg(id, 1, WithdrawalLegRail.Card) with { Receipt = "cash.png", HandPaidVia = HandPaidVia.PayNow };
+    var cardRefund = Leg(id, 2, WithdrawalLegRail.Card) with { Receipt = "dash.png", HandPaidVia = HandPaidVia.CardManualRefund };
+    var paynow = Leg(id, 3, WithdrawalLegRail.PayNow) with { Receipt = "bank.png", HandPaidVia = HandPaidVia.Bank };
+    w = w with { Principal = w.Principal with { Legs = [cashOut, cardRefund, paynow] } };
+    var emails = new Emails();
+    await Adapter(emails).TryNotify(w, new Dictionary<Guid, byte[]>());
+    emails.Completed.Should().Be(1, "the normal Completed email, once");
+    var sent = emails.Legs!;
+    sent.Single(l => l.Id == cashOut.Id.ToString()).Should().Match<WithdrawalEmailLeg>(l => l.PaidByHand && l.ManualRemainder);
+    sent.Single(l => l.Id == cardRefund.Id.ToString()).Should().Match<WithdrawalEmailLeg>(l => l.PaidByHand && !l.ManualRemainder);
+    sent.Single(l => l.Id == paynow.Id.ToString()).Should().Match<WithdrawalEmailLeg>(l => l.PaidByHand && !l.ManualRemainder);
+  }
+
+  [Fact]
   public async Task Missing_details_calls_the_Z7_notice_without_a_completion_notice()
   {
     var w = Example();

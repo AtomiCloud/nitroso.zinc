@@ -123,6 +123,7 @@ public class AirwallexRefundGateway(AirWallexClient client) : IRefundGateway
             // a missing amount deserializes to 0: that is "the lookup did not say", never a value
             Amount = refund.Amount > 0 ? refund.Amount : null,
             Currency = string.IsNullOrWhiteSpace(refund.Currency) ? null : refund.Currency,
+            CreatedAt = refund.CreatedAt == default ? null : refund.CreatedAt,
           };
         },
         Errors.MapNone

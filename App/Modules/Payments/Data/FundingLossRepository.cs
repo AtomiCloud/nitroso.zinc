@@ -74,6 +74,21 @@ public class FundingLossRepository(MainDbContext db, ILogger<FundingLossReposito
     }
   }
 
+  public async Task<Result<FundingLoss?>> Find(FundingLossKind kind, string gatewayObjectId, CancellationToken ct = default)
+  {
+    try
+    {
+      var k = (short)kind;
+      var row = await db.FundingLosses.AsNoTracking().SingleOrDefaultAsync(x => x.Kind == k && x.GatewayObjectId == gatewayObjectId, ct);
+      return row?.ToDomain();
+    }
+    catch (Exception e) when (e is not OperationCanceledException)
+    {
+      logger.LogError(e, "Failed reading funding loss {Kind} '{ObjectId}'", kind, gatewayObjectId);
+      return e;
+    }
+  }
+
   public async Task<Result<bool>> IsWalletFrozen(Guid walletId, CancellationToken ct = default)
   {
     try

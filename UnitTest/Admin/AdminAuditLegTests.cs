@@ -134,11 +134,11 @@ public class AdminAuditLegTests
   {
     var (w, p, leg) = await FailedCard();
     w.Gateway.ConfirmFailedRefund(RefundOf(leg));
-    (await w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", " ")).IsFailure().Should().BeTrue();
+    (await w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", " ", true)).IsFailure().Should().BeTrue();
     w.Audit.Entries.Where(x => x.Type != AdminAuditTypes.WithdrawalApprove).Should().BeEmpty();
 
-    await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "card closed, paying by bank"));
-    await w.Ok(w.Svc.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([1])));
+    await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "card closed, paying by bank", true));
+    await w.Ok(w.Svc.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([1]), HandPayments.CashOut));
 
     var claim = w.Audit.Of(AdminAuditTypes.WithdrawalLegClaimManual).Should().ContainSingle().Subject;
     (claim.LegId, claim.Reason, claim.Amount).Should().Be((leg.Id, "card closed, paying by bank", leg.Gross));
@@ -152,7 +152,7 @@ public class AdminAuditLegTests
   {
     var (w, p, leg) = await FailedCard();
     w.Gateway.ConfirmFailedRefund(RefundOf(leg));
-    await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "looking into it"));
+    await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "looking into it", true));
     (await w.Svc.ReleaseManualResolution(p.Id, leg.Id, "admin-2")).IsFailure().Should().BeTrue("only the claimer releases");
 
     await w.Ok(w.Svc.ReleaseManualResolution(p.Id, leg.Id, "admin-1"));
@@ -189,7 +189,7 @@ public class AdminAuditLegTests
     await w.Ok(w.Svc.ObserveRefund(p.Id, card.LegNo, card.Attempt, card.Refund!.AirwallexRefundId!, PayoutOutcome.Failed, "FAILED"));
     w.Gateway.ConfirmFailedRefund(card.Refund!.AirwallexRefundId!);
 
-    await w.Ok(w.Svc.SwitchToPayNow(p.Id, card.Id));
+    await w.Ok(w.Svc.SwitchToPayNow(p.Id, card.Id, true, "owner switches the card money"));
 
     var e = w.Audit.Of(AdminAuditTypes.WithdrawalLegSwitchToPayNow).Should().ContainSingle().Subject;
     (e.LegId, e.Amount, e.Details["rail"]).Should().Be((card.Id, card.Gross, "Card"));

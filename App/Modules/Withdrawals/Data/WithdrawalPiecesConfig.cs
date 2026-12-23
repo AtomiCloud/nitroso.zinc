@@ -13,6 +13,7 @@ public class WithdrawalPiecesConfig(
 ) : IWithdrawalPiecesConfig
 {
   public bool Enabled => app.Value.WalletPiecesEnabled;
+  public bool PayByHandEnabled => app.Value.PayByHand.Enabled;
   public int CardRefundMaxAgeDays => withdrawal.Value.CardRefundMaxAgeDays;
   public int CardRefundSafetyDays => withdrawal.Value.CardRefundSafetyDays;
   public decimal MinWithdrawalAmount => withdrawal.Value.MinWithdrawalAmount;

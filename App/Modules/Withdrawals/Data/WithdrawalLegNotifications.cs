@@ -34,6 +34,8 @@ public class WithdrawalLegNotifications(IWithdrawalEmailService emails, ILogger<
       CardVia = l.ViaFor(p.Source),
       PayNowFullName = l.PayNowFullName ?? p.Record.PayeeName, PayNowPhone = l.PayNowPhone ?? p.Record.PayNowNumber,
       PaidByHand = l.Receipt != null,
+      // card money paid out as PayNow / bank cash is not a card refund of ours: no card, no statement note
+      ManualRemainder = l.Rail == WithdrawalLegRail.Card && l.HandPaidVia is HandPaidVia.PayNow or HandPaidVia.Bank,
       // only a SETTLED refund that nobody paid by hand: a failed refund's ARN (an in-flight event can store one) would send the
       // customer's bank after a refund that never arrived
       CardArn = l.Rail == WithdrawalLegRail.Card && l.Receipt == null && l.Refund?.Status == RefundFragmentStatus.Settled

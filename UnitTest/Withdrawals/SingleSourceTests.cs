@@ -475,7 +475,7 @@ public class SingleSourceTests
     await w.Ok(w.Approve(p.Id));
     await FailCard(w, p, 1, proven: false);
     var leg = w.Now_(p.Id).Legs.Single();
-    Code(await w.Svc.SwitchToPayNow(p.Id, leg.Id)).Should().Be("not_supported_for_single_source");
+    Code(await w.Svc.SwitchToPayNow(p.Id, leg.Id, true, "owner switches the card money")).Should().Be("not_supported_for_single_source");
     w.Now_(p.Id).Legs.Should().ContainSingle("no PayNow leg is ever added");
     w.Gateway.PayoutCalls.Should().BeEmpty();
   }
@@ -492,7 +492,7 @@ public class SingleSourceTests
     await w.Ok(w.Svc.ObservePayout(p.Id, 1, leg.Attempt, transfer, PayoutOutcome.Failed, "FAILED", "synthetic"));
     w.Now_(p.Id).Legs.Single().Status.Should().Be(WithdrawalLegStatus.Failed, "PayNow failures are never returned automatically");
     Wallet(w).Should().Be((0m, 26m));
-    var paid = await w.Ok(w.Svc.MarkPaid(p.Id, leg.Id, "admin", new MemoryStream([1, 2, 3])));
+    var paid = await w.Ok(w.Svc.MarkPaid(p.Id, leg.Id, "admin", new MemoryStream([1, 2, 3]), HandPayments.CashOut));
     paid.Status.Status.Should().Be(WithdrawStatus.Completed);
     (w.Sum(TransactionType.WithdrawComplete), w.Sum(TransactionType.WithdrawFee)).Should().Be((25.35m, 0.65m));
     Exact(w);

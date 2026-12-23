@@ -59,6 +59,8 @@ public record RefundStatus
   public string? PaymentIntentId { get; init; }
   public decimal? Amount { get; init; }
   public string? Currency { get; init; }
+  // when the gateway created the refund; null = the lookup did not say
+  public DateTime? CreatedAt { get; init; }
 }
 
 // A refund as the GATEWAY knows it, listed by creation window rather than

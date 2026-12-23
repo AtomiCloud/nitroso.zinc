@@ -154,7 +154,7 @@ public class FundingEligibilityTests
     var leg = w.Now_(p.Id).Legs.Single();
     leg.RailChangedReason.Should().Be(PieceReason.FundingReversed);
 
-    Code(await w.Svc.SwitchToPayNow(p.Id, leg.Id)).Should().Be("leg_not_failed");
+    Code(await w.Svc.SwitchToPayNow(p.Id, leg.Id, true, "owner switches the card money")).Should().Be("leg_not_failed");
     w.Gateway.PayoutCalls.Should().BeEmpty();
     w.Now_(p.Id).Legs.Should().OnlyContain(l => l.Rail == WithdrawalLegRail.Card);
   }

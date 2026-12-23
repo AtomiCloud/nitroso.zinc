@@ -41,6 +41,12 @@ public class WithdrawalLegData
   public DateTime? CompletedAt { get; set; }
   public string? CompleterId { get; set; }
   [MaxLength(256)] public string? Receipt { get; set; }
+  // how an admin paid the leg by hand (paynow / bank / card_manual_refund); null otherwise
+  [MaxLength(24)] public string? HandPaidVia { get; set; }
+  // pay-by-hand step 1: the admin who holds this leg before paying it outside Airwallex, and since when
+  [MaxLength(256)] public string? HandHoldBy { get; set; }
+  public DateTime? HandHoldAt { get; set; }
+  public bool? HandHoldCardMoney { get; set; }
   [MaxLength(256)] public string? PayoutReceipt { get; set; }
   [MaxLength(140)] public string? PayNowFullName { get; set; }
   [MaxLength(64)] public string? PayNowPhone { get; set; }

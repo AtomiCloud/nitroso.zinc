@@ -61,7 +61,21 @@ internal sealed class LegGateway : IRefundGateway, IPayoutGateway, IWithdrawalSt
     return Task.FromResult<Result<RefundConfirmation>>(new RefundConfirmation { Id = RefundId(request.RequestId) });
   }
 
-  public Task<Result<RefundStatus>> GetRefundStatus(string refundId) =>
+  // every refund id read through GetRefundStatus (a hand-pay makes exactly one)
+  public List<string> RefundLookups { get; } = [];
+
+  // runs once the lookup is made (outside every lock): lets a test land another admin action between a hand-pay's first read and its lock
+  public Func<string, Task>? AfterRefundLookup { get; set; }
+
+  public async Task<Result<RefundStatus>> GetRefundStatus(string refundId)
+  {
+    RefundLookups.Add(refundId);
+    var answer = await GetRefundStatusCore(refundId);
+    if (AfterRefundLookup is { } hook) { AfterRefundLookup = null; await hook(refundId); }
+    return answer;
+  }
+
+  private Task<Result<RefundStatus>> GetRefundStatusCore(string refundId) =>
     RefundStatusAnswer?.Invoke(refundId) ?? Task.FromResult<Result<RefundStatus>>(RefundStatuses.TryGetValue(refundId, out var s) ? s
       : new RefundStatus { Outcome = PayoutOutcome.InFlight, ConfirmationNumber = refundId, AcquirerReferenceNumber = null });
 
@@ -542,4 +556,13 @@ internal sealed class FakeFundingLosses : IFundingLossRepository
 
   public Task<Result<IReadOnlyList<FundingLoss>>> List(bool unresolvedOnly, int limit, CancellationToken ct = default) => throw new NotSupportedException();
   public Task<Result<FundingLoss?>> Resolve(Guid id, string resolverId, string note, CancellationToken ct = default) => throw new NotSupportedException();
+}
+
+// an owner paying card money out as cash (the only way a card part is marked paid the old way)
+internal static class HandPayments
+{
+  public static readonly Domain.Withdrawal.HandPayment CashOut = new()
+  {
+    PaidVia = "paynow", Note = "customer card is closed", AcknowledgeCardCashOut = true, IsOwner = true,
+  };
 }

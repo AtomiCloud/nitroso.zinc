@@ -14,7 +14,7 @@ namespace UnitTest.Withdrawals;
 public partial class LegacyWithdrawalLiveTests
 {
   private async Task<Result<WithdrawalPrincipal>> CompleteByHand(Rig rig, Guid id) =>
-    await rig.Run(s => s.Complete(id, rig.Admin, "paid by hand", new MemoryStream([1])));
+    await rig.Run(s => s.Complete(id, rig.Admin, "paid by hand", new MemoryStream([1]), HandPayments.CashOut));
 
   // a parked card withdrawal: the 60.00 refund settled, the 37.50 refund failed (the admin pays that by hand)
   private async Task<(Rig Rig, WithdrawalPrincipal W)> ParkedHalfSettled(bool optIn = true, bool hasEmail = true)
@@ -159,5 +159,23 @@ public partial class LegacyWithdrawalLiveTests
 
     (await rig.Read(id)).CardRefundEmailDueAt.Should().BeNull();
     rig.Mail.Messages.Should().BeEmpty();
+  }
+  // Q1 (round 4): an old-style back-to-card withdrawal holds card money: completing it by hand is a cash-out, owner only
+  [LocalPostgresFact]
+  public async Task Q1_completing_a_back_to_card_withdrawal_by_hand_is_owner_only_with_the_acknowledgement_and_a_reason()
+  {
+    var rig = await NewRig(); await rig.Card(100); var w = await rig.CreateCard(100);
+    string? Code(Result<WithdrawalPrincipal> r) => (r.FailureOrDefault() as Domain.Exceptions.WithdrawalPiecesException)?.Code;
+    Task<Result<WithdrawalPrincipal>> By(bool owner, bool ack, string note) => rig.Run(s => s.Complete(w.Id, rig.Admin, "", new MemoryStream([1]),
+      new HandPayment { PaidVia = "paynow", Note = note, AcknowledgeCardCashOut = ack, IsOwner = owner }));
+
+    Code(await By(false, true, "customer card is closed")).Should().Be("card_cash_out_owner_only");
+    Code(await rig.Run(s => s.Complete(w.Id, rig.Admin, "", new MemoryStream([1])))).Should().Be("card_cash_out_owner_only", "no cash-out details = refused");
+    Code(await By(true, false, "customer card is closed")).Should().Be("card_cash_out_ack_required");
+    Code(await By(true, true, "short")).Should().Be("card_cash_out_note_required");
+    (await rig.Read(w.Id)).Status.Status.Should().Be(WithdrawStatus.Pending);
+
+    Rig.Ok(await By(true, true, "customer card is closed")).Status.Status.Should().Be(WithdrawStatus.Completed);
+    (await rig.Read(w.Id)).Complete!.Note.Should().Be("customer card is closed");
   }
 }

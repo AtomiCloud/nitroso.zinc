@@ -60,11 +60,14 @@ public interface IWithdrawalService
   // parked card-refund withdrawal first has its open refund fragments proved
   // dead at the gateway (refused if one is live or the gateway is
   // unreachable) and released, so they stop claiming the refundable pool.
+  // An old-style BACK-TO-CARD withdrawal holds card money: paying it out by hand is a cash-out of card money, OWNER only with the
+  // acknowledgement and a typed reason (cashOut; null = refused). Any other old-style withdrawal ignores cashOut.
   Task<Result<WithdrawalPrincipal>> Complete(
     Guid id,
     string completerId,
     string note,
-    Stream receipt
+    Stream receipt,
+    HandPayment? cashOut = null
   );
 
   // Admin or automation initiated: moves the withdrawal to Processing and

@@ -119,6 +119,9 @@
         "EmailRetry": {
           "$ref": "#/definitions/EmailRetryOption"
         },
+        "PayByHand": {
+          "$ref": "#/definitions/PayByHandOption"
+        },
         "GenerateConfig": {
           "type": "boolean"
         },
@@ -196,6 +199,16 @@
           "format": "int32",
           "maximum": 86400.0,
           "minimum": 1.0
+        }
+      }
+    },
+    "PayByHandOption": {
+      "title": "PayByHandOption",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "Enabled": {
+          "type": "boolean"
         }
       }
     },

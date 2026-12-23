@@ -86,32 +86,67 @@ public partial class WithdrawalController
     this.ReturnResult(await FullLegResponse(await legs.Sync(id)));
 
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/switch-to-paynow")]
+  // OWNER only, with a typed reason (body {note}): it turns card money into a PayNow payout
   public async Task<ActionResult<WithdrawalRes>> SwitchLegToPayNow(Guid id, Guid legId,
-    [FromServices] IWithdrawalLegService legs) =>
-    this.ReturnResult(await FullLegResponse(await legs.SwitchToPayNow(id, legId)));
+    [FromServices] IWithdrawalLegService legs, [FromBody] LegNoteReq? req = null) =>
+    this.ReturnResult(await FullLegResponse(await legs.SwitchToPayNow(id, legId, IsOwner, req?.Note)));
 
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/mark-paid")]
   [Consumes(MediaTypeNames.Multipart.FormData)]
   public async Task<ActionResult<WithdrawalRes>> MarkLegPaid(Guid id, Guid legId, IFormFile file,
+    [FromForm] string? paidVia, [FromForm] string? note, [FromForm] bool acknowledgeCardCashOut,
     [FromServices] IWithdrawalLegService legs)
   {
     using var stream = new MemoryStream();
     await file.CopyToAsync(stream);
     stream.Position = 0;
-    return this.ReturnResult(await FullLegResponse(await legs.MarkPaid(id, legId, this.Sub()!, stream)));
+    // a CARD part is card money paid out as cash: owner only + acknowledgement + reason (paidVia paynow | bank); the role is read
+    // from the claims, never the body. A PayNow part ignores all three.
+    var cashOut = new HandPayment { PaidVia = paidVia ?? string.Empty, Note = note, AcknowledgeCardCashOut = acknowledgeCardCashOut, IsOwner = IsOwner };
+    return this.ReturnResult(await FullLegResponse(await legs.MarkPaid(id, legId, this.Sub()!, stream, cashOut)));
   }
 
-  // #13: claim a failed single-source card leg for manual resolution BEFORE paying it by hand
+  // An admin paid ONE pending part outside Airwallex and uploads its receipt (multipart: file, paidVia, note,
+  // acknowledgeCardCashOut, refundId). No Airwallex call, except ONE read to verify a card refund made by hand.
+  // Paying CARD money out as PayNow / bank cash is OWNER only (the service reads the role, never the body).
+  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/pay-by-hand")]
+  [Consumes(MediaTypeNames.Multipart.FormData)]
+  public async Task<ActionResult<WithdrawalRes>> PayLegByHand(Guid id, Guid legId, IFormFile file,
+    [FromForm] string paidVia, [FromForm] string? note, [FromForm] bool acknowledgeCardCashOut, [FromForm] string? refundId,
+    [FromServices] IWithdrawalLegService legs)
+  {
+    using var stream = new MemoryStream();
+    await file.CopyToAsync(stream);
+    stream.Position = 0;
+    var payment = new HandPayment
+    {
+      PaidVia = paidVia, Note = note, AcknowledgeCardCashOut = acknowledgeCardCashOut, RefundId = refundId, IsOwner = IsOwner,
+    };
+    return this.ReturnResult(await FullLegResponse(await legs.PayByHand(id, legId, this.Sub()!, payment, stream)));
+  }
+
+  // Step 1 of paying a part by hand, BEFORE paying anything: zinc reads Airwallex once for a stuck / failed part and then
+  // holds the part for this admin (Approve, cancel, reject, the automatic return and other admins are refused meanwhile).
+  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/pay-by-hand/start")]
+  public async Task<ActionResult<WithdrawalRes>> StartLegPayByHand(Guid id, Guid legId, [FromServices] IWithdrawalLegService legs, [FromQuery] string? paidVia = null) =>
+    this.ReturnResult(await FullLegResponse(await legs.StartHandPay(id, legId, this.Sub() ?? string.Empty, paidVia, IsOwner)));
+
+  // Gives the part back: the holder, or an owner (audited). Approve may send it again; a cancel / reject is possible.
+  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/pay-by-hand/release")]
+  public async Task<ActionResult<WithdrawalRes>> ReleaseLegPayByHand(Guid id, Guid legId, [FromServices] IWithdrawalLegService legs) =>
+    this.ReturnResult(await FullLegResponse(await legs.ReleaseHandPay(id, legId, this.Sub() ?? string.Empty, IsOwner)));
+
+  // #13: claim a failed single-source card leg for manual resolution BEFORE paying it by hand (OWNER only: it exists to pay card money as cash)
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/claim-manual")]
   public async Task<ActionResult<WithdrawalRes>> ClaimLegManual(Guid id, Guid legId, [FromBody] LegNoteReq req,
     [FromServices] IWithdrawalLegService legs) =>
-    this.ReturnResult(await FullLegResponse(await legs.ClaimManualResolution(id, legId, this.Sub() ?? string.Empty, req.Note ?? string.Empty)));
+    this.ReturnResult(await FullLegResponse(await legs.ClaimManualResolution(id, legId, this.Sub() ?? string.Empty, req.Note ?? string.Empty, IsOwner)));
 
   // gives the leg back to the automatic return to the wallet
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/release-manual")]
   public async Task<ActionResult<WithdrawalRes>> ReleaseLegManual(Guid id, Guid legId,
     [FromServices] IWithdrawalLegService legs) =>
-    this.ReturnResult(await FullLegResponse(await legs.ReleaseManualResolution(id, legId, this.Sub() ?? string.Empty)));
+    this.ReturnResult(await FullLegResponse(await legs.ReleaseManualResolution(id, legId, this.Sub() ?? string.Empty, IsOwner)));
 
   // #14: closes the finance incident of a refund that settled after its leg went back to the wallet
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/resolve-late-settlement")]

@@ -977,7 +977,7 @@ public class WithdrawalServiceGuardTests
     var (service, repo, wallet, txn, gateway) = Make(w);
     gateway.LookupResult = new PayoutStatus { Outcome = PayoutOutcome.NotFound, ConfirmationNumber = null };
     (await service.Requeue(w.Principal.Id)).IsFailure().Should().BeTrue();
-    (await service.Complete(w.Principal.Id, "admin", "manual", new MemoryStream([1]))).IsFailure().Should().BeTrue();
+    (await service.Complete(w.Principal.Id, "admin", "manual", new MemoryStream([1]), HandPayments.CashOut)).IsFailure().Should().BeTrue();
     (await service.Reject(w.Principal.Id, "admin", "reject")).IsFailure().Should().BeTrue();
     repo.StatusWrites.Should().BeEmpty();
     wallet.WithdrawCalls.Should().Be(0);
@@ -1163,7 +1163,7 @@ public class WithdrawalServiceGuardTests
     var (service, repo, wallet, txn, gateway) = Make(w);
     gateway.LookupResult = new PayoutStatus { Outcome = outcome, ConfirmationNumber = null };
 
-    var result = await service.Complete(w.Principal.Id, "admin-1", "", new MemoryStream([1]));
+    var result = await service.Complete(w.Principal.Id, "admin-1", "", new MemoryStream([1]), HandPayments.CashOut);
 
     result.IsSuccess().Should().BeTrue();
     gateway.LastLookup.Should().Be(($"{w.Principal.Id}-2", "transfer-9"));
@@ -1191,7 +1191,7 @@ public class WithdrawalServiceGuardTests
       ConfirmationNumber = "transfer-9",
     };
 
-    var result = await service.Complete(w.Principal.Id, "admin-1", "", new MemoryStream([1]));
+    var result = await service.Complete(w.Principal.Id, "admin-1", "", new MemoryStream([1]), HandPayments.CashOut);
 
     result.FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>();
     repo.StatusWrites.Should().BeEmpty();
@@ -1206,7 +1206,7 @@ public class WithdrawalServiceGuardTests
     var (service, repo, wallet, _, gateway) = Make(w);
     gateway.LookupResult = null;
 
-    var result = await service.Complete(w.Principal.Id, "admin-1", "", new MemoryStream([1]));
+    var result = await service.Complete(w.Principal.Id, "admin-1", "", new MemoryStream([1]), HandPayments.CashOut);
 
     result.FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>();
     repo.StatusWrites.Should().BeEmpty();
@@ -1219,7 +1219,7 @@ public class WithdrawalServiceGuardTests
     var w = WithdrawalWith(WithdrawStatus.Pending);
     var (service, _, _, _, gateway) = Make(w);
 
-    (await service.Complete(w.Principal.Id, "admin-1", "", new MemoryStream([1])))
+    (await service.Complete(w.Principal.Id, "admin-1", "", new MemoryStream([1]), HandPayments.CashOut))
       .IsSuccess()
       .Should()
       .BeTrue();
@@ -1235,7 +1235,7 @@ public class WithdrawalServiceGuardTests
     var w = WithdrawalWith(status, ParkedPayout());
     var (service, _, wallet, txn, _) = Make(w);
 
-    var result = await service.Complete(w.Principal.Id, "admin-1", "", new MemoryStream([1]));
+    var result = await service.Complete(w.Principal.Id, "admin-1", "", new MemoryStream([1]), HandPayments.CashOut);
 
     result.FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>();
     wallet.WithdrawCalls.Should().Be(0);

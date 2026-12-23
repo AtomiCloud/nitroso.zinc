@@ -92,6 +92,8 @@ public interface IWithdrawalPiecesConfig
 {
   // App:WalletPiecesEnabled; everything here is inert when false
   bool Enabled { get; }
+  // App:PayByHand:Enabled (default false): Start / submit / release of a hand payment are refused while off
+  bool PayByHandEnabled { get; }
   int CardRefundMaxAgeDays { get; }
   int CardRefundSafetyDays { get; }
 

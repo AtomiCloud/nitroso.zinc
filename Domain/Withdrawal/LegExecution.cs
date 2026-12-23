@@ -418,7 +418,7 @@ public partial class WithdrawalLegService
     if (frozen.IsFailure()) return frozen.FailureOrDefault();
     if (frozen.Get()) return WithdrawalsFrozen();
     var legs = p.Legs;
-    var pending = legs.Where(l => l.Status == WithdrawalLegStatus.Pending && !l.AbsorbedByFee).OrderBy(l => l.LegNo).ToArray();
+    var pending = legs.Where(l => l.Status == WithdrawalLegStatus.Pending && !l.AbsorbedByFee && !l.HandHeld).OrderBy(l => l.LegNo).ToArray();
     // Re-drive only inside the gateway idempotency window, on BOTH rails: the same attempt, request id and payload.
     var redrive = legs.Where(l => l.Status == WithdrawalLegStatus.Processing && Executable(p, l)).OrderBy(l => l.LegNo).ToArray();
     var pastWindow = legs.Where(l => l.Status == WithdrawalLegStatus.Processing && !l.PostSettlementFailure && !HasConfirmation(l)
@@ -821,6 +821,21 @@ public partial class WithdrawalLegService
   private async Task<Result<WithdrawalPrincipal>> ObservePayoutGuarded(Guid id, int legNo, int attempt, string transferId,
     PayoutOutcome outcome, string? status, string? reason = null)
   {
+    // a PAID event for a transfer that failed while an admin holds the part to pay it by hand is only believed after ONE fresh
+    // read, outside every lock (an old event must not park a withdrawal while Airwallex still says FAILED)
+    if (outcome == PayoutOutcome.Settled)
+    {
+      var peek = await withdrawals.Get(id, null);
+      if (peek.IsFailure()) return peek.FailureOrDefault()!;
+      if (peek.Get()?.Principal.Legs.SingleOrDefault(l => l.LegNo == legNo) is { Status: WithdrawalLegStatus.Failed, HandHeld: true, Rail: WithdrawalLegRail.PayNow } held0
+        && held0.Attempt == attempt)
+      {
+        var proof = await payoutGateway.GetPayoutStatus(held0.GetRequestId(), held0.Payout?.ConfirmationNumber);
+        if (proof.IsFailure()) return proof.FailureOrDefault()!;
+        if (proof.Get().Outcome != PayoutOutcome.Settled || (held0.Payout?.ConfirmationNumber != null && proof.Get().ConfirmationNumber != held0.Payout.ConfirmationNumber))
+          return StaleEvent<WithdrawalPrincipal>($"paid event for transfer '{transferId}' but the gateway does not report it paid");
+      }
+    }
     await using var held = payoutLock != null ? await payoutLock.Lock(id) : null;
     return await ObservePayoutPlain(id, legNo, attempt, transferId, outcome, status, reason);
   }
@@ -905,6 +920,13 @@ public partial class WithdrawalLegService
       if (step.IsFailure() && !(step.FailureOrDefault() is StalePayoutEventException)) return step;
       if (step.IsSuccess()) last = step;
     }
+    // a refund an admin made by hand and attached to a part: its FAILED webhook may have been missed (GET only, bounded)
+    if (!ended && w0.Principal.Legs.Any(l => l.HandPaidVia == HandPaidVia.CardManualRefund))
+    {
+      var step = await ReconcileHandRefunds(id);
+      if (step.IsFailure() && !(step.FailureOrDefault() is StalePayoutEventException)) return step;
+      if (step.IsSuccess() && step.Get() != null) last = step.Get()!;
+    }
     if (last.IsSuccess() && ReferenceEquals(last.Get(), w0.Principal))
     {
       var reread = await withdrawals.Get(id, null).NullToError(id.ToString());
@@ -973,10 +995,10 @@ public partial class WithdrawalLegService
     var seen = refundId;
     switch (status.Outcome)
     {
-      case PayoutOutcome.Settled when failed && leg.ManualClaimed:
+      case PayoutOutcome.Settled when failed && leg.HeldForManual:
         // an admin took this failed leg over to pay it by hand and the refund settled anyway: park it, never revive it
         return await ObserveRefundGuarded(id, leg.LegNo, leg.Attempt, seen, PayoutOutcome.Settled, status.GatewayStatus, status.AcquirerReferenceNumber, verified: true);
-      case PayoutOutcome.InFlight when failed && leg.ManualClaimed:
+      case PayoutOutcome.InFlight when failed && leg.HeldForManual:
         return await Current(id);   // a claimed leg is never reopened as Processing; its settlement is a late settlement
       case PayoutOutcome.Settled when failed:
       case PayoutOutcome.InFlight when failed:
@@ -1053,7 +1075,7 @@ public partial class WithdrawalLegService
       var now = Now;
       // an admin claimed this failed leg to pay it by hand (possibly between the unlocked gateway read and this lock):
       // it is never revived, because a revived leg that later settles would complete and collect with no incident
-      if (current.ManualClaimed)
+      if (current.HeldForManual)
       {
         if (outcome != PayoutOutcome.Settled) return w.Principal;   // still moving: stays Failed + claimed, a later settlement parks as a late settlement
         var claimedFragmentR = await refunds.GetByRequestId(current.RequestId);
@@ -1267,6 +1289,19 @@ public partial class WithdrawalLegService
 
         case PayoutOutcome.Settled:
         {
+          // A FAILED transfer that Airwallex then PAID, on a part an admin holds to pay by hand: the customer may be paid twice.
+          // Never a quiet stale event: the part is parked for finance (the submit is refused as leg_not_payable) and it is logged.
+          if (leg.Status == WithdrawalLegStatus.Failed && leg.HandHeld && !leg.PostSettlementFailure && !payout.PostSettlementFailure)
+          {
+            logger?.LogError("Transfer {TransferId} of withdrawal {WithdrawalId} leg {LegNo} was PAID after it failed, while an admin holds the part to pay it by hand: parked for finance", transferId, p.Id, legNo);
+            var paidAfterFail = leg with
+            {
+              PostSettlementFailure = true,
+              Payout = payout with { ConfirmationNumber = transferId, PostSettlementFailure = true, GatewayStatus = word is "PAID" or "SETTLED" ? word : "PAID", GatewayCheckedAt = now,
+                LastError = Clip("PAID AFTER FAILING: Airwallex paid this transfer after it had failed, while an admin was paying the part by hand. Do not pay it twice: finance reconciles it by hand.") },
+            };
+            return await SaveAndRollup(w, Replace(p.Legs, paidAfterFail));
+          }
           // A terminal failure dominates an older settlement event.
           if (FailedWord(payout.GatewayStatus) || payout.PostSettlementFailure || leg.PostSettlementFailure || leg.Status == WithdrawalLegStatus.Failed)
             return StaleEvent<WithdrawalPrincipal>($"settled event for transfer '{transferId}' but leg {legNo} already failed");

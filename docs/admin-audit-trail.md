@@ -45,6 +45,8 @@ immutable row in `AdminAuditEvents`. Read access is owner-only (!A174).
 | `PUT withdrawals/{id}/paynow-details` (admin caller)                                                           | `withdrawal.paynow_details` (new beneficiary hash)                                         |
 | `POST withdrawals/{id}/legs/{legId}/switch-to-paynow`                                                          | `withdrawal.leg.switch_to_paynow`                                                          |
 | `POST withdrawals/{id}/legs/{legId}/mark-paid`                                                                 | `withdrawal.leg.mark_paid` (debit)                                                         |
+| `POST withdrawals/{id}/legs/{legId}/pay-by-hand` (a held part paid outside Airwallex)                          | `withdrawal.leg.paid_by_hand` (debit; paidVia, refund id, owner cash-out acknowledgement)  |
+| `POST withdrawals/{id}/legs/{legId}/pay-by-hand/start`, `.../pay-by-hand/release`                              | `withdrawal.leg.hand_pay_started`, `withdrawal.leg.hand_pay_released`                      |
 | `POST withdrawals/{id}/legs/{legId}/claim-manual`                                                              | `withdrawal.leg.claim_manual`                                                              |
 | `POST withdrawals/{id}/legs/{legId}/release-manual`                                                            | `withdrawal.leg.release_manual`                                                            |
 | `POST withdrawals/{id}/legs/{legId}/resolve-late-settlement`                                                   | `withdrawal.leg.resolve_late_settlement`                                                   |
@@ -187,9 +189,95 @@ Response (`AdminAuditPageRes`):
   ONE line, "Refund processed by our team" (no card, no Airwallex statement note), for whatever the admin paid by hand (the net minus the settled fragments). The lines always add up
   to the net, to the cent; if they cannot, nothing is sent. A card withdrawal completed before this release has no
   marker and is never emailed by any path.
-- **`mark-paid` belongs to the claim holder.** A leg claimed with `claim-manual` can only be marked paid by the admin
-  who claimed it. Anyone else gets `409 manual_claim_held`. There is no owner override: the holder releases the
-  claim first, and the next admin claims it themselves. (`release-manual` was already holder-only.)
+- **Pay by hand, in two steps.** An admin pays ONE part of a pieces withdrawal outside Airwallex.
+  1. `POST withdrawals/{id}/legs/{legId}/pay-by-hand/start` (BEFORE paying anything; `withdrawal.leg.hand_pay_started`).
+     For a Failed or Processing part zinc first reads Airwallex ONCE (paid: `airwallex_already_paid`; still moving:
+     `airwallex_in_flight`; FAILED / CANCELLED: allowed) and a Processing part is only offered a day after it was sent
+     (`409 hand_pay_too_early`; the time is `handPayableFrom` on the leg). Then it takes a DURABLE hold on the leg
+     (`handHeld`, who + when) under the same wallet + withdrawal lock Approve claims under. While held, these refuse the
+     part: Approve (it is not executable; a review that listed it answers `legs_changed`), a customer cancel and a reject
+     (`withdrawal_in_flight`), the automatic return of a failed single-source card part, a PayNow-details change, switch to
+     PayNow (it never adds money to a held part: a new part is made), mark-paid / claim (by anyone, the holder too: it is paid through this flow), and every other admin's start or
+     submit (`409 hand_hold_held`). An untouched Pending part (no attempt, nothing sent) is guarded by its OWN row, whatever its
+     siblings did and whether the withdrawal is Pending or Processing (`409 approve_started` only when the part itself was
+     touched): Approve claims every non-held Pending part in one transaction. A Processing part the gateway proves FAILED /
+     CANCELLED is written Failed (its open refund fragment closed) BEFORE the hold (a PayNow part that was never sent stays Processing: nothing can ever settle it), so a late settle of the
+     original raises the late-settlement incident like any held Failed part. A wallet with an unresolved funding loss
+     refuses a PayNow part and a cash-out of card money at Start (`409 funding_frozen`, before anything is paid; the optional
+     `?paidVia=` tells Start how the admin means to pay; a verified card refund made on the dashboard is exempt).
+     Asking again as the holder is a no-op.
+  2. `POST withdrawals/{id}/legs/{legId}/pay-by-hand` uploads the receipt (`409 hand_hold_required` without step 1; only
+     the holder submits). Multipart (`file`, `paidVia`, `note`, `acknowledgeCardCashOut`, `refundId`), admin only. It
+     settles the part exactly like a paid leg (the last part ends the withdrawal, collects the reserve and sends the
+     normal "Withdrawal completed" email), clears the hold and makes no Airwallex write. Approve then pays only the
+     remaining parts. Reject / cancel are refused once any part is paid (`withdrawal_in_flight`). A repeat answers
+     `409 leg_not_pending`.
+  3. `POST withdrawals/{id}/legs/{legId}/pay-by-hand/release`: the holder, or an owner, gives the part back
+     (`withdrawal.leg.hand_pay_released`, with who released whose hold).
+  - `paidVia` `paynow` or `bank` (PayNow part, any admin): the admin paid the customer's PayNow / bank.
+  - `paidVia` `card_manual_refund` (card part, any admin): the admin refunded the SAME card by hand in the Airwallex
+    dashboard and sends the refund id (`refund_id_required`). One Airwallex GET proves it exists, is on the leg's
+    payment intent for exactly the leg's net, was made after the withdrawal and is not FAILED / CANCELLED
+    (`refund_not_found`, `refund_mismatch`, `refund_too_old`, `refund_failed`); an id already on a leg, or a refund zinc
+    itself created for any withdrawal, answers `refund_already_linked`. The refund becomes a fragment of the withdrawal
+    (`hand-<legId>`; on a part with a failed attempt the leg keeps that attempt's own fragment, so the late-settlement
+    watch still reads it), so a webhook for it is zinc's, and a funding-loss row the webhook already wrote for that
+    refund id is resolved in the same transaction (audited as `funding_loss.resolve`). A verified hand refund moves no new
+    money, so another part's dashboard refund does not block it. A refund id whose loss row finance already resolved
+    (`refund_already_accounted`) or whose loss row says FAILED (`refund_failed`, also under the lock) is refused. If
+    that refund later FAILS while the withdrawal is still open, the part is payable again (untouched: Pending; with its own
+    failed attempt: Failed) and the dead refund id stays linked; once the withdrawal has ended it is parked as a
+    post-settlement failure (finance reconciles). It never stays "paid" for good. Reconcile (and the 6-hourly watch) read
+    the still-open hand refunds (GET only, at most 5 per run) so a missed FAILED webhook is found; SETTLED is never
+    required at submit (a card refund takes days). A hand refund that already FAILED and then SETTLES (its part was paid
+    another way meanwhile) raises the late-settlement incident like #14: the withdrawal parks and the wallet is frozen until an
+    admin resolves it. A repeated FAILED of a hand refund that is already Failed is ignored. A held PayNow part whose FAILED
+    transfer Airwallex then PAYS is parked for finance (`post_settlement_failure`, the submit is refused) and logged. Both late
+    events are only believed after ONE fresh Airwallex read (a reordered or redelivered old event must not freeze a wallet or park
+    a withdrawal while Airwallex still says FAILED; a gateway that cannot answer makes the event retry). A reopened part that was not
+    paid again yet (still Pending) is treated as Failed for the incident, so the wallet freezes and resolving it completes the
+    part. The parked paid-after-failure part has no API exit of its own: like every open post-settlement failure it is for
+    finance to reconcile by hand (the reserve stays held until then). A part whose first hand refund failed has its own fragment request id
+    (`hand-<legId>`, then `hand-<legId>-1`).
+  - `paidVia` `paynow` / `bank` on a CARD part (card money paid out as cash, the stolen-card cash-out): **owner
+    only** (`403 card_cash_out_owner_only`), with `acknowledgeCardCashOut: true` (`409 card_cash_out_ack_required`) and a
+    note of at least 10 characters (`409 card_cash_out_note_required`). The row carries `cardCashOutAcknowledged`,
+    `actorRole` and the note as its reason.
+    The rule is STRICT: **every path that pays card money out as cash needs the owner, the acknowledgement and a reason, and is
+    audited** (`cardCashOutAcknowledged`, `actorRole`, the note as the reason). The endpoints that are owner only, and why:
+    - `pay-by-hand` with `paynow` / `bank` on a CARD part, and the old `mark-paid` of a CARD part (multipart `paidVia`
+      paynow | bank, `acknowledgeCardCashOut`, `note`; the part is recorded with `HandPaidVia` so it shows "Paid by hand");
+    - a PayNow part funded by card money, on `pay-by-hand/start` (decided there from fresh facts and kept in the hold,
+      `handHoldCardMoney`; a pieces read that fails REFUSES Start with `409 card_money_unverified`, never "not card money") (refused BEFORE the admin pays: `403 card_cash_out_owner_only`)
+      and on submit and `mark-paid` (ack + reason). "Card money" = any slice from a card lot, as quoted or as the lot is
+      classified now, read fresh at Start and again at submit, never from the stored `railChanged` flag. This includes a part a
+      card part was switched onto. (A stricter reading than Approve's own `PayNowFunding`, on purpose.) **This applies to the HAND paths only** (hand-pay, mark-paid, claim, switch, the old complete). The automatic **Approve → Airwallex PayNow payout is unchanged**: it has no owner gate and still judges a card-funded PayNow part by `PayNowFunding` exactly as before (the only change on that path is that a part held for a hand payment is skipped). Plain PayNow parts
+      funded by PayNow money stay any admin;
+    - `switch-to-paynow` (body `{note}`, 10+ characters): it turns card money into a PayNow payout. Audited with the note;
+    - a hand HOLD is never taken over, not even by an owner: an owner's Start on another admin's hold answers
+      `409 hand_hold_held`; the owner releases it first (audited with who held it). Only a CLAIM can be taken over;
+    - `claim-manual`: it only exists to pay a failed card part as cash. An OWNER may also take over, finish
+      (`mark-paid` / `pay-by-hand`) or release another admin's claim; no plain admin may;
+    - the old-style `POST withdrawals/{id}/complete` of a back-to-card withdrawal (multipart `note`,
+      `acknowledgeCardCashOut`): it holds card money.
+      The rows are `withdrawal.leg.paid_by_hand` (debit): `paidVia`, when the part was held, the refund id (a gateway id)
+      and the loss row it resolved; never a card last4 / fingerprint.
+- **Pay by hand is OFF on the server until switched on, and has a rollback rule.** `App:PayByHand:Enabled` is `false` in
+  every settings file (also raichu). ONLY `start` obeys it (`409 pay_by_hand_disabled`): a part already held can always be
+  submitted and released, switch on or off, so switching off never traps a hold. `GET Withdrawal/settings/current`
+  carries `payByHandEnabled` so argon shows the button disabled with the reason (a holder keeps the upload form and Release).
+  Switch it on in a separate change once every zinc pod is new (Terminating ones too: an old pod ignores a hold, so an old
+  Approve would send a held part) and argon is live. **Rollback order:** 1. turn the switch off (no new holds can start); 2. finish or release every hold (submit and release still work); 3. check
+  `SELECT "Id" FROM "WithdrawalLegs" WHERE "HandHoldBy" IS NOT NULL AND "Status" <> 2;` returns nothing (an open hold on an
+  old pod is a double-payment risk); 4. roll back. All three migrations are additive and nullable (`HandPaidVia`, `HandHoldBy` + `HandHoldAt`, `HandHoldCardMoney`).
+  **Rollout:** the owner-only rules on `mark-paid` and `switch-to-paynow` are NOT behind the switch: they change for every admin
+  at deploy, and an owner needs argon (#468) to send the acknowledgement and the reason. So: zinc, then argon in the same hour, and
+  **nobody claims or pays card money by hand between the two deploys** (an owner who claims a card part cannot record it until
+  argon is live, and releasing sends the money back to the wallet on top of the cash).
+  Before the zinc deploy `SELECT "Id","WithdrawalId","ManualClaimedBy" FROM "WithdrawalLegs" WHERE "ManualClaimedBy" IS NOT NULL AND "Status" = 3;`
+  must return nothing, or those claims must be finished first (a plain admin's open claim can only be finished by an owner now).
+- **`mark-paid` belongs to the claim holder, or an owner.** A leg claimed with `claim-manual` (owner only) can only be marked
+  paid or released by the owner who claimed it, or by any other owner. A plain admin gets `409 manual_claim_held`.
 - **`Retry-After` is exposed by CORS** on every policy, so the browser can read it on a `429`.
 - **The minimum withdrawal is in the API.** `GET Withdrawal/settings/current` (and the `POST Withdrawal/settings`
   response) and `GET Withdrawal/sources` carry `minWithdrawalAmount` (SGD, from `Withdrawal:MinWithdrawalAmount`).

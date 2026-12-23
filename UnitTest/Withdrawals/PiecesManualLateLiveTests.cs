@@ -103,7 +103,7 @@ public class PiecesManualLateLiveTests(WalletPiecesLivePostgres postgres)
 
     var returning = Task.Run(() => Return(rig, p, leg));
     await gate.AllEntered.Task.WaitAsync(TimeSpan.FromSeconds(60)); // the return holds a fresh proof, no lock yet
-    var claimed = await rig.Run(s => s.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying it by hand"));
+    var claimed = await rig.Run(s => s.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying it by hand", true));
     claimed.IsSuccess().Should().BeTrue(claimed.FailureOrDefault()?.ToString());
     gate.Release.SetResult();
     (await returning).IsSuccess().Should().BeTrue();
@@ -118,7 +118,7 @@ public class PiecesManualLateLiveTests(WalletPiecesLivePostgres postgres)
 
     // the manual payment is now allowed and settles the reserve exactly once
     rig.Gateway.RefundStatusAnswer = null;
-    var paid = await rig.Run(s => s.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([7])));
+    var paid = await rig.Run(s => s.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([7]), HandPayments.CashOut));
     paid.IsSuccess().Should().BeTrue(paid.FailureOrDefault()?.ToString());
     var done = await rig.Read(p.Id);
     (done.Status.Status, done.Legs.Single().Status, done.ReserveCollectedAt != null).Should().Be((WithdrawStatus.Completed, WithdrawalLegStatus.Completed, true));
@@ -136,7 +136,7 @@ public class PiecesManualLateLiveTests(WalletPiecesLivePostgres postgres)
     var gate = new ProofGate(rig.Gateway, 1);
     rig.Gateway.RefundStatusAnswer = gate.Answer;
 
-    var claiming = Task.Run(() => rig.Run(s => s.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying it by hand")));
+    var claiming = Task.Run(() => rig.Run(s => s.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying it by hand", true)));
     await gate.AllEntered.Task.WaitAsync(TimeSpan.FromSeconds(60)); // the claim holds a fresh proof, no lock yet
     var returned = await Return(rig, p, leg);
     returned.IsSuccess().Should().BeTrue(returned.FailureOrDefault()?.ToString());
@@ -162,7 +162,7 @@ public class PiecesManualLateLiveTests(WalletPiecesLivePostgres postgres)
       var gate = new ProofGate(rig.Gateway, 2); // BOTH proofs are in hand, then both race for the locks
       rig.Gateway.RefundStatusAnswer = gate.Answer;
       var returning = Task.Run(() => Return(rig, p, leg));
-      var claiming = Task.Run(() => rig.Run(s => s.ClaimManualResolution(p.Id, leg.Id, "admin-1", "by hand")));
+      var claiming = Task.Run(() => rig.Run(s => s.ClaimManualResolution(p.Id, leg.Id, "admin-1", "by hand", true)));
       await gate.AllEntered.Task.WaitAsync(TimeSpan.FromSeconds(60));
       gate.Release.SetResult();
       var claim = await claiming; await returning;
@@ -286,8 +286,8 @@ public class PiecesManualLateLiveTests(WalletPiecesLivePostgres postgres)
       (await new LateSettlementWatchRepository(db, NullLogger<LateSettlementWatchRepository>.Instance)
         .RecentlyReturnedWithdrawalIds(DateTime.UtcNow.AddDays(-14), 100)).Get().Should().NotContain(p.Id, "nothing is paid or returned yet");
     }
-    await rig.Do(s => s.ClaimManualResolution(p.Id, leg.Id, "admin-1", "bank transfer"));
-    await rig.Do(s => s.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([9])));
+    await rig.Do(s => s.ClaimManualResolution(p.Id, leg.Id, "admin-1", "bank transfer", true));
+    await rig.Do(s => s.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([9]), HandPayments.CashOut));
     (await rig.Read(p.Id)).Status.Status.Should().Be(WithdrawStatus.Completed);
     await using (var db = pg.Context())
     {
@@ -318,7 +318,7 @@ public class PiecesManualLateLiveTests(WalletPiecesLivePostgres postgres)
     var rig = await NewRig();
     await rig.PayNow(20);
     var (p, leg) = await FailedUnproven(rig);
-    await rig.Do(s => s.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by bank"));
+    await rig.Do(s => s.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by bank", true));
     Settled(rig, leg);
 
     await rig.Do(s => s.Reconcile(p.Id)); // the revive path would have completed + collected it silently
@@ -344,7 +344,7 @@ public class PiecesManualLateLiveTests(WalletPiecesLivePostgres postgres)
   {
     var rig = await NewRig();
     var (p, leg) = await FailedUnproven(rig);
-    await rig.Do(s => s.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying it by hand"));
+    await rig.Do(s => s.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying it by hand", true));
 
     // another admin (even one holding the owner role: there is no override) is refused, and nothing moves
     rig.Actor.Id = "admin-2";
@@ -362,7 +362,7 @@ public class PiecesManualLateLiveTests(WalletPiecesLivePostgres postgres)
     // the other admin cannot release it for them either; the holder can mark it paid
     Code(await rig.Run(s => s.ReleaseManualResolution(p.Id, leg.Id, "admin-2"))).Should().Be("manual_claim_held");
     rig.Actor.Id = "admin-1";
-    var paid = await rig.Run(s => s.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([7])));
+    var paid = await rig.Run(s => s.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([7]), HandPayments.CashOut));
     paid.IsSuccess().Should().BeTrue(paid.FailureOrDefault()?.ToString());
     (await rig.Read(p.Id)).Status.Status.Should().Be(WithdrawStatus.Completed);
     (await Wallet(rig.Wallet)).Should().Be((0m, 0m));
@@ -375,7 +375,7 @@ public class PiecesManualLateLiveTests(WalletPiecesLivePostgres postgres)
   {
     var rig = await NewRig();
     var (p, leg) = await FailedUnproven(rig);
-    await rig.Do(s => s.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying it by hand"));
+    await rig.Do(s => s.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying it by hand", true));
     await rig.Do(s => s.ReleaseManualResolution(p.Id, leg.Id, "admin-1"));
 
     // released: the claim is gone, so mark-paid is refused for everybody, including the previous holder
@@ -390,7 +390,7 @@ public class PiecesManualLateLiveTests(WalletPiecesLivePostgres postgres)
   {
     var rig = await NewRig();
     var (p, leg) = await FailedUnproven(rig);
-    await rig.Do(s => s.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by hand"));
+    await rig.Do(s => s.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by hand", true));
     Code(await rig.Run(s => s.Reject(p.Id, rig.User, "stuck"))).Should().Be("withdrawal_in_flight");
     Code(await rig.Run(s => s.ReleaseManualResolution(p.Id, leg.Id, "admin-2"))).Should().Be("manual_claim_held");
     (await Wallet(rig.Wallet)).Should().Be((0m, 30m));

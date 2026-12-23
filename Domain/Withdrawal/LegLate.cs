@@ -25,7 +25,7 @@ public partial class WithdrawalLegService
     && (l.Status is WithdrawalLegStatus.ReturnedToWallet or WithdrawalLegStatus.Cancelled
       || l.Status == WithdrawalLegStatus.Completed && l.Receipt != null
       // an admin claimed the failed leg to pay it by hand: a refund that settles anyway is a double payment too
-      || l.Status == WithdrawalLegStatus.Failed && l.ManualClaimed);
+      || l.Status == WithdrawalLegStatus.Failed && l.HeldForManual);
 
   // Such attempts reconciliation still checks: inside the window, not yet flagged, refund recorded as failed.
   private static bool LateWatched(WithdrawalPrincipal p, WithdrawalLeg l, DateTime now)
@@ -35,14 +35,14 @@ public partial class WithdrawalLegService
     {
       WithdrawalLegStatus.ReturnedToWallet => l.ReturnedAt,
       WithdrawalLegStatus.Completed => l.CompletedAt,
-      WithdrawalLegStatus.Failed => l.ManualClaimedAt,
+      WithdrawalLegStatus.Failed => l.ManualClaimedAt ?? l.HandHoldAt,
       _ => p.Complete?.CompletedAt,
     };
     return since != null && now - since.Value <= LateWatchWindow;
   }
 
   private async Task<Result<(WithdrawalPrincipal Principal, Exception? Late)>> RecordLateSettlement(Withdrawal w, WithdrawalLeg leg,
-    WithdrawalRefundFragment fragment, string refundId, string? arn, DateTime now)
+    WithdrawalRefundFragment fragment, string refundId, string? arn, DateTime now, bool keepRefund = false)
   {
     var p = w.Principal;
     if (leg.LateSettledAt != null) return (p, null); // already recorded (or resolved): replays are no-ops
@@ -55,7 +55,7 @@ public partial class WithdrawalLegService
     }
     var flagged = leg with
     {
-      LateSettledAt = now, Refund = settled,
+      LateSettledAt = now, Refund = keepRefund ? leg.Refund : settled,
       Payout = (leg.Payout ?? NewPayout(leg, leg.Attempt, now)) with { ConfirmationNumber = refundId, GatewayStatus = "SETTLED", GatewayCheckedAt = now,
         LastError = Clip($"LATE SETTLEMENT: refund '{refundId}' settled after this leg's money already reached the customer another way. Funds and ledger require manual finance reconciliation.") },
     };

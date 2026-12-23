@@ -4,6 +4,8 @@ App:
   Landscape: raichu
   EnableSwagger: true
   GenerateConfig: false
+  PayByHand:
+    Enabled: false
 Swagger:
   Title: Raichu Nitroso Zinc API
 # OTEL

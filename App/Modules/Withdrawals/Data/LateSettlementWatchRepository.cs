@@ -15,11 +15,11 @@ public class LateSettlementWatchRepository(MainDbContext db, ILogger<LateSettlem
       && (l.Status == (byte)WithdrawalLegStatus.ReturnedToWallet && l.ReturnedAt >= since
         || l.Status == (byte)WithdrawalLegStatus.Cancelled && l.Withdrawal.CompletedAt >= since
         || l.Status == (byte)WithdrawalLegStatus.Completed && l.Receipt != null && l.CompletedAt >= since
-        || l.Status == (byte)WithdrawalLegStatus.Failed && l.ManualClaimedAt >= since));
+        || l.Status == (byte)WithdrawalLegStatus.Failed && (l.ManualClaimedAt >= since || l.HandHoldAt >= since)));
 
   private static IQueryable<Guid> Newest(IQueryable<WithdrawalLegData> legs, int limit) => legs
     .GroupBy(l => l.WithdrawalId)
-    .Select(g => new { Id = g.Key, At = g.Max(x => x.ReturnedAt ?? x.CompletedAt ?? x.ManualClaimedAt ?? x.Withdrawal.CompletedAt) })
+    .Select(g => new { Id = g.Key, At = g.Max(x => x.ReturnedAt ?? x.CompletedAt ?? x.ManualClaimedAt ?? x.HandHoldAt ?? x.Withdrawal.CompletedAt) })
     .OrderByDescending(x => x.At).Take(Math.Max(1, limit)).Select(x => x.Id);
 
   public async Task<Result<IReadOnlyList<Guid>>> RecentlyReturnedWithdrawalIds(DateTime since, int limit)
@@ -35,6 +35,11 @@ public class LateSettlementWatchRepository(MainDbContext db, ILogger<LateSettlem
         .Select(l => l.WithdrawalId).Distinct().Take(Math.Max(1, limit)).ToListAsync();
       // keep a quarter of every run for the parked ones so a long recent list cannot starve them
       var quarter = Math.Max(1, limit / 4);
+      // a refund an admin made by hand and attached to a part, still open: its FAILED webhook may have been missed
+      var handOpen = await db.WithdrawalRefunds.AsNoTracking()
+        .Where(r => r.RequestId.StartsWith(WithdrawalLegService.HandFragmentPrefix) && r.Status == (byte)RefundFragmentStatus.Created && r.CreatedAt >= since)
+        .OrderByDescending(r => r.CreatedAt).Select(r => r.WithdrawalId).Distinct().Take(Math.Max(1, limit)).ToListAsync();
+      parked = parked.Concat(handOpen).Distinct().ToList();
       var picked = recent.Take(Math.Max(1, limit - quarter)).Concat(parked.Take(quarter)).Distinct().ToList();
       return picked.Concat(recent.Where(r => !picked.Contains(r))).Take(Math.Max(1, limit)).ToList();
     }

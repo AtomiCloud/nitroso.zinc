@@ -1944,6 +1944,20 @@ namespace App.Migrations
                         .HasPrecision(16, 8)
                         .HasColumnType("numeric(16,8)");
 
+                    b.Property<DateTime?>("HandHoldAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("HandHoldBy")
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<bool?>("HandHoldCardMoney")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("HandPaidVia")
+                        .HasMaxLength(24)
+                        .HasColumnType("character varying(24)");
+
                     b.Property<bool>("HasCard")
                         .HasColumnType("boolean");
 

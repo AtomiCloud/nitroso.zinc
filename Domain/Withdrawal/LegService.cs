@@ -48,11 +48,17 @@ public interface IWithdrawalLegService
   Task<Result<WithdrawalPrincipal>> Reject(Guid id, string completerId, string note);
   Task<Result<WithdrawalPrincipal>> Sync(Guid id);
   Task<Result<WithdrawalPrincipal>> SetPayNowDetails(Guid id, string userId, string? name, string? phone);
-  Task<Result<WithdrawalPrincipal>> SwitchToPayNow(Guid id, Guid legId);
-  Task<Result<WithdrawalPrincipal>> MarkPaid(Guid id, Guid legId, string completerId, Stream receipt);
+  Task<Result<WithdrawalPrincipal>> SwitchToPayNow(Guid id, Guid legId, bool isOwner, string? note);
+  Task<Result<WithdrawalPrincipal>> MarkPaid(Guid id, Guid legId, string completerId, Stream receipt, HandPayment? cashOut = null);
+  // pay ONE pending leg outside Airwallex (an admin paid the customer, or refunded the card, by hand) with its receipt
+  Task<Result<WithdrawalPrincipal>> PayByHand(Guid id, Guid legId, string adminId, HandPayment payment, Stream receipt);
   // #13: durable admin claim of a failed single-source card leg BEFORE paying it by hand (suppresses the automatic return)
-  Task<Result<WithdrawalPrincipal>> ClaimManualResolution(Guid id, Guid legId, string claimedBy, string note);
-  Task<Result<WithdrawalPrincipal>> ReleaseManualResolution(Guid id, Guid legId, string releasedBy);
+  Task<Result<WithdrawalPrincipal>> ClaimManualResolution(Guid id, Guid legId, string claimedBy, string note, bool isOwner);
+  Task<Result<WithdrawalPrincipal>> ReleaseManualResolution(Guid id, Guid legId, string releasedBy, bool isOwner = false);
+  Task<Result<WithdrawalPrincipal>> StartHandPay(Guid id, Guid legId, string adminId, string? paidVia = null, bool isOwner = false);
+  Task<Result<WithdrawalPrincipal>> ReleaseHandPay(Guid id, Guid legId, string releasedBy, bool isOwner);
+  Task<Result<WithdrawalPrincipal>> FailHandRefund(Guid id, Guid legId, string refundId, string? gatewayStatus);
+  Task<Result<WithdrawalPrincipal>> LateHandRefund(Guid id, Guid legId, string refundId, string? arn);
   // #14: closes the finance incident of a refund that settled after its leg went back to the wallet
   Task<Result<WithdrawalPrincipal>> ResolveLateSettlement(Guid id, Guid legId, string resolvedBy, string note);
   Task<Result<WithdrawalPrincipal>> Reconcile(Guid id);

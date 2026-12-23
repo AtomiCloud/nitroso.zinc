@@ -438,6 +438,18 @@ public class InvoiceFromRecordsLiveTests(WalletPiecesLivePostgres pg) : IClassFi
     }
     a = (await this.Actuals(Dec))!;
     (a.UnknownCompletions, a.TakeBacks.Length).Should().Be((1, 0));
+
+    // bought half a minute before December, completed in it; another ticket at another price came between
+    await this.Seed(withTerminations: false);
+    var midnight = Sgt(2026, 12, 1, 0);
+    await this.Add(sold with { Completed = midnight.AddSeconds(30) });
+    await using (var db = pg.Context())
+    {
+      db.Transactions.Add(Ledger(this.wallet, TransactionType.BookingComplete, 11m, midnight.AddSeconds(-15), null));
+      await db.SaveChangesAsync();
+    }
+    a = (await this.Actuals(Dec))!;
+    (a.UnknownCompletions, a.TakeBacks.Length).Should().Be((0, 0), "it is December's own ticket");
   }
 
   // December's own invoice does not move when a ticket ends in January, and January gives it back.

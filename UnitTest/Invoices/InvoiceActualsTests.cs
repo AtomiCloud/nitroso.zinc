@@ -278,6 +278,40 @@ public class InvoiceActualsTests
   }
 
   [Fact]
+  public void The_tickets_revenue_fares_and_boosts_a_caller_sends_are_discarded()
+  {
+    var sent = Input() with
+    {
+      Routes = Input().Routes.Select(r => r with { Tickets = 999, Revenue = 1m, FareRm = 99m }).ToArray(),
+      Priority = Input().Priority with { PerRoute = new Dictionary<string, InvoicePriorityRouteInput>() },
+    };
+    InvoiceActualsCalculator.Apply(sent, Build(Dec)).Should().BeEquivalentTo(InvoiceActualsCalculator.Apply(Input(), Build(Dec)));
+  }
+
+  // RM 0.50 @ 0.31 is 0.155 on each route: rounded one by one they add up to 0.32
+  [Fact]
+  public void Fares_lost_are_rounded_once_over_both_routes()
+  {
+    var t = Ticket(Sgt(2026, 12, 3), Sgt(2026, 12, 9)) with { Fare = 16m, KtmbRefund = 15.50m };
+    var m = InvoiceActualsCalculator.Apply(Input(), Build(Dec, t, t with { Direction = InvoiceDirection.JbToWoodlands }));
+    m.Routes.Sum(r => r.Terminated.HalfFareSgd).Should().Be(0.31m);
+  }
+
+  // 3% of 10.50 is 0.315 on each route: rounded one by one they add up to 0.64
+  [Fact]
+  public void The_card_fee_is_rounded_once_on_everything_collected()
+  {
+    var delivered = Delivered(Input()).ToDictionary(
+      d => d.Key, d => d.Value with { Revenue = 10.50m, BoostPaid = 1, BoostFees = 10.50m });
+    var c = InvoiceCalculator.Compute(InvoiceActualsCalculator.Apply(Input(), InvoiceActualsCalculator.Build(Dec, [], delivered, Rates)));
+
+    c.Fee.FeeRatePct.Should().Be(3m);
+    c.Totals.ProcessingFee.Should().Be(0.63m);
+    c.Ancillary.Priority.FeeCost.Should().Be(0.63m);
+    c.Routes.Sum(r => r.ProcessingFee + r.Priority.FeeCost).Should().Be(1.26m);
+  }
+
+  [Fact]
   public void A_december_ticket_is_taken_back_at_its_own_fare_because_december_booked_that()
   {
     var t = Ticket(Sgt(2026, 12, 20), Sgt(2027, 1, 5));

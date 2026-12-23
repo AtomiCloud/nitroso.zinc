@@ -72,6 +72,9 @@ public record WithdrawalLeg
   // leg (decided under the same wallet + withdrawal lock). Only the holder (or an owner) may release it.
   public string? HandHoldBy { get; init; }
   public DateTime? HandHoldAt { get; init; }
+  // N6: "this PayNow part is funded by card money", decided at START (fresh) and kept in the hold: the submit uses it. null = a hold
+  // taken before this existed (the submit then decides fresh, as before). Only read while held; Start always overwrites it.
+  public bool? HandHoldCardMoney { get; init; }
   public bool HandHeld => HandHoldBy != null;
   // held for a manual payment, by the older #13 claim or by a pay-by-hand hold: nothing else may move this leg
   public bool HeldForManual => ManualClaimed || HandHeld;

@@ -821,6 +821,21 @@ public partial class WithdrawalLegService
   private async Task<Result<WithdrawalPrincipal>> ObservePayoutGuarded(Guid id, int legNo, int attempt, string transferId,
     PayoutOutcome outcome, string? status, string? reason = null)
   {
+    // a PAID event for a transfer that failed while an admin holds the part to pay it by hand is only believed after ONE fresh
+    // read, outside every lock (an old event must not park a withdrawal while Airwallex still says FAILED)
+    if (outcome == PayoutOutcome.Settled)
+    {
+      var peek = await withdrawals.Get(id, null);
+      if (peek.IsFailure()) return peek.FailureOrDefault()!;
+      if (peek.Get()?.Principal.Legs.SingleOrDefault(l => l.LegNo == legNo) is { Status: WithdrawalLegStatus.Failed, HandHeld: true, Rail: WithdrawalLegRail.PayNow } held0
+        && held0.Attempt == attempt)
+      {
+        var proof = await payoutGateway.GetPayoutStatus(held0.GetRequestId(), held0.Payout?.ConfirmationNumber);
+        if (proof.IsFailure()) return proof.FailureOrDefault()!;
+        if (proof.Get().Outcome != PayoutOutcome.Settled || (held0.Payout?.ConfirmationNumber != null && proof.Get().ConfirmationNumber != held0.Payout.ConfirmationNumber))
+          return StaleEvent<WithdrawalPrincipal>($"paid event for transfer '{transferId}' but the gateway does not report it paid");
+      }
+    }
     await using var held = payoutLock != null ? await payoutLock.Lock(id) : null;
     return await ObservePayoutPlain(id, legNo, attempt, transferId, outcome, status, reason);
   }

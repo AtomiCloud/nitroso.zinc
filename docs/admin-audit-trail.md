@@ -232,7 +232,12 @@ Response (`AdminAuditPageRes`):
     required at submit (a card refund takes days). A hand refund that already FAILED and then SETTLES (its part was paid
     another way meanwhile) raises the late-settlement incident like #14: the withdrawal parks and the wallet is frozen until an
     admin resolves it. A repeated FAILED of a hand refund that is already Failed is ignored. A held PayNow part whose FAILED
-    transfer Airwallex then PAYS is parked for finance (`post_settlement_failure`, the submit is refused) and logged. A part whose first hand refund failed has its own fragment request id
+    transfer Airwallex then PAYS is parked for finance (`post_settlement_failure`, the submit is refused) and logged. Both late
+    events are only believed after ONE fresh Airwallex read (a reordered or redelivered old event must not freeze a wallet or park
+    a withdrawal while Airwallex still says FAILED; a gateway that cannot answer makes the event retry). A reopened part that was not
+    paid again yet (still Pending) is treated as Failed for the incident, so the wallet freezes and resolving it completes the
+    part. The parked paid-after-failure part has no API exit of its own: like every open post-settlement failure it is for
+    finance to reconcile by hand (the reserve stays held until then). A part whose first hand refund failed has its own fragment request id
     (`hand-<legId>`, then `hand-<legId>-1`).
   - `paidVia` `paynow` / `bank` on a CARD part (card money paid out as cash, the stolen-card cash-out): **owner
     only** (`403 card_cash_out_owner_only`), with `acknowledgeCardCashOut: true` (`409 card_cash_out_ack_required`) and a
@@ -242,12 +247,15 @@ Response (`AdminAuditPageRes`):
     audited** (`cardCashOutAcknowledged`, `actorRole`, the note as the reason). The endpoints that are owner only, and why:
     - `pay-by-hand` with `paynow` / `bank` on a CARD part, and the old `mark-paid` of a CARD part (multipart `paidVia`
       paynow | bank, `acknowledgeCardCashOut`, `note`; the part is recorded with `HandPaidVia` so it shows "Paid by hand");
-    - a PayNow part funded by card money, on `pay-by-hand/start` (refused BEFORE the admin pays: `403 card_cash_out_owner_only`)
+    - a PayNow part funded by card money, on `pay-by-hand/start` (decided there from fresh facts and kept in the hold,
+      `handHoldCardMoney`; a pieces read that fails REFUSES Start with `409 card_money_unverified`, never "not card money") (refused BEFORE the admin pays: `403 card_cash_out_owner_only`)
       and on submit and `mark-paid` (ack + reason). "Card money" = any slice from a card lot, as quoted or as the lot is
       classified now, read fresh at Start and again at submit, never from the stored `railChanged` flag. This includes a part a
       card part was switched onto. (A stricter reading than Approve's own `PayNowFunding`, on purpose.) **This applies to the HAND paths only** (hand-pay, mark-paid, claim, switch, the old complete). The automatic **Approve → Airwallex PayNow payout is unchanged**: it has no owner gate and still judges a card-funded PayNow part by `PayNowFunding` exactly as before (the only change on that path is that a part held for a hand payment is skipped). Plain PayNow parts
       funded by PayNow money stay any admin;
     - `switch-to-paynow` (body `{note}`, 10+ characters): it turns card money into a PayNow payout. Audited with the note;
+    - a hand HOLD is never taken over, not even by an owner: an owner's Start on another admin's hold answers
+      `409 hand_hold_held`; the owner releases it first (audited with who held it). Only a CLAIM can be taken over;
     - `claim-manual`: it only exists to pay a failed card part as cash. An OWNER may also take over, finish
       (`mark-paid` / `pay-by-hand`) or release another admin's claim; no plain admin may;
     - the old-style `POST withdrawals/{id}/complete` of a back-to-card withdrawal (multipart `note`,
@@ -261,9 +269,11 @@ Response (`AdminAuditPageRes`):
   Switch it on in a separate change once every zinc pod is new (Terminating ones too: an old pod ignores a hold, so an old
   Approve would send a held part) and argon is live. **Rollback order:** 1. turn the switch off (no new holds can start); 2. finish or release every hold (submit and release still work); 3. check
   `SELECT "Id" FROM "WithdrawalLegs" WHERE "HandHoldBy" IS NOT NULL AND "Status" <> 2;` returns nothing (an open hold on an
-  old pod is a double-payment risk); 4. roll back. Both migrations are additive and nullable.
+  old pod is a double-payment risk); 4. roll back. All three migrations are additive and nullable (`HandPaidVia`, `HandHoldBy` + `HandHoldAt`, `HandHoldCardMoney`).
   **Rollout:** the owner-only rules on `mark-paid` and `switch-to-paynow` are NOT behind the switch: they change for every admin
-  at deploy, and an owner needs argon (#468) to send the acknowledgement and the reason. So: zinc, then argon in the same hour.
+  at deploy, and an owner needs argon (#468) to send the acknowledgement and the reason. So: zinc, then argon in the same hour, and
+  **nobody claims or pays card money by hand between the two deploys** (an owner who claims a card part cannot record it until
+  argon is live, and releasing sends the money back to the wallet on top of the cash).
   Before the zinc deploy `SELECT "Id","WithdrawalId","ManualClaimedBy" FROM "WithdrawalLegs" WHERE "ManualClaimedBy" IS NOT NULL AND "Status" = 3;`
   must return nothing, or those claims must be finished first (a plain admin's open claim can only be finished by an owner now).
 - **`mark-paid` belongs to the claim holder, or an owner.** A leg claimed with `claim-manual` (owner only) can only be marked

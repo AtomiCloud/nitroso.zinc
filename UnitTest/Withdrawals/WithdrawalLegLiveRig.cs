@@ -119,13 +119,21 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
       var pieces = new WithdrawalPiecesService(piecesRepo, sync, settings, fees, Config, fundingLoss: losses);
       var manager = new App.Modules.System.TransactionManager(NullLogger<App.Modules.System.TransactionManager>.Instance,
         db, Microsoft.Extensions.Options.Options.Create(new App.StartUp.Options.AppOption { WalletPiecesEnabled = Config.Enabled }));
-      var svc = new WithdrawalLegService(new WatchedLegs(t.kit.Legs(db), () => Interlocked.Exchange(ref probe, null)), pieces, piecesRepo, sync, Config, t.kit.Wallets(db), t.kit.Txs(db),
+      IWithdrawalPiecesRepository serviceRepo = PiecesLoadFails ? new FailingPiecesRepo() : piecesRepo;
+      var svc = new WithdrawalLegService(new WatchedLegs(t.kit.Legs(db), () => Interlocked.Exchange(ref probe, null)), pieces, serviceRepo, sync, Config, t.kit.Wallets(db), t.kit.Txs(db),
         LegLiveKit.Generator, manager, new WithdrawalRefundRepository(db, NullLogger<WithdrawalRefundRepository>.Instance),
         Gateway, Gateway, Gateway, new ServiceSettings(this),
         new WithdrawalRepository(db, NullLogger<WithdrawalRepository>.Instance), effects: EffectsFactory?.Invoke(db), payoutLock: new WithdrawalPayoutDeliveryRepository(db),
         lateWatch: new LateSettlementWatchRepository(db, NullLogger<LateSettlementWatchRepository>.Instance), fundingLoss: losses,
         audit: UnitTest.Admin.AdminAuditKit.Log(db, Actor), piecesSettler: settler, clock: Clock);
       return (svc, pieces, db);
+    }
+    // N5: the pieces read of the service itself (the card-money check) cannot be answered
+    public bool PiecesLoadFails { get; set; }
+    private sealed class FailingPiecesRepo : IWithdrawalPiecesRepository
+    {
+      public Task<Result<PiecesSnapshot?>> Load(string userId, CancellationToken ct = default) =>
+        Task.FromResult<Result<PiecesSnapshot?>>(new InvalidOperationException("pieces unreadable"));
     }
     public bool Verified { get; set; } = true;
     // null = the system clock; a test moves time forward with Later(...) (a stuck part is only offered a day after it was sent)

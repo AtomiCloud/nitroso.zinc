@@ -196,7 +196,8 @@ public partial class WithdrawalLegService
     leg.ManualClaimed && leg.ManualClaimedBy != completerId && !isOwner
       ? Problem("manual_claim_held", 409,
         "This leg is claimed for manual resolution by another admin. Only that admin can mark it paid, or release the claim first.")
-      : leg.HandHeld && leg.HandHoldBy != completerId && !isOwner
+      // a HAND hold is never taken over, not even by an owner (a stale page would pay twice): the owner releases it first (audited)
+      : leg.HandHeld && leg.HandHoldBy != completerId
         ? Problem("hand_hold_held", 409, "Another admin holds this part to pay it by hand. Only that admin (or an owner) can release it first.")
         : null;
 
@@ -216,7 +217,9 @@ public partial class WithdrawalLegService
     var cashVia = HandPaidVia.Normalise(cashOut?.PaidVia);
     var note = cashOut?.Note?.Trim();
     // card money paid out as cash: a CARD part, or a PayNow part funded by card money (also one a card part was switched onto)
-    var cardCash = before.Rail == WithdrawalLegRail.Card || await CardMoneyOnPayNow(peek.Get(), before);
+    var cardCashRead = before.Rail == WithdrawalLegRail.Card ? (Result<bool>)true : await CardMoneyOnPayNow(peek.Get(), before);
+    if (cardCashRead.IsFailure()) return cardCashRead.FailureOrDefault();
+    var cardCash = cardCashRead.Get();
     if (cardCash)
     {
       if (CashOutRefusal(cashOut?.IsOwner == true, cashOut?.AcknowledgeCardCashOut == true, note) is { } notAllowed) return notAllowed;
@@ -238,7 +241,9 @@ public partial class WithdrawalLegService
       if (ClaimRequired(p, leg) && !leg.ManualClaimed) return ManualClaimRequired();
       if (ClaimHeldByAnother(leg, completerId, cashOut?.IsOwner == true) is { } held) return held;
       // decided again from fresh facts under the lock: a part that turned out to hold card money needs the owner after all
-      var cardCashNow = leg.Rail == WithdrawalLegRail.Card || await CardMoneyOnPayNow(w, leg);
+      var cardCashNowRead = leg.Rail == WithdrawalLegRail.Card ? (Result<bool>)true : await CardMoneyOnPayNow(w, leg);
+      if (cardCashNowRead.IsFailure()) return cardCashNowRead.FailureOrDefault();
+      var cardCashNow = cardCashNowRead.Get();
       if (cardCashNow && !cardCash)
       {
         if (CashOutRefusal(cashOut?.IsOwner == true, cashOut?.AcknowledgeCardCashOut == true, note) is { } lateRefusal) return lateRefusal;

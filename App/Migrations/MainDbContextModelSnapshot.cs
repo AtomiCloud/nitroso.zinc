@@ -1951,6 +1951,9 @@ namespace App.Migrations
                         .HasMaxLength(256)
                         .HasColumnType("character varying(256)");
 
+                    b.Property<bool?>("HandHoldCardMoney")
+                        .HasColumnType("boolean");
+
                     b.Property<string>("HandPaidVia")
                         .HasMaxLength(24)
                         .HasColumnType("character varying(24)");

@@ -66,8 +66,12 @@ public partial class WithdrawalLegService
     var early = StartRefusal(before, leg0, adminId, Now, isOwner);
     if (early != null) return early;
     // a PayNow part funded by card money is a cash-out of card money: decided HERE from fresh facts, owner only (never after the admin paid)
-    if (leg0!.Rail == WithdrawalLegRail.PayNow && !isOwner && await CardMoneyOnPayNow(peek.Get(), leg0))
-      return CardCashOutOwnerOnly();
+    if (leg0!.Rail == WithdrawalLegRail.PayNow && !isOwner)
+    {
+      var cardStart = await CardMoneyOnPayNow(peek.Get(), leg0);
+      if (cardStart.IsFailure()) return cardStart.FailureOrDefault();
+      if (cardStart.Get()) return CardCashOutOwnerOnly();
+    }
     // no money leaves a frozen wallet: say so BEFORE the admin pays (the submit checks again, but then the cash is gone)
     if (MoneyLeavesWallet(leg0!, intended) && await LossFrozen(peek.Get().Wallet.Id) is { } frozenEarly) return frozenEarly;
     var attempted = leg0!.Status != WithdrawalLegStatus.Pending;
@@ -91,7 +95,14 @@ public partial class WithdrawalLegService
       // re-decided under the lock where Approve's claim also decides: a part Approve claimed meanwhile is Processing
       // and a day has not passed, so it is refused here (hand_pay_too_early) without any gateway proof
       if (StartRefusal(p, leg, adminId, Now, isOwner) is { } refused) return refused;
-      if (leg!.Rail == WithdrawalLegRail.PayNow && !isOwner && await CardMoneyOnPayNow(w, leg)) return CardCashOutOwnerOnly();
+      bool? cardMoneyHeld = null;
+      if (leg!.Rail == WithdrawalLegRail.PayNow)
+      {
+        var cardLock = await CardMoneyOnPayNow(w, leg);
+        if (cardLock.IsFailure()) return cardLock.FailureOrDefault();
+        if (cardLock.Get() && !isOwner) return CardCashOutOwnerOnly();
+        cardMoneyHeld = cardLock.Get();
+      }
       // the leg is exactly the attempt the gateway read proved: a re-drive or a callback that moved it meanwhile makes that proof stale
       if (attempted && !SameHandAttempt(leg0, leg!))
         return Problem("leg_changed", 409, "This part changed while it was being checked. Reload and try again.");
@@ -111,7 +122,7 @@ public partial class WithdrawalLegService
         held = failed.Get();
       }
       var entry = LegEntry(w, leg!, AdminAuditTypes.WithdrawalLegHandPayStarted, "hand_pay_started");
-      return await Audited(await SaveAndRollup(w, Replace(p.Legs, held with { HandHoldBy = adminId, HandHoldAt = Now })), entry with
+      return await Audited(await SaveAndRollup(w, Replace(p.Legs, held with { HandHoldBy = adminId, HandHoldAt = Now, HandHoldCardMoney = cardMoneyHeld })), entry with
       {
         Beneficiaries = LegBeneficiary(p, leg!), Details = entry.Details.Append(new("legStatus", leg!.Status.ToString())).ToDictionary(x => x.Key, x => x.Value),
       });
@@ -157,8 +168,9 @@ public partial class WithdrawalLegService
     if (peek.IsFailure()) return peek.FailureOrDefault();
     var before = peek.Get().Principal;
     var leg0 = before.Legs.SingleOrDefault(l => l.Id == legId);
-    var cardCashEarly = leg0 != null && await CardMoneyOnPayNow(peek.Get(), leg0);
-    var early = SubmitRefusal(before, leg0, via, note, refundId, payment, adminId, cardCashEarly);
+    var cardCashEarlyRead = await CardMoneyForSubmit(peek.Get(), leg0);
+    if (cardCashEarlyRead.IsFailure()) return cardCashEarlyRead.FailureOrDefault();
+    var early = SubmitRefusal(before, leg0, via, note, refundId, payment, adminId, cardCashEarlyRead.Get());
     if (early != null) return early;
     var wid = before.Id;
 
@@ -178,7 +190,10 @@ public partial class WithdrawalLegService
       var w = read.Get(); var p = w.Principal;
       var leg = p.Legs.SingleOrDefault(l => l.Id == legId);
       // re-decided under the lock where Approve's claim also decides, card money from fresh facts again
-      var cardCash = leg != null && await CardMoneyOnPayNow(w, leg);
+      // the decision recorded at Start (N6); an older hold without one is decided fresh
+      var cardCashRead = await CardMoneyForSubmit(w, leg);
+      if (cardCashRead.IsFailure()) return cardCashRead.FailureOrDefault();
+      var cardCash = cardCashRead.Get();
       if (SubmitRefusal(p, leg, via, note, refundId, payment, adminId, cardCash) is { } refused) return refused;
       var attempted = leg.Attempt > 0 && leg.Status != WithdrawalLegStatus.Pending;
       var now = Now;
@@ -338,6 +353,12 @@ public partial class WithdrawalLegService
   {
     var peek = await PeekPieces(id);
     if (peek.IsFailure()) return peek.FailureOrDefault();
+    // an old success event is only believed after ONE fresh read (like #14), outside every lock: a reordered or redelivered
+    // event must not freeze a wallet while Airwallex still says FAILED. A gateway that cannot answer makes the event retry.
+    var read = await refundGateway.GetRefundStatus(refundId);
+    if (read.IsFailure()) return read.FailureOrDefault()!;
+    if (read.Get().Outcome != PayoutOutcome.Settled || !string.Equals(read.Get().ConfirmationNumber, refundId, StringComparison.Ordinal))
+      return StaleEvent<WithdrawalPrincipal>($"settled event for hand refund '{refundId}' but the gateway does not report it settled");
     return await AfterCommit(await Locked<WithdrawalPrincipal>(id, peek.Get().Wallet.UserId, async w =>
     {
       var p = w.Principal;
@@ -348,7 +369,10 @@ public partial class WithdrawalLegService
       var fragment = found.Get().FirstOrDefault(f => f.WithdrawalId == id && f.RequestId.StartsWith(HandFragmentPrefix, StringComparison.Ordinal));
       if (fragment == null) return StaleEvent<WithdrawalPrincipal>($"refund '{refundId}' is not a hand refund of withdrawal '{id}'");
       if (leg.LateSettledAt != null) return p;   // already recorded
-      var late = await RecordLateSettlement(w, leg, fragment, refundId, arn, Now, keepRefund: true);
+      // a reopened part that was not paid again yet is still Pending: the incident needs a Failed part (the database rule
+      // CK_WithdrawalLegs_LateSettlement allows only Completed / Failed / Returned / Cancelled). Resolving it completes it.
+      var target = leg.Status == WithdrawalLegStatus.Pending ? leg with { Status = WithdrawalLegStatus.Failed } : leg;
+      var late = await RecordLateSettlement(w, target, fragment, refundId, arn, Now, keepRefund: true);
       return late.IsFailure() ? late.FailureOrDefault() : late.Get().Principal;
     }));
   }
@@ -497,12 +521,23 @@ public partial class WithdrawalLegService
   // Is this PayNow part paid out of CARD money? Any slice from a card lot (as quoted, or as the lot is classified NOW): that
   // money could have gone back to its card, so paying it as cash is the owner's call (this is the rule of Approve's
   // PayNowFunding, made strict). Read fresh every time, never from a stored flag.
-  private async Task<bool> CardMoneyOnPayNow(Withdrawal w, WithdrawalLeg leg)
+  // N6: the submit uses the decision recorded in the hold at Start; an older hold without one is decided fresh.
+  private async Task<Result<bool>> CardMoneyForSubmit(Withdrawal w, WithdrawalLeg? leg)
+  {
+    if (leg == null) return false;
+    if (leg.HandHoldCardMoney is bool recorded) return recorded;
+    return await CardMoneyOnPayNow(w, leg);
+  }
+
+  // FAILS CLOSED: when the wallet's pieces cannot be read the answer is "try again", never "not card money" (a plain admin
+  // must not slip a cash-out of card money through a read error).
+  private async Task<Result<bool>> CardMoneyOnPayNow(Withdrawal w, WithdrawalLeg leg)
   {
     if (leg.Rail != WithdrawalLegRail.PayNow) return false;
     if (leg.Slices.Any(s => s.Source == LotSource.Card)) return true;
     var snapshot = await piecesRepo.Load(w.Wallet.UserId);
-    if (snapshot.IsFailure() || snapshot.Get() is not { } pieces) return false;
+    if (snapshot.IsFailure() || snapshot.Get() is not { } pieces)
+      return Problem("card_money_unverified", 409, "zinc could not check whether this part is funded by card money. Nothing was changed. Try again.");
     var lots = pieces.Lots.ToDictionary(l => l.Id);
     return leg.Slices.Any(s => lots.TryGetValue(s.LotId, out var lot) && lot.Source == LotSource.Card);
   }

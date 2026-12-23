@@ -3179,6 +3179,27 @@ public class WithdrawalPayByHandLiveTests(WalletPiecesLivePostgres postgres)
     current.ToRes(includePayoutDiagnostics: true).UnknownRefundRequestKey.Should().Be(fragment.RequestId, "the normal owner finance UI needs the exact request key to perform its audited override");
     (await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", Checked, true, fragment.RequestId))).IsSuccess().Should().BeTrue();
   }
+
+  // round 8: montana's resilience probe, verbatim
+  [LocalPostgresFact]
+  public async Task Rr7Independent_B1_exact_settlement_evidence_survives_a_transient_listing_failure()
+  {
+    var (rig, p, card, fund, fragment, original) = await UnboundOriginalHold();
+    ListsAtAirwallex(rig, fragment, original, PayoutOutcome.Settled);
+    rig.Gateway.RefundStatuses[original] = Refund(original, fund.Intent, card.Net);
+    var firstListing = rig.Gateway.ListRefundsAnswer!;
+    var reads = 0;
+    rig.Gateway.ListRefundsAnswer = intent => Interlocked.Increment(ref reads) == 1
+      ? firstListing(intent)
+      : Task.FromResult<Result<List<GatewayRefund>>>(new HttpRequestException("transient listing unavailable"));
+
+    var result = await Submit(rig, p.Id, card.Id, Pay("card_manual_refund", refund: "rfd_resilience_receipt"));
+    Code(result).Should().Be("airwallex_already_paid");
+    var held = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id);
+    held.HandHeld.Should().BeTrue();
+    var frozen = await WalletFrozen(rig);
+    (held.LateSettlementOpen, frozen).Should().Be((true, true), "a fresh exact settled result remains valid when the redundant listing call is unavailable");
+  }
   // and a tick reads its fresh status by id, with NO webhook. Settled = incident re-opened + one audit; failed = recorded + the one new audit row.
   [LocalPostgresFact]
   public async Task Rr5Independent_Submit_requires_current_definitive_transfer_outcome()

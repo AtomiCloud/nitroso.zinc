@@ -947,7 +947,8 @@ public partial class WithdrawalLegService
   // EVIDENCE refusal: the hold is kept (the admin may already have paid cash) and the part is never recorded as paid.
   private async Task<Exception?> ProveOriginalAttemptDead(Guid id, string userId, WithdrawalLeg leg)
   {
-    var read = await ReadLegGateway(leg);
+    var evidence = new HandReadEvidence();
+    var read = await ReadLegGateway(leg, evidence);
     if (read.IsFailure()) return read.FailureOrDefault();
     switch (read.Get())
     {
@@ -970,17 +971,19 @@ public partial class WithdrawalLegService
         {
           // round 7 (B1'): an UNBOUND original refund found SETTLED by the exact request listing is bound and parked exactly like the bound case
           var refundId = leg.Refund?.AirwallexRefundId ?? leg.Payout?.ConfirmationNumber;
-          if (refundId == null && leg.Refund is { } unbound)
+          if (refundId == null && leg.Refund is { } unbound && evidence.Listed is { Outcome: PayoutOutcome.Settled } listedSettled)
           {
-            var listed = await refundGateway.ListRefundsByPaymentIntent(unbound.PaymentIntentId);
-            var matches = listed.IsSuccess() ? listed.Get().Where(r => string.Equals(r.RequestId, unbound.RequestId, StringComparison.Ordinal)).ToArray() : [];
-            if (matches.Length == 1 && matches[0].Outcome == PayoutOutcome.Settled && !string.IsNullOrWhiteSpace(matches[0].Id)
-              && matches[0].PaymentIntentId == unbound.PaymentIntentId && matches[0].Amount == unbound.Amount)
+            // the evidence of the FIRST read (exact request key, same intent, same amount, real id): no second listing. Bound only while the fragment is still
+            // this one and still unbound; the guarded observe below re-checks the attempt and re-reads the refund by its id.
+            var current = await refunds.GetByRequestId(unbound.RequestId);
+            if (current.IsFailure()) return current.FailureOrDefault();
+            if (current.Get() is { } now && now.Id == unbound.Id && string.IsNullOrWhiteSpace(now.AirwallexRefundId))
             {
-              var bound = await refunds.Update(unbound.Id, null, matches[0].Id, null, matches[0].AcquirerReferenceNumber);
+              var bound = await refunds.Update(unbound.Id, null, listedSettled.Id, null, listedSettled.AcquirerReferenceNumber);
               if (bound.IsFailure()) return bound.FailureOrDefault();
-              refundId = matches[0].Id;
             }
+            if (current.Get() is { } still && still.Id == unbound.Id && (string.IsNullOrWhiteSpace(still.AirwallexRefundId) || still.AirwallexRefundId == listedSettled.Id))
+              refundId = listedSettled.Id;
           }
           if (refundId != null)
           {
@@ -1001,9 +1004,13 @@ public partial class WithdrawalLegService
 
   private enum HandGatewayState { NotPaid, Paid, InFlight, Unknown }
 
+  // Round 8: the exact, validated listing result of an UNBOUND original refund (id, intent, amount and outcome already checked), carried out of the first read
+  // so the bind + the guarded observe use THAT evidence and never need a second listing (which may be briefly unavailable).
+  private sealed class HandReadEvidence { public GatewayRefund? Listed { get; set; } }
+
   // ONE gateway read of a Processing leg's own transfer / refund. NotPaid = FAILED / CANCELLED, or nothing was ever
   // sent (no dispatch recorded, nothing at the gateway).
-  private async Task<Result<HandGatewayState>> ReadLegGateway(WithdrawalLeg leg)
+  private async Task<Result<HandGatewayState>> ReadLegGateway(WithdrawalLeg leg, HandReadEvidence? evidence = null)
   {
     var neverSent = leg.DispatchStartedAt == null;
     Exception Unreadable() => Problem("leg_unverified", 502, "Airwallex could not be read right now. Try again.");
@@ -1046,6 +1053,7 @@ public partial class WithdrawalLegService
     // round 7 (B1''): the same exact identity rule as ProveFailure: the listed refund must carry a real id and be on THIS payment intent for exactly the fragment's amount,
     // whatever its outcome. A mismatch proves nothing: unverified, and it never authorises a receipt.
     if (string.IsNullOrWhiteSpace(matches[0].Id) || matches[0].PaymentIntentId != fragment.PaymentIntentId || matches[0].Amount != fragment.Amount) return HandGatewayState.Unknown;
+    if (evidence != null) evidence.Listed = matches[0];
     return matches[0].Outcome switch
     {
       PayoutOutcome.Settled => HandGatewayState.Paid,

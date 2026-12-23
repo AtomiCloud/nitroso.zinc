@@ -32,7 +32,7 @@ public class LegacyPayoutProofTests
     new() { Id = id, RequestId = requestId, Outcome = outcome, GatewayStatus = outcome.ToString().ToUpperInvariant() };
 
   private static Dictionary<string, IReadOnlyList<GatewayPayout>?> AllEmpty(IReadOnlyList<string> ids) =>
-    ids.ToDictionary(x => x, _ => (IReadOnlyList<GatewayPayout>?)Array.Empty<GatewayPayout>());
+    ids.ToDictionary(x => x, _ => (IReadOnlyList<GatewayPayout>?)[]);
 
   private static readonly (bool, bool, GatewayPayout?) NotAsked = (false, false, null);
 

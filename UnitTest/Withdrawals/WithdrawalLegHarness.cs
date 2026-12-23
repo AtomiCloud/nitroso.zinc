@@ -123,7 +123,7 @@ internal sealed class LegGateway : IRefundGateway, IPayoutGateway, IWithdrawalSt
     lock (ListedRequestIds) ListedRequestIds.Add(requestId);
     if (ListPayoutsAnswer != null) return ListPayoutsAnswer(requestId);
     return Task.FromResult<Result<IReadOnlyList<GatewayPayout>>>(
-      Transfers.TryGetValue(requestId, out var held) ? held.ToArray() : Array.Empty<GatewayPayout>());
+      Transfers.TryGetValue(requestId, out var held) ? held.ToArray() : []);
   }
 
   public Task<Result<GatewayPayout?>> GetPayoutByTransferId(string transferId)

@@ -845,12 +845,12 @@ public class WithdrawalReceiptPdfTests
   public async Task The_customer_lookup_is_scoped_to_their_own_user_id_and_staff_lookup_is_not()
   {
     var w = PiecesMixed();
-    var repoFor = (string sub, string role) =>
+    (WithdrawalController c, Repo repo) repoFor(string sub, string role)
     {
       var repo = new Repo(w);
       var (c, _) = Controller(w, sub, role);
       return (c, repo);
-    };
+    }
     var (cust, custRepo) = repoFor("user-1", "customer");
     await cust.Receipt(Id, new WithdrawalReceiptService(custRepo, new FakeCards(), new WithdrawalReceiptPdf(), new Opts(new WithdrawalOption()), NullLogger<WithdrawalReceiptService>.Instance));
     custRepo.Asked.Should().Equal("user-1");

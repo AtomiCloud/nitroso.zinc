@@ -161,7 +161,7 @@ public class CardRefundCompletionEmailTests
   [Fact]
   public async Task The_email_says_the_arn_comes_later_only_when_a_settled_refund_still_has_none()
   {
-    var file = () => Task.FromResult<Result<WithdrawalReceiptFile>>(new WithdrawalReceiptFile(ReceiptBytes, ReceiptName));
+    static Task<Result<WithdrawalReceiptFile>> file() => Task.FromResult<Result<WithdrawalReceiptFile>>(new WithdrawalReceiptFile(ReceiptBytes, ReceiptName));
     // no ARN after the 24 h (sent without it): the PDF says pending, the email says it is added later
     var without = Harness(Completed(), TwoCards, new Receipts(file));
     await without.Effects.TryDeliver(Id);

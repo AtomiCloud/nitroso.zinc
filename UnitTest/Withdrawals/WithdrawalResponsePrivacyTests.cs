@@ -207,11 +207,15 @@ public class WithdrawalResponsePrivacyTests
     var controller = new WithdrawalController(
       service, new(), new(), new(), new(), new(), new(),
       new WithdrawalImageEnricher(new NoFilesStorage()), null!, null!,
-      new Snapshot<WithdrawalOption>(new()), new Auth(role));
-    controller.ControllerContext = new ControllerContext {
-      HttpContext = new DefaultHttpContext {
-        User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, UserId)], "test")),
-      },
+      new Snapshot<WithdrawalOption>(new()), new Auth(role))
+    {
+      ControllerContext = new ControllerContext
+      {
+        HttpContext = new DefaultHttpContext
+        {
+          User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, UserId)], "test")),
+        },
+      }
     };
 
     var body = action switch {
@@ -283,11 +287,15 @@ public class WithdrawalResponsePrivacyTests
     var controller = new WithdrawalController(
       service, new(), new(), new(), new(), new(), new(),
       new WithdrawalImageEnricher(new NoFilesStorage()), null!, null!,
-      new Snapshot<WithdrawalOption>(new()), new Auth("customer"));
-    controller.ControllerContext = new ControllerContext {
-      HttpContext = new DefaultHttpContext {
-        User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, UserId)], "test")),
-      },
+      new Snapshot<WithdrawalOption>(new()), new Auth("customer"))
+    {
+      ControllerContext = new ControllerContext
+      {
+        HttpContext = new DefaultHttpContext
+        {
+          User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, UserId)], "test")),
+        },
+      }
     };
 
     var response = await controller.Create(UserId, new(100, "91234567", "PayNow"));
@@ -315,11 +323,15 @@ public class WithdrawalResponsePrivacyTests
     var controller = new WithdrawalController(
       service, new(), new(), new(), new(), new(), new(),
       new WithdrawalImageEnricher(new NoFilesStorage()), null!, null!,
-      new Snapshot<WithdrawalOption>(new()), new Auth(role));
-    controller.ControllerContext = new ControllerContext {
-      HttpContext = new DefaultHttpContext {
-        User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, UserId)], "test")),
-      },
+      new Snapshot<WithdrawalOption>(new()), new Auth(role))
+    {
+      ControllerContext = new ControllerContext
+      {
+        HttpContext = new DefaultHttpContext
+        {
+          User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, UserId)], "test")),
+        },
+      }
     };
 
     var response = await controller.Approve(proxy.Withdrawal.Principal.Id);

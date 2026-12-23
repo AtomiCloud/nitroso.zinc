@@ -366,7 +366,7 @@ public class PaymentMethodBackfillRepositoryTests
       await using var c = PaymentRepositoryRaceTests.Ctx(o);
       var repo = Repo(c);
       var wallets = (await repo.WalletIdsWithMethodCandidates(null, 10)).Get();
-      var walletOf = async (Guid id) =>
+      async Task<Guid> walletOf(Guid id) =>
         await c.Payments.AsNoTracking().Where(x => x.Id == id).Select(x => x.WalletId).SingleAsync();
       wallets.Should().ContainSingle().Which.Should().Be(await walletOf(candidate));
       (await repo.WalletIdsWithMethodCandidates(wallets[0], 10)).Get().Should().BeEmpty("strictly after the cursor");

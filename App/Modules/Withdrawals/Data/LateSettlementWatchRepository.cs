@@ -66,7 +66,9 @@ public class LateSettlementWatchRepository(MainDbContext db, ILogger<LateSettlem
   // listed (UNKNOWN), or found and BOUND but still in flight. Resolved or not (an owner override keeps it watched): until it is Settled or Failed.
   // Ordered in SQL by last look (never looked at first), then id, BEFORE the cap: even a capped group reaches all of its ids.
   public async Task<List<(Guid Id, DateTime At)>> RetainedLiveOpen() => (await db.WithdrawalLegs.AsNoTracking()
-    .Where(l => l.Rail == 0 && l.LateSettledAt != null && l.Refund != null && l.Refund.Status == (byte)RefundFragmentStatus.Created
+    .Where(l => l.Rail == 0 && l.LateSettledAt != null && l.Refund != null
+      && (l.Refund.Status == (byte)RefundFragmentStatus.Created
+        || l.Refund.Status == (byte)RefundFragmentStatus.Failed && l.LateSettledAt >= DateTime.UtcNow - WithdrawalLegService.LateWatchWindow)
       && !l.Refund.RequestId.StartsWith(WithdrawalLegService.HandFragmentPrefix))
     .GroupBy(l => new { l.WithdrawalId, Stamp = l.Withdrawal.LateWatchCheckedAt })
     .Select(g => new { Id = g.Key.WithdrawalId, g.Key.Stamp, At = g.Max(x => x.LateSettledAt) })

@@ -805,7 +805,7 @@ public partial class WithdrawalLegService
     {
       var flagged = await withdrawals.Get(id, null);
       if (flagged.IsFailure()) return flagged.FailureOrDefault()!;
-      if (flagged.Get()?.Principal.Legs.SingleOrDefault(l => l.LegNo == legNo) is { LateSettledAt: not null, Status: WithdrawalLegStatus.Failed, Refund.Status: RefundFragmentStatus.Created or RefundFragmentStatus.Failed } live
+      if (flagged.Get()?.Principal.Legs.SingleOrDefault(l => l.LegNo == legNo) is { LateSettledAt: not null, Status: WithdrawalLegStatus.Failed or WithdrawalLegStatus.Completed, Refund.Status: RefundFragmentStatus.Created or RefundFragmentStatus.Failed } live
         && live.Attempt == attempt)
       {
         var seenNow = await refundGateway.GetRefundStatus(refundId);
@@ -914,7 +914,7 @@ public partial class WithdrawalLegService
     var handWatch = w0.Principal.Flow == WithdrawalFlow.Pieces && w0.Principal.Legs.Any(l => l.Rail == WithdrawalLegRail.Card);
     // round 3 (A) + round 4 (3): a retained live refund of a late-flagged part that is not final (UNKNOWN: no gateway id and none listed; or BOUND and
     // still in flight) is read fresh on every run, resolved or not, until it is Settled or Failed
-    var unknownRetained = w0.Principal.Legs.Where(IsOpenRetainedLive).OrderBy(l => l.LegNo).ToArray();
+    var unknownRetained = w0.Principal.Legs.Where(l => IsOpenRetainedLive(l, Now)).OrderBy(l => l.LegNo).ToArray();
     if (ended && watched.Length == 0 && unknownRetained.Length == 0 && !(handWatch && await HasWatchedHandRefund(id, w0.Principal))) return w0.Principal;
     Result<WithdrawalPrincipal> last = w0.Principal;
 
@@ -1045,9 +1045,12 @@ public partial class WithdrawalLegService
   private static bool IsUnknownRetained(WithdrawalLeg l) => l.UnknownRefundRequestKey != null;
 
   // a retained LIVE card refund of a late-flagged part that has not reached a final state (Created, with or without a gateway id)
-  private static bool IsOpenRetainedLive(WithdrawalLeg l) =>
+  // Round 6 (B2/B3): a retained refund recorded FAILED stays looked at for LateWatchWindow after the flag (an authoritative SETTLED later re-opens the
+  // incident, resolved or not; one recorded Failed with no gateway id gets the exact-request recovery), by refund identity, never by the leg's status.
+  private static bool IsOpenRetainedLive(WithdrawalLeg l, DateTime now) =>
     l.Rail == WithdrawalLegRail.Card && l.LateSettledAt != null && l.Attempt > 0
-    && l.Refund is { Status: RefundFragmentStatus.Created } f && !f.RequestId.StartsWith(HandFragmentPrefix, StringComparison.Ordinal);
+    && l.Refund is { } f && !f.RequestId.StartsWith(HandFragmentPrefix, StringComparison.Ordinal)
+    && (f.Status == RefundFragmentStatus.Created || f.Status == RefundFragmentStatus.Failed && now - l.LateSettledAt.Value <= LateWatchWindow);
 
   private async Task<Result<WithdrawalPrincipal>> ReconcileCard(Guid id, string userId, WithdrawalLeg leg, bool processing, bool failed, bool countInconclusive)
   {
@@ -1243,7 +1246,8 @@ public partial class WithdrawalLegService
       return StaleEvent<(WithdrawalPrincipal, Exception?)>("A gateway event cannot change a manually completed leg.");
     var now = Now;
     // the LIVE refund of a part flagged late (re-claimed after its hand refund failed): its outcome is recorded, never dropped
-    if (leg.LateSettledAt != null && leg.Status == WithdrawalLegStatus.Failed
+    // round 6 (B2): by REFUND IDENTITY, whether the incident is still open or an owner / finance already resolved it (the part then ends Completed)
+    if (leg.LateSettledAt != null && leg.Status is WithdrawalLegStatus.Failed or WithdrawalLegStatus.Completed
       && (fragment.Status == RefundFragmentStatus.Created || fragment.Status == RefundFragmentStatus.Failed && outcome == PayoutOutcome.Settled)
       && outcome is PayoutOutcome.Settled or PayoutOutcome.Failed)
     {

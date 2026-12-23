@@ -333,16 +333,14 @@ public partial class WithdrawalLegService
     var early = SubmitRefusal(before, leg0, via, note, refundId, payment, adminId, cardCashEarlyRead.Get());
     if (early != null) return early;
     var wid = before.Id;
-    if (leg0!.Rail == WithdrawalLegRail.PayNow && leg0.Status == WithdrawalLegStatus.Failed && leg0.Attempt > 0)
+    // round 6 (B1): a part that was ATTEMPTED (a PayNow transfer or a card refund was asked for) is only recorded as paid by hand while a FRESH read of
+    // Airwallex still proves the ORIGINAL attempt is dead (failed, or never sent). In flight, unknown or unreadable keeps the hold and refuses; a SETTLED
+    // one is parked for finance. Outside every lock; the same attempt is re-checked under the lock below.
+    var attempted0 = leg0!.Attempt > 0 && leg0.Status != WithdrawalLegStatus.Pending;
+    if (attempted0)
     {
-      var late = await payoutGateway.GetPayoutStatus(leg0.GetRequestId(), leg0.Payout?.ConfirmationNumber);
-      if (late.IsFailure()) return Problem("leg_unverified", 502, "Airwallex could not be read right now. Try again.");
-      if (late.Get() is { Outcome: PayoutOutcome.Settled, ConfirmationNumber: { } paidId } && (leg0.Payout?.ConfirmationNumber ?? paidId) == paidId)
-      {
-        var parkedNow = await Revive(id, peek.Get().Wallet.UserId, leg0, PayoutOutcome.Settled, late.Get().GatewayStatus, null, null, paidId);
-        if (parkedNow.IsFailure()) return parkedNow.FailureOrDefault();
-        return Problem("airwallex_already_paid", 409, "Airwallex already paid this part.");
-      }
+      var original = await ProveOriginalAttemptDead(id, peek.Get().Wallet.UserId, leg0);
+      if (original != null) return original;
     }
 
     // round 4 (7): card money paid out as cash needs FRESH backing again before the receipt is accepted (outside every lock; unreadable = refused)
@@ -375,6 +373,8 @@ public partial class WithdrawalLegService
       var cardCash = cardCashRead.Get();
       if (SubmitRefusal(p, leg, via, note, refundId, payment, adminId, cardCash) is { } refused) return refused;
       if (IsCardCashOut(leg, via, cardCash) && await BackingStillHolds(w, backing) is { } evidenceMoved) return evidenceMoved;
+      // round 6 (B1): the attempt proven dead above is still exactly the one under this lock
+      if (attempted0 && !SameHandAttempt(leg0!, leg)) return Problem("leg_changed", 409, "This part changed while it was being checked. Reload and try again.");
       var attempted = leg.Attempt > 0 && leg.Status != WithdrawalLegStatus.Pending;
       var now = Now;
       // a card attempt's own fragment that is still open (the gateway proved it failed): close it, whatever the way
@@ -548,7 +548,26 @@ public partial class WithdrawalLegService
       if (found.IsFailure()) return found.FailureOrDefault();
       var fragment = found.Get().FirstOrDefault(f => f.WithdrawalId == id && f.RequestId.StartsWith(HandFragmentPrefix, StringComparison.Ordinal));
       if (fragment == null) return StaleEvent<WithdrawalPrincipal>($"refund '{refundId}' is not a hand refund of withdrawal '{id}'");
-      if (leg.LateSettledAt != null) return p;   // already recorded
+      if (leg.LateSettledAt != null)
+      {
+        // round 6 (B2): an older flag is only "recorded" for ITS OWN refund. A DIFFERENT hand refund of the part that settles later is a second payment:
+        // stored by its identity, audited once, and a resolved incident is re-opened (the wallet freezes again). No money moves.
+        if (leg.Payout?.ConfirmationNumber == refundId || fragment.Status == RefundFragmentStatus.Settled) return p;
+        var second = await refunds.Update(fragment.Id, RefundFragmentStatus.Settled, refundId, Now, arn);
+        if (second.IsFailure()) return second.FailureOrDefault();
+        var resolvedBefore = leg.LateResolvedAt != null;
+        var legsNow = resolvedBefore ? Replace(p.Legs, leg with { LateResolvedAt = null, LateResolvedBy = null, LateResolutionNote = null }) : p.Legs;
+        var savedSecond = !resolvedBefore ? new Result<WithdrawalPrincipal>(p)
+          : p.Complete == null ? await SaveAndRollup(w, legsNow)
+          : await legsRepo.Save(p with { Legs = legsNow, Status = new WithdrawalStatus { Status = WithdrawStatus.RequireManualIntervention }, ManualReason = "late_settlement_after_return" });
+        if (savedSecond.IsFailure()) return savedSecond.FailureOrDefault();
+        var secondEntry = LegEntry(w, leg, AdminAuditTypes.WithdrawalLegBothRefundsSettled, "both_refunds_settled");
+        var secondDetails = secondEntry.Details.ToDictionary(x => x.Key, x => x.Value);
+        secondDetails["handRefundId"] = leg.Payout?.ConfirmationNumber; secondDetails["secondHandRefundId"] = refundId;
+        secondDetails["handRefundOutcome"] = "settled"; secondDetails["secondHandRefundOutcome"] = "settled";
+        if (resolvedBefore) secondDetails["incidentReopened"] = "true";
+        return await Audited(savedSecond.Get(), secondEntry with { Details = secondDetails });
+      }
       // a reopened part that was not paid again yet is still Pending: the incident needs a Failed part (the database rule
       // CK_WithdrawalLegs_LateSettlement allows only Completed / Failed / Returned / Cancelled). Resolving it completes it.
       // (a part Approve re-claimed meanwhile is Processing: the same rule, the database allows no late settlement on it)
@@ -916,6 +935,45 @@ public partial class WithdrawalLegService
       HandGatewayState.InFlight => Problem("airwallex_in_flight", 409, "This part is still moving at Airwallex. Cancel it in the Airwallex dashboard first, then try again."),
       _ => Problem("airwallex_unconfirmed", 409, "Airwallex could not confirm that this part was not paid. Check the Airwallex dashboard first."),
     };
+  }
+
+  // Round 6 (B1): the Submit-time proof that the ORIGINAL attempt of an attempted part is dead. Null = proven (failed, or never sent). Anything else is an
+  // EVIDENCE refusal: the hold is kept (the admin may already have paid cash) and the part is never recorded as paid.
+  private async Task<Exception?> ProveOriginalAttemptDead(Guid id, string userId, WithdrawalLeg leg)
+  {
+    var read = await ReadLegGateway(leg);
+    if (read.IsFailure()) return read.FailureOrDefault();
+    switch (read.Get())
+    {
+      case HandGatewayState.NotPaid: return null;
+      case HandGatewayState.InFlight:
+        return Problem("airwallex_in_flight", 409, "This part is still moving at Airwallex, so it may still be paid. Nothing was recorded.");
+      case HandGatewayState.Paid:
+      {
+        // authoritative SETTLED: park it for finance (the late-settlement incident freezes the wallet), the hold stays
+        if (leg.Rail == WithdrawalLegRail.PayNow)
+        {
+          var seen = await payoutGateway.GetPayoutStatus(leg.GetRequestId(), leg.Payout?.ConfirmationNumber);
+          if (seen.IsSuccess() && seen.Get() is { Outcome: PayoutOutcome.Settled, ConfirmationNumber: { } paidId } && (leg.Payout?.ConfirmationNumber ?? paidId) == paidId)
+          {
+            var parked = await Revive(id, userId, leg, PayoutOutcome.Settled, seen.Get().GatewayStatus, null, null, paidId);
+            if (parked.IsFailure()) return parked.FailureOrDefault();
+          }
+        }
+        else if ((leg.Refund?.AirwallexRefundId ?? leg.Payout?.ConfirmationNumber) is { } refundId)
+        {
+          var parked = await ObserveRefund(id, leg.LegNo, leg.Attempt, refundId, PayoutOutcome.Settled, "SETTLED");
+          if (parked.IsFailure() && parked.FailureOrDefault() is not StalePayoutEventException) return parked.FailureOrDefault();
+        }
+        return Problem("airwallex_already_paid", 409, "Airwallex already paid this part. Nothing was recorded.");
+      }
+      default:
+      {
+        // not provable by the plain read (for example a refused create): the existing proof of a definitive failure decides
+        var proven = await ProveFailure(leg);
+        return proven.IsSuccess() ? null : Problem("leg_unverified", 502, "Airwallex could not confirm that the original attempt of this part failed. Nothing was recorded.");
+      }
+    }
   }
 
   private enum HandGatewayState { NotPaid, Paid, InFlight, Unknown }

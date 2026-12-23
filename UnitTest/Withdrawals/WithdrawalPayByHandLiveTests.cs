@@ -2905,7 +2905,137 @@ public class WithdrawalPayByHandLiveTests(WalletPiecesLivePostgres postgres)
   }
 
   // round 4 (3): a refund FOUND by its request key and BOUND, but still in flight, on a part an owner already resolved: the watch keeps it listed
+
+  // round 6 (B1) twin: a CARD attempt. The original refund was proven failed at Start; at the submit Airwallex says it is moving again (or paid): nothing is recorded, the hold stays
+  [LocalPostgresFact]
+  public async Task Rr6_B1_a_card_attempt_whose_original_refund_is_no_longer_proven_failed_keeps_the_hold_at_the_submit()
+  {
+    var (rig, p, card, _, fund) = await Mixed();
+    await rig.ApproveOk(p.Id);
+    await rig.FailCard(p.Id, card.LegNo);
+    var leg = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id); var original = LegGateway.RefundId(leg.GetRequestId());
+    rig.Gateway.RefundStatuses[original] = Refund(original, fund.Intent, card.Net, PayoutOutcome.Failed, "FAILED", null);
+    (await Start(rig, p.Id, card.Id)).IsSuccess().Should().BeTrue();
+    var books = await Ledger(rig.Wallet);
+    rig.Gateway.RefundStatuses["rfd_hand_b1"] = Refund("rfd_hand_b1", fund.Intent, card.Net);
+
+    rig.Gateway.RefundStatuses[original] = Refund(original, fund.Intent, card.Net, PayoutOutcome.InFlight, "ACCEPTED", null);
+    var inFlight = await Submit(rig, p.Id, card.Id, Pay("card_manual_refund", refund: "rfd_hand_b1"));
+    Code(inFlight).Should().Be("airwallex_in_flight");
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).HandHeld.Should().BeTrue();
+    (await Ledger(rig.Wallet)).Should().Be(books);
+
+    rig.Gateway.RefundStatuses[original] = Refund(original, fund.Intent, card.Net);
+    var paid = await Submit(rig, p.Id, card.Id, Pay("card_manual_refund", refund: "rfd_hand_b1"));
+    Code(paid).Should().Be("airwallex_already_paid");
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).HandHeld.Should().BeTrue("the hold stays while finance looks");
+    (await Ledger(rig.Wallet)).Should().Be(books);
+  }
+
+  // round 6 (B2) twin: an incident flagged by hand refund A and RESOLVED stays reopenable: a DIFFERENT hand refund B of the same part that settles later is a second
+  // payment (older flag is not "final" for another refund id): stored by identity, audited once, incident re-opened, wallet frozen
+  [LocalPostgresFact]
+  public async Task Rr6_B2_a_different_hand_refund_settling_after_the_incident_was_resolved_reopens_it_once()
+  {
+    var (rig, p, card, _, fund) = await Mixed();
+    var a = "rfd_a_" + Guid.NewGuid().ToString("N")[..8]; var b = "rfd_b_" + Guid.NewGuid().ToString("N")[..8];
+    await FailFirstHandRefund(rig, p, card, fund, a);
+    rig.Gateway.RefundStatuses[a] = Refund(a, fund.Intent, card.Net);
+    (await Webhook(rig, RefundEvent("refund.settled", a, fund.Intent!, "SETTLED", card.Net))).IsSuccess().Should().BeTrue();
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).LateSettlementOpen.Should().BeTrue();
+    (await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", "finance confirmed the first hand refund"))).IsSuccess().Should().BeTrue();
+    (await WalletFrozen(rig)).Should().BeFalse();
+
+    // a second hand refund of the same part, recorded failed before: it settles after all
+    var leg = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id); var slice = leg.Slices.Single();
+    var second = new WithdrawalRefundFragment
+    {
+      Id = Guid.NewGuid(), WithdrawalId = p.Id, PaymentId = slice.PaymentId!.Value, PaymentIntentId = slice.PaymentIntentId!, AirwallexRefundId = b,
+      RequestId = WithdrawalLegService.HandFragmentPrefix + card.Id.ToString("N") + "-1", Amount = card.Net, Status = RefundFragmentStatus.Failed, CreatedAt = DateTime.UtcNow, SettledAt = null, GatewayStatus = "FAILED",
+    };
+    await using (var db = pg.Context())
+      (await new WithdrawalRefundRepository(db, NullLogger<WithdrawalRefundRepository>.Instance).CreateMany([second])).IsSuccess().Should().BeTrue();
+    rig.Gateway.RefundStatuses[b] = Refund(b, fund.Intent, card.Net);
+    (await Webhook(rig, RefundEvent("refund.settled", b, fund.Intent!, "SETTLED", card.Net))).IsSuccess().Should().BeTrue();
+    (await Webhook(rig, RefundEvent("refund.settled", b, fund.Intent!, "SETTLED", card.Net))).IsSuccess().Should().BeTrue();   // a redelivery: still one audit
+
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).LateSettlementOpen.Should().BeTrue("a second payment re-opens the resolved incident");
+    (await WalletFrozen(rig)).Should().BeTrue();
+    var rows = await Audit(p.Id, AdminAuditTypes.WithdrawalLegBothRefundsSettled);
+    rows.Count(r => Details(r).GetValueOrDefault("secondHandRefundId") == b).Should().Be(1);
+  }
+
+  // round 6 (B1) fence: the attempt proven dead before the lock is exactly the one under it; a part that moved in between (a re-drive, a new attempt) is refused, the hold stays
+  [LocalPostgresFact]
+  public async Task Rr6_B1_an_attempt_that_moved_between_the_proof_and_the_lock_is_refused_and_keeps_the_hold()
+  {
+    var rig = await NewRig(); var n = await rig.PayNow(30); var p = await rig.Create((n, 30));
+    await rig.ApproveOk(p.Id); rig.Later(Day);
+    var leg = (await rig.Read(p.Id)).Legs.Single(); var transfer = LegGateway.TransferId(leg.GetRequestId());
+    rig.Gateway.PayoutStatuses[leg.GetRequestId()] = Payout(PayoutOutcome.Failed, transfer, "FAILED");
+    (await Start(rig, p.Id, leg.Id)).IsSuccess().Should().BeTrue();
+    var books = await Ledger(rig.Wallet);
+
+    var probe = rig.ProbeNextLegLock(pause: true);
+    var submit = Task.Run(() => Submit(rig, p.Id, leg.Id, Pay("paynow")));
+    await probe.Reached.Task;
+    await using (var db = pg.Context())
+      (await db.WithdrawalLegs.Where(l => l.Id == leg.Id).ExecuteUpdateAsync(s => s.SetProperty(l => l.Attempt, l => l.Attempt + 1))).Should().Be(1);
+    probe.Release();
+
+    Code(await submit).Should().Be("leg_changed");
+    (await rig.Read(p.Id)).Legs.Single().HandHeld.Should().BeTrue();
+    (await Ledger(rig.Wallet)).Should().Be(books);
+  }
   // and a tick reads its fresh status by id, with NO webhook. Settled = incident re-opened + one audit; failed = recorded + the one new audit row.
+  [LocalPostgresFact]
+  public async Task Rr5Independent_Submit_requires_current_definitive_transfer_outcome()
+  {
+    var rig = await NewRig(); var n = await rig.PayNow(30); var p = await rig.Create((n, 30));
+    await rig.ApproveOk(p.Id); rig.Later(Day);
+    var leg = (await rig.Read(p.Id)).Legs.Single(); var transfer = LegGateway.TransferId(leg.GetRequestId());
+    rig.Gateway.PayoutStatuses[leg.GetRequestId()] = Payout(PayoutOutcome.Failed, transfer, "FAILED");
+    (await Start(rig, p.Id, leg.Id)).IsSuccess().Should().BeTrue();
+    var books = await Ledger(rig.Wallet);
+    rig.Gateway.PayoutStatuses[leg.GetRequestId()] = Payout(PayoutOutcome.InFlight, transfer, "PROCESSING");
+    var response = await Submit(rig, p.Id, leg.Id, Pay("paynow"));
+    response.IsFailure().Should().BeTrue("receipt recording must preserve a hold when the gateway can no longer prove the old transfer failed");
+    (await rig.Read(p.Id)).Legs.Single().HandHeld.Should().BeTrue();
+    (await Ledger(rig.Wallet)).Should().Be(books);
+  }
+
+  [LocalPostgresFact]
+  public async Task Rr5Independent_Resolved_incident_reopens_if_retained_failure_later_settles()
+  {
+    var (rig, p, card, fragment, live) = await BoundInFlightAfterOverride();
+    rig.Gateway.RefundStatuses[live] = Refund(live, fragment.PaymentIntentId, card.Net, PayoutOutcome.Failed, "FAILED", null);
+    (await rig.WatchTick()).Should().BeTrue();
+    var failed = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id);
+    (failed.Refund!.Status, failed.LateSettlementOpen).Should().Be((RefundFragmentStatus.Failed, false));
+    rig.Gateway.RefundStatuses[live] = Refund(live, fragment.PaymentIntentId, card.Net);
+    await rig.Run(s => s.ObserveRefund(p.Id, card.LegNo, failed.Attempt, live, PayoutOutcome.Settled, "SETTLED"));
+    var after = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id);
+    (after.Refund!.Status, after.LateSettlementOpen).Should().Be((RefundFragmentStatus.Settled, true), "new authoritative evidence must reopen finance review");
+    (await WalletFrozen(rig)).Should().BeTrue();
+  }
+
+  [LocalPostgresFact]
+  public async Task Rr5Independent_Failed_retained_refund_without_id_has_finance_exit()
+  {
+    var (rig, p, card, _, _, live) = await ReclaimedWithLiveRefund();
+    await ForgetLiveRefundId(p.Id, card.Id, old: true);
+    var fragment = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).Refund!;
+    await using (var db = pg.Context())
+      await db.WithdrawalRefunds.Where(r => r.Id == fragment.Id).ExecuteUpdateAsync(x => x.SetProperty(r => r.Status, (byte)RefundFragmentStatus.Failed));
+    ListsAtAirwallex(rig, fragment, live, PayoutOutcome.Failed);
+    rig.Gateway.RefundStatuses[live] = Refund(live, fragment.PaymentIntentId, card.Net, PayoutOutcome.Failed, "FAILED", null);
+    var result = await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", "finance confirmed retained failed refund"));
+    result.IsSuccess().Should().BeTrue(result.FailureOrDefault()?.Message);
+    (await WalletFrozen(rig)).Should().BeFalse();
+  }
+
+  // round 4 (3): a refund FOUND by its request key and BOUND, but still in flight, on a part an owner already resolved:
+  // and a tick reads its fresh status by id, with NO webhook. Settled = incident re-opened + one audit; failed = record
   private async Task<(Rig Rig, WithdrawalPrincipal P, WithdrawalLeg Card, WithdrawalRefundFragment Fragment, string Live)> BoundInFlightAfterOverride()
   {
     var (rig, p, card, fragment, live) = await UnknownLiveRefund();
@@ -2949,7 +3079,11 @@ public class WithdrawalPayByHandLiveTests(WalletPiecesLivePostgres postgres)
     leg.LateSettlementOpen.Should().BeFalse();
     (await Audit(p.Id, AdminAuditTypes.WithdrawalLegBothRefundsSettled)).Should().BeEmpty();
     (await Audit(p.Id, AdminAuditTypes.WithdrawalLegRefundFoundAfterOverride)).Should().HaveCount(1, "one row, however many ticks");
-    (await WatchList()).Should().NotContain(p.Id, "a final refund leaves the watch");
+    // round 6 (B2): a FAILED retained refund stays watched for the window after the flag (a later SETTLED re-opens the incident); past it, it leaves
+    (await WatchList()).Should().Contain(p.Id, "a failed retained refund stays watched for the 14 days after the flag");
+    await using (var db = pg.Context())
+      await db.WithdrawalLegs.Where(l => l.Id == card.Id).ExecuteUpdateAsync(x => x.SetProperty(l => l.LateSettledAt, DateTime.UtcNow - WithdrawalLegService.LateWatchWindow - TimeSpan.FromDays(1)));
+    (await WatchList()).Should().NotContain(p.Id, "past the window a final refund leaves the watch");
   }
 
   // round 4 (4a): the money-critical group is ordered by last look IN SQL before its cap: a capped group still reaches every id

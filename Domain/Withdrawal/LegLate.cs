@@ -64,8 +64,20 @@ public partial class WithdrawalLegService
     if (updated.IsFailure()) return updated.FailureOrDefault();
     var fresh = updated.Get() ?? fragment with { Status = settled ? RefundFragmentStatus.Settled : RefundFragmentStatus.Failed, AirwallexRefundId = refundId };
     var handRefundId = leg.Payout?.ConfirmationNumber;
+    // round 6 (B2): the incident was RESOLVED already (an owner override, or finance): a later FAILED is audited once on its own row; a later SETTLED re-opens it
+    var resolved = leg.LateResolvedAt != null;
+    if (resolved && !settled)
+    {
+      var failedEntry = LegEntry(w, leg, AdminAuditTypes.WithdrawalLegRefundFoundAfterOverride, "refund_found_after_override");
+      var failedDetails = failedEntry.Details.ToDictionary(x => x.Key, x => x.Value);
+      failedDetails["liveRefundId"] = refundId; failedDetails["liveRefundOutcome"] = "failed"; failedDetails["requestKey"] = fragment.RequestId;
+      failedDetails["afterResolve"] = "true"; failedDetails["partId"] = leg.Id.ToString();
+      return await Audited(p, failedEntry with { Details = failedDetails });
+    }
     var next = leg with
     {
+      LateResolvedAt = resolved && settled ? null : leg.LateResolvedAt, LateResolvedBy = resolved && settled ? null : leg.LateResolvedBy,
+      LateResolutionNote = resolved && settled ? null : leg.LateResolutionNote,
       Refund = fresh,
       Payout = (leg.Payout ?? NewPayout(leg, leg.Attempt, now)) with { ConfirmationNumber = handRefundId ?? refundId, GatewayStatus = settled ? "SETTLED" : "FAILED", GatewayCheckedAt = now,
         LastError = Clip(settled
@@ -73,13 +85,16 @@ public partial class WithdrawalLegService
           : $"The refund zinc sent ('{refundId}') FAILED: only the refund made by hand ('{handRefundId}') reached the card. Finance confirms.") },
     };
     var legs = Replace(p.Legs, next);
-    var saved = p.Complete == null ? await SaveAndRollup(w, legs) : await legsRepo.Save(p with { Legs = legs });
+    var saved = p.Complete == null ? await SaveAndRollup(w, legs)
+      : resolved && settled ? await legsRepo.Save(p with { Legs = legs, Status = new WithdrawalStatus { Status = WithdrawStatus.RequireManualIntervention }, ManualReason = "late_settlement_after_return" })
+      : await legsRepo.Save(p with { Legs = legs });
     if (!settled) return saved;
     logger?.LogError("Both the hand refund {HandRefundId} and the live refund {RefundId} of withdrawal {WithdrawalId} leg {LegNo} settled: parked for finance", handRefundId, refundId, p.Id, leg.LegNo);
     var entry = LegEntry(w, leg, AdminAuditTypes.WithdrawalLegBothRefundsSettled, "both_refunds_settled");
     var details = entry.Details.ToDictionary(x => x.Key, x => x.Value);
     details["refundId"] = refundId; details["handRefundId"] = handRefundId; details["liveRefundId"] = refundId;
     details["handRefundOutcome"] = "settled"; details["liveRefundOutcome"] = "settled";
+    if (resolved) details["incidentReopened"] = "true";
     return await Audited(saved, entry with { Details = details });
   }
 
@@ -110,7 +125,7 @@ public partial class WithdrawalLegService
     {
       var current = await refunds.GetByRequestId(fragment.RequestId);
       if (current.IsFailure()) return current.FailureOrDefault();
-      if (current.Get() is not { Status: RefundFragmentStatus.Created } f || f.Id != fragment.Id) return w.Principal;
+      if (current.Get() is not { Status: RefundFragmentStatus.Created or RefundFragmentStatus.Failed } f || f.Id != fragment.Id) return w.Principal;
       if (!string.IsNullOrWhiteSpace(f.AirwallexRefundId) && f.AirwallexRefundId != match.Id) return RefundOutcomePending();
       var updated = await refunds.Update(f.Id, null, match.Id, null, null);
       return updated.IsFailure() ? updated.FailureOrDefault() : w.Principal;
@@ -158,7 +173,7 @@ public partial class WithdrawalLegService
     {
       var current = await refunds.GetByRequestId(fragment.RequestId);
       if (current.IsFailure()) return current.FailureOrDefault();
-      if (current.Get() is not { Status: RefundFragmentStatus.Created } f || f.Id != fragment.Id) return w.Principal;
+      if (current.Get() is not { } f || f.Id != fragment.Id || !(f.Status == RefundFragmentStatus.Created || f.Status == RefundFragmentStatus.Failed && settled)) return w.Principal;
       var updated = await refunds.Update(f.Id, settled ? RefundFragmentStatus.Settled : RefundFragmentStatus.Failed, match.Id, settled ? Now : null, match.AcquirerReferenceNumber);
       if (updated.IsFailure()) return updated.FailureOrDefault();
       if (!settled)
@@ -241,7 +256,8 @@ public partial class WithdrawalLegService
     foreach (var (first, isLive) in candidates)
     {
       var fragment = first;
-      if (isLive && fragment.Status == RefundFragmentStatus.Created && string.IsNullOrWhiteSpace(fragment.AirwallexRefundId))
+      // round 6 (B3): a retained refund recorded FAILED with no gateway id gets the same exact-request, read-only identity recovery as a Created one
+      if (isLive && fragment.Status is RefundFragmentStatus.Created or RefundFragmentStatus.Failed && string.IsNullOrWhiteSpace(fragment.AirwallexRefundId))
       {
         var (recovered, unknown) = await RecoverLateLiveRefund(id, userId, leg, fragment);
         if (unknown)

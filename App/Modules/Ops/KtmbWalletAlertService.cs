@@ -126,10 +126,10 @@ public class KtmbWalletAlertService(
     + "\n"
     + $"This started at {Sgt(startedUtc)}. No tickets can be bought until the wallet is topped up.\n"
     + "\n"
-    + "What happens to bookings: they go back to waiting and are retried automatically. "
-    + "Nobody is refunded because of this, and nothing needs to be done for each booking.\n"
+    + "What happens to bookings: bookings that cannot be bought stay waiting and are retried automatically. "
+    + "A booking whose train leaves before it is bought is refunded as usual, so please top up soon.\n"
     + "\n"
     + "What to do: top up the KTM wallet.\n"
     + "\n"
-    + "You will not get another email about this until a payment works again and then fails again.\n";
+    + "You will not get another email about this while it continues. A new email only comes if payments fail again after at least an hour with no failures.\n";
 }

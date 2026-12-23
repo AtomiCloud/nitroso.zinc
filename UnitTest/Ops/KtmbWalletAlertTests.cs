@@ -118,7 +118,8 @@ public class KtmbWalletAlertTests(WalletPiecesLivePostgres pg) : IClassFixture<W
     var m = real.Messages.Single();
     m.Subject.Should().Be("BunnyBooker: KTMB wallet is empty, ticket buying has stopped");
     m.Body.Should().Contain("23 December 2026, 10:05 AM SGT").And.Contain("top up the KTM wallet")
-      .And.Contain("retried automatically").And.Contain("will not get another email");
+      .And.Contain("stay waiting and are retried automatically").And.Contain("refunded as usual")
+      .And.Contain("will not get another email").And.NotContain("Nobody is refunded");
 
     var (_, test, _) = await Run($"{tag}-o", new KtmbWalletLowSpec { FirstRefusalAt = started, Test = true });
     test.Messages.Single().Subject.Should().Be("[TEST] BunnyBooker: KTMB wallet is empty, ticket buying has stopped");

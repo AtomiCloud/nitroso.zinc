@@ -13,6 +13,7 @@ using Domain.Wallet.Lots;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using UnitTest.Common;
 
 namespace UnitTest.Payments;
 
@@ -556,9 +557,12 @@ public class PaymentMethodCaptureTests
   private sealed class GatedToken : IGatewayAuthenticator
   {
     public readonly ManualResetEventSlim Release = new(false);
+    private int entered;
+    public int Entered => Volatile.Read(ref this.entered);
 
     public Task<Result<string>> GetToken()
     {
+      Interlocked.Increment(ref this.entered);
       this.Release.Wait();
       return Task.FromResult("token".ToResult());
     }
@@ -567,33 +571,45 @@ public class PaymentMethodCaptureTests
   [Fact]
   public async Task Stalled_lookups_are_capped_process_wide_and_extra_ones_are_skipped_not_queued()
   {
+    // VIRTUAL time: the 100 ms deadline only moves when the test advances it (no sleeping, no thresholds)
+    var time = new ControllableTime();
     var gate = new GatedToken();
     var stub = new Stub { Reply = _ => (HttpStatusCode.OK, "{}") };
     AirwallexPaymentMethodLookup Make() =>
       new(
         new AirWallexClient(new Factory(stub), gate, NullLogger<AirWallexClient>.Instance),
         NullLogger<AirwallexPaymentMethodLookup>.Instance,
-        TimeSpan.FromMilliseconds(100)
+        TimeSpan.FromMilliseconds(100),
+        time
       );
+    // earlier tests of this process may still hold slots of the shared cap: start from all of them free
+    await ControllableTime.Until(() => AirwallexPaymentMethodLookup.FreeSlots == AirwallexPaymentMethodLookup.MaxInFlight);
     try
     {
       // MaxInFlight calls stall inside the token fetch; each returns unknown at its deadline
       var stalled = Enumerable.Range(0, AirwallexPaymentMethodLookup.MaxInFlight).Select(_ => Make().ForIntent("int_abc")).ToArray();
-      (await Task.WhenAll(stalled)).Should().AllBeEquivalentTo((CapturedMethod?)null);
+      await ControllableTime.Until(() => gate.Entered == AirwallexPaymentMethodLookup.MaxInFlight);
+      time.Advance(TimeSpan.FromMilliseconds(99));
+      await Task.Yield();
+      stalled.Should().OnlyContain(t => !t.IsCompleted, "one tick before their deadline they are still waiting");
+      time.Advance(TimeSpan.FromMilliseconds(1));
+      (await Task.WhenAll(stalled).WaitAsync(TimeSpan.FromMinutes(1))).Should().AllBeEquivalentTo((CapturedMethod?)null);
 
       // their slots are still held (the calls have not really ended): the next
       // lookup waits for one only within its own deadline, then is unknown
-      var clock = System.Diagnostics.Stopwatch.StartNew();
-      (await Make().ForIntent("int_abc")).Should().BeNull();
-      clock.Elapsed.Should().BeLessThan(TimeSpan.FromMilliseconds(1000));
+      var extra = Make().ForIntent("int_abc");
+      await ControllableTime.Until(() => time.ArmedTimers >= 1);
+      extra.IsCompleted.Should().BeFalse("it is waiting for a slot");
+      time.Advance(TimeSpan.FromMilliseconds(100));
+      (await extra.WaitAsync(TimeSpan.FromMinutes(1))).Should().BeNull();
+      gate.Entered.Should().Be(AirwallexPaymentMethodLookup.MaxInFlight, "the extra lookup was skipped, never queued into a call");
     }
     finally
     {
       gate.Release.Set();
     }
     // once the stalled calls really end the slots come back and nothing was ever sent
-    for (var i = 0; i < 100 && stub.Requests.Count == 0; i++)
-      await Task.Delay(20);
+    await ControllableTime.Until(() => AirwallexPaymentMethodLookup.FreeSlots == AirwallexPaymentMethodLookup.MaxInFlight);
     stub.Requests.Should().BeEmpty("calls abandoned past their deadline never send the GET");
     var free = new Stub { Reply = _ => (HttpStatusCode.OK, "{ \"id\":\"i\",\"latest_payment_attempt\": " + CardAttempt + " }") };
     var again = new AirwallexPaymentMethodLookup(
@@ -602,21 +618,22 @@ public class PaymentMethodCaptureTests
       TimeSpan.FromSeconds(2)
     );
     PaymentMethods.Normalise("x").Should().Be("x");
-    CapturedMethod? got = null;
-    for (var i = 0; i < 100 && got is null; i++)
-    {
-      got = await again.ForIntent("int_abc");
-      if (got is null)
-        await Task.Delay(20);
-    }
+    var got = await again.ForIntent("int_abc");
     got!.Method.Should().Be("card", "capacity is restored once the stalled calls end");
   }
 
-  private sealed class SlowStub(TimeSpan delay) : HttpMessageHandler
+  // each GET takes `delay` of VIRTUAL time: it ends only when the test advances the clock
+  private sealed class SlowStub(TimeSpan delay, TimeProvider time) : HttpMessageHandler
   {
+    private int armed;
+    // GETs whose delay timer exists (so Advance reaches them)
+    public int Armed => Volatile.Read(ref this.armed);
+
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage r, CancellationToken ct)
     {
-      await Task.Delay(delay, ct);
+      var wait = Task.Delay(delay, time, ct);
+      Interlocked.Increment(ref this.armed);
+      await wait;
       return new HttpResponseMessage(HttpStatusCode.OK)
       {
         Content = new StringContent(
@@ -631,18 +648,29 @@ public class PaymentMethodCaptureTests
   [Fact]
   public async Task A_healthy_burst_larger_than_the_slot_cap_still_gets_every_method()
   {
-    // 12 overlapping lookups, each GET takes 150 ms (healthy), cap is 4: they queue
-    // inside the one 4 s deadline instead of being skipped
-    var handler = new SlowStub(TimeSpan.FromMilliseconds(150));
+    // 12 overlapping lookups, each GET takes 150 ms (healthy), cap is 4: they queue inside the one 4 s deadline instead of being skipped.
+    // VIRTUAL time: the waves are advanced by the test, so a busy runner can neither expire the deadline nor skip a lookup.
+    var time = new ControllableTime();
+    // the slot cap is process-wide: start from all of them free (earlier tests may still be draining theirs)
+    await ControllableTime.Until(() => AirwallexPaymentMethodLookup.FreeSlots == AirwallexPaymentMethodLookup.MaxInFlight);
+    var handler = new SlowStub(TimeSpan.FromMilliseconds(150), time);
     var lookups = Enumerable.Range(0, 12).Select(_ =>
       new AirwallexPaymentMethodLookup(
         new AirWallexClient(new Factory(handler), new Token(), NullLogger<AirWallexClient>.Instance),
         NullLogger<AirwallexPaymentMethodLookup>.Instance,
-        TimeSpan.FromSeconds(4)
+        TimeSpan.FromSeconds(4),
+        time
       ).ForIntent("int_abc")
     ).ToArray();
+    var all = Task.WhenAll(lookups);
 
-    var results = await Task.WhenAll(lookups);
+    var cap = AirwallexPaymentMethodLookup.MaxInFlight;
+    for (var wave = 1; wave <= (12 + cap - 1) / cap; wave++)
+    {
+      await ControllableTime.Until(() => handler.Armed >= Math.Min(12, cap * wave));
+      time.Advance(TimeSpan.FromMilliseconds(150));
+    }
+    var results = await all.WaitAsync(TimeSpan.FromMinutes(1));
 
     results.Should().OnlyContain(m => m != null && m.Method == "pay_now");
   }

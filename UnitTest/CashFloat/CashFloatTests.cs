@@ -13,6 +13,7 @@ using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using UnitTest.Admin;
+using UnitTest.Common;
 using UnitTest.Roles;
 using UnitTest.Wallets;
 
@@ -78,13 +79,13 @@ public class AirwallexBalanceSourceTests
     public Task<Result<string>> GetToken() => Task.FromResult("token".ToResult());
   }
 
-  private static (AirwallexBalanceSource Src, Stub Http, FakeClock Clock) Make(Func<HttpResponseMessage> answer, TimeSpan? timeout = null)
+  private static (AirwallexBalanceSource Src, Stub Http, FakeClock Clock) Make(Func<HttpResponseMessage> answer, TimeSpan? timeout = null, TimeProvider? time = null)
   {
     AirwallexBalanceSource.ResetCache();
     var http = new Stub(answer);
     var clock = new FakeClock(new DateTimeOffset(2026, 12, 21, 0, 0, 0, TimeSpan.Zero));
     var client = new AirWallexClient(new Factory(http), new Auth(), NullLogger<AirWallexClient>.Instance);
-    return (new AirwallexBalanceSource(client, clock, NullLogger<AirwallexBalanceSource>.Instance, timeout), http, clock);
+    return (new AirwallexBalanceSource(client, time ?? clock, NullLogger<AirwallexBalanceSource>.Instance, timeout), http, clock);
   }
 
   private static HttpResponseMessage Json(string body, HttpStatusCode code = HttpStatusCode.OK) =>
@@ -126,14 +127,20 @@ public class AirwallexBalanceSourceTests
   [Fact]
   public async Task A_hanging_gateway_degrades_to_unavailable_after_the_timeout_and_is_cached()
   {
-    var (src, http, _) = Make(() => Json(Body), TimeSpan.FromMilliseconds(150));
+    // VIRTUAL time: the 150 ms call timeout only moves when the test advances it
+    var time = new ControllableTime();
+    var (src, http, _) = Make(() => Json(Body), TimeSpan.FromMilliseconds(150), time);
     http.Hang = new TaskCompletionSource<HttpResponseMessage>();
-    var sw = System.Diagnostics.Stopwatch.StartNew();
-    var r = await src.Current();
-    sw.Stop();
+    var pending = src.Current();
+    await ControllableTime.Until(() => time.ArmedTimers >= 1);
+    time.Advance(TimeSpan.FromMilliseconds(149));
+    await Task.Yield();
+    pending.IsCompleted.Should().BeFalse("one tick before the call timeout it is still waiting");
+    time.ArmedTimers.Should().Be(1, "the call timeout has not fired yet (a synchronous fact, no waiting for continuations)");
+    time.Advance(TimeSpan.FromMilliseconds(1));
+    var r = await pending.WaitAsync(TimeSpan.FromMinutes(1));
     r.Available.Should().BeFalse();
     r.Balances.Should().BeEmpty();
-    sw.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(5));
     await src.Current();
     http.Calls.Should().Be(1, "the failure is cached like any other");
     http.Hang.TrySetException(new HttpRequestException("late")); // a late failure is observed, not thrown

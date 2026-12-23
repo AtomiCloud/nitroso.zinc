@@ -1,5 +1,7 @@
 using App.Modules.Withdrawals.Data;
 using Domain.Payment;
+using FluentAssertions;
+using UnitTest.Common;
 using Domain.Withdrawal.Pieces;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -347,7 +349,11 @@ public class WithdrawalPiecesSyncTests
   [Fact]
   public async Task Queueing_for_the_wallet_does_not_eat_the_reads_own_budget()
   {
-    var (sync, source, clock) = Make(TimeSpan.FromSeconds(3));
+    // VIRTUAL time (ControllableTime): the 3 s wait budget and the read's own budget only move when the test advances them
+    var time = new ControllableTime();
+    var source = new FakeSource();
+    var sync = new WithdrawalPiecesSync(source, new MemoryCache(new MemoryCacheOptions()),
+      new FakePiecesConfig { SyncTimeout = TimeSpan.FromSeconds(3) }, NullLogger<WithdrawalPiecesSync>.Instance, time);
     var release = new TaskCompletionSource();
     var first = true;
     source.Behave = async (ids, ct) =>
@@ -358,18 +364,22 @@ public class WithdrawalPiecesSyncTests
         await release.Task; // the request in front holds the turn for a while
       }
       else
-        await Task.Delay(120, ct); // a read that needs 120 ms
+        await Task.Delay(TimeSpan.FromMilliseconds(120), time, ct); // a read that needs 120 ms
       return ids.ToDictionary(i => i, i => Fact(i, 5m));
     };
     var front = sync.Sync(WalletId0, "u", ["int_A"], true);
-    SpinWait.SpinUntil(() => source.Calls >= 1, 10000).Should().BeTrue();
+    // front in its read: its wait budget and its chunk budget are armed
+    await ControllableTime.Until(() => source.Calls >= 1 && time.ArmedTimers == 2);
     var queued = sync.Sync(WalletId0, "u", ["int_B"], true);
-    await Task.Delay(250); // the queued one has waited most of ITS wait budget
+    await ControllableTime.Until(() => time.ArmedTimers == 3); // the queued one is waiting for the turn with its own wait budget
+    time.Advance(TimeSpan.FromMilliseconds(2900)); // it has waited almost all of ITS wait budget
     release.SetResult();
-    await front;
-    var r = await queued;
+    await front.WaitAsync(TimeSpan.FromMinutes(1));
+    // the queued one now holds the turn: wait budget (still armed), its own read budget, and the 120 ms read
+    await ControllableTime.Until(() => source.Calls >= 2 && time.ArmedTimers >= 3);
+    time.Advance(TimeSpan.FromMilliseconds(120)); // the read ends, past the point where the shared wait budget would have run out
+    var r = await queued.WaitAsync(TimeSpan.FromMinutes(1));
     r.Facts["int_B"].Verified.Should().BeTrue(); // and still got its own full read budget
-    clock[0] = Now.AddSeconds(1);
   }
 
   [Fact]

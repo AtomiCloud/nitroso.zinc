@@ -26,7 +26,8 @@ public class AirwallexPaymentSyncSource(
   AirWallexClient client,
   IMemoryCache cache,
   ILogger<AirwallexPaymentSyncSource> logger,
-  TimeSpan? callTimeout = null
+  TimeSpan? callTimeout = null,
+  TimeProvider? clock = null
 ) : IPaymentSyncSource
 {
   public static readonly TimeSpan DefaultCallTimeout = TimeSpan.FromSeconds(5);
@@ -37,6 +38,9 @@ public class AirwallexPaymentSyncSource(
   private static readonly ConcurrentDictionary<Guid, SemaphoreSlim> WalletLocks = new();
 
   private TimeSpan Timeout => callTimeout ?? DefaultCallTimeout;
+
+  // the call deadline runs on this clock (tests pass a virtual one: no real timer, no sleeping)
+  private TimeProvider Time => clock ?? TimeProvider.System;
 
   private static string FreshKey(string intentId) => $"payment-sync:fresh:{intentId}";
 
@@ -213,16 +217,17 @@ public class AirwallexPaymentSyncSource(
     where T : class
   {
     await Gate.WaitAsync(ct);
-    var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+    var deadline = new CancellationTokenSource(this.Timeout, this.Time);
+    var cts = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
     Task<Result<T>> work;
     try
     {
-      cts.CancelAfter(this.Timeout);
       work = Task.Run(() => call(cts.Token), cts.Token);
     }
     catch
     {
       cts.Dispose();
+      deadline.Dispose();
       Gate.Release();
       throw;
     }
@@ -231,6 +236,7 @@ public class AirwallexPaymentSyncSource(
       {
         _ = t.Exception; // observed: a call abandoned by the timeout may still fault
         cts.Dispose();
+        deadline.Dispose();
         Gate.Release();
       },
       TaskScheduler.Default
@@ -238,7 +244,7 @@ public class AirwallexPaymentSyncSource(
 
     try
     {
-      var r = await work.WaitAsync(this.Timeout, ct);
+      var r = await work.WaitAsync(this.Timeout, this.Time, ct);
       if (!r.IsSuccess())
       {
         // GatewayFailure messages carry only the HTTP status and request id

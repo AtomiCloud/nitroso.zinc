@@ -55,7 +55,8 @@ public static class AirwallexMethodExtractor
 public class AirwallexPaymentMethodLookup(
   AirWallexClient client,
   ILogger<AirwallexPaymentMethodLookup> logger,
-  TimeSpan? timeout = null
+  TimeSpan? timeout = null,
+  TimeProvider? clock = null
 ) : IPaymentMethodLookup
 {
   public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(4);
@@ -63,34 +64,39 @@ public class AirwallexPaymentMethodLookup(
 
   private static readonly SemaphoreSlim Slots = new(MaxInFlight);
 
+  // slots not held by a lookup (a stalled call holds its slot until it REALLY ends): lets a test wait for that instead of sleeping
+  public static int FreeSlots => Slots.CurrentCount;
+
+  private TimeProvider Time => clock ?? TimeProvider.System;
+
   public async Task<CapturedMethod?> ForIntent(string intentId, CancellationToken ct = default)
   {
     var limit = timeout ?? DefaultTimeout;
-    var started = global::System.Diagnostics.Stopwatch.StartNew();
+    var started = this.Time.GetTimestamp();
     try
     {
-      if (!await Slots.WaitAsync(limit, ct))
-      {
-        logger.LogWarning(
-          "Payment method lookup for intent '{IntentId}' gave up waiting for a free slot",
-          intentId
-        );
-        return null;
-      }
+      // waiting for a slot is cut by the same one deadline (on this clock)
+      using var slotDeadline = new CancellationTokenSource(limit, this.Time);
+      using var slotWait = CancellationTokenSource.CreateLinkedTokenSource(ct, slotDeadline.Token);
+      await Slots.WaitAsync(slotWait.Token);
     }
     catch (OperationCanceledException) when (!ct.IsCancellationRequested)
     {
+      logger.LogWarning(
+        "Payment method lookup for intent '{IntentId}' gave up waiting for a free slot",
+        intentId
+      );
       return null;
     }
     // the rest of the one deadline
-    limit = limit - started.Elapsed;
+    limit = limit - this.Time.GetElapsedTime(started);
     if (limit < TimeSpan.FromMilliseconds(1))
       limit = TimeSpan.FromMilliseconds(1);
-    var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+    var deadline = new CancellationTokenSource(limit, this.Time);
+    var cts = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
     Task<Result<AirwallexPaymentIntentRes?>> work;
     try
     {
-      cts.CancelAfter(limit);
       work = Task.Run(
         async () =>
         {
@@ -104,6 +110,7 @@ public class AirwallexPaymentMethodLookup(
     catch
     {
       cts.Dispose();
+      deadline.Dispose();
       Slots.Release();
       throw;
     }
@@ -114,6 +121,7 @@ public class AirwallexPaymentMethodLookup(
       {
         _ = t.Exception;
         cts.Dispose();
+        deadline.Dispose();
         Slots.Release();
       },
       TaskScheduler.Default
@@ -121,7 +129,7 @@ public class AirwallexPaymentMethodLookup(
 
     try
     {
-      var intent = await work.WaitAsync(limit, ct);
+      var intent = await work.WaitAsync(limit, this.Time, ct);
       if (!intent.IsSuccess())
       {
         logger.LogWarning(

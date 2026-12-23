@@ -162,8 +162,8 @@ public class WithdrawalPiecesSync(
     // a full one once it has the turn: queueing behind another request can never
     // leave a request with only a few milliseconds to read (and so never makes
     // the intents it reaches look like they failed)
-    using var waiting = CancellationTokenSource.CreateLinkedTokenSource(ct);
-    waiting.CancelAfter(config.SyncTimeout);
+    using var waitDeadline = new CancellationTokenSource(config.SyncTimeout, this.Clock);
+    using var waiting = CancellationTokenSource.CreateLinkedTokenSource(ct, waitDeadline.Token);
     using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
     var readLock = ReadLocks.GetOrAdd(walletId, _ => new SemaphoreSlim(1, 1));
     var held = false;
@@ -212,8 +212,8 @@ public class WithdrawalPiecesSync(
           break; // out of time: the rest is not read, the next request carries on
         foreach (var id in chunk)
           cache.Set(AttemptKey(walletId, id), Interlocked.Increment(ref sequence), LastKnownFor);
-        using var chunkBudget = CancellationTokenSource.CreateLinkedTokenSource(budget.Token);
-        chunkBudget.CancelAfter(config.SyncTimeout * (exhaustive ? ChunkBackstop : 2));
+        using var chunkDeadline = new CancellationTokenSource(config.SyncTimeout * (exhaustive ? ChunkBackstop : 2), this.Clock);
+        using var chunkBudget = CancellationTokenSource.CreateLinkedTokenSource(budget.Token, chunkDeadline.Token);
         try
         {
           var got = await source.Fetch(walletId, chunk, true, chunkBudget.Token);

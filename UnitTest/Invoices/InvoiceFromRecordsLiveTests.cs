@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using System.Text.Json;
+using App.Error;
 using App.Modules.Bookings.Data;
 using App.Modules.Invoices.API.V1;
 using App.Modules.Invoices.Data;
@@ -16,6 +17,7 @@ using Domain.Booking;
 using Domain.Invoice;
 using Domain.Payment;
 using Domain.Transaction;
+using Domain.User;
 using Domain.Withdrawal;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -52,6 +54,7 @@ public class InvoiceFromRecordsLiveTests(WalletPiecesLivePostgres pg) : IClassFi
     public decimal[] Refunds { get; init; } = [];
     public bool RefundLinked { get; init; } = true;
     public bool CompletionRow { get; init; } = true;
+    public bool CompletionLinked { get; init; } = true;
     public bool Boosted { get; init; }
     public decimal BoostFee { get; init; }
     public decimal? Fare { get; init; } = Direction == Jbw ? 5m : 16m;
@@ -78,14 +81,14 @@ public class InvoiceFromRecordsLiveTests(WalletPiecesLivePostgres pg) : IClassFi
       {
         Id = id, UserId = this.user, CreatedAt = t.Completed.AddHours(-2), TransactionId = request.Id,
         Status = (byte)(t.Terminated is null ? BookStatus.Completed : BookStatus.Terminated),
-        CompletedAt = t.Terminated ?? t.Completed, Direction = t.Direction, Date = new DateOnly(2027, 2, 1), Time = new TimeOnly(9, 0),
+        CompletedAt = t.Terminated ?? t.Completed, LastBuyingAt = t.Completed.AddMinutes(-1), Direction = t.Direction, Date = new DateOnly(2027, 2, 1), Time = new TimeOnly(9, 0),
         Priority = t.Boosted, PriorityFee = t.Boosted ? t.BoostFee : null,
         KtmbAmount = t.Fare, KtmbCurrency = t.Fare is null ? null : t.FareCurrency,
         KtmbRefundAmount = t.KtmbRefund, KtmbRefundCurrency = t.KtmbRefund is null ? null : t.KtmbRefundCurrency,
         Passenger = new BookingPassengerData { FullName = "Made Up", Gender = 0, PassportExpiry = new DateOnly(2030, 1, 1), PassportNumber = "X0" },
       });
       if (t.CompletionRow)
-        db.Transactions.Add(Ledger(this.wallet, TransactionType.BookingComplete, t.Paid, t.Completed, id));
+        db.Transactions.Add(Ledger(this.wallet, TransactionType.BookingComplete, t.Paid, t.Completed, t.CompletionLinked ? id : null));
       foreach (var r in t.Refunds)
         db.Transactions.Add(Ledger(this.wallet, TransactionType.BookingTerminated, r, t.Terminated!.Value.AddMilliseconds(-4),
           t.RefundLinked ? id : null));
@@ -137,8 +140,8 @@ public class InvoiceFromRecordsLiveTests(WalletPiecesLivePostgres pg) : IClassFi
         """);
       db.Users.Add(new UserData { Id = this.user, Username = this.user });
       db.Wallets.Add(new WalletData { Id = this.wallet, UserId = this.user });
-      // the P&L page's exchange rate, set to what the December top-ups really cost
-      db.KtmbFxRates.Add(new KtmbFxRateData { Id = Guid.NewGuid(), CreatedAt = Sgt(2026, 1, 1), EffectiveAt = Sgt(2026, 12, 1, 0), Rate = 0.31m });
+      // the typed exchange rate, far from what any month's top-ups cost: right until November, unused after
+      db.KtmbFxRates.Add(new KtmbFxRateData { Id = Guid.NewGuid(), CreatedAt = Sgt(2026, 1, 1), EffectiveAt = Sgt(2026, 1, 1), Rate = 0.40m });
       db.InvoiceSettings.Add(new InvoiceSettingsData
       {
         Id = Guid.NewGuid(), CreatedAt = Sgt(2026, 1, 1), EffectiveAt = Sgt(2026, 1, 1), MarketingSharePct = 50m, Infrastructure = 50m,
@@ -323,8 +326,9 @@ public class InvoiceFromRecordsLiveTests(WalletPiecesLivePostgres pg) : IClassFi
       .Should().Equal((2, 10m, 1.55m, 8.45m), (2, 10m, 3.41m, 6.59m));
     (c.Ancillary.Priority.Kept, c.Ancillary.Priority.KeptCount).Should().Be((20m, 2));
     (c.TakenBack!.Tickets, c.TakenBack.Total).Should().Be((1, 16m), "22.00 - 5.12 fare - 0.88 card fee");
-    c.Result.NetProfit.Should().Be(128.04m);
-    c.Result.Shares.Select(s => s.Amount).Should().Equal(32.01m, 32.01m);
+    c.KeptFee.Should().Be(new InvoiceKeptFeeRes(40m, 1.20m), "3% of 20.00 kept and 20.00 of boosts");
+    c.Result.NetProfit.Should().Be(126.84m);
+    c.Result.Shares.Select(s => s.Amount).Should().Equal(31.71m, 31.71m);
   }
 
   [LocalPostgresFact]
@@ -334,13 +338,13 @@ public class InvoiceFromRecordsLiveTests(WalletPiecesLivePostgres pg) : IClassFi
     var req = Request(await this.Gather(Dec), "December 2026");
     await using var db = pg.Context();
     var saved = Ok(await Controller(db).SaveDraft(new SaveInvoiceDraftReq("01-12-2026", "1201", "status_today", "02-01-2027", "16-01-2027", req)));
-    saved.Computed.Result.NetProfit.Should().Be(128.04m);
+    saved.Computed.Result.NetProfit.Should().Be(126.84m);
 
     await this.Add(new T(Wjb, 12m, Sgt(2026, 12, 20)) { Terminated = Sgt(2026, 12, 21), Refunds = [7m], KtmbRefund = 11m });
 
     await using var later = pg.Context();
     var again = Ok(await Controller(later).Get(saved.Id));
-    again.Computed.Result.NetProfit.Should().Be(128.04m);
+    again.Computed.Result.NetProfit.Should().Be(126.84m);
     again.Computed.TakenBack!.Total.Should().Be(16m);
     Ok(await Controller(later).Drift(saved.Id)).HasDrift.Should().BeFalse();
     var html = (await Controller(later).Document(saved.Id, "A")).Should().BeOfType<ContentResult>().Subject.Content;
@@ -374,11 +378,11 @@ public class InvoiceFromRecordsLiveTests(WalletPiecesLivePostgres pg) : IClassFi
     await using var db = pg.Context();
 
     var html = (await Controller(db).PreviewDocument(req, "A")).Should().BeOfType<ContentResult>().Subject.Content;
-    html.Should().Contain("Taken back").And.Contain("128.04").And.NotContain("777.00");
+    html.Should().Contain("Taken back").And.Contain("126.84").And.NotContain("777.00");
 
     var stored = Ok(await Controller(db).Transcribe(new TranscribeInvoiceReq(
       "01-12-2026", "1201", "02-01-2027", "16-01-2027", DateTime.UtcNow.AddMinutes(-1), req,
-      new TranscribeAttestReq(20, 220m, 128.04m, new Dictionary<string, decimal> { ["A"] = 32.01m, ["B"] = 32.01m }))));
+      new TranscribeAttestReq(20, 220m, 126.84m, new Dictionary<string, decimal> { ["A"] = 31.71m, ["B"] = 31.71m }))));
     stored.Computed.TakenBack!.Total.Should().Be(16m);
   }
 
@@ -404,6 +408,38 @@ public class InvoiceFromRecordsLiveTests(WalletPiecesLivePostgres pg) : IClassFi
     a.TakeBacks.Should().BeEmpty();
   }
 
+  // Ledger rows from before the wallet-pieces migration carry no booking id.
+  [LocalPostgresFact]
+  public async Task A_ticket_whose_completion_row_names_no_booking_is_still_taken_back()
+  {
+    await this.Seed(withTerminations: false);
+    var sold = new T(Wjb, 12m, Sgt(2026, 11, 25)) { Terminated = Sgt(2026, 12, 10), Refunds = [7m], KtmbRefund = 11m, CompletionLinked = false };
+    await this.Add(sold);
+    await using (var db = pg.Context())
+    {
+      // same wallet, same price: one bought before it, one after, and another price at the same moment
+      db.Transactions.AddRange(
+        Ledger(this.wallet, TransactionType.BookingComplete, 12m, Sgt(2026, 10, 3), null),
+        Ledger(this.wallet, TransactionType.BookingComplete, 12m, Sgt(2026, 12, 5), null),
+        Ledger(this.wallet, TransactionType.BookingComplete, 11m, Sgt(2026, 11, 25), null));
+      await db.SaveChangesAsync();
+    }
+    var a = (await this.Actuals(Dec))!;
+    a.UnknownCompletions.Should().Be(0);
+    a.TakeBacks.Should().ContainSingle().Which.Should().Match<InvoiceTakeBack>(t => t.Month == Nov && t.Tickets == 1 && t.Revenue == 12m);
+
+    // never collected: no row of its own, and the nearest one is days away
+    await this.Seed(withTerminations: false);
+    await this.Add(sold with { CompletionRow = false });
+    await using (var db = pg.Context())
+    {
+      db.Transactions.Add(Ledger(this.wallet, TransactionType.BookingComplete, 12m, Sgt(2026, 11, 28), null));
+      await db.SaveChangesAsync();
+    }
+    a = (await this.Actuals(Dec))!;
+    (a.UnknownCompletions, a.TakeBacks.Length).Should().Be((1, 0));
+  }
+
   // December's own invoice does not move when a ticket ends in January, and January gives it back.
   [LocalPostgresFact]
   public async Task December_stands_still_and_january_takes_back()
@@ -425,6 +461,7 @@ public class InvoiceFromRecordsLiveTests(WalletPiecesLivePostgres pg) : IClassFi
     var jan = (await this.Actuals(Jan))!;
     jan.TakeBacks.Should().ContainSingle().Which.Should().Be(new InvoiceTakeBack
     {
+      RecordedFaresRm = 16m, RecordedFaresSgd = 0m,
       Month = Dec, Key = "wjb", Tickets = 1, Revenue = 13m, BoostCount = 0, BoostFees = 0m, FareRm = 16m, FxRate = 0.31m, FeeRatePct = 3m,
     });
     jan.Routes.Single(r => r.Key == "wjb").Kept.Should().Be(5m);
@@ -488,21 +525,71 @@ public class InvoiceFromRecordsLiveTests(WalletPiecesLivePostgres pg) : IClassFi
       await this.Seed();
       await using (var db = pg.Context())
         (await db.Database.ExecuteSqlRawAsync(spoil)).Should().Be(1);
-      var act = () => this.Actuals(Dec);
-      await act.Should().ThrowAsync<InvalidOperationException>().WithMessage(message);
+      async Task<object> act()
+      {
+        await using var db = pg.Context();
+        return ((DomainProblemException)(await Inputs(db).Actuals(Dec)).FailureOrDefault()!).Problem;
+      }
+      var refused = await act();
+      // the 400 a validator gives, naming what is missing
+      refused.GetType().Name.Should().Be("ValidationError");
+      JsonSerializer.Serialize(refused, refused.GetType()).Should().Contain("Records").And.Match(message);
     }
   }
 
   // ---- the P&L page ----
 
   // The invoice and the P&L page read the same rows, so every line they share must be the same number, to
-  // the cent. Their bottom lines differ by exactly two named things, checked here to the cent as well:
-  //   - the P&L takes the card fee off the money kept on terminated tickets; the invoice never has
-  //   - the invoice takes back November's tickets; the P&L lowers November itself instead
+  // the cent, the card fee on money kept included, and both convert ringgit at the month's top-up rate. Their
+  // bottom lines differ by one named thing here: the invoice takes back November's tickets, the P&L lowers
+  // November itself instead. (docs/partner-invoice-rules.md lists what else can differ on real data.)
   [LocalPostgresFact]
   public async Task The_december_invoice_and_the_pnl_page_agree_to_the_cent()
   {
     await this.Seed();
+    var (invoice, contribution) = await this.SharedLinesAgree();
+
+    // the page charges an unfinished month its infrastructure by the day; compare before it
+    invoice.TakenBack!.Total.Should().Be(16m);
+    invoice.KeptFee!.Fee.Should().Be(1.20m);
+    Math.Round(contribution, 2).Should().Be(invoice.Result.NetProfit + invoice.Adjustments.Infrastructure + 16m);
+  }
+
+  // Nothing round: every fare different, some in SGD, some never recorded, odd prices, odd refunds, a fee
+  // rate with four decimals and an exchange rate that never ends. Every shared line is still the same number.
+  [LocalPostgresFact]
+  public async Task They_still_agree_on_every_line_when_no_figure_is_round()
+  {
+    await this.Seed();
+    await this.Money(Dec, 1033.37m, 13.01m, 7.77m, 777.77m, 251.13m, 33.33m, 1.17m);
+    var done = Sgt(2026, 12, 11);
+    var ended = Sgt(2026, 12, 14);
+    await this.Add(Enumerable.Range(0, 13).SelectMany(i => new[]
+    {
+      new T(Jbw, 9.99m + 0.01m * i, done) { Fare = 5.01m + 0.07m * i, Boosted = i % 5 == 0, BoostFee = 3.33m },
+      new T(Wjb, 11.37m + 0.03m * i, done) { Fare = 15.77m + 0.13m * i, Boosted = i % 4 == 0, BoostFee = 7.77m },
+    }).ToArray());
+    await this.Add(
+      new T(Jbw, 10.01m, done) { Fare = 1.77m, FareCurrency = "SGD" },
+      new T(Wjb, 12.03m, done) { Fare = null },
+      new T(Wjb, 12.03m, done) { Fare = null },
+      new T(Jbw, 9.99m, done) { Terminated = ended, Refunds = [4.99m], Fare = 5.03m, KtmbRefund = 2.51m },
+      new T(Wjb, 13.33m, done) { Terminated = ended, Refunds = [8.33m], Fare = 16.17m, KtmbRefund = 11.29m, Boosted = true, BoostFee = 7.77m },
+      // the KTMB refund, the fare, or both never recorded
+      new T(Wjb, 11.11m, done) { Terminated = ended, Refunds = [6.11m], Fare = 16.33m },
+      new T(Jbw, 9.97m, done) { Terminated = ended, Refunds = [4.97m], Fare = null, KtmbRefund = 2.03m },
+      new T(Wjb, 11.13m, done) { Terminated = ended, Refunds = [6.13m], Fare = null });
+
+    var (invoice, contribution) = await this.SharedLinesAgree();
+    invoice.Routes.Sum(r => r.Terminated.Count).Should().Be(9);
+    // seven rounded lines against one unrounded sum: a few cents, never more
+    Math.Abs(contribution - (invoice.Result.NetProfit + invoice.Adjustments.Infrastructure + invoice.TakenBack!.Total))
+      .Should().BeLessThanOrEqualTo(0.04m);
+  }
+
+  // Compares every line both show; returns the invoice and the P&L's three profit lines added up.
+  private async Task<(InvoiceComputedRes Invoice, decimal Contribution)> SharedLinesAgree()
+  {
     var invoice = await this.December();
     PnlTerminalRow pnl;
     await using (var db = pg.Context())
@@ -516,6 +603,7 @@ public class InvoiceFromRecordsLiveTests(WalletPiecesLivePostgres pg) : IClassFi
     Cents(pnl.Completed.Collected).Should().Be(invoice.Totals.Revenue + priority.Gross);
     Cents(pnl.Completed.KtmbCost).Should().Be(invoice.Totals.TicketFaresSgd);
     (pnl.GwRate * 100m).Should().Be(invoice.Fee.FeeRatePct);
+    Cents(pnl.Completed.Collected * pnl.GwRate).Should().Be(invoice.Totals.ProcessingFee + priority.FeeCost);
     pnl.PaymentFees.Should().Be(invoice.Fee.TotalPaymentFees);
 
     pnl.Terminated.Count.Should().Be(invoice.Adjustments.TerminatedCount);
@@ -530,15 +618,57 @@ public class InvoiceFromRecordsLiveTests(WalletPiecesLivePostgres pg) : IClassFi
       pnl.Completed.Collected * (1 - pnl.GwRate) - pnl.Completed.KtmbCost
       + pnl.Terminated.Kept * (1 - pnl.GwRate) - pnl.Terminated.KtmbCostNet
       + pnl.Withdrawals.FeeIncome - pnl.Withdrawals.Gross * pnl.GwRate - pnl.Withdrawals.PayoutFees;
-    // the page charges an unfinished month its infrastructure by the day; compare before it
-    var beforeInfrastructure = invoice.Result.NetProfit + invoice.Adjustments.Infrastructure;
-    var cardFeeOnKept = Cents(pnl.Terminated.Kept * pnl.GwRate);
-
-    invoice.TakenBack!.Total.Should().Be(16m);
-    cardFeeOnKept.Should().Be(1.20m);
-    Cents(contribution).Should().Be(beforeInfrastructure + invoice.TakenBack.Total - cardFeeOnKept);
+    Cents(pnl.Terminated.Kept * pnl.GwRate).Should().Be(invoice.KeptFee!.Fee);
+    pnl.KtmbRate!.Rate.Should().Be(invoice.Fx.FxRate);
     if (pnl.Infrastructure.Days == pnl.Infrastructure.DaysInMonth)
       pnl.Infrastructure.Amount.Should().Be(invoice.Adjustments.Infrastructure);
+    return (invoice, contribution);
+  }
+
+  // Every page that shows a KTMB cost, for one month.
+  private async Task<decimal[]> KtmbCosts(DateOnly month)
+  {
+    var last = month.AddMonths(1).AddDays(-1);
+    await using var db = pg.Context();
+    var analysis = new BookingAnalysisRepository(db, NullLogger<BookingAnalysisRepository>.Instance);
+    var partner = new PartnerEconomicsRepository(db, NullLogger<PartnerEconomicsRepository>.Instance);
+    var terminal = (await analysis.PnlTerminal(new PnlTerminalQuery { After = month, Before = last })).Get().Single();
+    return
+    [
+      (await analysis.Analyze(new BookingAnalysisQuery { After = month, Before = last })).Get().Rows.Sum(r => r.KtmbCost),
+      (await analysis.PnlAnalysis(new PnlAnalysisQuery { After = month, Before = last })).Get().Single().KtmbCost,
+      (await partner.Pnl(this.user, new PartnerPnlQuery { After = month, Before = last })).Get().Single().KtmbCost,
+      terminal.Completed.KtmbCost,
+      terminal.Terminated.KtmbCostNet,
+    ];
+  }
+
+  // RM 84 for November's tickets still held, RM 210 for December's; lost to KTMB on ended tickets: RM 6 and RM 16.
+  [LocalPostgresFact]
+  public async Task Every_profit_page_prices_december_at_its_top_ups_and_november_at_the_typed_rate()
+  {
+    await this.Seed();
+    (await this.KtmbCosts(Nov)).Should().Equal(84m * 0.40m, 84m * 0.40m, 84m * 0.40m, 84m * 0.40m, 6m * 0.40m);
+    (await this.KtmbCosts(Dec)).Should().Equal(210m * 0.31m, 210m * 0.31m, 210m * 0.31m, 210m * 0.31m, 16m * 0.31m);
+
+    await using var db = pg.Context();
+    var travel = (await new BookingAnalysisRepository(db, NullLogger<BookingAnalysisRepository>.Instance)
+      .ProfitAnalysis(new ProfitAnalysisQuery())).Get();
+    travel.Sum(r => r.Cost).Should().Be(84m * 0.40m + 210m * 0.31m);
+  }
+
+  [LocalPostgresFact]
+  public async Task Until_decembers_first_top_up_the_profit_pages_use_novembers_rate_and_say_so()
+  {
+    await this.Seed();
+    await using (var db = pg.Context())
+      (await db.Database.ExecuteSqlRawAsync("""DELETE FROM "KtmbTopups" WHERE "PostedAt" >= '2026-11-30T16:00:00Z'""")).Should().Be(1);
+
+    (await this.KtmbCosts(Dec)).Should().Equal(210m * 0.32m, 210m * 0.32m, 210m * 0.32m, 210m * 0.32m, 16m * 0.32m);
+    await using var read = pg.Context();
+    var rows = (await new BookingAnalysisRepository(read, NullLogger<BookingAnalysisRepository>.Instance)
+      .PnlTerminal(new PnlTerminalQuery { After = Nov, Before = new DateOnly(2026, 12, 31) })).Get();
+    rows.Select(r => r.KtmbRate).Should().Equal(null, new KtmbMonthRate { Month = Dec, Rate = 0.32m, MeasuredIn = Nov });
   }
 
   // ...and the taken-back amount is exactly what the P&L page's November lost when the ticket ended.

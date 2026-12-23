@@ -11,6 +11,8 @@ namespace UnitTest.Bookings;
 // + kept boost fee) and FX conversion happen in SQL.
 public class PnlTerminalCalculatorTests
 {
+  internal static PnlTerminalDailySum Deposit(DateOnly date) => Day(date, deposits: 1m);
+
   private static PnlTerminalDailySum Day(
     DateOnly? date = null,
     decimal deposits = 0m,

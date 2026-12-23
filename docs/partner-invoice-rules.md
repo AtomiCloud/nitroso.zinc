@@ -1,14 +1,17 @@
-# Partner invoice: terminated tickets
+# Partner invoice: the rules from December 2026
 
-A terminated ticket was bought and delivered, then given up by the rider. Two sets of rules exist, by the
-invoice's month (Singapore time).
+Two sets of rules exist, by the invoice's month (Singapore time). A terminated ticket was bought and
+delivered, then given up by the rider.
 
-|                                      | Until November 2026      | From December 2026                                   |
-| ------------------------------------ | ------------------------ | ---------------------------------------------------- |
-| Kept from the rider                  | half of the price        | price minus what the wallet ledger says was refunded |
-| Lost to KTMB                         | half of the month's fare | recorded fare minus recorded KTMB refund             |
-| Boost fees kept                      | typed by hand            | added up from the terminated bookings                |
-| Ticket already in an earlier invoice | counted again            | that month's profit is taken back                    |
+|                                      | Until November 2026                | From December 2026                                   |
+| ------------------------------------ | ---------------------------------- | ---------------------------------------------------- |
+| Fares of delivered tickets           | tickets x the month's average fare | each ticket's recorded fare, added up                |
+| Kept from the rider                  | half of the price                  | price minus what the wallet ledger says was refunded |
+| Lost to KTMB                         | half of the month's fare           | recorded fare minus recorded KTMB refund             |
+| Boost fees kept                      | typed by hand                      | added up from the terminated bookings                |
+| Card fee on money kept               | not charged                        | charged, on its own line                             |
+| Ticket already in an earlier invoice | counted again                      | that month's profit is taken back                    |
+| Ringgit rate on the profit pages     | typed by an admin                  | the month's KTMB top-ups, as on the invoice          |
 
 Settled months keep the old rules on purpose: they must recompute to what was sent.
 
@@ -28,19 +31,40 @@ It is estimated, counted, and marked on the document. Never treated as zero.
 - No KTMB refund: half of the fare.
 - No fare: the month's own fare.
 - No refund row in the ledger: half of the price.
-- No completion row (an admin completed it without collecting): counted, but not taken back, because the
-  month it was delivered in is unknown.
+- No completion row linked to the booking (older rows carry no booking id): the first unlinked row of the same
+  wallet and price in the day after the ticket was bought.
+- Still none (an admin completed it without collecting, which writes no row): counted, but not taken back,
+  because the month it was delivered in is unknown. The document prints how many.
+
+The month's own fare is the owner's override (`KtmbCosts`), else the average recorded one. From December it
+prices only tickets with no recorded fare.
+
+An earlier month that has a ticket to take back but no top-up, or no usable fare, is refused with a 400 that
+names what is missing.
+
+## The ringgit rate (December 2026 on)
+
+One rate for the invoice and every profit page: SGD paid / RM received over the month's KTMB top-ups
+(`KtmbMonthRates`). Until a month's first top-up lands, the profit pages use the latest earlier month that has
+one; `ktmbRate.measuredIn` in the P&L answer names that month. The typed rates (`KtmbFxRates`) still price
+tickets completed before December.
 
 ## Against the P&L page
 
-Every line both of them show is the same number (`InvoiceFromRecordsLiveTests`). The bottom lines differ by:
+From December both add up the same records, at the same rate, and round each total once, so every line both
+show is the same number to the cent (`InvoiceFromRecordsLiveTests`, also with odd fares, missing fares and fares
+in SGD). What is left between the bottom lines, all intended:
 
-- the taken-back line: the P&L lowers the earlier month itself instead;
-- the card fee on money kept from terminated tickets: the P&L charges it, the invoice does not;
-- the exchange rate: the invoice uses what the month's KTMB top-ups cost, the P&L the rate entered by an admin.
+- Taken back: the invoice takes an earlier month's profit back in the month the ticket ended; the P&L lowers the
+  earlier month itself. So once a December ticket ends in January, the P&L's December counts one ticket less
+  and the invoice's December does not.
+- Payout fees (what the gateway charges us per transfer or refund): the P&L takes them off, the invoice does not.
+- Infrastructure: the P&L charges a running month by the day. Equal once the month is over.
+- Cents: the invoice adds up lines already rounded to the cent, the P&L rounds once at the end.
 
 ## Where
 
 - `Domain/Invoice/InvoiceActuals.cs`: the rules.
 - `App/Modules/Invoices/Data/InvoiceInputRepository.cs`: the records.
+- `Domain/Booking/KtmbMonthRate.cs`, `App/Modules/Bookings/Data/KtmbMonthRateReader.cs`: the shared rate and fares.
 - `InvoiceController.WithActuals`: puts them on every invoice. Figures a client sends for these lines are ignored.

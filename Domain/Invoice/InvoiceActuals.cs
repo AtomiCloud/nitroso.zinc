@@ -68,8 +68,8 @@ public record InvoiceTerminatedTicket
 
   public required DateTime TerminatedAt { get; init; }
 
-  // when the ticket was completed (its BookingComplete ledger row). Null only for a ticket an admin
-  // completed without collecting: that writes no ledger row.
+  // when the ticket was completed (its BookingComplete ledger row). Null when no such row can be found: a
+  // ticket an admin completed without collecting never wrote one.
   public DateTime? CompletedAt { get; init; }
 
   // the booking's request amount
@@ -92,10 +92,53 @@ public record InvoiceTerminatedTicket
   public string? KtmbRefundCurrency { get; init; }
 }
 
+// The records do not hold what an invoice needs, so there is no right figure to give. The message says what
+// is missing, for the owner to read.
+public sealed class InvoiceRecordsException(string message) : Exception(message);
+
+// What KTMB charged for one direction's delivered tickets, as recorded per ticket.
+public record InvoiceRecordedFares
+{
+  public required int RmTickets { get; init; }
+
+  public required decimal Rm { get; init; }
+
+  public required int SgdTickets { get; init; }
+
+  public required decimal Sgd { get; init; }
+}
+
+// One direction's delivered tickets.
+public record InvoiceActualCompleted
+{
+  public required int Tickets { get; init; }
+
+  public required decimal Revenue { get; init; }
+
+  public required int BoostPaid { get; init; }
+
+  public required decimal BoostFees { get; init; }
+
+  public required int BoostFree { get; init; }
+
+  // the fares of all of them, added up ticket by ticket; the P&L page adds up the same ones
+  public required decimal FareRm { get; init; }
+
+  public required decimal FareSgd { get; init; }
+
+  // tickets with no recorded fare, priced at MonthFareRm; already inside FareRm
+  public required int AssumedFares { get; init; }
+
+  // the month's own RM fare: the owner's override, else the average recorded one. Null when there is neither.
+  public decimal? MonthFareRm { get; init; }
+}
+
 // One direction's terminated tickets, added up.
 public record InvoiceActualRoute
 {
   public required string Key { get; init; }
+
+  public required InvoiceActualCompleted Completed { get; init; }
 
   public required int Count { get; init; }
 
@@ -150,6 +193,12 @@ public record InvoiceTakeBack
 
   public required decimal FareRm { get; init; }
 
+  // What these tickets' own fares came to, for a month that was invoiced ticket by ticket (December 2026
+  // on). Null for an earlier one: it was invoiced at Tickets x FareRm.
+  public decimal? RecordedFaresRm { get; init; }
+
+  public decimal? RecordedFaresSgd { get; init; }
+
   public required decimal FxRate { get; init; }
 
   public required decimal FeeRatePct { get; init; }
@@ -179,6 +228,14 @@ public record InvoiceMonthRates
 }
 
 // ---- computed ----
+
+// The card fee on what terminated tickets left us, boost fees included.
+public record InvoiceKeptFee
+{
+  public required decimal Kept { get; init; }
+
+  public required decimal Fee { get; init; }
+}
 
 public record InvoiceTakenBackLine
 {
@@ -275,12 +332,50 @@ public static class InvoiceActualsCalculator
     };
   }
 
-  // `fares`: the month's own RM fare per route, for a ticket with none recorded.
+  // One direction's delivered tickets: `route` as the month gathered it, `recorded` the fares of those still
+  // Completed today, `stillCounted` the ones the month counts although they ended since.
+  public static InvoiceActualCompleted Completed(
+    InvoiceInputRoute route,
+    InvoiceRecordedFares recorded,
+    IEnumerable<InvoiceTerminatedTicket> stillCounted
+  )
+  {
+    var fares = stillCounted
+      .Where(t => t.Direction == route.Direction)
+      .Select(t => Known(t.Fare, t.FareCurrency))
+      .ToArray();
+    var rm = fares.Where(f => f?.Currency == Rm).ToArray();
+    var sgd = fares.Where(f => f?.Currency == Sgd).ToArray();
+    var assumed = route.Tickets - recorded.RmTickets - recorded.SgdTickets - rm.Length - sgd.Length;
+    var monthFare = route.KtmbFare ?? route.MeasuredFare;
+    return new InvoiceActualCompleted
+    {
+      Tickets = route.Tickets,
+      Revenue = route.Revenue,
+      BoostPaid = route.Priority.Paid,
+      BoostFees = route.Priority.Fee,
+      BoostFree = route.Priority.Free,
+      FareRm =
+        recorded.Rm
+        + rm.Sum(f => f!.Value.Amount)
+        + (assumed == 0 ? 0m : assumed * (monthFare ?? throw NoFare(route.Key))),
+      FareSgd = recorded.Sgd + sgd.Sum(f => f!.Value.Amount),
+      AssumedFares = assumed,
+      MonthFareRm = monthFare,
+    };
+  }
+
+  // A fare of zero would book the whole ticket price as profit, so there is no default.
+  private static InvoiceRecordsException NoFare(string key) =>
+    new($"A ticket on route '{key}' has no recorded KTMB fare and the month has none to use instead");
+
+  // `completed`: each route's delivered tickets, whose MonthFareRm also prices a terminated ticket with no
+  // recorded fare.
   // `rates`: what each earlier month named by a take-back priced its tickets at.
   public static InvoiceActuals Build(
     DateOnly month,
     IReadOnlyCollection<InvoiceTerminatedTicket> tickets,
-    IReadOnlyDictionary<string, decimal> fares,
+    IReadOnlyDictionary<string, InvoiceActualCompleted> completed,
     IReadOnlyDictionary<DateOnly, InvoiceMonthRates> rates
   )
   {
@@ -289,7 +384,7 @@ public static class InvoiceActualsCalculator
     {
       Month = InvoiceCutOver.First(month),
       Routes = new[] { InvoiceDirection.JbToWoodlands, InvoiceDirection.WoodlandsToJb }
-        .Select(d => Route(d, terminated.Where(t => t.Direction == d).ToArray(), fares))
+        .Select(d => Route(d, terminated.Where(t => t.Direction == d).ToArray(), completed))
         .ToArray(),
       TakeBacks = CountedBefore(tickets, month)
         .GroupBy(t => (Month: InvoiceCutOver.MonthOf(t.CompletedAt!.Value), t.Direction))
@@ -299,8 +394,12 @@ public static class InvoiceActualsCalculator
         {
           var key = InvoiceInputCalculator.RouteKey(g.Key.Direction);
           var r = rates[g.Key.Month];
+          var byTicket = InvoiceCutOver.UsesActuals(g.Key.Month);
+          var fares = g.Select(t => Known(t.Fare, t.FareCurrency) ?? (r.FareRm[key], Rm)).ToArray();
           return new InvoiceTakeBack
           {
+            RecordedFaresRm = byTicket ? fares.Where(f => f.Item2 == Rm).Sum(f => f.Item1) : null,
+            RecordedFaresSgd = byTicket ? fares.Where(f => f.Item2 == Sgd).Sum(f => f.Item1) : null,
             Month = g.Key.Month,
             Key = key,
             Tickets = g.Count(),
@@ -322,7 +421,7 @@ public static class InvoiceActualsCalculator
   private static InvoiceActualRoute Route(
     InvoiceDirection direction,
     InvoiceTerminatedTicket[] tickets,
-    IReadOnlyDictionary<string, decimal> fares
+    IReadOnlyDictionary<string, InvoiceActualCompleted> completed
   )
   {
     var key = InvoiceInputCalculator.RouteKey(direction);
@@ -342,15 +441,7 @@ public static class InvoiceActualsCalculator
       var fare = Known(t.Fare, t.FareCurrency);
       if (fare is null)
         assumedFares++;
-      // no fare on the ticket and none for the month either: refuse, because a fare of zero would book the
-      // whole ticket price as profit
-      var (amount, currency) =
-        fare
-        ?? (
-          fares.TryGetValue(key, out var monthFare)
-            ? (monthFare, Rm)
-            : throw new InvalidOperationException($"No KTMB fare is known for route '{key}' this month")
-        );
+      var (amount, currency) = fare ?? (completed[key].MonthFareRm ?? throw NoFare(key), Rm);
       if (currency == Sgd)
         fareSgd += amount;
       else
@@ -370,6 +461,7 @@ public static class InvoiceActualsCalculator
     return new InvoiceActualRoute
     {
       Key = key,
+      Completed = completed[key],
       Count = tickets.Length,
       Paid = paid,
       Refunded = refunded,
@@ -411,31 +503,43 @@ public static class InvoiceActualsCalculator
 
   // Put the recorded figures in place of whatever the caller sent for the lines they own. The caller's
   // half, half-fare and hand-typed boost figures are DISCARDED, not merged: from December on these lines
-  // cannot be typed.
+  // cannot be typed. The delivered tickets come from the records too, because their fares do: tickets
+  // counted a minute apart would not belong together.
   public static InvoiceMonthInput Apply(InvoiceMonthInput input, InvoiceActuals actuals)
   {
     var fx = InvoiceCalculator.FxRate(input.Topups);
     var byKey = actuals.Routes.ToDictionary(r => r.Key);
+    // every route is there, once: see Mismatch
+    var records = input.Routes.Select(rt => byKey[rt.Key]).ToArray();
+    var lost = InvoiceRounding.Split(
+      records.Select(a => (a.FareRm - a.KtmbRefundRm) * fx + a.FareSgd - a.KtmbRefundSgd)
+    );
     return input with
     {
-      Routes = input.Routes.Select(rt =>
-          byKey.TryGetValue(rt.Key, out var a)
-            ? rt with
-            {
-              Terminated = new InvoiceTerminatedInput
-              {
-                Count = a.Count,
-                KeptRevenue = a.Kept,
-                HalfFareSgd = InvoiceRounding.R(
-                  (a.FareRm - a.KtmbRefundRm) * fx + a.FareSgd - a.KtmbRefundSgd
-                ),
-              },
-            }
-            : rt
-        )
+      Routes = input.Routes.Select((rt, i) => rt with
+        {
+          Tickets = records[i].Completed.Tickets,
+          Revenue = records[i].Completed.Revenue,
+          FareRm = records[i].Completed.MonthFareRm ?? 0m,
+          Terminated = new InvoiceTerminatedInput
+          {
+            Count = records[i].Count,
+            KeptRevenue = records[i].Kept,
+            HalfFareSgd = lost[i],
+          },
+        })
         .ToArray(),
       Priority = input.Priority with
       {
+        PerRoute = records.ToDictionary(
+          a => a.Key,
+          a => new InvoicePriorityRouteInput
+          {
+            Paid = a.Completed.BoostPaid,
+            Fee = a.Completed.BoostFees,
+            Free = a.Completed.BoostFree,
+          }
+        ),
         KeptOnCancelled = actuals.Routes.Sum(r => r.BoostFees),
         KeptOnCancelledCount = actuals.Routes.Sum(r => r.BoostCount),
       },

@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using App.Modules.Discounts.API.V1;
 using App.Modules.Users.API.V1;
 
@@ -261,7 +262,8 @@ public record BookingPnlAnalysisRowRes(
 // withdrawalProfit = feeIncome − gwRate×gross − payoutFees
 // contribution     = the three summed
 // ebitda           = contribution − infrastructure.amount
-// WithActual < Count means KtmbCost is UNDERSTATED: it sums actual captured
+// Before December 2026, WithActual < Count means KtmbCost is UNDERSTATED
+// (since then the missing ones are estimated at the month's own fare): it sums actual captured
 // KTMB costs only and contributes 0 for bookings that have none, so an
 // uncosted month reports a near-zero ticket cost and an inflated
 // completedProfit rather than an error. Clients must surface the shortfall
@@ -302,6 +304,12 @@ public record BookingPnlTerminalInfrastructureRes(
   string Source
 );
 
+// The MYR -> SGD rate the month's KTMB amounts were converted at: SGD billed
+// over MYR loaded across the KTMB card top-ups of MeasuredIn (MM-yyyy).
+// MeasuredIn is the month itself, or an earlier month while the month has no
+// top-up yet. The partner invoice uses the same rate.
+public record BookingPnlTerminalKtmbRateRes(decimal Rate, string MeasuredIn);
+
 public record BookingPnlTerminalRowRes(
   string Month,
   decimal Deposits,
@@ -310,7 +318,11 @@ public record BookingPnlTerminalRowRes(
   BookingPnlTerminalCompletedRes Completed,
   BookingPnlTerminalTerminatedRes Terminated,
   BookingPnlTerminalWithdrawalsRes Withdrawals,
-  BookingPnlTerminalInfrastructureRes Infrastructure
+  BookingPnlTerminalInfrastructureRes Infrastructure,
+  // From December 2026. Absent, not null, for an earlier month: those used
+  // the typed rates (KtmbFxRates), which could change within a month.
+  [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  BookingPnlTerminalKtmbRateRes? KtmbRate = null
 );
 
 public record DepositSummaryRes(int Count, decimal? Captured);

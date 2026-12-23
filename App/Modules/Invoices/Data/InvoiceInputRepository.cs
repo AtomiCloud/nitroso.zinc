@@ -1,4 +1,6 @@
 using System.Data;
+using App.Error;
+using App.Error.V1;
 using App.Modules.Bookings.Data;
 using App.StartUp.Database;
 using App.Utility;
@@ -168,6 +170,10 @@ public class InvoiceInputRepository(MainDbContext db, ILogger<InvoiceInputReposi
           .ToArray(),
       };
     }
+    catch (InvoiceRecordsException e)
+    {
+      return Incomplete(e);
+    }
     catch (Exception e)
     {
       logger.LogError(e, "Failed to gather invoice inputs with {@Query}", query.ToJson());
@@ -183,12 +189,23 @@ public class InvoiceInputRepository(MainDbContext db, ILogger<InvoiceInputReposi
         return (InvoiceActuals?)null;
       return (await this.WithActuals(InvoiceCutOver.First(month))).Actuals;
     }
+    catch (InvoiceRecordsException e)
+    {
+      return Incomplete(e);
+    }
     catch (Exception e)
     {
       logger.LogError(e, "Failed to gather the terminated tickets of {Month}", month);
       throw;
     }
   }
+
+  // The owner can act on this (enter a fare, load the top-ups), so it is a refusal that says why.
+  private static DomainProblemException Incomplete(InvoiceRecordsException e) =>
+    new ValidationError(
+      "The records do not hold what this invoice needs",
+      new Dictionary<string, string[]> { ["Records"] = [e.Message] }
+    ).ToException();
 
   private async Task<(InvoiceInputRow Row, InvoiceActuals Actuals)> WithActuals(DateOnly month)
   {
@@ -206,14 +223,60 @@ public class InvoiceInputRepository(MainDbContext db, ILogger<InvoiceInputReposi
     foreach (var m in earlier)
       rates[m] = await this.Rates(m);
 
-    // A ticket with no recorded fare takes the month's own. While the month is open that is the average so
-    // far; the document marks it as an estimate either way. A route with neither is left out, so pricing a
-    // ticket on it fails loudly instead of costing nothing.
-    var fares = row
-      .Routes.Where(r => (r.KtmbFare ?? r.MeasuredFare) is not null)
-      .ToDictionary(r => r.Key, r => (r.KtmbFare ?? r.MeasuredFare)!.Value);
+    var recorded = await this.RecordedFares(month);
+    var stillCounted = InvoiceActualsCalculator.StillCounted(tickets, month).ToArray();
+    var completed = row.Routes.ToDictionary(
+      r => r.Key,
+      r => InvoiceActualsCalculator.Completed(r, recorded[r.Direction], stillCounted)
+    );
 
-    return (row, InvoiceActualsCalculator.Build(month, tickets, fares, rates));
+    return (row, InvoiceActualsCalculator.Build(month, tickets, completed, rates));
+  }
+
+  private sealed class RecordedFaresDto
+  {
+    public int Direction { get; set; }
+
+    public int RmTickets { get; set; }
+
+    public decimal Rm { get; set; }
+
+    public int SgdTickets { get; set; }
+
+    public decimal Sgd { get; set; }
+  }
+
+  // The recorded fares of the tickets completed in the month and still Completed, per direction.
+  private async Task<Dictionary<InvoiceDirection, InvoiceRecordedFares>> RecordedFares(DateOnly month)
+  {
+    var startUtc = InvoiceCutOver.StartUtc(month);
+    var endUtc = InvoiceCutOver.EndUtc(month);
+    var completed = (byte)BookStatus.Completed;
+    var rows = await db
+      .Database.SqlQuery<RecordedFaresDto>(
+        $"""
+        SELECT
+          b."Direction" AS "Direction",
+          CAST(COUNT(b."KtmbAmount") FILTER (WHERE b."KtmbCurrency" = 'MYR') AS int) AS "RmTickets",
+          COALESCE(SUM(b."KtmbAmount") FILTER (WHERE b."KtmbCurrency" = 'MYR'), 0) AS "Rm",
+          CAST(COUNT(b."KtmbAmount") FILTER (WHERE b."KtmbCurrency" = 'SGD') AS int) AS "SgdTickets",
+          COALESCE(SUM(b."KtmbAmount") FILTER (WHERE b."KtmbCurrency" = 'SGD'), 0) AS "Sgd"
+        FROM "Bookings" b
+        WHERE b."Status" = {completed}
+          AND b."CompletedAt" >= {startUtc}
+          AND b."CompletedAt" < {endUtc}
+        GROUP BY b."Direction"
+        """
+      )
+      .ToArrayAsync();
+    return new[] { InvoiceDirection.JbToWoodlands, InvoiceDirection.WoodlandsToJb }.ToDictionary(
+      d => d,
+      d =>
+      {
+        var r = rows.SingleOrDefault(x => x.Direction == (int)d) ?? new RecordedFaresDto();
+        return new InvoiceRecordedFares { RmTickets = r.RmTickets, Rm = r.Rm, SgdTickets = r.SgdTickets, Sgd = r.Sgd };
+      }
+    );
   }
 
   // What `month` priced its tickets at. An issued invoice says so itself; without one the rates are
@@ -244,11 +307,11 @@ public class InvoiceInputRepository(MainDbContext db, ILogger<InvoiceInputReposi
     // Taking a profit back at a rate of zero, or at a fare averaged over a few tickets, would take back the
     // wrong amount. Only what that month's invoice could itself have used will do.
     if (row.Topups.Myr <= 0 || row.Topups.Sgd <= 0)
-      throw new InvalidOperationException(
+      throw new InvoiceRecordsException(
         $"No KTMB top-up is recorded for {month:MM-yyyy}, so its tickets cannot be taken back"
       );
     if (row.Routes.FirstOrDefault(r => r.Tickets > 0 && r.KtmbFare is null) is { } unpriced)
-      throw new InvalidOperationException(
+      throw new InvoiceRecordsException(
         $"No KTMB fare is known for route '{unpriced.Key}' in {month:MM-yyyy}, so its tickets cannot be taken back"
       );
 
@@ -266,8 +329,10 @@ public class InvoiceInputRepository(MainDbContext db, ILogger<InvoiceInputReposi
   // Every ticket Terminated today that was terminated in the month or completed in it.
   //
   // Completion time: the BookingComplete ledger row, because terminating overwrites CompletedAt.
-  // Refund: the booking's own BookingTerminated rows. Older rows carry no BookingId; those are matched
-  // by wallet and moment, which the Terminate flow writes together.
+  // Refund: the booking's own BookingTerminated rows.
+  // Older ledger rows carry no BookingId; those are matched by wallet and moment. A refund is written
+  // together with the termination. A completion follows the moment the ticket was last being bought
+  // (LastBuyingAt, which a termination leaves alone): the first one for the same price in the day after.
   private async Task<InvoiceTerminatedTicket[]> TerminatedTickets(DateOnly month)
   {
     var startUtc = InvoiceCutOver.StartUtc(month);
@@ -282,7 +347,7 @@ public class InvoiceInputRepository(MainDbContext db, ILogger<InvoiceInputReposi
         SELECT
           b."Direction" AS "Direction",
           b."CompletedAt" AS "TerminatedAt",
-          done."At" AS "CompletedAt",
+          COALESCE(done."At", bought."At") AS "CompletedAt",
           t."Amount" AS "Paid",
           COALESCE(linked."Amount", nearby."Amount") AS "Refunded",
           b."Priority" AS "Boosted",
@@ -298,6 +363,20 @@ public class InvoiceInputRepository(MainDbContext db, ILogger<InvoiceInputReposi
           FROM "Transactions" x
           WHERE x."BookingId" = b."Id" AND x."TransactionType" = {completeLedger}
         ) done ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT x."CreatedAt" AS "At"
+          FROM "Transactions" x
+          WHERE done."At" IS NULL
+            AND x."BookingId" IS NULL
+            AND x."WalletId" = t."WalletId"
+            AND x."Amount" = t."Amount"
+            AND x."TransactionType" = {completeLedger}
+            AND x."CreatedAt" >= b."LastBuyingAt"
+            AND x."CreatedAt" < b."LastBuyingAt" + INTERVAL '1 day'
+            AND x."CreatedAt" < b."CompletedAt"
+          ORDER BY x."CreatedAt", x."Id"
+          LIMIT 1
+        ) bought ON TRUE
         LEFT JOIN LATERAL (
           SELECT SUM(x."Amount") AS "Amount"
           FROM "Transactions" x
@@ -319,7 +398,10 @@ public class InvoiceInputRepository(MainDbContext db, ILogger<InvoiceInputReposi
           AND b."CompletedAt" >= {startUtc}
           AND (
             b."CompletedAt" < {endUtc}
-            OR (done."At" >= {startUtc} AND done."At" < {endUtc})
+            OR (
+              COALESCE(done."At", bought."At") >= {startUtc}
+              AND COALESCE(done."At", bought."At") < {endUtc}
+            )
           )
         """
       )

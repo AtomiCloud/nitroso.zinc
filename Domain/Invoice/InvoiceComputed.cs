@@ -234,7 +234,10 @@ public record InvoiceComputed
 
   public required InvoiceAdjustments Adjustments { get; init; }
 
-  // December 2026 on; null (and absent from the stored JSON) before
+  // Both December 2026 on; null (and absent from the stored JSON) before.
+  [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  public InvoiceKeptFee? KeptFee { get; init; }
+
   [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
   public InvoiceTakenBack? TakenBack { get; init; }
 

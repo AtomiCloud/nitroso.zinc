@@ -333,6 +333,18 @@ public static class InvoiceInputCalculator
   public static decimal? Coverage(int pricedCount, int tickets) =>
     tickets <= 0 ? null : Math.Min(1m, (decimal)pricedCount / tickets);
 
+  // A month's fare for a ticket that has none recorded: the owner's override
+  // in force at the month's end, else the average recorded one.
+  public static decimal? MonthFare(
+    IEnumerable<KtmbCostChange> costs,
+    InvoiceDirection direction,
+    DateOnly month,
+    int pricedCount,
+    decimal pricedMyr
+  ) =>
+    KtmbCostSchedule.EffectiveChange(costs, TrainDirectionOf(direction), MonthEndUtc(month))?.Cost
+    ?? MeasuredFare(pricedCount, pricedMyr);
+
   // The month is over in SGT: its last instant is in the past.
   public static bool IsClosed(DateOnly month, DateTime now) => MonthEndUtc(month) < now;
 

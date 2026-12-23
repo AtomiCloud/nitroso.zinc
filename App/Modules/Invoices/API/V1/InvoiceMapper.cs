@@ -53,6 +53,14 @@ public static class InvoiceMapper
     new(
       a.Routes.Select(r => new InvoiceActualRouteRes(
         r.Key,
+        new InvoiceActualCompletedRes(
+          r.Completed.Tickets,
+          r.Completed.Revenue,
+          r.Completed.FareRm,
+          r.Completed.FareSgd,
+          r.Completed.AssumedFares,
+          r.Completed.MonthFareRm
+        ),
         r.Count,
         r.Paid,
         r.Refunded,
@@ -455,7 +463,8 @@ public static class InvoiceMapper
             l.ProcessingFee,
             l.Profit
           ))
-        )
+        ),
+      c.KeptFee is null ? null : new InvoiceKeptFeeRes(c.KeptFee.Kept, c.KeptFee.Fee)
     );
 
   // Domain -> wire request. The inverse of the ToDomain above, needed because

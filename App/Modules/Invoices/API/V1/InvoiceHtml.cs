@@ -173,26 +173,41 @@ public static class InvoiceHtml
       sb.Append(
         $" <b>Estimated:</b> {Tickets(estRefunds)} had no refund in the ledger, so half the price is assumed."
       );
+    if (c.KeptFee is { } kf)
+      sb.Append(
+        $" The money kept was paid in by card, so it carries the same {F(c.Fee.FeeRatePct, 4)}% fee: SGD {N2(kf.Kept)} kept, boost fees included, costs SGD {N2(kf.Fee)}, shown as its own &quot;money out&quot; line."
+      );
     return sb.ToString();
+  }
+
+  private static string FaresBasis(InvoiceActuals a)
+  {
+    var done = a.Routes.Select(r => r.Completed).ToArray();
+    var assumed = done.Sum(r => r.AssumedFares);
+    var estimated =
+      assumed == 0
+        ? ""
+        : $" <b>Estimated:</b> {Tickets(assumed)} had no recorded fare, so the month's own fare is used.";
+    return $"\n  <li>KTMB ticket fares. What KTMB charged for each delivered ticket, added up ticket by ticket: {RmSgd(done.Sum(r => r.FareRm), done.Sum(r => r.FareSgd))}.{estimated}</li>";
   }
 
   private static string TakenBackBasis(InvoiceComputed c, InvoiceActuals a)
   {
+    var unknown =
+      a.UnknownCompletions == 0
+        ? ""
+        : $"{Tickets(a.UnknownCompletions)} terminated this month had no recorded completion month and {(a.UnknownCompletions == 1 ? "is" : "are")} not taken back from any earlier invoice.";
     if (c.TakenBack is not { Tickets: > 0 } back)
-      return "";
+      return unknown == "" ? "" : $"\n  <li>Not taken back. {unknown}</li>";
     var lines = string.Join(
       "; ",
       a.TakeBacks.Zip(
         back.Lines,
         (t, l) =>
-          $"{Esc(Short(c, t.Key))} {MonthYear(t.Month)}: {Tickets(t.Tickets)}, SGD {N2(l.Income)} income &minus; {N2(l.TicketFaresSgd)} fares (RM {N2(t.FareRm)} @ {F(t.FxRate, 5)}) &minus; {N2(l.ProcessingFee)} card fee ({F(t.FeeRatePct, 4)}%) = {N2(l.Profit)}"
+          $"{Esc(Short(c, t.Key))} {MonthYear(t.Month)}: {Tickets(t.Tickets)}, SGD {N2(l.Income)} income &minus; {N2(l.TicketFaresSgd)} fares ({(t.RecordedFaresRm is { } rm ? RmSgd(rm, t.RecordedFaresSgd ?? 0m) : $"RM {N2(t.FareRm)}")} @ {F(t.FxRate, 5)}) &minus; {N2(l.ProcessingFee)} card fee ({F(t.FeeRatePct, 4)}%) = {N2(l.Profit)}"
       )
     );
-    var unknown =
-      a.UnknownCompletions == 0
-        ? ""
-        : $" {Tickets(a.UnknownCompletions)} had no recorded completion month and {(a.UnknownCompletions == 1 ? "is" : "are")} not taken back.";
-    return $"\n  <li>Taken back ({N0(back.Tickets)}). These tickets were delivered in an earlier month, were in that month's invoice at full profit, and were terminated since. That profit is taken back here, at that month's own fare, exchange rate and card fee, because what the termination left is now in this month's terminated line: no ticket counts twice. {lines}.{unknown}</li>";
+    return $"\n  <li>Taken back ({N0(back.Tickets)}). These tickets were delivered in an earlier month, were in that month's invoice at full profit, and were terminated since. That profit is taken back here, at that month's own fare, exchange rate and card fee, because what the termination left is now in this month's terminated line: no ticket counts twice. {lines}.{(unknown == "" ? "" : " " + unknown)}</li>";
   }
 
   private static string Short(InvoiceComputed c, string key) =>
@@ -525,6 +540,7 @@ total; it is working. All figures SGD unless marked RM.</div>
         + an.Promotional
         + an.NetTransfers
         + a.Infrastructure
+        + (c.KeptFee?.Fee ?? 0m)
         + (c.TakenBack?.Total ?? 0m)
     );
 
@@ -549,11 +565,18 @@ total; it is working. All figures SGD unless marked RM.</div>
         )
     );
 
+    var keptFeeRow = c.KeptFee is not { } kf
+      ? ""
+      : $"""
+
+    <tr><td>Card processing fee on money kept from terminated bookings &middot; {F(c.Fee.FeeRatePct, 4)}%</td>{dash}<td>{N2(kf.Fee)}</td></tr>
+""";
+
     var outRows = $"""
 
-    <tr><td>KTMB ticket fares &middot; RM {N2(t.TicketFaresRm)} @ {F(c.Fx.FxRatePrinted, 5)}</td>{Cols(rt => N2(rt.TicketFaresSgd))}<td>{N2(t.TicketFaresSgd)}</td></tr>
+    <tr><td>KTMB ticket fares &middot; {(c.Input.Actuals is { } fares ? RmSgd(t.TicketFaresRm, fares.Routes.Sum(r => r.Completed.FareSgd)) : $"RM {N2(t.TicketFaresRm)}")} @ {F(c.Fx.FxRatePrinted, 5)}</td>{Cols(rt => N2(rt.TicketFaresSgd))}<td>{N2(t.TicketFaresSgd)}</td></tr>
     <tr><td>Card processing fee on ticket sales &middot; {F(c.Fee.FeeRatePct, 4)}%</td>{Cols(rt => N2(rt.ProcessingFee))}<td>{N2(t.ProcessingFee)}</td></tr>
-    {(HasAncillary(c) ? $"""<tr><td>Card processing fee on boost fees &middot; {F(c.Fee.FeeRatePct, 4)}%</td>{Cols(rt => N2(rt.Priority.FeeCost))}<td>{N2(an.Priority.FeeCost)}</td></tr>""" : "")}
+    {(HasAncillary(c) ? $"""<tr><td>Card processing fee on boost fees &middot; {F(c.Fee.FeeRatePct, 4)}%</td>{Cols(rt => N2(rt.Priority.FeeCost))}<td>{N2(an.Priority.FeeCost)}</td></tr>""" : "")}{keptFeeRow}
     <tr><td>Card processing fee wasted on withdrawn funds</td>{dash}<td>{N2(a.WastedFee)}</td></tr>
     {(an.Promotional > 0 ? $"""<tr><td>Promotional credits granted to riders</td>{dash}<td>{N2(an.Promotional)}</td></tr>""" : "")}
     {(an.NetTransfers != 0 ? $"""<tr><td>Manual wallet adjustments, net{(an.NetTransfers < 0 ? " (received back)" : "")}</td>{dash}<td>{N2(an.NetTransfers)}</td></tr>""" : "")}
@@ -697,6 +720,7 @@ total; it is working. All figures SGD unless marked RM.</div>
 """;
 
     var recordedLis = "<li>Rider refund 50% &mdash; zinc config (RefundPercentage = 50)</li>";
+    var faresSource = $"KTMB fares {string.Join(" / ", c.Routes.Select(r => N2(r.FareRm)))} RM &amp; infrastructure ";
     var assumedLis = $"""
 <li>KTMB refund 50% of fare &mdash; assumed (not stored; confirm in KTMB eWallet)</li>
       <li>Terminated net +{N2(c.Adjustments.TerminatedNet)} &mdash; derived from the above</li>
@@ -704,6 +728,9 @@ total; it is working. All figures SGD unless marked RM.</div>
     if (c.Input.Actuals is { } act)
     {
       var estimated = act.Routes.Sum(r => r.EstimatedKtmbRefunds);
+      var delivered = act.Routes.Sum(r => r.Completed.Tickets);
+      faresSource =
+        $"KTMB fares &mdash; recorded on {N0(delivered - act.Routes.Sum(r => r.Completed.AssumedFares))} of {N0(delivered)} delivered tickets</li>\n      <li>Infrastructure ";
       recordedLis = $"""
 <li>Rider refunds {N2(act.Routes.Sum(r => r.Refunded))} on terminated tickets &mdash; zinc wallet ledger, ticket by ticket</li>
       <li>KTMB refunds &mdash; recorded on {N0(c.Adjustments.TerminatedCount - estimated)} of {N0(c.Adjustments.TerminatedCount)} terminated tickets</li>
@@ -711,6 +738,7 @@ total; it is working. All figures SGD unless marked RM.</div>
       assumedLis =
         (estimated == 0 ? "" : $"<li>KTMB refund on {Tickets(estimated)} &mdash; ESTIMATED at 50% of the fare (not recorded)</li>\n      ")
         + $"<li>Terminated net {Signed(c.Adjustments.TerminatedNet)} &mdash; derived from the above</li>"
+        + (c.KeptFee is { } kf ? $"\n      <li>Card fee on money kept {N2(kf.Fee)} &mdash; derived (kept {N2(kf.Kept)} &times; blended fee)</li>" : "")
         + (c.TakenBack is { Tickets: > 0 } tb ? $"\n      <li>Taken back {N2(tb.Total)} &mdash; derived (earlier months' own rates)</li>" : "");
     }
 
@@ -721,7 +749,7 @@ total; it is working. All figures SGD unless marked RM.</div>
 <ol class="basis">
   <li><b>One total, two halves.</b> The invoice adds up everything that came in and everything that went out; net profit is the difference, and the partner
     share is {pct}% of that. There are no sub-totals to reconcile &mdash; every line on the page is already inside net profit exactly once.</li>
-  <li>Ticket sales = completed bookings only (tickets delivered), by completion date in {Esc(mn)}, Singapore time. Refunded/cancelled bookings excluded.{(c.Input.Actuals is null ? "" : $" A ticket still held when {Esc(mn)} ended counts here even if it was terminated later; the later month then takes it back.")}</li>
+  <li>Ticket sales = completed bookings only (tickets delivered), by completion date in {Esc(mn)}, Singapore time. Refunded/cancelled bookings excluded.{(c.Input.Actuals is null ? "" : $" A ticket still held when {Esc(mn)} ended counts here even if it was terminated later; the later month then takes it back.")}</li>{(c.Input.Actuals is { } charged ? FaresBasis(charged) : "")}
   <li>Price per ticket is derived, not a list price &mdash; a blended average. Actual charges vary by rider: standard fares alongside custom friends-&amp;-family, beta-tester and bug-tester rates.</li>
   <li>FX &mdash; blended actual. {F(c.Fx.FxRatePrinted, 5)} SGD/RM = total SGD paid to top up the KTMB card &divide; RM received, across all {Esc(mn)} top-ups.{(string.IsNullOrEmpty(c.Input.TopupNote) ? "" : " " + Esc(c.Input.TopupNote))}</li>
   <li>Processing fee &mdash; blended actual. {F(c.Fee.FeeRatePct, 4)}% = {Esc(mn)} Airwallex payment fees &divide; gross deposits, applied to each route's revenue. Refund fees (SGD {N2(c.Input.RefundFeesExcluded)}) excluded &mdash; they relate to refunded bookings, not sold tickets.</li>
@@ -744,7 +772,7 @@ total; it is working. All figures SGD unless marked RM.</div>
       <li>Withdrawn {N2(c.Input.Withdrawals.Total)} ({c.Input.Withdrawals.Count} payouts) &mdash; zinc withdrawals DB</li>
       <li>Airwallex fees {N2(c.Fee.TotalPaymentFees)} &amp; deposits {N2(c.Input.GrossDeposits)} &mdash; settlement export</li>
       <li>Top-up SGD / RM amounts &mdash; Airwallex card statement</li>
-      <li>KTMB fares {string.Join(" / ", c.Routes.Select(r => N2(r.FareRm)))} RM &amp; infrastructure SGD {N2(c.Input.Infrastructure)} &mdash; provided</li>
+      <li>{faresSource}SGD {N2(c.Input.Infrastructure)} &mdash; provided</li>
       {ancillaryProvenance}
     </ul>
   </div>

@@ -62,8 +62,9 @@ public enum InvoiceTicketBasis : byte
 // Version 1 is the engine as ported from invoices/calc.ts, pinned to the
 // issued June, July and August documents.
 //
-// Version 2 (December 2026 on) reads the terminated lines from the records and
-// takes back tickets an earlier invoice already counted. Both only happen when
+// Version 2 (December 2026 on) reads the terminated lines from the records,
+// takes the card fee off the money kept on them, and takes back tickets an
+// earlier invoice already counted. All of it only happens when
 // the input carries InvoiceActuals, so version 2 over a version 1 input gives
 // version 1's figures.
 public static class InvoiceEngine

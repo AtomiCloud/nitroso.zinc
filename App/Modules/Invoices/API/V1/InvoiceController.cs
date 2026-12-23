@@ -417,7 +417,7 @@ public class InvoiceController(
           problem is null
             ? InvoiceActualsCalculator.Apply(input, actuals)
             : new ValidationError(
-              "Invalid PreviewInvoiceReq",
+              "The routes sent do not match the records",
               new Dictionary<string, string[]> { ["Routes"] = [problem] }
             ).ToException()
         );

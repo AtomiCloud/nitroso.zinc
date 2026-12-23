@@ -48,6 +48,7 @@ public class InvoiceOldRulesTests
 
     inputs.Actuals.Should().BeNull();
     stored.TakenBack.Should().BeNull();
+    stored.KeptFee.Should().BeNull();
     InvoiceHtml.Render(stored, stored.Result.Shares[1]).Should().Be(Golden($"old-rules-{month}.html"));
     InvoiceDriftCheck.Compare(Guid.NewGuid(), 1, InvoiceFigures.Of(stored), inputs).HasDrift.Should().BeFalse();
   }

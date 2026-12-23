@@ -693,7 +693,7 @@ public record PnlTerminalDailySum
   // priority-boost fee (Completed consumes the queue jump and keeps the fee)
   public required decimal CompletedCollected { get; init; }
 
-  // actual KTMB cost in SGD (SGD as-is, MYR × the FX rate effective at
+  // actual KTMB cost in SGD (SGD as-is, MYR × the FX rate in force at
   // CompletedAt; no actual or no rate = 0)
   public required decimal CompletedKtmbCost { get; init; }
 
@@ -742,7 +742,9 @@ public record PnlTerminalCompleted
   public required decimal Collected { get; init; }
 
   // SUM over the month's completed bookings of the actual KTMB amount in SGD.
-  // Bookings with no captured actual (or a MYR actual with no effective FX
+  // From December 2026 a booking with no captured actual is priced at the
+  // month's own fare, like on the partner invoice. BEFORE that:
+  // bookings with no captured actual (or a MYR actual with no effective FX
   // rate) contribute 0 — they are NOT estimated here. Read WithActual before
   // treating this as the month's true ticket cost: a month where WithActual
   // is short of Count has a KtmbCost that is too LOW, and therefore a profit
@@ -796,7 +798,8 @@ public record PnlTerminalWithdrawals
 // contribution     = the three summed
 // ebitda           = contribution − infrastructure.amount
 //
-// ⚠️ completedProfit is only trustworthy when Completed.WithActual ==
+// ⚠️ (Before December 2026; since then a missing cost is estimated at the
+// month's own fare.) completedProfit is only trustworthy when Completed.WithActual ==
 // Completed.Count. KtmbCost sums ACTUAL captured costs and contributes 0 for
 // bookings that have none, so a month that was never backfilled reports a
 // near-zero ticket cost and a wildly inflated margin — it does not report an
@@ -830,6 +833,11 @@ public record PnlTerminalRow
   // the client subtracts from the three terminal profit lines to reach
   // EBITDA. See InfrastructureSchedule for proration and Source.
   public required InfrastructureCharge Infrastructure { get; init; }
+
+  // The MYR -> SGD rate the month's KTMB amounts were converted at, and the
+  // month it was measured in (the month itself, or an earlier one until its
+  // first top-up lands). Null before December 2026, when typed rates applied.
+  public KtmbMonthRate? KtmbRate { get; init; }
 }
 
 public static class PnlTerminalCalculator
@@ -855,7 +863,8 @@ public static class PnlTerminalCalculator
     DateOnly? after,
     DateOnly? before,
     IEnumerable<InvoiceSettingsChange>? infrastructure = null,
-    DateOnly? today = null
+    DateOnly? today = null,
+    IReadOnlyCollection<KtmbMonthRate>? ktmbRates = null
   )
   {
     var settings = (infrastructure ?? []).ToArray();
@@ -892,6 +901,7 @@ public static class PnlTerminalCalculator
             Deposits = deposits,
             PaymentFees = paymentFees,
             GwRate = deposits == 0m ? 0m : Math.Round(paymentFees / deposits, 6),
+            KtmbRate = KtmbMonthRates.For(ktmbRates ?? [], month),
             Completed = new PnlTerminalCompleted
             {
               Count = g.Sum(d => d.CompletedCount),

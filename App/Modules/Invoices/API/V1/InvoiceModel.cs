@@ -66,8 +66,21 @@ public record InvoiceActualsRes(
   int UnknownCompletions
 );
 
+// The month's delivered tickets. FareRm and FareSgd add up what KTMB charged
+// for each; AssumedFares of them had no fare on record and are in FareRm at
+// MonthFareRm.
+public record InvoiceActualCompletedRes(
+  int Tickets,
+  decimal Revenue,
+  decimal FareRm,
+  decimal FareSgd,
+  int AssumedFares,
+  decimal? MonthFareRm
+);
+
 public record InvoiceActualRouteRes(
   string Key,
+  InvoiceActualCompletedRes Completed,
   int Count,
   decimal Paid,
   decimal Refunded,
@@ -181,8 +194,9 @@ public record PreviewTopupReq(string Date, decimal Rm, decimal Sgd);
 
 public record PreviewFeesReq(decimal Gateway, decimal PaymentMethod);
 
-// From December 2026 these three, and Priority.KeptOnCancelled(Count), are
-// ignored on a request: zinc puts its own records in their place.
+// From December 2026 these three, the route's Tickets, Revenue and FareRm, and
+// all of Priority are ignored on a request: zinc puts its own records in
+// their place.
 public record PreviewTerminatedReq(int Count, decimal KeptRevenue, decimal HalfFareSgd);
 
 public record PreviewRouteReq(
@@ -395,8 +409,14 @@ public record InvoiceComputedRes(
   // December 2026 on: profit an earlier invoice booked on tickets terminated
   // since. Already subtracted from Result. Absent for an earlier month.
   [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-  InvoiceTakenBackRes? TakenBack = null
+  InvoiceTakenBackRes? TakenBack = null,
+  // December 2026 on: the card fee on the money kept from terminated tickets
+  // and their boosts. Already subtracted from Result. Absent before.
+  [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  InvoiceKeptFeeRes? KeptFee = null
 );
+
+public record InvoiceKeptFeeRes(decimal Kept, decimal Fee);
 
 public record InvoiceTakenBackRes(
   int Tickets,

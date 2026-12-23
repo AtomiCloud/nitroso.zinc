@@ -35,18 +35,26 @@ public class WithdrawalPayByHandLiveTests(WalletPiecesLivePostgres postgres)
 
   // its own transaction, even when a test hook calls it from inside Approve's (the ambient transaction flows into hooks)
   // step 1 (the hold)
-  private static async Task<Result<WithdrawalPrincipal>> Start(Rig rig, Guid id, Guid legId, string admin = "admin-1", bool owner = false)
+  // round 4 (8): Start names its method. The default here is the one a plain admin would pick for the part's rail: a card refund made by hand for a
+  // card part, PayNow for a PayNow part (cash-out of card money is exercised by the tests that pass the method, the acknowledgement and the note)
+  private static async Task<Result<WithdrawalPrincipal>> Start(Rig rig, Guid id, Guid legId, string admin = "admin-1", bool owner = false,
+    string? via = null, bool ack = false, string? note = null)
   {
     using var own = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeOption.Suppress,
       System.Transactions.TransactionScopeAsyncFlowOption.Enabled);
-    return await rig.Run(s => { rig.Actor.Id = admin; return s.StartHandPay(id, legId, admin, null, owner); });
+    var rail = (await rig.Read(id)).Legs.SingleOrDefault(l => l.Id == legId)?.Rail;
+    via ??= rail == WithdrawalLegRail.Card ? HandPaidVia.CardManualRefund : HandPaidVia.PayNow;
+    // an owner who starts a part gives the acknowledgement and a reason, so a cash-out of card money is not refused for lacking them
+    if (owner) { ack = true; note ??= "customer card is closed; paying by PayNow"; }
+    return await rig.Run(s => { rig.Actor.Id = admin; return s.StartHandPay(id, legId, admin, new HandStart { PaidVia = via, IsOwner = owner, AcknowledgeCardCashOut = ack, Note = note }); });
   }
 
-  private static async Task<Result<WithdrawalPrincipal>> StartVia(Rig rig, Guid id, Guid legId, string via, string admin = "admin-1")
+  private static async Task<Result<WithdrawalPrincipal>> StartVia(Rig rig, Guid id, Guid legId, string? via, string admin = "admin-1", bool owner = false,
+    bool ack = false, string? note = null)
   {
     using var own = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeOption.Suppress,
       System.Transactions.TransactionScopeAsyncFlowOption.Enabled);
-    return await rig.Run(s => { rig.Actor.Id = admin; return s.StartHandPay(id, legId, admin, via); });
+    return await rig.Run(s => { rig.Actor.Id = admin; return s.StartHandPay(id, legId, admin, new HandStart { PaidVia = via, IsOwner = owner, AcknowledgeCardCashOut = ack, Note = note }); });
   }
 
   // step 2 (the receipt)
@@ -67,7 +75,8 @@ public class WithdrawalPayByHandLiveTests(WalletPiecesLivePostgres postgres)
   // both steps in a row; the first refusal is the answer
   private static async Task<Result<WithdrawalPrincipal>> Hand(Rig rig, Guid id, Guid legId, HandPayment pay, string admin = "admin-1")
   {
-    var started = await Start(rig, id, legId, admin, pay.IsOwner);
+    // like the real flow: the method, the owner gate's acknowledgement and reason are given at Start, then the receipt at the submit
+    var started = await StartVia(rig, id, legId, pay.PaidVia, admin, pay.IsOwner, pay.AcknowledgeCardCashOut, pay.Note);
     return started.IsFailure() ? started : await Submit(rig, id, legId, pay, admin);
   }
 
@@ -816,6 +825,7 @@ public class WithdrawalPayByHandLiveTests(WalletPiecesLivePostgres postgres)
     await kit.AssertInvariant(rig.Wallet);
     var paidRow = (await Audit(p.Id, AdminAuditTypes.WithdrawalLegPaidByHand)).Should().ContainSingle().Subject;
     Details(paidRow).Should().ContainKey("heldAt");
+    paid.Receipt.Should().NotBeNull("the receipt is accepted and stored");
   }
 
   [LocalPostgresFact]
@@ -1151,7 +1161,7 @@ public class WithdrawalPayByHandLiveTests(WalletPiecesLivePostgres postgres)
     (await Webhook(rig, RefundEvent("refund.settled", "rfd_rr1_other", fund.Intent!, "SETTLED", 5m))).IsSuccess().Should().BeTrue();
 
     Code(await Start(rig, p.Id, paynow.Id)).Should().Be(PieceReason.FundingFrozen, "no money leaves a frozen wallet, said BEFORE the admin pays");
-    Code(await StartVia(rig, p.Id, card.Id, "paynow")).Should().Be(PieceReason.FundingFrozen);
+    Code(await StartVia(rig, p.Id, card.Id, "paynow", owner: true, ack: true, note: "customer card is closed; paying by PayNow")).Should().Be(PieceReason.FundingFrozen);
     (await StartVia(rig, p.Id, card.Id, "card_manual_refund")).IsSuccess().Should().BeTrue("a card refund made on the dashboard moves no new money");
     (await rig.Read(p.Id)).Legs.Single(l => l.Id == paynow.Id).HandHeld.Should().BeFalse();
   }
@@ -2700,6 +2710,259 @@ public class WithdrawalPayByHandLiveTests(WalletPiecesLivePostgres postgres)
     (leg.Refund!.AirwallexRefundId, leg.Refund.Status).Should().Be((live, RefundFragmentStatus.Failed), "recorded");
     leg.LateSettlementOpen.Should().BeFalse("a refund that failed leaves the resolved incident resolved");
     (await Audit(p.Id, AdminAuditTypes.WithdrawalLegBothRefundsSettled)).Should().BeEmpty("only a settled refund is a double payment");
+    // round 4 (1): the saved fragment is not an audit record: ONE row of its own, written with the update, nothing more on later ticks
+    var rows = await Audit(p.Id, AdminAuditTypes.WithdrawalLegRefundFoundAfterOverride);
+    rows.Should().HaveCount(1, "exactly one row, however many ticks look again");
+    var d = Details(rows.Single());
+    (d["liveRefundId"], d["liveRefundOutcome"], d["requestKey"], d["afterOwnerOverride"], d["partId"]).Should().Be((live, "failed", fragment.RequestId, "true", card.Id.ToString()));
+  }
+
+  // ---------------------------------------------------------------- round 4 (6)-(9): Start decides, from fresh facts, BEFORE the hold
+
+  private static readonly WithdrawalSettingsRecord CardRefundsOff = new() { CardRefundEnabled = false, PayNowMode = PayNowMode.Enabled, SweepEnabled = false };
+  private const string Reason = "customer's card is closed; paying by PayNow";
+
+  // (6) like Approve: the wallet's recently returned card refunds are read before the hold; one that SETTLED freezes the wallet and refuses this Start
+  [LocalPostgresFact]
+  public async Task Rr4_6_start_reads_the_wallets_returned_refunds_and_a_settled_one_freezes_the_wallet_and_refuses_the_start()
+  {
+    var rig = await NewRig();
+    var payNowFund = await rig.PayNow(20);
+    await rig.Card(30);
+    var first = await rig.CreateSource(Visa, 30m);
+    await rig.ApproveOk(first.Id);
+    await rig.FailCard(first.Id, 1);
+    var returned = (await rig.Read(first.Id)).Legs.Single();
+    returned.Status.Should().Be(WithdrawalLegStatus.ReturnedToWallet);
+    var second = await rig.Create((payNowFund, 20));
+    var part = second.Legs.Single(l => l.Rail == WithdrawalLegRail.PayNow);
+    var refundId = LegGateway.RefundId(returned.GetRequestId());
+    rig.Gateway.RefundStatuses[refundId] = new RefundStatus { Outcome = PayoutOutcome.Settled, ConfirmationNumber = refundId, AcquirerReferenceNumber = "ARN-LATE", GatewayStatus = "SETTLED" };
+
+    Code(await Start(rig, second.Id, part.Id)).Should().Be("withdrawals_frozen");
+
+    (await rig.Read(first.Id)).Legs.Single().LateSettlementOpen.Should().BeTrue("the probe found the late settlement and flagged it");
+    (await rig.Read(second.Id)).Legs.Single(l => l.Id == part.Id).HandHeld.Should().BeFalse("no hold was taken");
+  }
+
+  // (7) a cash-out of card money needs FRESH backing from Airwallex, at Start and again at the submit
+  [LocalPostgresFact]
+  public async Task Rr4_7_a_card_cash_out_needs_fresh_funding_backing_at_start_and_at_the_submit()
+  {
+    var (rig, p, card, _, fund) = await Mixed();
+    rig.External[fund.Intent!] = 30m;   // support refunded the whole deposit on the dashboard
+    Code(await StartVia(rig, p.Id, card.Id, "paynow", owner: true, ack: true, note: Reason)).Should().Be("card_funding_not_backed");
+    rig.External.Clear();
+    rig.Unread.Add(fund.Intent!);
+    Code(await StartVia(rig, p.Id, card.Id, "paynow", owner: true, ack: true, note: Reason)).Should().Be("card_funding_unverified", "an unreadable Airwallex fails closed");
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).HandHeld.Should().BeFalse();
+    rig.Unread.Clear();
+
+    (await StartVia(rig, p.Id, card.Id, "paynow", owner: true, ack: true, note: Reason)).IsSuccess().Should().BeTrue("backed = ok");
+    rig.External[fund.Intent!] = 30m;
+    Code(await Submit(rig, p.Id, card.Id, Pay("paynow", Reason, true, owner: true))).Should().Be("card_funding_not_backed", "the submit reads again before the receipt is accepted");
+    rig.External.Clear();
+    rig.Unread.Add(fund.Intent!);
+    Code(await Submit(rig, p.Id, card.Id, Pay("paynow", Reason, true, owner: true))).Should().Be("card_funding_unverified");
+    rig.Unread.Clear();
+    (await Submit(rig, p.Id, card.Id, Pay("paynow", Reason, true, owner: true))).IsSuccess().Should().BeTrue();
+    await kit.AssertInvariant(rig.Wallet);
+  }
+
+  // (7) a PayNow part funded by card money is a cash-out too; the card rail being open again is NOT a refusal for the owner
+  [LocalPostgresFact]
+  public async Task Rr4_7_a_card_funded_paynow_part_is_checked_the_same_way_and_an_open_card_rail_does_not_refuse_the_owner()
+  {
+    var rig = await NewRig();
+    rig.Settings = CardRefundsOff;
+    var card = await rig.Card(50m);
+    var p = await rig.Create((card, 50m));
+    var part = p.Legs.Single();
+    part.Rail.Should().Be(WithdrawalLegRail.PayNow);
+
+    rig.External[card.Intent!] = 50m;
+    Code(await StartVia(rig, p.Id, part.Id, "paynow", owner: true, ack: true, note: Reason)).Should().Be("card_funding_not_backed");
+    rig.External.Clear();
+    rig.Settings = new() { CardRefundEnabled = true, PayNowMode = PayNowMode.Enabled, SweepEnabled = false };   // the card rail is open again
+    (await StartVia(rig, p.Id, part.Id, "paynow", owner: true, ack: true, note: Reason)).IsSuccess().Should().BeTrue("an open card rail is the owner's call");
+    (await Submit(rig, p.Id, part.Id, Pay("paynow", Reason, true, owner: true))).IsSuccess().Should().BeTrue();
+  }
+
+  // (8) the method is explicit and its gate is decided at Start, before anything is paid
+  [LocalPostgresFact]
+  public async Task Rr4_8_start_needs_an_explicit_method_and_decides_the_owner_gate_before_anything_is_paid()
+  {
+    var (rig, p, card, paynow, _) = await Mixed();
+    Code(await StartVia(rig, p.Id, card.Id, null)).Should().Be("paid_via_required");
+    Code(await StartVia(rig, p.Id, card.Id, "  ")).Should().Be("paid_via_required");
+    Code(await StartVia(rig, p.Id, card.Id, "cash")).Should().Be("paid_via_invalid");
+    Code(await StartVia(rig, p.Id, paynow.Id, "card_manual_refund")).Should().Be("paid_via_invalid", "a PayNow part is not a card refund");
+
+    Code(await StartVia(rig, p.Id, card.Id, "paynow", owner: false, ack: true, note: Reason)).Should().Be("card_cash_out_owner_only");
+    Code(await StartVia(rig, p.Id, card.Id, "bank", owner: true, ack: false, note: Reason)).Should().Be("card_cash_out_ack_required");
+    Code(await StartVia(rig, p.Id, card.Id, "paynow", owner: true, ack: true, note: "too short")).Should().Be("card_cash_out_note_required");
+    Code(await StartVia(rig, p.Id, card.Id, "paynow", owner: true, ack: true, note: "   ten  chr   ")).Should().Be("card_cash_out_note_required", "trimmed first");
+    Code(await StartVia(rig, p.Id, card.Id, "paynow", owner: true, ack: true, note: new string('x', 501))).Should().Be("hand_pay_note_too_long");
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).HandHeld.Should().BeFalse("every refusal came before any hold");
+
+    (await StartVia(rig, p.Id, card.Id, "card_manual_refund")).IsSuccess().Should().BeTrue("a refund of the same card by hand needs no owner");
+    var held = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id);
+    (held.HandHoldPaidVia, held.HandHoldBy).Should().Be(("card_manual_refund", "admin-1"));
+    Code(await StartVia(rig, p.Id, card.Id, "paynow", owner: true, ack: true, note: Reason)).Should().Be("hand_hold_paid_via_differs", "the method of a hold cannot change by asking again");
+    var started = Details((await Audit(p.Id, AdminAuditTypes.WithdrawalLegHandPayStarted)).Single());
+    (started["paidVia"], started["cardCashOut"]).Should().Be(("card_manual_refund", "false"));
+  }
+
+  [LocalPostgresFact]
+  public async Task Rr4_8_the_owner_cash_out_is_audited_at_start_and_the_submit_must_use_the_method_it_started_with()
+  {
+    var (rig, p, card, _, _) = await Mixed();
+    (await StartVia(rig, p.Id, card.Id, "paynow", admin: "owner-1", owner: true, ack: true, note: "  " + Reason + "  ")).IsSuccess().Should().BeTrue();
+    var started = Details((await Audit(p.Id, AdminAuditTypes.WithdrawalLegHandPayStarted)).Single());
+    (started["paidVia"], started["cardCashOut"], started["cardCashOutAcknowledged"], started["cardCashOutNote"]).Should().Be(("paynow", "true", "true", Reason));
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).HandHoldPaidVia.Should().Be("paynow");
+
+    Code(await Submit(rig, p.Id, card.Id, Pay("card_manual_refund", null, false, "rfd_x", owner: true), admin: "owner-1")).Should().Be("hand_hold_paid_via_differs", "cash was declared, a card refund is another class");
+    (await Submit(rig, p.Id, card.Id, Pay("bank", Reason, true, owner: true), admin: "owner-1")).IsSuccess().Should().BeTrue("PayNow and bank are the same class: same gates");
+  }
+
+  // (8) no path skips the gate: a hold taken before this round (no recorded method) asked for again by a plain admin on a cash-out is refused
+  [LocalPostgresFact]
+  public async Task Rr4_8_asking_again_for_a_part_you_already_hold_does_not_skip_the_owner_gate()
+  {
+    var (rig, p, card, _, _) = await Mixed();
+    await using (var db = pg.Context())
+      await db.WithdrawalLegs.Where(l => l.Id == card.Id).ExecuteUpdateAsync(x => x.SetProperty(l => l.HandHoldBy, "admin-2").SetProperty(l => l.HandHoldAt, DateTime.UtcNow));
+
+    Code(await StartVia(rig, p.Id, card.Id, "paynow", admin: "admin-2", owner: false, ack: true, note: Reason)).Should().Be("card_cash_out_owner_only");
+    Code(await StartVia(rig, p.Id, card.Id, "paynow", admin: "admin-2", owner: true, ack: false, note: Reason)).Should().Be("card_cash_out_ack_required");
+    (await StartVia(rig, p.Id, card.Id, "card_manual_refund", admin: "admin-2")).IsSuccess().Should().BeTrue("a card refund needs no owner, so asking again answers the same");
+  }
+
+  // (9) Approve sends the OTHER part during a hold, and it FAILS at Airwallex: the held part is still submitted, the failed one follows its normal path
+  [LocalPostgresFact]
+  public async Task Rr4_9_a_part_that_fails_while_the_other_is_held_does_not_stop_the_holder_and_the_books_stay_exact()
+  {
+    var (rig, p, card, paynow, _) = await Mixed();
+    var started = await Start(rig, p.Id, paynow.Id);
+    started.IsSuccess().Should().BeTrue(started.FailureOrDefault()?.ToString());
+    await rig.ApproveOk(p.Id);
+    rig.Gateway.PayoutCalls.Should().BeEmpty("the held part is never sent");
+    rig.Gateway.RefundCalls.Should().ContainSingle();
+    await rig.FailCard(p.Id, card.LegNo);
+    var mid = await rig.Read(p.Id);
+    mid.Legs.Single(l => l.Id == card.Id).Status.Should().BeOneOf(WithdrawalLegStatus.ReturnedToWallet, WithdrawalLegStatus.Failed);
+    mid.Legs.Single(l => l.Id == paynow.Id).HandHoldBy.Should().Be("admin-1", "the hold survives the sibling's failure");
+
+    var done = await Submit(rig, p.Id, paynow.Id, Pay("bank"));
+
+    done.IsSuccess().Should().BeTrue(done.FailureOrDefault()?.ToString());
+    var end = await rig.Read(p.Id);
+    var paid = end.Legs.Single(l => l.Id == paynow.Id);
+    (paid.Status, paid.HandPaidVia, paid.Receipt != null).Should().Be((WithdrawalLegStatus.Completed, "bank", true));
+    rig.Gateway.PayoutCalls.Should().BeEmpty();
+    end.Legs.Single(l => l.Id == card.Id).Status.Should().Be(mid.Legs.Single(l => l.Id == card.Id).Status, "the failed part keeps its own normal path: the hand payment did not touch it");
+    var (net, fee, completes, feeRows) = await Ledger(rig.Wallet);
+    (net, fee, completes, feeRows).Should().Be((0m, 0m, 0, 0), "the withdrawal has not ended (the failed card part still waits for finance), so nothing is booked yet");
+    end.Status.Status.Should().Be(WithdrawStatus.RequireManualIntervention);
+    await kit.AssertInvariant(rig.Wallet);
+  }
+
+  // round 4 (2): the reopened-incident follow-up, permanent: settled after the override -> re-opened + wallet FROZEN -> a normal finance
+  // resolution -> wallet UNFROZEN -> it stays closed over more reconciles and a watch tick, and nothing is audited twice
+  [LocalPostgresFact]
+  public async Task Rr4_2_a_reopened_incident_freezes_the_wallet_a_finance_resolution_unfreezes_it_and_it_stays_closed()
+  {
+    var (rig, p, card, fragment, live) = await UnknownLiveRefund();
+    var paynow = p.Legs.Single(l => l.Rail == WithdrawalLegRail.PayNow);
+    (await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", Checked, true, fragment.RequestId))).IsSuccess().Should().BeTrue();
+    ListsAtAirwallex(rig, fragment, live, PayoutOutcome.Settled);
+    (await rig.Run(s => s.Reconcile(p.Id))).IsSuccess().Should().BeTrue();
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).LateSettlementOpen.Should().BeTrue("re-opened");
+    Code(await Start(rig, p.Id, paynow.Id)).Should().Be("withdrawals_frozen", "the wallet's withdrawals are frozen while the incident is open");
+
+    (await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", "finance reconciled the double payment"))).IsSuccess().Should().BeTrue();
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).LateSettlementOpen.Should().BeFalse();
+    var again = await Start(rig, p.Id, paynow.Id);
+    (again.IsSuccess() || Code(again) != "withdrawals_frozen").Should().BeTrue("the wallet is unfrozen once finance resolved it");
+
+    for (var i = 0; i < 2; i++) (await rig.Run(s => s.Reconcile(p.Id))).IsSuccess().Should().BeTrue();
+    await WatchList();
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).LateSettlementOpen.Should().BeFalse("still closed");
+    (await Audit(p.Id, AdminAuditTypes.WithdrawalLegBothRefundsSettled)).Should().HaveCount(1, "the double payment is audited once");
+    (await Audit(p.Id, AdminAuditTypes.WithdrawalLegResolveLateSettlement)).Should().HaveCount(2, "the override and the finance resolution");
+  }
+
+  // round 4 (3): a refund FOUND by its request key and BOUND, but still in flight, on a part an owner already resolved: the watch keeps it listed
+  // and a tick reads its fresh status by id, with NO webhook. Settled = incident re-opened + one audit; failed = recorded + the one new audit row.
+  private async Task<(Rig Rig, WithdrawalPrincipal P, WithdrawalLeg Card, WithdrawalRefundFragment Fragment, string Live)> BoundInFlightAfterOverride()
+  {
+    var (rig, p, card, fragment, live) = await UnknownLiveRefund();
+    (await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", Checked, true, fragment.RequestId))).IsSuccess().Should().BeTrue();
+    ListsAtAirwallex(rig, fragment, live, PayoutOutcome.InFlight);
+    (await rig.Run(s => s.Reconcile(p.Id))).IsSuccess().Should().BeTrue();
+    var leg = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id);
+    (leg.Refund!.AirwallexRefundId, leg.Refund.Status).Should().Be((live, RefundFragmentStatus.Created), "bound, still in flight");
+    leg.LateSettlementOpen.Should().BeFalse("still resolved");
+    return (rig, p, card, fragment, live);
+  }
+
+  [LocalPostgresFact]
+  public async Task Rr4_3_a_bound_in_flight_refund_on_a_resolved_part_that_settles_without_a_webhook_is_found_by_a_watch_tick()
+  {
+    var (rig, p, card, fragment, live) = await BoundInFlightAfterOverride();
+    (await WatchList()).Should().Contain(p.Id, "a bound in-flight refund of a resolved part stays watched");
+    rig.Gateway.RefundStatuses[live] = Refund(live, fragment.PaymentIntentId, card.Net);   // SETTLED at Airwallex, and no event reaches zinc
+
+    (await rig.Run(s => s.Reconcile(p.Id))).IsSuccess().Should().BeTrue();
+    (await rig.Run(s => s.Reconcile(p.Id))).IsSuccess().Should().BeTrue();
+
+    var leg = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id);
+    leg.Refund!.Status.Should().Be(RefundFragmentStatus.Settled);
+    leg.LateSettlementOpen.Should().BeTrue("the customer was paid twice: re-opened");
+    (await Audit(p.Id, AdminAuditTypes.WithdrawalLegBothRefundsSettled)).Should().HaveCount(1, "audited once");
+  }
+
+  [LocalPostgresFact]
+  public async Task Rr4_3_a_bound_in_flight_refund_on_a_resolved_part_that_fails_without_a_webhook_is_recorded_with_its_own_audit_row()
+  {
+    var (rig, p, card, fragment, live) = await BoundInFlightAfterOverride();
+    (await WatchList()).Should().Contain(p.Id);
+    rig.Gateway.RefundStatuses[live] = Refund(live, fragment.PaymentIntentId, card.Net, PayoutOutcome.Failed, "FAILED", null);
+
+    (await rig.Run(s => s.Reconcile(p.Id))).IsSuccess().Should().BeTrue();
+    (await rig.Run(s => s.Reconcile(p.Id))).IsSuccess().Should().BeTrue();
+
+    var leg = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id);
+    leg.Refund!.Status.Should().Be(RefundFragmentStatus.Failed);
+    leg.LateSettlementOpen.Should().BeFalse();
+    (await Audit(p.Id, AdminAuditTypes.WithdrawalLegBothRefundsSettled)).Should().BeEmpty();
+    (await Audit(p.Id, AdminAuditTypes.WithdrawalLegRefundFoundAfterOverride)).Should().HaveCount(1, "one row, however many ticks");
+    (await WatchList()).Should().NotContain(p.Id, "a final refund leaves the watch");
+  }
+
+  // round 4 (4a): the money-critical group is ordered by last look IN SQL before its cap: a capped group still reaches every id
+  [LocalPostgresFact]
+  public async Task Rr4_4_the_retained_live_group_takes_the_never_looked_at_ones_first_in_sql_before_its_cap()
+  {
+    var ids = new List<Guid>();
+    for (var i = 0; i < 3; i++)
+    {
+      var (rig, p, card, fragment, _) = await UnknownLiveRefund();
+      ids.Add(p.Id);
+    }
+    await using var db0 = pg.Context();
+    var repo0 = new LateSettlementWatchRepository(db0, NullLogger<LateSettlementWatchRepository>.Instance);
+    // the database is shared: everything else this group lists was looked at an hour ago; the NEWEST of ours 10 minutes ago, the two older ones never
+    var all = (await repo0.RetainedLiveOpen()).Select(x => x.Id).ToArray();
+    (await repo0.MarkChecked(all.Where(x => !ids.Contains(x)).ToArray(), DateTime.UtcNow.AddHours(-1))).IsSuccess().Should().BeTrue();
+    (await repo0.MarkChecked([ids[2]], DateTime.UtcNow.AddMinutes(-10))).IsSuccess().Should().BeTrue();
+
+    await using var db = pg.Context();
+    var capped = new LateSettlementWatchRepository(db, NullLogger<LateSettlementWatchRepository>.Instance) { GroupLimit = 2 };
+    var picked = (await capped.RetainedLiveOpen()).Select(x => x.Id).ToArray();
+
+    picked.Should().BeEquivalentTo(new[] { ids[0], ids[1] }, "the two never-looked-at ones (the older two), not the newest, which was looked at");
   }
 
   [LocalPostgresFact]

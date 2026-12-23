@@ -127,9 +127,15 @@ public partial class WithdrawalController
 
   // Step 1 of paying a part by hand, BEFORE paying anything: zinc reads Airwallex once for a stuck / failed part and then
   // holds the part for this admin (Approve, cancel, reject, the automatic return and other admins are refused meanwhile).
+  // Round 4 (8): the body carries how the admin will pay (paidVia, REQUIRED: paynow | bank | card_manual_refund) and, for a cash-out of card money
+  // (owner only), the acknowledgement and a typed reason. The query paidVia of the older client is still read when the body names none.
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/pay-by-hand/start")]
-  public async Task<ActionResult<WithdrawalRes>> StartLegPayByHand(Guid id, Guid legId, [FromServices] IWithdrawalLegService legs, [FromQuery] string? paidVia = null) =>
-    this.ReturnResult(await FullLegResponse(await legs.StartHandPay(id, legId, this.Sub() ?? string.Empty, paidVia, IsOwner)));
+  public async Task<ActionResult<WithdrawalRes>> StartLegPayByHand(Guid id, Guid legId, [FromServices] IWithdrawalLegService legs, [FromQuery] string? paidVia = null,
+    [FromBody(EmptyBodyBehavior = Microsoft.AspNetCore.Mvc.ModelBinding.EmptyBodyBehavior.Allow)] StartLegPayByHandReq? body = null) =>
+    this.ReturnResult(await FullLegResponse(await legs.StartHandPay(id, legId, this.Sub() ?? string.Empty, new HandStart
+    {
+      PaidVia = body?.PaidVia ?? paidVia, AcknowledgeCardCashOut = body?.AcknowledgeCardCashOut ?? false, Note = body?.Note, IsOwner = IsOwner,
+    })));
 
   // Gives the part back: the holder, or an owner (audited). Approve may send it again; a cancel / reject is possible.
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/pay-by-hand/release")]

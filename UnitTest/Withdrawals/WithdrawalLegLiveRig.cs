@@ -99,7 +99,8 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
     {
       var sync = new FakePiecesSync {
         Answer = intents => new PiecesSyncResult {
-          SyncedAt = DateTime.UtcNow, Verified = Verified,
+          // the read is stamped by the SAME clock the service uses (a test that moves time forward must not make a fresh read look a day old)
+          SyncedAt = (Clock ?? TimeProvider.System).GetUtcNow().UtcDateTime, Verified = Verified,
           Facts = intents.Where(i => !Unread.Contains(i)).ToDictionary(i => i, i => new GatewayIntentFact {
             IntentId = i, Status = "SUCCEEDED", Verified = Verified, CapturedAmount = Captured[i],
             Refunds = Gateway.Refunds.Where(r => r.Value.PaymentIntentId == i).Select(r => new GatewayRefundFact {

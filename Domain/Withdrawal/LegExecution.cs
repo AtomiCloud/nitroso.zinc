@@ -912,8 +912,9 @@ public partial class WithdrawalLegService
     var watched = w0.Principal.Legs.Where(l => LateWatched(w0.Principal, l, Now)).OrderBy(l => l.LegNo).ToArray();
     // a Failed hand refund that settles after the withdrawal was cancelled / rejected is a double payment too: look at those as well
     var handWatch = w0.Principal.Flow == WithdrawalFlow.Pieces && w0.Principal.Legs.Any(l => l.Rail == WithdrawalLegRail.Card);
-    // round 3 (A): a retained refund that is UNKNOWN (asked for, no gateway id, none listed) is looked up again on every run, resolved or not
-    var unknownRetained = w0.Principal.Legs.Where(IsUnknownRetained).OrderBy(l => l.LegNo).ToArray();
+    // round 3 (A) + round 4 (3): a retained live refund of a late-flagged part that is not final (UNKNOWN: no gateway id and none listed; or BOUND and
+    // still in flight) is read fresh on every run, resolved or not, until it is Settled or Failed
+    var unknownRetained = w0.Principal.Legs.Where(IsOpenRetainedLive).OrderBy(l => l.LegNo).ToArray();
     if (ended && watched.Length == 0 && unknownRetained.Length == 0 && !(handWatch && await HasWatchedHandRefund(id, w0.Principal))) return w0.Principal;
     Result<WithdrawalPrincipal> last = w0.Principal;
 
@@ -932,7 +933,9 @@ public partial class WithdrawalLegService
       if (!countInconclusive && checkedLegs > 0 && budget.Elapsed >= TimeSpan.FromSeconds(8)) break;
       checkedLegs++;
       // found later = id bound + authoritative status stored + audited; none listed = stays unknown (never Failed), read again next time
-      var (found, _) = await RecoverLateLiveRefund(id, userId, leg, leg.Refund!);
+      Exception? found;
+      if (string.IsNullOrWhiteSpace(leg.Refund!.AirwallexRefundId)) (found, _) = await RecoverLateLiveRefund(id, userId, leg, leg.Refund!);
+      else found = await ReadBoundLiveRefund(id, userId, leg, leg.Refund!);
       if (found != null && found is not WithdrawalPiecesException { Code: "refund_outcome_unknown" or "refund_outcome_pending" }) return found;
       last = await Current(id);
     }
@@ -1040,6 +1043,11 @@ public partial class WithdrawalLegService
 
   // a card part flagged late whose retained LIVE refund was asked for but has no gateway id yet (hand refunds always have one)
   private static bool IsUnknownRetained(WithdrawalLeg l) => l.UnknownRefundRequestKey != null;
+
+  // a retained LIVE card refund of a late-flagged part that has not reached a final state (Created, with or without a gateway id)
+  private static bool IsOpenRetainedLive(WithdrawalLeg l) =>
+    l.Rail == WithdrawalLegRail.Card && l.LateSettledAt != null && l.Attempt > 0
+    && l.Refund is { Status: RefundFragmentStatus.Created } f && !f.RequestId.StartsWith(HandFragmentPrefix, StringComparison.Ordinal);
 
   private async Task<Result<WithdrawalPrincipal>> ReconcileCard(Guid id, string userId, WithdrawalLeg leg, bool processing, bool failed, bool countInconclusive)
   {

@@ -75,6 +75,10 @@ public record WithdrawalLeg
   // N6: "this PayNow part is funded by card money", decided at START (fresh) and kept in the hold: the submit uses it. null = a hold
   // taken before this existed (the submit then decides fresh, as before). Only read while held; Start always overwrites it.
   public bool? HandHoldCardMoney { get; init; }
+  // round 4 (8): the method the holder DECLARED at Start (paynow / bank / card_manual_refund). The gates that depend on it (owner + acknowledgement + note
+  // for a cash-out of card money, the funding backing, the frozen wallet) were decided at Start, before anything was paid, so the submit must use the
+  // same method. null = a hold taken before this existed (the submit then decides on its own, as before).
+  public string? HandHoldPaidVia { get; init; }
   public bool HandHeld => HandHoldBy != null;
 
   // round 3: the request key of a retained LIVE card refund that was asked for but has no gateway id and is not listed at Airwallex (yet): the part

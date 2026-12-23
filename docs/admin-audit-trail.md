@@ -191,6 +191,23 @@ Response (`AdminAuditPageRes`):
   ONE line, "Refund processed by our team" (no card, no Airwallex statement note), for whatever the admin paid by hand (the net minus the settled fragments). The lines always add up
   to the net, to the cent; if they cannot, nothing is sent. A card withdrawal completed before this release has no
   marker and is never emailed by any path.
+- **Pay by hand, round 4: Start decides, from fresh facts, before anything is paid.** `POST .../pay-by-hand/start` takes a JSON body
+  `{ "paidVia": "paynow" | "bank" | "card_manual_refund", "acknowledgeCardCashOut": bool, "note": string }` (the older query `?paidVia=` is read only when the
+  body names none). `paidVia` is REQUIRED (`400 paid_via_required`; `400 paid_via_invalid` for another word or a card refund on a PayNow part). A cash-out of
+  card money (a card part paid as paynow / bank, or a PayNow part funded by card money) needs, IN THE START REQUEST, an owner (`403 card_cash_out_owner_only`), the
+  acknowledgement (`409 card_cash_out_ack_required`) and a reason of 10-500 characters after trimming (`409 card_cash_out_note_required`, `400 hand_pay_note_too_long`).
+  The method is kept in the hold (`handHoldPaidVia`, never shown): the submit must use the same CLASS (a card refund, or cash: paynow and bank are one class),
+  else `409 hand_hold_paid_via_differs`. Asking again for a part you already hold runs the same gates, so no path skips them. `hand_pay_started` records
+  `paidVia`, `cardCashOut` and, for a cash-out, `cardCashOutAcknowledged` and `cardCashOutNote`.
+  Before the hold Start reads the wallet's recently returned card refunds like Approve (a settled one freezes the wallet: `409 withdrawals_frozen`; an
+  unreadable history: `409 late_check_unavailable`). A cash-out of card money then needs FRESH backing: Airwallex is read with a forced sync and the card payment
+  must still back the money (`409 card_funding_not_backed` when reversed or short, `409 card_funding_unverified` when Airwallex cannot be read: it fails closed);
+  the same check runs again at the submit, before the receipt is accepted. A card rail that is open again is not a refusal for an owner. The part's own open
+  refund (the attempt this cash replaces) is left out of the claims: if Airwallex still lists it as live money it counts as money gone (`funding_reversed`).
+  A refund that turns up FAILED after an owner override writes its own audit row `withdrawal.leg.refund_found_after_override` (details `liveRefundId`,
+  `liveRefundOutcome`, `requestKey`, `afterOwnerOverride`, `partId`), once, in the transaction that records it. The watch keeps every retained live refund of
+  a late-flagged part that is not final (asked for with no id, or bound and still in flight), resolved or not, until it is Settled or Failed; its group is ordered
+  by last look in SQL, and a group at its cap or a watch more than a day behind logs a warning.
 - **Pay by hand, in two steps.** An admin pays ONE part of a pieces withdrawal outside Airwallex.
   1. `POST withdrawals/{id}/legs/{legId}/pay-by-hand/start` (BEFORE paying anything; `withdrawal.leg.hand_pay_started`).
      For a Failed or Processing part zinc first reads Airwallex ONCE (paid: `airwallex_already_paid`; still moving:

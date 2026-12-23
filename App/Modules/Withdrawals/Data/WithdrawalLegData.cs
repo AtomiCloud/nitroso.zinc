@@ -47,6 +47,7 @@ public class WithdrawalLegData
   [MaxLength(256)] public string? HandHoldBy { get; set; }
   public DateTime? HandHoldAt { get; set; }
   public bool? HandHoldCardMoney { get; set; }
+  [MaxLength(24)] public string? HandHoldPaidVia { get; set; }
   [MaxLength(256)] public string? PayoutReceipt { get; set; }
   [MaxLength(140)] public string? PayNowFullName { get; set; }
   [MaxLength(64)] public string? PayNowPhone { get; set; }

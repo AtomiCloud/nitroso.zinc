@@ -47,6 +47,10 @@ public record ExpectedPayNowReq(string FullName, string Phone);
 
 public record CancelWithdrawalReq(string Note);
 
+// Start of a pay-by-hand: PaidVia is required (paynow | bank | card_manual_refund); a cash-out of card money (owner only) also needs the ticked
+// acknowledgement and a typed reason (10-500 characters, trimmed). Round 4 (8).
+public record StartLegPayByHandReq(string? PaidVia = null, bool AcknowledgeCardCashOut = false, string? Note = null);
+
 public record RejectWithdrawalReq(string Note);
 
 // RESP

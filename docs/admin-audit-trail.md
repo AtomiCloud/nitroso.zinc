@@ -245,7 +245,7 @@ Response (`AdminAuditPageRes`):
     - a PayNow part funded by card money, on `pay-by-hand/start` (refused BEFORE the admin pays: `403 card_cash_out_owner_only`)
       and on submit and `mark-paid` (ack + reason). "Card money" = any slice from a card lot, as quoted or as the lot is
       classified now, read fresh at Start and again at submit, never from the stored `railChanged` flag. This includes a part a
-      card part was switched onto. (A stricter reading than Approve's own `PayNowFunding`, on purpose.) Plain PayNow parts
+      card part was switched onto. (A stricter reading than Approve's own `PayNowFunding`, on purpose.) **This applies to the HAND paths only** (hand-pay, mark-paid, claim, switch, the old complete). The automatic **Approve → Airwallex PayNow payout is unchanged**: it has no owner gate and still judges a card-funded PayNow part by `PayNowFunding` exactly as before (the only change on that path is that a part held for a hand payment is skipped). Plain PayNow parts
       funded by PayNow money stay any admin;
     - `switch-to-paynow` (body `{note}`, 10+ characters): it turns card money into a PayNow payout. Audited with the note;
     - `claim-manual`: it only exists to pay a failed card part as cash. An OWNER may also take over, finish

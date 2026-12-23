@@ -1583,6 +1583,22 @@ public class WithdrawalPayByHandLiveTests(WalletPiecesLivePostgres postgres)
     await kit.AssertInvariant(rig.Wallet);
   }
 
+  // The strict owner rule is for the HAND paths only: Approve -> Airwallex PayNow of a card-funded part has no owner gate
+  [LocalPostgresFact]
+  public async Task Q1_approve_still_sends_a_card_funded_paynow_part_through_airwallex_with_no_owner_gate()
+  {
+    var rig = await NewRig(); var c = await rig.Card(30);
+    rig.Settings = new WithdrawalSettingsRecord { CardRefundEnabled = false, PayNowMode = PayNowMode.Enabled, SweepEnabled = false };
+    var p = (await rig.TryCreate(null, (c, 30))).Get(); var leg = p.Legs.Single();
+    leg.Slices.Should().Contain(s => s.Source == Domain.Wallet.Lots.LotSource.Card);
+
+    var approved = await rig.Approve(p.Id);
+
+    approved.IsSuccess().Should().BeTrue(approved.FailureOrDefault()?.ToString());
+    rig.Gateway.PayoutCalls.Should().ContainSingle("Airwallex sent it, exactly as before");
+    (await rig.Read(p.Id)).Legs.Single().Status.Should().Be(WithdrawalLegStatus.Processing);
+  }
+
   // Q1: every path that pays card money out as cash needs the owner
   [LocalPostgresFact]
   public async Task Q1_switching_card_money_to_paynow_is_owner_only_with_a_reason()

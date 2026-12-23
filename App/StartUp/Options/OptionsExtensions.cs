@@ -164,6 +164,9 @@ public static class OptionsExtensions
         "Payment method minimums must be whole cents between MinDepositAmount and 999.99"
       );
 
+    // Booking wind-down kill switch
+    services.RegisterOption<BookingOption>(BookingOption.Key);
+
     // Register Terminator Options
     services.RegisterOption<TerminatorOption>(TerminatorOption.Key);
     services.RegisterOption<KtmbCheckOption>(KtmbCheckOption.Key);

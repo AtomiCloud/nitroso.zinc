@@ -1,7 +1,9 @@
+using System.Net;
 using System.Net.Mime;
 using App.Error.V1;
 using App.Modules.Common;
 using App.Modules.Payments.Airwallex;
+using App.StartUp.Options;
 using App.StartUp.Registry;
 using App.StartUp.Services;
 using App.StartUp.Services.Auth;
@@ -14,6 +16,7 @@ using Domain.Wallet;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.Extensions.Options;
 
 namespace App.Modules.Payments.API.V1;
 
@@ -125,12 +128,13 @@ public class PaymentController(
   // The hard and advertised method limits (default 5.00, staging lowers PayNow),
   // read by the Top up sheet so its instant check and chips agree with CreatePayment's validator.
   [Authorize, EnableRateLimiting(RateLimitPolicies.Read), HttpGet("limits")]
-  public ActionResult<PaymentLimitsRes> Limits() =>
+  public ActionResult<PaymentLimitsRes> Limits([FromServices] IOptionsSnapshot<PaymentOption> options) =>
     this.Ok(new PaymentLimitsRes(
       createPaymentReqValidator.MinDeposit,
       "SGD",
       createPaymentReqValidator.MinDepositCard,
-      createPaymentReqValidator.MinDepositPayNow
+      createPaymentReqValidator.MinDepositPayNow,
+      options.Value.DepositsEnabled
     ));
 
   // A payment intent credits the wallet it is created on, so it is bound to the JWT subject:
@@ -141,9 +145,16 @@ public class PaymentController(
   public async Task<ActionResult<CreatePaymentRes>> CreatePayment(
     Guid walletId,
     string userId,
-    [FromBody] CreatePaymentReq req
+    [FromBody] CreatePaymentReq req,
+    [FromServices] IOptionsSnapshot<PaymentOption> options
   )
   {
+    // Wind-down kill switch: no NEW top-up of any kind (card, Google Pay, Apple Pay, PayNow all
+    // start here). Checked first so a closed switch answers the same to everyone. Webhooks,
+    // sync and auto-credit for earlier intents never come through this route.
+    if (!options.Value.DepositsEnabled)
+      return this.Error<CreatePaymentRes>(HttpStatusCode.Conflict, ServiceClosed.Deposits());
+
     var p = await this.GuardAsync(userId)
       .ThenAwait(_ => createPaymentReqValidator.ValidateAsyncResult(req, "Invalid CreatePaymentReq"))
       .ThenAwait(r =>

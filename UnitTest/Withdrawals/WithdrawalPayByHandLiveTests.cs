@@ -2678,6 +2678,28 @@ public class WithdrawalPayByHandLiveTests(WalletPiecesLivePostgres postgres)
     var audit = Details((await Audit(p.Id, AdminAuditTypes.WithdrawalLegBothRefundsSettled)).Single());
     audit["afterOwnerOverride"].Should().Be("true");
     audit["requestKey"].Should().Be(fragment.RequestId);
+    // lead decision: the customer was paid twice, so the incident is RE-OPENED (the wallet's withdrawals freeze), audited once, no money moves
+    audit["incidentReopened"].Should().Be("true");
+    leg.LateSettlementOpen.Should().BeTrue("a refund that settled after the override re-opens the incident");
+    leg.LateResolvedAt.Should().BeNull();
+    (await rig.Read(p.Id)).Status.Status.Should().Be(WithdrawStatus.RequireManualIntervention);
+    (await Audit(p.Id, AdminAuditTypes.WithdrawalLegBothRefundsSettled)).Should().HaveCount(1, "audited once");
+  }
+
+  [LocalPostgresFact]
+  public async Task Rr3_B_a_refund_that_turns_up_FAILED_after_the_override_is_recorded_and_audited_only()
+  {
+    var (rig, p, card, fragment, live) = await UnknownLiveRefund();
+    (await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", Checked, true, fragment.RequestId))).IsSuccess().Should().BeTrue();
+
+    ListsAtAirwallex(rig, fragment, live, PayoutOutcome.Failed);
+    (await rig.Run(s => s.Reconcile(p.Id))).IsSuccess().Should().BeTrue();
+    (await rig.Run(s => s.Reconcile(p.Id))).IsSuccess().Should().BeTrue();
+
+    var after = await rig.Read(p.Id); var leg = after.Legs.Single(l => l.Id == card.Id);
+    (leg.Refund!.AirwallexRefundId, leg.Refund.Status).Should().Be((live, RefundFragmentStatus.Failed), "recorded");
+    leg.LateSettlementOpen.Should().BeFalse("a refund that failed leaves the resolved incident resolved");
+    (await Audit(p.Id, AdminAuditTypes.WithdrawalLegBothRefundsSettled)).Should().BeEmpty("only a settled refund is a double payment");
   }
 
   [LocalPostgresFact]

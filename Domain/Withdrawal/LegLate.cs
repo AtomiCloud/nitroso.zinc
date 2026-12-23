@@ -125,7 +125,9 @@ public partial class WithdrawalLegService
   }
 
   // A refund that turned up at Airwallex AFTER an owner resolved the part on "no refund exists": its authoritative status is stored on the
-  // fragment (conditionally: still Created) and, when it SETTLED, audited ONCE as both_refunds_settled (the customer was paid by hand and by it).
+  // fragment (conditionally: still Created). FAILED / returned = recorded and audited only. SETTLED = the customer was paid by hand AND by it:
+  // lead decision, the incident is RE-OPENED (the wallet's withdrawals freeze again until it is resolved) and audited ONCE as both_refunds_settled
+  // (afterOwnerOverride, incidentReopened). No money moves.
   private async Task<Exception?> RecordFoundAfterResolve(Guid id, string userId, WithdrawalLeg leg, WithdrawalRefundFragment fragment, GatewayRefund match)
   {
     var settled = match.Outcome == PayoutOutcome.Settled;
@@ -137,12 +139,19 @@ public partial class WithdrawalLegService
       var updated = await refunds.Update(f.Id, settled ? RefundFragmentStatus.Settled : RefundFragmentStatus.Failed, match.Id, settled ? Now : null, match.AcquirerReferenceNumber);
       if (updated.IsFailure()) return updated.FailureOrDefault();
       if (!settled || w.Principal.Legs.SingleOrDefault(l => l.Id == leg.Id) is not { } current2) return w.Principal;
-      logger?.LogError("Refund {RefundId} of withdrawal {WithdrawalId} leg {LegNo} turned up and SETTLED after an owner resolved the part on 'no refund exists'", match.Id, w.Principal.Id, current2.LegNo);
-      var entry = LegEntry(w, current2, AdminAuditTypes.WithdrawalLegBothRefundsSettled, "both_refunds_settled");
-      var details = entry.Details.ToDictionary(x => x.Key, x => x.Value);
+      logger?.LogError("Refund {RefundId} of withdrawal {WithdrawalId} leg {LegNo} turned up and SETTLED after an owner resolved the part on 'no refund exists': incident re-opened", match.Id, w.Principal.Id, current2.LegNo);
+      var p = w.Principal;
+      var details0 = LegEntry(w, current2, AdminAuditTypes.WithdrawalLegBothRefundsSettled, "both_refunds_settled");
+      // re-open: the resolution is cleared (LateSettledAt stays), so LateSettlementOpen is true again and the wallet's withdrawals freeze
+      var reopened = Replace(p.Legs, current2 with { LateResolvedAt = null, LateResolvedBy = null, LateResolutionNote = null });
+      var saved = p.Complete == null
+        ? await SaveAndRollup(w, reopened)
+        : await legsRepo.Save(p with { Legs = reopened, Status = new WithdrawalStatus { Status = WithdrawStatus.RequireManualIntervention }, ManualReason = "late_settlement_after_return" });
+      if (saved.IsFailure()) return saved.FailureOrDefault();
+      var details = details0.Details.ToDictionary(x => x.Key, x => x.Value);
       details["liveRefundId"] = match.Id; details["liveRefundOutcome"] = "settled"; details["requestKey"] = fragment.RequestId;
-      details["afterOwnerOverride"] = "true"; details["handRefundId"] = current2.Payout?.ConfirmationNumber;
-      return await Audited(w.Principal, entry with { Details = details });
+      details["afterOwnerOverride"] = "true"; details["incidentReopened"] = "true"; details["handRefundId"] = current2.Payout?.ConfirmationNumber;
+      return await Audited(saved.Get(), details0 with { Details = details });
     });
     return result.IsFailure() ? result.FailureOrDefault() : null;
   }

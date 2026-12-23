@@ -279,7 +279,7 @@ Response (`AdminAuditPageRes`):
       - **A. Absence is never a result.** A live refund with NO gateway id on a late-flagged part (asked for, id never recorded) is looked up
         READ-ONLY by its exact request key in the COMPLETE list of the payment intent, on EVERY reconcile, every watch tick and every
         resolve, resolved or not. A unique match is bound and its final outcome stored; if it SETTLED while the customer was also paid
-        it is audited once as `both_refunds_settled` (`afterOwnerOverride` when the part was already resolved); no money moves. **None
+        it is audited once as `both_refunds_settled` (`afterOwnerOverride` when the part was already resolved). A refund that turns up SETTLED after an owner override RE-OPENS the incident (`incidentReopened`, the wallet's withdrawals freeze again until it is resolved); one that turns up failed is only recorded and audited. No money moves. **None
         listed stays UNKNOWN** (`refund_outcome_unknown`), never Failed, however old. Several matches, a mismatch or an unreadable
         list stay `refund_outcome_pending` (never overridable). A refund is never created there;
       - **B. The owner's override.** Only an OWNER can resolve past an unknown refund: the request has `overrideRequestKey` (the exact key,

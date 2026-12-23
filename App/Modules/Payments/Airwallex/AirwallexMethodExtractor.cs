@@ -73,31 +73,35 @@ public class AirwallexPaymentMethodLookup(
   {
     var limit = timeout ?? DefaultTimeout;
     var started = this.Time.GetTimestamp();
-    try
-    {
-      // waiting for a slot is cut by the same one deadline (on this clock)
-      using var slotDeadline = new CancellationTokenSource(limit, this.Time);
-      using var slotWait = CancellationTokenSource.CreateLinkedTokenSource(ct, slotDeadline.Token);
-      await Slots.WaitAsync(slotWait.Token);
-    }
-    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-    {
-      logger.LogWarning(
-        "Payment method lookup for intent '{IntentId}' gave up waiting for a free slot",
-        intentId
-      );
-      return null;
-    }
-    // the rest of the one deadline
-    limit = limit - this.Time.GetElapsedTime(started);
-    if (limit < TimeSpan.FromMilliseconds(1))
-      limit = TimeSpan.FromMilliseconds(1);
-    // everything built after the permit is taken is built inside the guarded scope: whatever fails there frees the permit
+    // true while THIS call holds the slot and has not yet handed it to the completion continuation: the finally below frees it
+    var owned = false;
     CancellationTokenSource? deadline = null;
     CancellationTokenSource? cts = null;
     Task<Result<AirwallexPaymentIntentRes?>> work;
     try
     {
+      try
+      {
+        // waiting for a slot is cut by the same one deadline (on this clock)
+        using var slotDeadline = new CancellationTokenSource(limit, this.Time);
+        using var slotWait = CancellationTokenSource.CreateLinkedTokenSource(ct, slotDeadline.Token);
+        await Slots.WaitAsync(slotWait.Token);
+        // owned from here: even disposing the wait timers (at the end of this scope) can no longer lose the slot
+        owned = true;
+      }
+      catch (OperationCanceledException) when (!owned && !ct.IsCancellationRequested)
+      {
+        logger.LogWarning(
+          "Payment method lookup for intent '{IntentId}' gave up waiting for a free slot",
+          intentId
+        );
+        return null;
+      }
+      // everything after the permit is taken runs inside this guarded scope: whatever fails there frees the permit
+      // the rest of the one deadline
+      limit = limit - this.Time.GetElapsedTime(started);
+      if (limit < TimeSpan.FromMilliseconds(1))
+        limit = TimeSpan.FromMilliseconds(1);
       deadline = new CancellationTokenSource(limit, this.Time);
       cts = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
       var callToken = cts.Token;
@@ -110,26 +114,56 @@ public class AirwallexPaymentMethodLookup(
         },
         callToken
       );
+      var linked = cts;
+      var timer = deadline;
+      // runs when the call really ends: observes its fault, frees the slot and
+      // the timer (the slot is freed even when disposing a timer throws)
+      _ = work.ContinueWith(
+        t =>
+        {
+          _ = t.Exception;
+          try
+          {
+            try
+            {
+              linked.Dispose();
+            }
+            finally
+            {
+              timer.Dispose();
+            }
+          }
+          finally
+          {
+            Slots.Release();
+          }
+        },
+        TaskScheduler.Default
+      );
+      // the continuation is attached: it owns the slot and the timers now
+      owned = false;
     }
-    catch
+    finally
     {
-      cts?.Dispose();
-      deadline?.Dispose();
-      Slots.Release();
-      throw;
-    }
-    // runs when the call really ends: observes its fault, frees the slot and
-    // the timer
-    _ = work.ContinueWith(
-      t =>
+      if (owned)
       {
-        _ = t.Exception;
-        cts.Dispose();
-        deadline.Dispose();
-        Slots.Release();
-      },
-      TaskScheduler.Default
-    );
+        try
+        {
+          try
+          {
+            cts?.Dispose();
+          }
+          finally
+          {
+            deadline?.Dispose();
+          }
+        }
+        finally
+        {
+          Slots.Release();
+        }
+      }
+    }
 
     try
     {

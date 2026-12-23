@@ -456,6 +456,38 @@ public class PaymentMethodCaptureTests
     await ControllableTime.Until(() => AirwallexPaymentMethodLookup.FreeSlots == AirwallexPaymentMethodLookup.MaxInFlight);
   }
 
+  // a clock whose Nth timestamp read throws: the 1st read starts the lookup, the 2nd is the remaining-budget calculation made AFTER the slot was taken
+  private sealed class ThrowingElapsedClock : TimeProvider
+  {
+    private int reads;
+
+    public override long GetTimestamp()
+    {
+      if (Interlocked.Increment(ref this.reads) == 2)
+        throw new InvalidOperationException("synthetic remaining-budget failure");
+      return base.GetTimestamp();
+    }
+  }
+
+  [Fact]
+  public async Task A_lookup_whose_remaining_budget_calculation_throws_gives_its_slot_back()
+  {
+    await ControllableTime.Until(() => AirwallexPaymentMethodLookup.FreeSlots == AirwallexPaymentMethodLookup.MaxInFlight);
+    var stub = new Stub { Reply = _ => (HttpStatusCode.OK, "{}") };
+    var lookup = new AirwallexPaymentMethodLookup(
+      new AirWallexClient(new Factory(stub), new Token(), NullLogger<AirWallexClient>.Instance),
+      NullLogger<AirwallexPaymentMethodLookup>.Instance,
+      TimeSpan.FromSeconds(4),
+      new ThrowingElapsedClock()
+    );
+
+    var act = () => lookup.ForIntent("int_abc");
+
+    await act.Should().ThrowAsync<InvalidOperationException>().WithMessage("synthetic remaining-budget failure");
+    AirwallexPaymentMethodLookup.FreeSlots.Should().Be(AirwallexPaymentMethodLookup.MaxInFlight);
+    stub.Requests.Should().BeEmpty();
+  }
+
   [Fact]
   public async Task Malformed_card_metadata_never_breaks_the_shared_attempt_reads()
   {

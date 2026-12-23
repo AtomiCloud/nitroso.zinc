@@ -221,34 +221,66 @@ public class AirwallexPaymentSyncSource(
     where T : class
   {
     await Gate.WaitAsync(ct);
-    // everything built after the permit is taken is built inside the guarded scope: whatever fails there frees the permit
+    // true while THIS call holds the permit and has not yet handed it to the completion continuation: the finally below frees it
+    var owned = true;
     CancellationTokenSource? deadline = null;
     CancellationTokenSource? cts = null;
     Task<Result<T>> work;
     try
     {
+      // everything built after the permit is taken runs inside this guarded scope
       deadline = new CancellationTokenSource(this.Timeout, this.Time);
       cts = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
       var callToken = cts.Token;
       work = Task.Run(() => call(callToken), callToken);
+      var linked = cts;
+      var timer = deadline;
+      _ = work.ContinueWith(
+        t =>
+        {
+          _ = t.Exception; // observed: a call abandoned by the timeout may still fault
+          try
+          {
+            try
+            {
+              linked.Dispose();
+            }
+            finally
+            {
+              timer.Dispose();
+            }
+          }
+          finally
+          {
+            Gate.Release();
+          }
+        },
+        TaskScheduler.Default
+      );
+      // the continuation is attached: it owns the permit and the timers now
+      owned = false;
     }
-    catch
+    finally
     {
-      cts?.Dispose();
-      deadline?.Dispose();
-      Gate.Release();
-      throw;
-    }
-    _ = work.ContinueWith(
-      t =>
+      if (owned)
       {
-        _ = t.Exception; // observed: a call abandoned by the timeout may still fault
-        cts.Dispose();
-        deadline.Dispose();
-        Gate.Release();
-      },
-      TaskScheduler.Default
-    );
+        try
+        {
+          try
+          {
+            cts?.Dispose();
+          }
+          finally
+          {
+            deadline?.Dispose();
+          }
+        }
+        finally
+        {
+          Gate.Release();
+        }
+      }
+    }
 
     try
     {

@@ -66,10 +66,12 @@ public class AirwallexPaymentSyncSourceTests
 
   private sealed class StubAuthenticator : IGatewayAuthenticator
   {
-    // blocks the calling thread (not awaitable) until the test lets it go: a token fetch that hangs
-    public ManualResetEventSlim? Hold;
+    // blocks the calling thread (not awaitable) until the test lets it go: a token fetch that hangs. Backed by a
+    // TaskCompletionSource, which is never disposed: a worker that enters late (after a failed test already released the
+    // gate) still passes straight through instead of waiting on a disposed event.
+    public TaskCompletionSource? Hold;
     public volatile bool Entered;
-    // the blocked call has really been let go and left (so the test can dispose the event only after the thread is out of Wait)
+    // the blocked call has really been let go and left
     public volatile bool Left;
 
     public Task<Result<string>> GetToken()
@@ -77,7 +79,7 @@ public class AirwallexPaymentSyncSourceTests
       if (this.Hold is { } hold)
       {
         this.Entered = true;
-        hold.Wait();
+        hold.Task.Wait();
         this.Left = true;
       }
       return Task.FromResult("token".ToResult());
@@ -298,7 +300,7 @@ public class AirwallexPaymentSyncSourceTests
     // call timeout is only moved by Advance: one tick short it is still waiting, on the tick it is cut off.
     var handler = new StubHandler();
     var time = new ControllableTime();
-    using var hold = new ManualResetEventSlim(false);
+    var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     var auth = new StubAuthenticator { Hold = hold };
     var source = Source(handler, timeout: TimeSpan.FromMilliseconds(150), authenticator: auth, clock: time);
     try
@@ -321,8 +323,7 @@ public class AirwallexPaymentSyncSourceTests
     }
     finally
     {
-      hold.Set();
-      // drain the blocked call before the event is disposed (its thread must be out of Wait)
+      hold.TrySetResult(); // a worker that enters later passes straight through: nothing is disposed under it
       await ControllableTime.Until(() => !auth.Entered || auth.Left);
     }
   }

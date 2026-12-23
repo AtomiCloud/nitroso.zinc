@@ -21,6 +21,8 @@ public class WithdrawalData
   public string SyncDiff { get; set; } = "[]";
   [MaxLength(4096)] public string? ManualReason { get; set; }
   public DateTime? ReserveCollectedAt { get; set; }
+  // round 3 (D): when the late-settlement watch last looked at this withdrawal; the watch takes the least recently looked-at first (NULL = never)
+  public DateTime? LateWatchCheckedAt { get; set; }
   // the fee rate the pieces withdrawal was quoted with (null on rows from before the fair-share fee)
   [Precision(16, 8)] public decimal? FeePercentage { get; set; }
   [Precision(16, 8)] public decimal? FeeFlat { get; set; }

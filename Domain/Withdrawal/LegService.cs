@@ -63,7 +63,7 @@ public interface IWithdrawalLegService
   // is completed as paid by Airwallex and the withdrawal goes on. Needs a fresh read that proves the transfer PAID.
   Task<Result<WithdrawalPrincipal>> ResolvePaidAfterFailure(Guid id, Guid legId, string resolvedBy, string note, bool isOwner);
   // #14: closes the finance incident of a refund that settled after its leg went back to the wallet
-  Task<Result<WithdrawalPrincipal>> ResolveLateSettlement(Guid id, Guid legId, string resolvedBy, string note);
+  Task<Result<WithdrawalPrincipal>> ResolveLateSettlement(Guid id, Guid legId, string resolvedBy, string note, bool isOwner = false, string? overrideRequestKey = null);
   Task<Result<WithdrawalPrincipal>> Reconcile(Guid id);
   Task<Result<WithdrawalPrincipal>> Reconcile(Guid id, bool countInconclusive) => Reconcile(id);
   // allRails (the automatic reconcile worker only): a non-counting reconcile that also re-checks card

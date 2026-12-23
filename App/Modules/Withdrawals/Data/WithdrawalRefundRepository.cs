@@ -16,6 +16,21 @@ public class WithdrawalRefundRepository(
   // actually arrived and may be refunded
   private const string CapturedStatus = "SUCCEEDED";
 
+  public async Task<Result<Unit>> MarkWatchChecked(IReadOnlyCollection<Guid> ids, DateTime at)
+  {
+    try
+    {
+      if (ids.Count == 0) return new Unit();
+      await db.WithdrawalRefunds.Where(r => ids.Contains(r.Id)).ExecuteUpdateAsync(u => u.SetProperty(r => r.LateWatchCheckedAt, at));
+      return new Unit();
+    }
+    catch (Exception e)
+    {
+      logger.LogError(e, "Failed stamping watch time on {Count} refund fragment(s)", ids.Count);
+      return e;
+    }
+  }
+
   public async Task<Result<List<FundingPayment>>> ListFundingPayments(
     Guid walletId,
     DateTime since
@@ -95,6 +110,7 @@ public class WithdrawalRefundRepository(
     {
       var rows = await db
         .WithdrawalRefunds.Where(x => x.WithdrawalId == withdrawalId)
+        .AsNoTracking()   // a fresh read every time: the locked re-check must see what another connection changed since the first read
         .OrderBy(x => x.RequestId)
         .ToArrayAsync();
       return rows.Select(x => x.ToDomain()).ToList();

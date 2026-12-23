@@ -146,13 +146,18 @@ public record WithdrawalLegRes(Guid Id, string Rail, string Status, bool Absorbe
   // pay by hand step 1: an admin holds this leg (Approve skips it, a cancel / reject is refused); who (admin callers only) and since when
   bool HandHeld = false, string? HandHeldBy = null, DateTime? HandHeldAt = null,
   // a Processing leg may only be paid by hand from this time on (a day after it was sent) and only if Airwallex did not pay it
-  DateTime? HandPayableFrom = null);
+  DateTime? HandPayableFrom = null,
+  // round 3: set while a retained live card refund's existence at Airwallex is UNKNOWN: the request key an owner types to resolve past it
+  string? UnknownRefundRequestKey = null);
 public record PayNowBeneficiaryRes(string? FullName, string? Phone);
 
 public record PayNowDetailsReq(string? PayNowFullName, string? PayNowPhone);
 
 // the reason an admin gives when claiming a failed card leg for manual resolution / resolving a late settlement
 public record LegNoteReq(string? Note);
+
+// resolve-late-settlement: OverrideRequestKey is the OWNER-ONLY override of an unknown refund (the exact request key, typed)
+public record ResolveLateReq(string? Note, string? OverrideRequestKey = null);
 
 // GET Withdrawal/refundable/{userId}: how much the user could withdraw via
 // card refunds right now, and the window that pool was computed over

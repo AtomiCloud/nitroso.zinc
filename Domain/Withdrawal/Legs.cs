@@ -76,6 +76,13 @@ public record WithdrawalLeg
   // taken before this existed (the submit then decides fresh, as before). Only read while held; Start always overwrites it.
   public bool? HandHoldCardMoney { get; init; }
   public bool HandHeld => HandHoldBy != null;
+
+  // round 3: the request key of a retained LIVE card refund that was asked for but has no gateway id and is not listed at Airwallex (yet): the part
+  // is flagged late and the refund's existence is UNKNOWN. Null otherwise. The owner types this key to resolve past it.
+  public string? UnknownRefundRequestKey =>
+    Rail == WithdrawalLegRail.Card && LateSettledAt != null && Attempt > 0
+    && Refund is { Status: RefundFragmentStatus.Created } f && string.IsNullOrWhiteSpace(f.AirwallexRefundId)
+    && !f.RequestId.StartsWith(WithdrawalLegService.HandFragmentPrefix, StringComparison.Ordinal) ? f.RequestId : null;
   // held for a manual payment, by the older #13 claim or by a pay-by-hand hold: nothing else may move this leg
   public bool HeldForManual => ManualClaimed || HandHeld;
   public string? PayoutReceipt { get; init; }

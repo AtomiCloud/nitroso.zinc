@@ -252,7 +252,7 @@ Response (`AdminAuditPageRes`):
       paid by hand on top is outside zinc's books: the reason says how it was recovered.
       **Both late events are RE-FOUND automatically** (reconcile and the 6-hourly watch), not only by a person pressing Reconcile:
     - a settled hand refund whose event was dropped because the fresh read said "still moving": hand refunds that FAILED are read
-      for 60 days after they were made (a card refund can fail weeks later), open ones first, the failed ones in a rotation
+      for 60 days after they were made (a card refund can fail weeks later), the least recently read first (a stamp on each fragment)
       (GET only, at most 5 per run), also after the withdrawal was cancelled or rejected; a part Approve re-claimed meanwhile
       (Processing) counts as Failed for the incident (the database allows no late settlement on it). A part with a hand refund
       on record is never switched to PayNow (`409 hand_refund_on_record`);
@@ -275,15 +275,30 @@ Response (`AdminAuditPageRes`):
       OPEN and the resolve is refused (`refund_outcome_changed`, no money moves). The resolve audit row lists each read (`refundReads`:
       id and fresh outcome). A hand refund is written only if its row still holds the status that was read (a stale FAILED never overwrites a
       SETTLED);
-    - a live refund with NO gateway id on a late-flagged part is looked up READ-ONLY by its exact request key on the payment intent (the
-      resolve and the reconcile of the flagged part): a unique match is bound and its final outcome recorded; none listed for a refund
-      older than 10 minutes proves nothing was created and marks it Failed so the resolve can finish; several, a mismatch or an unreadable list
-      leave it open. A refund is never created there;
-    - the watch rotates inside a group that has more ids than places, sized to that group's SHARE of the parked places and advanced once per
-      worker tick (the clock divided by the 6-hour interval, ids in their own stable order): every eligible id is reached within
-      ceil(count / share) ticks (80 ids: 4 ticks, 200: 8, with one group and a full recent list). Ids are read up to 5000 per group
-      (the oldest wait beyond that); hand-refund fragments are read up to 50000 before they are grouped and the already-flagged dropped.
-      No schema change (a persisted cursor was not needed).
+    - round 3 (lead decisions A-D):
+      - **A. Absence is never a result.** A live refund with NO gateway id on a late-flagged part (asked for, id never recorded) is looked up
+        READ-ONLY by its exact request key in the COMPLETE list of the payment intent, on EVERY reconcile, every watch tick and every
+        resolve, resolved or not. A unique match is bound and its final outcome stored; if it SETTLED while the customer was also paid
+        it is audited once as `both_refunds_settled` (`afterOwnerOverride` when the part was already resolved); no money moves. **None
+        listed stays UNKNOWN** (`refund_outcome_unknown`), never Failed, however old. Several matches, a mismatch or an unreadable
+        list stay `refund_outcome_pending` (never overridable). A refund is never created there;
+      - **B. The owner's override.** Only an OWNER can resolve past an unknown refund: the request has `overrideRequestKey` (the exact key,
+        typed), a reason of at least 10 characters, and the lookup must have read the complete list and found no such refund
+        (`owner_only` 403, `override_key_mismatch`, `override_reason_required`; an override for a refund that is no longer unknown is
+        `refund_outcome_changed`). The resolve audit row records `ownerOverride`, `overrideRequestKey`, `overrideLookup`, `overridePartId`,
+        `overrideBy`, `overrideReason`, every read (`refundReads`) and the evidence (`refundEvidence`). No money moves; a refund that turns
+        up later is still found by the watch and audited (A). The wallet is not frozen again by that later audit row: finance reads it;
+      - **C. Locked evidence.** `refundEvidence` lists id, request key, gateway id, status and settle time of EVERY refund tied to the part, as
+        read after the fresh reads. Under the lock the same list is read again; any difference refuses (`refund_outcome_changed`) and
+        nothing is written;
+      - **D. Persistent fairness.** The watch no longer rotates in memory. Every eligible withdrawal of every group (recently returned,
+        parked by an open late settlement, open or recently failed hand refunds, held PayNow parts, PayNow parts paid by hand, unknown
+        retained refunds) is one candidate; a run takes the LEAST RECENTLY LOOKED-AT first (never = first, then the oldest stamp, ties
+        newest-first, then id) and stamps them (`Withdrawals.LateWatchCheckedAt`) before the gateway work. With N eligible and a cap
+        of C, every one is reached within ceil(N / C) runs however the membership changes. The same rule orders a withdrawal's hand
+        refunds (`WithdrawalRefunds.LateWatchCheckedAt`, at most 5 reads per reconcile). Ids are read up to 5000 per group
+        (the oldest wait beyond that); hand-refund fragments are read up to 50000 before they are grouped.
+        Migration `AddLateWatchCheckedAt`: two nullable columns and two indexes, additive, old pods ignore them.
     - reconcile STORES a FAILED on a parked held PayNow part (it was PAID, then FAILED), so the owner's locked resolve sees it even
       when no event reached zinc in the gap (parked parts are listed by the watch);
     - a held failed PayNow part is listed by the watch (14 days from the hold) and a submit reads the transfer first: PAID answers

@@ -2163,24 +2163,6 @@ public class WithdrawalPayByHandLiveTests(WalletPiecesLivePostgres postgres)
   }
   // ================================================================ small round (CodeRabbit 1-4)
 
-  // (2) a fair watch: no group starves, free places of the recent list go to the parked groups
-  [Fact]
-  public void The_watch_pick_interleaves_the_groups_and_uses_the_free_places()
-  {
-    Guid[] Ids(int n) => Enumerable.Range(0, n).Select(_ => Guid.NewGuid()).ToArray();
-    var big = Ids(40); var held = Ids(1); var open = Ids(1); var paid = Ids(1);
-    var groups = new IReadOnlyList<Guid>[] { big, held, open, paid };
-
-    var tight = LateSettlementWatchRepository.Pick(Ids(30), groups, 8);
-    tight.Should().Contain(held[0]).And.Contain(open[0]).And.Contain(paid[0], "every group gets a place even when the first group is huge");
-    tight.Should().HaveCount(8);
-
-    var roomy = LateSettlementWatchRepository.Pick([], groups, 12);
-    roomy.Should().Contain(held[0]).And.Contain(open[0]).And.Contain(paid[0]);
-    roomy.Count(big.Contains).Should().BeGreaterThan(2, "the free places of an empty recent list are used by the parked groups");
-    roomy.Should().HaveCount(12);
-  }
-
   // (3) the LIVE new refund of a part flagged late is never dropped
   private async Task<(Rig Rig, WithdrawalPrincipal P, WithdrawalLeg Card, LegLiveKit.Fund Fund, string OldId, string LiveId)> ReclaimedWithLiveRefund()
   {
@@ -2486,44 +2468,6 @@ public class WithdrawalPayByHandLiveTests(WalletPiecesLivePostgres postgres)
     (await Audit(p.Id, AdminAuditTypes.WithdrawalLegBothRefundsSettled)).Should().BeEmpty();
   }
 
-  // 6: rotation inside an oversubscribed group, and no failed hand refund of an already flagged part
-  [Fact]
-  public void F6_rotation_reaches_every_id_of_an_oversubscribed_group()
-  {
-    var ids = Enumerable.Range(0, 10).Select(_ => Guid.NewGuid()).ToList();
-    var seen = new HashSet<Guid>();
-    var t0 = new DateTime(2026, 12, 23, 0, 0, 0, DateTimeKind.Utc);
-    // limit 16: a quarter = 4 places for the one group, so ceil(10 / 4) = 3 ticks reach all of them
-    for (var step = 0; step < 3; step++) foreach (var id in LateSettlementWatchRepository.Rotate(ids, 16, t0 + LateSettlementWatchWorker.BaseInterval * step)) seen.Add(id);
-    seen.Should().BeEquivalentTo(ids, "ceil(10 / 4) = 3 ticks reach all of them");
-    LateSettlementWatchRepository.Rotate(ids, 16, t0).Should().HaveCount(4).And.OnlyHaveUniqueItems();
-    LateSettlementWatchRepository.Rotate(ids.Take(3).ToList(), 16, t0).Should().BeEquivalentTo(ids.Take(3), "a group that fits is untouched");
-  }
-
-  // 6 (round 2): several groups share the parked places; each group's window is sized to ITS share, so every group is reached
-  [Theory]
-  [InlineData(80, 1)]
-  [InlineData(200, 1)]
-  [InlineData(80, 4)]
-  [InlineData(200, 4)]
-  public void F6_the_worker_pick_reaches_every_id_of_every_group_within_the_stated_bound(int perGroup, int groups)
-  {
-    var cap = LateSettlementWatchWorker.MaxPerRun;
-    var recent = Enumerable.Range(0, cap).Select(_ => Guid.NewGuid()).ToList();
-    var all = Enumerable.Range(0, groups).Select(_ => Enumerable.Range(0, perGroup).Select(_ => Guid.NewGuid()).ToList()).ToList();
-    var share = LateSettlementWatchRepository.Share(cap, groups, recent.Count);
-    var bound = (int)Math.Ceiling(perGroup / (double)share);
-    var reached = new HashSet<Guid>();
-    var start = new DateTime(2026, 12, 23, 0, 0, 0, DateTimeKind.Utc);
-    for (var i = 0; i < bound; i++)
-    {
-      var now = start + LateSettlementWatchWorker.BaseInterval * i;
-      var pages = all.Select(g => (IReadOnlyList<Guid>)LateSettlementWatchRepository.Rotate(g, cap, now, groups, recent.Count)).ToList();
-      reached.UnionWith(LateSettlementWatchRepository.Pick(recent, pages, cap));
-    }
-    all.SelectMany(g => g).Count(reached.Contains).Should().Be(perGroup * groups, $"every id of every group is looked at within {bound} ticks");
-  }
-
   [LocalPostgresFact]
   public async Task F6_a_failed_hand_refund_of_an_already_flagged_part_is_not_watched()
   {
@@ -2621,35 +2565,219 @@ public class WithdrawalPayByHandLiveTests(WalletPiecesLivePostgres postgres)
     rig.Gateway.RefundCalls.Where(c => c.RequestId == fragment.RequestId).Should().BeEmpty("a refund is never created here");
   }
 
+  // ================================================================ round 3 on #156 (lead decisions A-D)
+
+  // A: ABSENCE IS NEVER A RESULT: nothing listed stays UNKNOWN (never Failed) however old, however often it is looked at
   [LocalPostgresFact]
-  public async Task R2_missing_id_nothing_at_airwallex_is_proven_failed_so_resolve_can_finish()
+  public async Task Rr3_A_nothing_listed_stays_unknown_never_failed_however_old_and_however_often_it_is_looked_at()
   {
     var (rig, p, card, _, _, _) = await ReclaimedWithLiveRefund();
     await ForgetLiveRefundId(p.Id, card.Id, old: true);
-    var fragment = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).Refund!;
     rig.Gateway.ListRefundsAnswer = _ => Task.FromResult<Result<List<GatewayRefund>>>(new List<GatewayRefund>());
     var calls = rig.Gateway.RefundCalls.Count;
 
-    (await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", "finance confirmed both outcomes"))).IsSuccess().Should().BeTrue();
+    Code(await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", "finance confirmed both outcomes", true))).Should().Be("refund_outcome_unknown");
+    (await rig.Run(s => s.Reconcile(p.Id))).IsSuccess().Should().BeTrue();
+    (await rig.Run(s => s.Reconcile(p.Id))).IsSuccess().Should().BeTrue();
 
     var leg = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id);
-    (leg.Refund!.Status, leg.LateSettlementOpen).Should().Be((RefundFragmentStatus.Failed, false));
-    rig.Gateway.RefundCalls.Count.Should().Be(calls, "nothing is created");
-    (await Audit(p.Id, AdminAuditTypes.WithdrawalLegBothRefundsSettled)).Should().BeEmpty();
+    (leg.Refund!.Status, leg.LateSettlementOpen).Should().Be((RefundFragmentStatus.Created, true), "unknown stays unknown, the incident stays open");
+    rig.Gateway.RefundCalls.Count.Should().Be(calls, "a refund is never created here");
   }
 
   [LocalPostgresFact]
-  public async Task R2_missing_id_a_young_refund_or_an_unreadable_list_never_proves_anything()
+  public async Task Rr3_A_an_unreadable_list_stays_pending_not_unknown()
   {
     var (rig, p, card, _, _, _) = await ReclaimedWithLiveRefund();
-    await ForgetLiveRefundId(p.Id, card.Id, old: false);
-    rig.Gateway.ListRefundsAnswer = _ => Task.FromResult<Result<List<GatewayRefund>>>(new List<GatewayRefund>());
-    Code(await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", "finance confirmed both outcomes"))).Should().Be("refund_outcome_pending", "too young to prove");
-
     await ForgetLiveRefundId(p.Id, card.Id, old: true);
     rig.Gateway.ListRefundsAnswer = _ => Task.FromResult<Result<List<GatewayRefund>>>(new HttpRequestException("gateway timeout"));
-    Code(await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", "finance confirmed both outcomes"))).Should().Be("refund_outcome_pending", "unreadable");
+    Code(await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", "finance confirmed both outcomes", true, "anything"))).Should().Be("refund_outcome_pending", "an override needs a COMPLETE list that holds no such refund");
     (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).Refund!.Status.Should().Be(RefundFragmentStatus.Created);
+  }
+
+  [LocalPostgresFact]
+  public async Task Rr3_A_a_refund_found_later_is_bound_recorded_and_audited_once()
+  {
+    var (rig, p, card, _, _, live) = await ReclaimedWithLiveRefund();
+    await ForgetLiveRefundId(p.Id, card.Id, old: true);
+    var fragment = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).Refund!;
+    rig.Gateway.ListRefundsAnswer = _ => Task.FromResult<Result<List<GatewayRefund>>>(new List<GatewayRefund>());
+    (await rig.Run(s => s.Reconcile(p.Id))).IsSuccess().Should().BeTrue();
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).Refund!.Status.Should().Be(RefundFragmentStatus.Created);
+
+    ListsAtAirwallex(rig, fragment, live, PayoutOutcome.Settled);
+    (await rig.Run(s => s.Reconcile(p.Id))).IsSuccess().Should().BeTrue();
+    (await rig.Run(s => s.Reconcile(p.Id))).IsSuccess().Should().BeTrue();
+
+    var leg = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id);
+    (leg.Refund!.AirwallexRefundId, leg.Refund.Status).Should().Be((live, RefundFragmentStatus.Settled));
+    (await Audit(p.Id, AdminAuditTypes.WithdrawalLegBothRefundsSettled)).Should().ContainSingle("audited once");
+  }
+
+  private async Task<(Rig Rig, WithdrawalPrincipal P, WithdrawalLeg Card, WithdrawalRefundFragment Fragment, string LiveId)> UnknownLiveRefund()
+  {
+    var (rig, p, card, _, _, live) = await ReclaimedWithLiveRefund();
+    await ForgetLiveRefundId(p.Id, card.Id, old: true);
+    rig.Gateway.ListRefundsAnswer = _ => Task.FromResult<Result<List<GatewayRefund>>>(new List<GatewayRefund>());
+    return (rig, p, card, (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).Refund!, live);
+  }
+
+  private const string Checked = "checked the Airwallex dashboard: no refund for this key";
+
+  // B: only the OWNER, with the exact request key and a typed reason, resolves past an unknown refund; the audit says everything
+  [LocalPostgresFact]
+  public async Task Rr3_B_only_the_owner_with_the_exact_key_and_a_reason_resolves_past_an_unknown_refund()
+  {
+    var (rig, p, card, fragment, _) = await UnknownLiveRefund();
+    var key = fragment.RequestId;
+    Code(await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "admin-1", Checked, false, key))).Should().Be("owner_only");
+    Code(await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", Checked, true, key + "x"))).Should().Be("override_key_mismatch");
+    Code(await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", "short", true, key))).Should().Be("override_reason_required");
+    (await Audit(p.Id, AdminAuditTypes.WithdrawalLegResolveLateSettlement)).Should().BeEmpty();
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).LateSettlementOpen.Should().BeTrue();
+
+    (await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", Checked, true, key))).IsSuccess().Should().BeTrue();
+
+    var d = Details((await Audit(p.Id, AdminAuditTypes.WithdrawalLegResolveLateSettlement)).Single());
+    d["ownerOverride"].Should().Be("no_refund_for_request_key");
+    d["overrideRequestKey"].Should().Be(key);
+    d["overrideBy"].Should().Be("owner-1");
+    d["overridePartId"].Should().Be(card.Id.ToString());
+    d["overrideReason"].Should().Be(Checked);
+    d["overrideLookup"].Should().Contain("complete refund list");
+    d["refundReads"].Should().Contain("owner-override");
+    d["refundEvidence"].Should().Contain(key).And.Contain(fragment.Id.ToString());
+    var leg = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id);
+    (leg.LateSettlementOpen, leg.Refund!.Status).Should().Be((false, RefundFragmentStatus.Created), "no money moved, the refund is still unknown");
+  }
+
+  [LocalPostgresFact]
+  public async Task Rr3_B_an_override_for_a_refund_that_is_no_longer_unknown_is_refused()
+  {
+    var (rig, p, card, fragment, live) = await UnknownLiveRefund();
+    ListsAtAirwallex(rig, fragment, live, PayoutOutcome.InFlight);
+    Code(await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", Checked, true, fragment.RequestId))).Should().BeOneOf("refund_outcome_pending", "refund_outcome_changed");
+    (await Audit(p.Id, AdminAuditTypes.WithdrawalLegResolveLateSettlement)).Should().BeEmpty();
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).LateSettlementOpen.Should().BeTrue();
+  }
+
+  [LocalPostgresFact]
+  public async Task Rr3_B_a_refund_that_turns_up_after_the_override_is_found_and_audited()
+  {
+    var (rig, p, card, fragment, live) = await UnknownLiveRefund();
+    (await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", Checked, true, fragment.RequestId))).IsSuccess().Should().BeTrue();
+    (await rig.Run(s => s.Reconcile(p.Id))).IsSuccess().Should().BeTrue();
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).Refund!.Status.Should().Be(RefundFragmentStatus.Created, "still looked for, still unknown");
+
+    ListsAtAirwallex(rig, fragment, live, PayoutOutcome.Settled);
+    (await rig.Run(s => s.Reconcile(p.Id))).IsSuccess().Should().BeTrue();
+    (await rig.Run(s => s.Reconcile(p.Id))).IsSuccess().Should().BeTrue();
+
+    var leg = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id);
+    (leg.Refund!.AirwallexRefundId, leg.Refund.Status).Should().Be((live, RefundFragmentStatus.Settled));
+    var audit = Details((await Audit(p.Id, AdminAuditTypes.WithdrawalLegBothRefundsSettled)).Single());
+    audit["afterOwnerOverride"].Should().Be("true");
+    audit["requestKey"].Should().Be(fragment.RequestId);
+  }
+
+  [LocalPostgresFact]
+  public async Task Rr3_B_a_plain_resolve_without_an_unknown_refund_ignores_nothing_and_needs_no_override()
+  {
+    var (rig, p, card, _, _, live) = await ReclaimedWithLiveRefund();
+    var key = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).Refund!.RequestId;
+    rig.Gateway.RefundStatuses[live] = Refund(live, (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).Slices.Single().PaymentIntentId!, card.Net, PayoutOutcome.Failed, "FAILED", null);
+    (await rig.Run(s => s.ObserveRefund(p.Id, card.LegNo, 1, live, PayoutOutcome.Failed, "FAILED"))).IsSuccess().Should().BeTrue();
+    Code(await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", Checked, true, key))).Should().Be("refund_outcome_changed", "an override for a refund that is not unknown is never taken as a plain resolve");
+    (await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", "finance confirmed both outcomes"))).IsSuccess().Should().BeTrue();
+  }
+
+  // C: the locked decision re-checks the evidence the audit holds; a retained refund that moved after the read refuses and writes nothing
+  [LocalPostgresFact]
+  public async Task Rr3_C_a_retained_refund_that_moved_after_the_read_refuses_under_the_lock()
+  {
+    var (rig, p, card, fund, _, live) = await ReclaimedWithLiveRefund();
+    rig.Gateway.RefundStatuses[live] = Refund(live, fund.Intent, card.Net, PayoutOutcome.Failed, "FAILED", null);
+    (await rig.Run(s => s.ObserveRefund(p.Id, card.LegNo, 1, live, PayoutOutcome.Failed, "FAILED"))).IsSuccess().Should().BeTrue();
+    (await rig.Run(s => s.Reconcile(p.Id))).IsSuccess().Should().BeTrue();   // the observed outcome is recorded first, so the resolve itself writes nothing before its own lock
+    var key = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).Refund!.RequestId;
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).Refund!.Status.Should().Be(RefundFragmentStatus.Failed);
+
+    var probe = rig.ProbeNextLegLock(pause: true, beforeTransaction: true);
+    var resolve = Task.Run(() => rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", "finance confirmed both outcomes")));
+    await probe.Reached.Task;
+    await using (var db = pg.Context())
+      { (await db.WithdrawalRefunds.Where(r => r.RequestId == key).ExecuteUpdateAsync(x => x.SetProperty(r => r.Status, (byte)RefundFragmentStatus.Settled))).Should().Be(1, "the fragment moved"); }
+    probe.Release();
+
+    Code(await resolve).Should().Be("refund_outcome_changed");
+    (await Audit(p.Id, AdminAuditTypes.WithdrawalLegResolveLateSettlement)).Should().BeEmpty("nothing is written");
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).LateSettlementOpen.Should().BeTrue();
+  }
+
+  [LocalPostgresFact]
+  public async Task Rr3_C_the_resolve_audit_row_holds_the_evidence_of_every_retained_refund()
+  {
+    var (rig, p, card, fund, old, live) = await ReclaimedWithLiveRefund();
+    rig.Gateway.RefundStatuses[live] = Refund(live, fund.Intent, card.Net, PayoutOutcome.Failed, "FAILED", null);
+    (await rig.Run(s => s.ObserveRefund(p.Id, card.LegNo, 1, live, PayoutOutcome.Failed, "FAILED"))).IsSuccess().Should().BeTrue();
+    (await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", "finance confirmed both outcomes"))).IsSuccess().Should().BeTrue();
+    var evidence = Details((await Audit(p.Id, AdminAuditTypes.WithdrawalLegResolveLateSettlement)).Single())["refundEvidence"];
+    evidence.Should().Contain(live).And.Contain(old).And.Contain("Failed");
+  }
+
+  // D: persistent least-recently-looked-at-first order
+  [LocalPostgresFact]
+  public async Task Rr3_D_the_watch_takes_the_least_recently_looked_at_first_and_reaches_all_within_the_bound()
+  {
+    var ids = new List<Guid>();
+    for (var i = 0; i < 3; i++)
+    {
+      var (rig, p, card, _, _, _) = await ReclaimedWithLiveRefund();
+      await ForgetLiveRefundId(p.Id, card.Id, old: true);
+      ids.Add(p.Id);
+    }
+    var since = DateTime.UtcNow - WithdrawalLegService.LateWatchWindow;
+    {
+      // the database is shared with the other tests of this class: mark everything else it lists as looked at an hour ago,
+      // so only these three are never-checked
+      await using var db0 = pg.Context();
+      var all = (await new LateSettlementWatchRepository(db0, NullLogger<LateSettlementWatchRepository>.Instance).RecentlyReturnedWithdrawalIds(since, 100000)).Get();
+      var others = all.Where(x => !ids.Contains(x)).ToArray();
+      (await new LateSettlementWatchRepository(db0, NullLogger<LateSettlementWatchRepository>.Instance).MarkChecked(others, DateTime.UtcNow.AddHours(-1))).IsSuccess().Should().BeTrue();
+    }
+    var seen = new HashSet<Guid>();
+    for (var run = 0; run < 2; run++)   // ceil(3 / 2) runs of a 2-place watch
+    {
+      await using var db = pg.Context();
+      var repo = new LateSettlementWatchRepository(db, NullLogger<LateSettlementWatchRepository>.Instance);
+      var picked = (await repo.RecentlyReturnedWithdrawalIds(since, 2)).Get();
+      if (run == 0) picked.Where(ids.Contains).Should().HaveCount(2, "never-checked ones come first");
+      (await repo.MarkChecked(picked.ToArray(), DateTime.UtcNow.AddMinutes(run))).IsSuccess().Should().BeTrue();
+      seen.UnionWith(picked);
+    }
+    seen.Should().Contain(ids, "every eligible withdrawal is looked at within ceil(3 / 2) runs");
+  }
+
+  [LocalPostgresFact]
+  public async Task Rr3_D_hand_refunds_are_read_least_recently_read_first_so_a_long_list_cannot_starve_its_tail()
+  {
+    var rig = await NewRig(); var funds = new List<LegLiveKit.Fund>(); for (var i = 0; i < 8; i++) funds.Add(await rig.Card(10 + i));
+    var p = await rig.Create(funds.Select((f, i) => (f, 10m + i)).ToArray());
+    var legs = p.Legs.OrderBy(l => l.Id.ToString("N"), StringComparer.Ordinal).ToArray();
+    for (var i = 0; i < legs.Length; i++)
+    {
+      var rid = "rfd_d_" + i;
+      rig.Gateway.RefundStatuses[rid] = Refund(rid, legs[i].Slices.Single().PaymentIntentId!, legs[i].Net, PayoutOutcome.InFlight, "ACCEPTED", null);
+      (await Hand(rig, p.Id, legs[i].Id, Pay("card_manual_refund", refund: rid))).IsSuccess().Should().BeTrue();
+    }
+    var reached = new HashSet<string>();
+    for (var run = 0; run < 2; run++)   // ceil(8 / 5) runs
+    {
+      rig.Gateway.RefundLookups.Clear();
+      (await rig.Run(s => s.Reconcile(p.Id))).IsSuccess().Should().BeTrue();
+      reached.UnionWith(rig.Gateway.RefundLookups.Where(x => x.StartsWith("rfd_d_")));
+    }
+    reached.Should().HaveCount(8, "every open hand refund is read within ceil(8 / 5) reconciles");
   }
 
   [LocalPostgresFact]

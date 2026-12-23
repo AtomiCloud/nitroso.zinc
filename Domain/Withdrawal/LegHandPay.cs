@@ -521,16 +521,17 @@ public partial class WithdrawalLegService
     var since = Now - HandRefundWatchWindow;
     // open hand refunds (a missed FAILED), and recently FAILED ones whose SETTLED event was dropped (the part was paid another
     // way: a settle after that is a double payment, N3). Both bounded: GET only, at most HandRefundReadsPerReconcile per run.
-    // F2: open ones first; the failed ones are taken in a ROTATION (it advances every 5 minutes) so a long list can never starve its tail.
+    // round 3 (D): PERSISTENT least-recently-read-first order (never read = first, then oldest read, then open before failed, then a stable key); each
+    // fragment taken is stamped, so every eligible one is reached within ceil(count / HandRefundReadsPerReconcile) runs however the list changes
     var candidates = listed.Get().Where(f => f.RequestId.StartsWith(HandFragmentPrefix, StringComparison.Ordinal)
       && !string.IsNullOrWhiteSpace(f.AirwallexRefundId)
       && (f.Status == RefundFragmentStatus.Created
         || f.Status == RefundFragmentStatus.Failed && f.CreatedAt >= since
           && principal.Legs.SingleOrDefault(l => HandLegId(f.RequestId) == l.Id) is { LateSettledAt: null })).ToList();
-    var failedOnes = candidates.Where(f => f.Status == RefundFragmentStatus.Failed).OrderBy(f => f.RequestId, StringComparer.Ordinal).ToList();
-    var start = failedOnes.Count == 0 ? 0 : (int)((long)((Now - DateTime.UnixEpoch).TotalMinutes / 5) % failedOnes.Count);
-    var ordered = candidates.Where(f => f.Status == RefundFragmentStatus.Created).OrderBy(f => f.RequestId, StringComparer.Ordinal)
-      .Concat(failedOnes.Skip(start).Concat(failedOnes.Take(start))).Take(HandRefundReadsPerReconcile).ToList();
+    var ordered = candidates.OrderBy(f => f.LateWatchCheckedAt != null).ThenBy(f => f.LateWatchCheckedAt)
+      .ThenBy(f => f.Status != RefundFragmentStatus.Created).ThenBy(f => f.RequestId, StringComparer.Ordinal).Take(HandRefundReadsPerReconcile).ToList();
+    var stamped = await refunds.MarkWatchChecked(ordered.Select(f => f.Id).ToArray(), Now);
+    if (stamped.IsFailure()) logger?.LogWarning(stamped.FailureOrDefault(), "Could not stamp the watch time on hand refund(s) of withdrawal {WithdrawalId}", id);
     foreach (var fragment in ordered)
     {
       var read = await refundGateway.GetRefundStatus(fragment.AirwallexRefundId!);

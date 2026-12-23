@@ -388,21 +388,28 @@ public partial class WithdrawalLegService
 
   // An admin confirms finance has dealt with a refund that settled after its leg went back to the wallet
   // (debit / recovery booked elsewhere). Until then the wallet stays frozen for new withdrawals.
-  public async Task<Result<WithdrawalPrincipal>> ResolveLateSettlement(Guid id, Guid legId, string resolvedBy, string note)
+  public async Task<Result<WithdrawalPrincipal>> ResolveLateSettlement(Guid id, Guid legId, string resolvedBy, string note, bool isOwner = false, string? overrideRequestKey = null)
   {
     var reason = note?.Trim();
     if (string.IsNullOrWhiteSpace(resolvedBy) || string.IsNullOrEmpty(reason) || reason.Length > 500)
       return Problem("late_resolution_note_required", 400, "Resolving needs the admin and a short note (up to 500 characters).");
+    // the owner's override of an UNKNOWN refund (decision B): owner only, the exact request key typed, a real reason
+    var overrideKey = string.IsNullOrWhiteSpace(overrideRequestKey) ? null : overrideRequestKey.Trim();
+    if (overrideKey != null && !isOwner)
+      return Problem("owner_only", 403, "Only the owner can resolve a part whose refund Airwallex cannot confirm.");
+    if (overrideKey != null && reason.Length < 10)
+      return Problem("override_reason_required", 400, "State what you checked at Airwallex (at least 10 characters).");
     var peek = await PeekPieces(id);
     if (peek.IsFailure()) return peek.FailureOrDefault();
     // every refund tied to a card part must be final first (one fresh read of each retained one, outside every lock)
-    var freshReads = "";
+    var freshReads = ""; var evidence = ""; var overridden = false;
     if (peek.Get().Principal.Legs.SingleOrDefault(l => l.Id == legId) is { LateSettlementOpen: true, Rail: WithdrawalLegRail.Card } cardPart)
     {
-      var (refusal, reads) = await SettleOpenRefunds(id, peek.Get().Wallet.UserId, cardPart);
+      var (refusal, reads, seenEvidence, wasOverridden) = await SettleOpenRefunds(id, peek.Get().Wallet.UserId, cardPart, overrideKey);
       if (refusal != null) return refusal;
-      freshReads = reads;
+      freshReads = reads; evidence = seenEvidence; overridden = wasOverridden;
     }
+    else if (overrideKey != null) return Problem("late_settlement_not_open", 409, "This leg has no open late-settlement incident.");
     return await AfterCommit(await Locked<WithdrawalPrincipal>(id, peek.Get().Wallet.UserId, async w =>
     {
       var p = w.Principal;
@@ -412,7 +419,11 @@ public partial class WithdrawalLegService
       // re-decided under the lock: a refund still open (a new one appeared, or one was not final) keeps the incident open
       if (leg.Rail == WithdrawalLegRail.Card)
       {
-        if (leg.Refund is { Status: RefundFragmentStatus.Created }) return RefundOutcomePending();
+        // decision C: exactly the evidence the audit holds is re-checked under the lock; anything that moved since it was read refuses, nothing is written
+        var nowListed = await refunds.ListByWithdrawal(id);
+        if (nowListed.IsFailure()) return RefundOutcomePending();
+        if (EvidenceOf(nowListed.Get(), leg) != evidence) return RefundOutcomeChanged();
+        if (leg.Refund is { Status: RefundFragmentStatus.Created } && !(overridden && leg.Refund.RequestId == overrideKey)) return RefundOutcomePending();
         var openHand = await refunds.ListByWithdrawal(id);
         if (openHand.IsFailure()) return RefundOutcomePending();
         if (openHand.Get().Any(f => f.Status == RefundFragmentStatus.Created && f.RequestId.StartsWith(HandFragmentPrefix, StringComparison.Ordinal) && HandLegId(f.RequestId) == leg.Id))
@@ -429,6 +440,14 @@ public partial class WithdrawalLegService
       var resolvedDetails = entry.Details.ToDictionary(x => x.Key, x => x.Value);
       resolvedDetails["lateRefundId"] = leg.Payout?.ConfirmationNumber;
       if (freshReads.Length > 0) resolvedDetails["refundReads"] = freshReads;
+      if (evidence.Length > 0) resolvedDetails["refundEvidence"] = evidence;
+      if (overridden)
+      {
+        // decision B: what the owner stated and what zinc saw, so finance can follow it
+        resolvedDetails["ownerOverride"] = "no_refund_for_request_key"; resolvedDetails["overrideRequestKey"] = overrideKey;
+        resolvedDetails["overrideLookup"] = "complete refund list of the payment intent read: no refund with this request key";
+        resolvedDetails["overrideBy"] = resolvedBy; resolvedDetails["overridePartId"] = leg.Id.ToString(); resolvedDetails["overrideReason"] = reason;
+      }
       if (leg.Refund != null) { resolvedDetails["liveRefundId"] = leg.Refund.AirwallexRefundId; resolvedDetails["liveRefundOutcome"] = leg.Refund.Status.ToString(); }
       entry = entry with { Details = resolvedDetails };
       if (p.Complete == null) return await Audited(await SaveAndRollup(w, legs), entry);

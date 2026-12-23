@@ -243,6 +243,7 @@ public static class WithdrawalMapper
       Status = (RefundFragmentStatus)data.Status,
       CreatedAt = data.CreatedAt,
       SettledAt = data.SettledAt,
+      LateWatchCheckedAt = data.LateWatchCheckedAt,
       LastError = data.LastError,
       GatewayStatus = data.GatewayStatus,
       GatewayCheckedAt = data.GatewayCheckedAt,

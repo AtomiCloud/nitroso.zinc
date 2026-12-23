@@ -157,9 +157,9 @@ public partial class WithdrawalController
 
   // #14: closes the finance incident of a refund that settled after its leg went back to the wallet
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/resolve-late-settlement")]
-  public async Task<ActionResult<WithdrawalRes>> ResolveLateSettlement(Guid id, Guid legId, [FromBody] LegNoteReq req,
+  public async Task<ActionResult<WithdrawalRes>> ResolveLateSettlement(Guid id, Guid legId, [FromBody] ResolveLateReq req,
     [FromServices] IWithdrawalLegService legs) =>
-    this.ReturnResult(await FullLegResponse(await legs.ResolveLateSettlement(id, legId, this.Sub() ?? string.Empty, req.Note ?? string.Empty)));
+    this.ReturnResult(await FullLegResponse(await legs.ResolveLateSettlement(id, legId, this.Sub() ?? string.Empty, req.Note ?? string.Empty, IsOwner, req.OverrideRequestKey)));
 
   private Task<Result<WithdrawalRes>> FullLegResponse(Result<WithdrawalPrincipal> principal) =>
     principal.ToAsyncResult().ThenAwait(p => service.Get(p.Id, null).NullToError(p.Id.ToString()))

@@ -45,6 +45,9 @@ public class LateSettlementWatchWorker(
       logger.LogError(listed.FailureOrDefault(), "Late-settlement watch could not list withdrawals; retrying next tick");
       return;
     }
+    // stamp what this run takes (before the gateway work, so a withdrawal that keeps failing still moves to the back of the queue)
+    var stamped = await watch.MarkChecked(listed.Get().ToArray(), DateTime.UtcNow);
+    if (stamped.IsFailure()) logger.LogWarning(stamped.FailureOrDefault(), "Late-settlement watch could not stamp the withdrawals it took");
     var checkedCount = 0;
     foreach (var id in listed.Get())
     {

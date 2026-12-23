@@ -808,7 +808,7 @@ public partial class WithdrawalLegService
       if (flagged.Get()?.Principal.Legs.SingleOrDefault(l => l.LegNo == legNo) is { LateSettledAt: not null, Status: WithdrawalLegStatus.Failed or WithdrawalLegStatus.Completed, Refund.Status: RefundFragmentStatus.Created or RefundFragmentStatus.Failed } live
         && live.Attempt == attempt)
       {
-        var seenNow = await refundGateway.GetRefundStatus(refundId);
+        var seenNow = await Paced(() => refundGateway.GetRefundStatus(refundId));
         if (seenNow.IsFailure()) return seenNow.FailureOrDefault()!;
         if (seenNow.Get().Outcome != PayoutOutcome.Settled || !string.Equals(seenNow.Get().ConfirmationNumber, refundId, StringComparison.Ordinal))
           return StaleEvent<WithdrawalPrincipal>($"settled event for refund '{refundId}' but the gateway does not report it settled");
@@ -845,7 +845,7 @@ public partial class WithdrawalLegService
       if (peek.Get()?.Principal.Legs.SingleOrDefault(l => l.LegNo == legNo) is { Status: WithdrawalLegStatus.Failed, HandHeld: true, Rail: WithdrawalLegRail.PayNow } held0
         && held0.Attempt == attempt)
       {
-        var proof = await payoutGateway.GetPayoutStatus(held0.GetRequestId(), held0.Payout?.ConfirmationNumber);
+        var proof = await Paced(() => payoutGateway.GetPayoutStatus(held0.GetRequestId(), held0.Payout?.ConfirmationNumber));
         if (proof.IsFailure()) return proof.FailureOrDefault()!;
         if (proof.Get().Outcome != PayoutOutcome.Settled || (held0.Payout?.ConfirmationNumber != null && proof.Get().ConfirmationNumber != held0.Payout.ConfirmationNumber))
           return StaleEvent<WithdrawalPrincipal>($"paid event for transfer '{transferId}' but the gateway does not report it paid");
@@ -959,7 +959,7 @@ public partial class WithdrawalLegService
     {
       if (!countInconclusive && checkedLegs > 0 && budget.Elapsed >= TimeSpan.FromSeconds(8)) break;
       checkedLegs++;
-      var read = await payoutGateway.GetPayoutStatus(leg.GetRequestId(), leg.Payout?.ConfirmationNumber);
+      var read = await Paced(() => payoutGateway.GetPayoutStatus(leg.GetRequestId(), leg.Payout?.ConfirmationNumber));
       if (read.IsFailure() || read.Get().Outcome != PayoutOutcome.Failed
         || !string.Equals(read.Get().ConfirmationNumber, leg.Payout?.ConfirmationNumber, StringComparison.Ordinal)) continue;
       var step = await ObservePayoutGuarded(id, leg.LegNo, leg.Attempt, leg.Payout!.ConfirmationNumber!, PayoutOutcome.Failed, read.Get().GatewayStatus, read.Get().LastError);
@@ -1022,7 +1022,7 @@ public partial class WithdrawalLegService
   private async Task<Result<WithdrawalPrincipal>> RecoverLostRefundId(Guid id, string userId, WithdrawalLeg leg, WithdrawalRefundFragment? fragment, bool countInconclusive)
   {
     if (fragment == null || fragment.WithdrawalId != id) return await Strike(id, userId, leg, countInconclusive);
-    var listed = await refundGateway.ListRefundsByPaymentIntent(fragment.PaymentIntentId);
+    var listed = await Paced(() => refundGateway.ListRefundsByPaymentIntent(fragment.PaymentIntentId));
     if (listed.IsFailure()) return await Strike(id, userId, leg, countInconclusive);
     var key = leg.GetRequestId();
     var matches = listed.Get().Where(r => string.Equals(r.RequestId, key, StringComparison.Ordinal)).ToArray();
@@ -1063,7 +1063,7 @@ public partial class WithdrawalLegService
     var refundId = fragment?.AirwallexRefundId ?? leg.Refund?.AirwallexRefundId ?? leg.Payout?.ConfirmationNumber;
     // No refund id (the create response was lost): look the refund up by its exact request key.
     if (refundId == null) return processing ? await RecoverLostRefundId(id, userId, leg, fragment, countInconclusive) : await Current(id);
-    var lookup = await refundGateway.GetRefundStatus(refundId);
+    var lookup = await Paced(() => refundGateway.GetRefundStatus(refundId));
     if (lookup.IsFailure()) return processing ? await Strike(id, userId, leg, countInconclusive) : await Current(id);
     var status = lookup.Get();
     // A response about a DIFFERENT refund (or one that names none) is never applied or bound: unresolved.
@@ -1099,7 +1099,7 @@ public partial class WithdrawalLegService
 
   private async Task<Result<WithdrawalPrincipal>> ReconcilePayNow(Guid id, string userId, WithdrawalLeg leg, bool processing, bool failed, bool countInconclusive)
   {
-    var lookup = await payoutGateway.GetPayoutStatus(leg.GetRequestId(), leg.Payout?.ConfirmationNumber);
+    var lookup = await Paced(() => payoutGateway.GetPayoutStatus(leg.GetRequestId(), leg.Payout?.ConfirmationNumber));
     if (lookup.IsFailure()) return processing ? await Strike(id, userId, leg, countInconclusive) : await Current(id);
     var status = lookup.Get();
     // Once a transfer id is held, only that exact transfer may be applied; a foreign or unnamed answer is unresolved.

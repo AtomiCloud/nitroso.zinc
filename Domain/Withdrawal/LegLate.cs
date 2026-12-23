@@ -114,7 +114,7 @@ public partial class WithdrawalLegService
   // PENDING (not overridable). Never creates a refund. Unknown = the list was read completely and held no such refund.
   private async Task<(Exception? Refusal, bool Unknown)> RecoverLateLiveRefund(Guid id, string userId, WithdrawalLeg leg, WithdrawalRefundFragment fragment)
   {
-    var listed = await refundGateway.ListRefundsByPaymentIntent(fragment.PaymentIntentId);
+    var listed = await Paced(() => refundGateway.ListRefundsByPaymentIntent(fragment.PaymentIntentId));
     if (listed.IsFailure()) return (RefundOutcomePending(), false);
     var matches = listed.Get().Where(r => string.Equals(r.RequestId, fragment.RequestId, StringComparison.Ordinal)).ToArray();
     if (matches.Length > 1) return (RefundOutcomePending(), false);
@@ -149,7 +149,7 @@ public partial class WithdrawalLegService
   // read by id (the same proof rule as the other reads: the answer must carry that exact id), then the same recording path. Never creates a refund.
   private async Task<Exception?> ReadBoundLiveRefund(Guid id, string userId, WithdrawalLeg leg, WithdrawalRefundFragment fragment)
   {
-    var read = await refundGateway.GetRefundStatus(fragment.AirwallexRefundId!);
+    var read = await Paced(() => refundGateway.GetRefundStatus(fragment.AirwallexRefundId!));
     if (read.IsFailure()) return RefundOutcomePending();
     var seen = read.Get();
     if (!string.Equals(seen.ConfirmationNumber, fragment.AirwallexRefundId, StringComparison.Ordinal)) return RefundOutcomePending();
@@ -288,7 +288,7 @@ public partial class WithdrawalLegService
       }
       if (string.IsNullOrWhiteSpace(fragment.AirwallexRefundId)) return (RefundOutcomePending(), string.Join("; ", reads), "", overridden);
       var local = fragment.Status;
-      var read = await refundGateway.GetRefundStatus(fragment.AirwallexRefundId);
+      var read = await Paced(() => refundGateway.GetRefundStatus(fragment.AirwallexRefundId));
       if (read.IsFailure()) return (RefundOutcomePending(), string.Join("; ", reads), "", overridden);
       var seen = read.Get();
       if (local == RefundFragmentStatus.Failed && seen.Outcome == PayoutOutcome.NotFound)
@@ -332,7 +332,7 @@ public partial class WithdrawalLegService
   // only covers the 14 days after the hand completion)
   private async Task<Result<WithdrawalPrincipal>> ReconcilePayNowLate(Guid id, WithdrawalLeg leg, bool fromEvent = false)
   {
-    var read = await payoutGateway.GetPayoutStatus(leg.GetRequestId(), leg.Payout?.ConfirmationNumber);
+    var read = await Paced(() => payoutGateway.GetPayoutStatus(leg.GetRequestId(), leg.Payout?.ConfirmationNumber));
     if (read.IsFailure()) return fromEvent ? read.FailureOrDefault()! : await Current(id);
     var status = read.Get();
     if (status.Outcome != PayoutOutcome.Settled || !string.Equals(status.ConfirmationNumber, leg.Payout!.ConfirmationNumber, StringComparison.Ordinal))
@@ -405,8 +405,6 @@ public partial class WithdrawalLegService
     var fragment = fragmentR.Get();
     var refundId = fragment?.AirwallexRefundId ?? leg.Refund?.AirwallexRefundId ?? leg.Payout?.ConfirmationNumber;
     string? arn = null;
-    // a background run (the late-settlement watch) hands in a pacer: spacing between reads, 429 backoff, fail fast once exhausted
-    Task<Result<T>> Paced<T>(Func<Task<Result<T>>> call) => pacer == null ? call() : pacer.Call(call);
     if (refundId == null)
     {
       // the failure was proven by an intent listing: find the refund by its exact request key the same way
@@ -432,6 +430,10 @@ public partial class WithdrawalLegService
       : new LateProbe(refundId, status.GatewayStatus ?? "SETTLED", status.AcquirerReferenceNumber ?? arn);
   }
 
+  // a background run (the late-settlement watch) hands in a pacer: spacing between reads, 429 backoff, fail fast once exhausted. Every gateway READ of the
+  // reconcile paths goes through here, so the pacer's GatewayCalls says whether a run really read anything (follow-up 3). No pacer (a request): a plain call.
+  private Task<Result<T>> Paced<T>(Func<Task<Result<T>>> call) => pacer == null ? call() : pacer.Call(call);
+
   private sealed record LateProbe(string RefundId, string GatewayStatus, string? Arn);
 
   // Reads the exact refund of a recently returned attempt; only a proven SETTLED answer matters.
@@ -445,9 +447,9 @@ public partial class WithdrawalLegService
   // Before money leaves the wallet: every recently returned attempt of THIS wallet that is not flagged yet is
   // read once. A settled one is parked (and the wallet frozen) right here; one the gateway cannot answer for
   // blocks the approval instead of being guessed, so an approval can never race ahead of an undetected late settlement.
-  private async Task<Result<Unit>> ProbeWalletReturns(Withdrawal before)
+  private async Task<Result<IReadOnlySet<Guid>>> ProbeWalletReturns(Withdrawal before)
   {
-    if (lateWatch == null) return new Unit();
+    if (lateWatch == null) return new Result<IReadOnlySet<Guid>>(new HashSet<Guid>());
     var listed = await lateWatch.RecentlyReturnedWithdrawalIdsOfWallet(before.Wallet.Id, Now - LateWatchWindow, 20);
     if (listed.IsFailure()) return listed.FailureOrDefault()!;
     foreach (var otherId in listed.Get())
@@ -467,7 +469,7 @@ public partial class WithdrawalLegService
         }
       }
     }
-    return new Unit();
+    return new Result<IReadOnlySet<Guid>>(listed.Get().ToHashSet());
   }
 }
 

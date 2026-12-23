@@ -28,7 +28,7 @@ public class LateSettlementWatchRepository(MainDbContext db, ILogger<LateSettlem
   public int GroupLimit { get; init; } = 5000;
   // hand-refund fragments read before they are grouped by withdrawal and the already-flagged ones dropped (hand refunds are made by a person, a
   // handful a day: a bound only so a bug can never read the whole table)
-  private const int HandFragmentCap = 50000;
+  public int HandFragmentCap { get; init; } = 50000;
 
   // Round 3 (D): PERSISTENT fairness. Every eligible withdrawal of every group is ONE candidate; the run takes the LEAST RECENTLY LOOKED-AT first
   // (never looked at = first, then the oldest stamp), ties newest-first (the riskiest) and then by id, and the caller stamps them
@@ -96,13 +96,18 @@ public class LateSettlementWatchRepository(MainDbContext db, ILogger<LateSettlem
       Add("parked-open-late", (await db.WithdrawalLegs.AsNoTracking()
         .Where(l => l.Rail == 0 && (l.Status == (byte)WithdrawalLegStatus.Processing || l.Status == (byte)WithdrawalLegStatus.Failed)
           && l.Withdrawal.Legs.Any(o => o.LateSettledAt != null && o.LateResolvedAt == null))
-        .Select(l => l.WithdrawalId).Distinct().Take(GroupLimit).ToListAsync()).Select(x => (x, DateTime.MinValue)));
+        // follow-up 4: its age is when the incident was parked (the newest open late settlement of the withdrawal), never MinValue: a parked-only candidate the
+        // watch never reached is as visible in the age warning as any other
+        .Select(l => new { Id = l.WithdrawalId, At = l.Withdrawal.Legs.Where(o => o.LateSettledAt != null && o.LateResolvedAt == null).Max(o => o.LateSettledAt) })
+        .Distinct().Take(GroupLimit).ToListAsync()).Select(x => (x.Id, x.At ?? DateTime.MinValue)));
       // a refund an admin made by hand and attached to a part, still open (its FAILED webhook may have been missed) or recently
       // FAILED (its SETTLED event may have been dropped: the customer would be paid twice)
       var handWindow = DateTime.UtcNow - WithdrawalLegService.HandRefundWatchWindow;
       var handFragments = await db.WithdrawalRefunds.AsNoTracking()
         .Where(r => r.RequestId.StartsWith(WithdrawalLegService.HandFragmentPrefix) && (r.Status == (byte)RefundFragmentStatus.Created || r.Status == (byte)RefundFragmentStatus.Failed) && r.CreatedAt >= handWindow)
         .OrderByDescending(r => r.CreatedAt).Select(r => new { r.WithdrawalId, r.RequestId, r.Status, r.CreatedAt, r.AirwallexRefundId }).Take(HandFragmentCap).ToListAsync();
+      if (handFragments.Count >= HandFragmentCap)
+        logger.LogWarning("Late-settlement watch read its cap of {Cap} hand-refund fragments before grouping: older ones are not watched this tick", HandFragmentCap);
       // round 7 (B2'): by refund identity: a FAILED hand refund is dropped only when it IS the refund that raised the part's late flag (zinc ReconcileHandRefunds skips exactly that one)
       var handWithdrawals = handFragments.Select(h => h.WithdrawalId).Distinct().ToList();
       var flaggedLegs = handWithdrawals.Count == 0 ? [] : await db.WithdrawalLegs.AsNoTracking()

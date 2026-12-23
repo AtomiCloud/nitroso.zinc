@@ -256,6 +256,14 @@ Response (`AdminAuditPageRes`):
       (GET only, at most 5 per run), also after the withdrawal was cancelled or rejected; a part Approve re-claimed meanwhile
       (Processing) counts as Failed for the incident (the database allows no late settlement on it). A part with a hand refund
       on record is never switched to PayNow (`409 hand_refund_on_record`);
+    - the watch is FAIR: its groups (held PayNow parts, withdrawals parked by an open late settlement, open or recently failed hand
+      refunds, PayNow parts paid by hand) are interleaved, every group with something to look at gets a place, and the places the
+      recent list leaves free go to them (a withdrawal is listed once, newest first);
+    - a part Approve re-claimed that is flagged late (its failed hand refund settled first) keeps being observed: the LIVE refund's
+      outcome is stored on the part. If it also settled, both refunds settled: the double payment is audited once
+      (`withdrawal.leg.both_refunds_settled`); a settled event for it is believed only after a fresh read;
+    - reconcile STORES a FAILED on a parked held PayNow part (it was PAID, then FAILED), so the owner's locked resolve sees it even
+      when no event reached zinc in the gap (parked parts are listed by the watch);
     - a held failed PayNow part is listed by the watch (14 days from the hold) and a submit reads the transfer first: PAID answers
       `409 airwallex_already_paid` and parks the part, an unreadable gateway `502 leg_unverified`.
       **A PayNow part completed BY HAND (hand-pay submit, or the old mark-paid) that had an Airwallex transfer id is watched for 14

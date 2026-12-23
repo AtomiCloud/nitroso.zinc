@@ -42,6 +42,36 @@ public partial class WithdrawalLegService
     return since != null && now - since.Value <= LateWatchWindow;
   }
 
+  // The LIVE refund of a part that was flagged late (its failed hand refund settled while Approve had re-claimed the part): the flag made the part
+  // Failed, but the new refund can still settle or fail. Its final state is stored on the part, and if BOTH refunds settled the
+  // double payment is audited once, so finance always sees whether the customer got both.
+  private async Task<Result<WithdrawalPrincipal>> RecordLiveAfterLate(Withdrawal w, WithdrawalLeg leg, WithdrawalRefundFragment fragment,
+    PayoutOutcome outcome, string refundId, string? arn, DateTime now)
+  {
+    var p = w.Principal;
+    if (fragment.Status != RefundFragmentStatus.Created || outcome is not (PayoutOutcome.Settled or PayoutOutcome.Failed)) return p;
+    var settled = outcome == PayoutOutcome.Settled;
+    var updated = await refunds.Update(fragment.Id, settled ? RefundFragmentStatus.Settled : RefundFragmentStatus.Failed, refundId, settled ? now : null, arn);
+    if (updated.IsFailure()) return updated.FailureOrDefault();
+    var fresh = updated.Get() ?? fragment with { Status = settled ? RefundFragmentStatus.Settled : RefundFragmentStatus.Failed, AirwallexRefundId = refundId };
+    var next = leg with
+    {
+      Refund = fresh,
+      Payout = (leg.Payout ?? NewPayout(leg, leg.Attempt, now)) with { ConfirmationNumber = refundId, GatewayStatus = settled ? "SETTLED" : "FAILED", GatewayCheckedAt = now,
+        LastError = Clip(settled
+          ? $"DOUBLE PAYMENT: the refund made by hand AND the refund zinc sent ('{refundId}') both settled. Funds and ledger require manual finance reconciliation."
+          : $"The refund zinc sent ('{refundId}') FAILED: only the refund made by hand reached the card. Finance confirms.") },
+    };
+    var legs = Replace(p.Legs, next);
+    var saved = p.Complete == null ? await SaveAndRollup(w, legs) : await legsRepo.Save(p with { Legs = legs });
+    if (!settled) return saved;
+    logger?.LogError("Both the hand refund and the live refund {RefundId} of withdrawal {WithdrawalId} leg {LegNo} settled: parked for finance", refundId, p.Id, leg.LegNo);
+    var entry = LegEntry(w, leg, AdminAuditTypes.WithdrawalLegBothRefundsSettled, "both_refunds_settled");
+    var details = entry.Details.ToDictionary(x => x.Key, x => x.Value);
+    details["refundId"] = refundId;
+    return await Audited(saved, entry with { Details = details });
+  }
+
   // Lead decision: a PayNow part completed BY HAND (hand-pay, or the old mark-paid: both leave a receipt) that had an Airwallex transfer id may
   // still be PAID by Airwallex. It is watched for LateWatchWindow after the hand completion; a PAID raises the late-settlement incident once.
   private static bool PayNowLateTarget(WithdrawalLeg l) =>

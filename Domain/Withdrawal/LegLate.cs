@@ -347,6 +347,11 @@ public partial class WithdrawalLegService
     });
   }
 
+  // round 5 (1b ii): a part an admin holds to pay by hand may ALREADY have been paid in cash: the incident says who holds it and how they declared to pay
+  private static string HoldNote(WithdrawalLeg leg) => leg.HandHeld
+    ? $" A hand payment is in progress: held by {leg.HandHoldBy} since {leg.HandHoldAt:O}, declared method {leg.HandHoldPaidVia ?? "unknown"}. If that admin already paid, the customer was paid twice: do not pay again."
+    : string.Empty;
+
   private async Task<Result<(WithdrawalPrincipal Principal, Exception? Late)>> RecordLateSettlement(Withdrawal w, WithdrawalLeg leg,
     WithdrawalRefundFragment fragment, string refundId, string? arn, DateTime now, bool keepRefund = false)
   {
@@ -363,7 +368,7 @@ public partial class WithdrawalLegService
     {
       LateSettledAt = now, Refund = keepRefund ? leg.Refund : settled,
       Payout = (leg.Payout ?? NewPayout(leg, leg.Attempt, now)) with { ConfirmationNumber = refundId, GatewayStatus = "SETTLED", GatewayCheckedAt = now,
-        LastError = Clip($"LATE SETTLEMENT: refund '{refundId}' settled after this leg's money already reached the customer another way. Funds and ledger require manual finance reconciliation.") },
+        LastError = Clip($"LATE SETTLEMENT: refund '{refundId}' settled after this leg's money already reached the customer another way. Funds and ledger require manual finance reconciliation.{HoldNote(leg)}") },
     };
     var legs = Replace(p.Legs, flagged);
     logger?.LogError("Refund {RefundId} of withdrawal {WithdrawalId} leg {LegNo} settled AFTER the leg went back to the wallet or was paid by hand: parked for finance", refundId, p.Id, leg.LegNo);
@@ -458,6 +463,6 @@ public interface ILateSettlementWatch
   // already parked by a late settlement that still have a card leg moving (tin's sweep no longer lists those)
   Task<Result<IReadOnlyList<Guid>>> RecentlyReturnedWithdrawalIds(DateTime since, int limit);
   Task<Result<IReadOnlyList<Guid>>> RecentlyReturnedWithdrawalIdsOfWallet(Guid walletId, DateTime since, int limit);
-  // round 3 (D): stamp when the watch took these withdrawals, so the next run takes the least recently looked-at first (a default no-op for fakes)
+  // round 3 (D) + round 5 (3): stamp the withdrawals the watch actually READ at the gateway (never ones deferred by the tick budget), so the next run takes the least recently looked-at first (a default no-op for fakes)
   Task<Result<Unit>> MarkChecked(IReadOnlyCollection<Guid> ids, DateTime at) => Task.FromResult<Result<Unit>>(new Unit());
 }

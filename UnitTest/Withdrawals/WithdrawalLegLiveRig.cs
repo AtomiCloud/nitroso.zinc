@@ -9,7 +9,11 @@ using Domain.Wallet;
 using Domain.Wallet.Lots;
 using Domain.Withdrawal;
 using Domain.Withdrawal.Pieces;
+using App.Modules.Common;
+using App.StartUp.Options;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using UnitTest.Wallets;
@@ -98,6 +102,7 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
     public (FakePiecesSync Sync, IWithdrawalSettingsRepository Settings, App.Modules.Withdrawals.FeeCalculator Fees, App.Modules.Payments.Data.FundingLossRepository Losses) Parts(MainDbContext db)
     {
       var sync = new FakePiecesSync {
+        OnSync = (fresh, exhaustive) => { lock (SyncModes) SyncModes.Add((fresh, exhaustive)); },
         Answer = intents => new PiecesSyncResult {
           // the read is stamped by the SAME clock the service uses (a test that moves time forward must not make a fresh read look a day old)
           SyncedAt = (Clock ?? TimeProvider.System).GetUtcNow().UtcDateTime, Verified = Verified,
@@ -133,9 +138,52 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
         Gateway, Gateway, Gateway, new ServiceSettings(this),
         new WithdrawalRepository(db, NullLogger<WithdrawalRepository>.Instance), effects: EffectsFactory?.Invoke(db), payoutLock: new WithdrawalPayoutDeliveryRepository(db),
         lateWatch: new LateSettlementWatchRepository(db, NullLogger<LateSettlementWatchRepository>.Instance), fundingLoss: losses,
-        audit: UnitTest.Admin.AdminAuditKit.Log(db, Actor), piecesSettler: settler, clock: Clock);
+        audit: UnitTest.Admin.AdminAuditKit.Log(db, Actor), piecesSettler: settler, clock: Clock, pacer: Pacer);
       return (svc, pieces, db);
     }
+    public List<(bool Fresh, bool Exhaustive)> SyncModes { get; } = [];
+
+    // the gateway pacer the service AND the watch worker share (null = none, like a test that never rate-limits); set it before the call that should use it
+    public GatewayCallPacer? Pacer { get; set; }
+
+    // round 5 (2)(3): ONE tick of the REAL late-settlement watch worker (its production entry point: list, read at the gateway, stamp) on the real repository
+    // and this rig service. Returns whether the tick ran. A test passes a logger factory to see the warnings.
+    public async Task<bool> WatchTick(Microsoft.Extensions.Logging.ILoggerFactory? logs = null, params Guid[] alsoWallets)
+    {
+      Pacer ??= new GatewayCallPacer(GatewayPacing.None);
+      var (svc, _, db) = Build();
+      await using var _ = db;
+      logs ??= NullLoggerFactory.Instance;
+      var repo = new LateSettlementWatchRepository(db, logs.CreateLogger<LateSettlementWatchRepository>());
+      var wallets = new[] { Wallet }.Concat(alsoWallets).ToArray();
+      var mine = await db.Withdrawals.AsNoTracking().Where(w => wallets.Contains(w.WalletId)).Select(w => w.Id).ToListAsync();
+      var watch = new OnlyThese(repo, mine);
+      var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection()
+        .AddLogging()
+        .AddSingleton<IBackgroundJobLock>(new UnitTest.Payments.BackgroundJobTests.FakeLock())
+        .AddSingleton<IWithdrawalPiecesConfig>(Config)
+        .AddSingleton<ILateSettlementWatch>(watch)
+        .AddSingleton(svc)
+        .AddSingleton(Pacer)
+        .BuildServiceProvider();
+      var worker = new App.Modules.Withdrawals.LateSettlementWatchWorker(services.GetRequiredService<IServiceScopeFactory>(), UnitTest.Payments.BackgroundJobTests.NoDelay(),
+        logs.CreateLogger<App.Modules.Withdrawals.LateSettlementWatchWorker>());
+      return await worker.TickOnce(CancellationToken.None);
+    }
+
+    // the shared test database holds every earlier test of the class: the worker under test sees ONLY these withdrawals, in the repository own fair order
+    private sealed class OnlyThese(LateSettlementWatchRepository inner, List<Guid> mine) : ILateSettlementWatch
+    {
+      public async Task<Result<IReadOnlyList<Guid>>> RecentlyReturnedWithdrawalIds(DateTime since, int limit)
+      {
+        var all = await inner.RecentlyReturnedWithdrawalIds(since, 100000);
+        if (all.IsFailure()) return all;
+        return new Result<IReadOnlyList<Guid>>((IReadOnlyList<Guid>)all.Get().Where(mine.Contains).Take(limit).ToList());
+      }
+      public Task<Result<IReadOnlyList<Guid>>> RecentlyReturnedWithdrawalIdsOfWallet(Guid walletId, DateTime since, int limit) => inner.RecentlyReturnedWithdrawalIdsOfWallet(walletId, since, limit);
+      public Task<Result<Unit>> MarkChecked(IReadOnlyCollection<Guid> ids, DateTime at) => inner.MarkChecked(ids, at);
+    }
+
     // N5: the pieces read of the service itself (the card-money check) cannot be answered
     public bool PiecesLoadFails { get; set; }
     private sealed class FailingPiecesRepo : IWithdrawalPiecesRepository

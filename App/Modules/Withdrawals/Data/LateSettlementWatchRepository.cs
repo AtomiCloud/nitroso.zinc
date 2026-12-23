@@ -40,6 +40,13 @@ public class LateSettlementWatchRepository(MainDbContext db, ILogger<LateSettlem
     .ThenByDescending(e => e.At).ThenBy(e => e.Id)
     .Take(Math.Max(1, limit)).Select(e => e.Id).ToList();
 
+  // round 5 (3): the age signal. A withdrawal never looked at counts from when it became eligible (its group time; a group without one says MinValue and is skipped),
+  // so work the watch never reached is as visible as work it reached long ago. Null = nothing to measure.
+  public static DateTime? OldestUnlooked(IEnumerable<(Guid Id, DateTime At)> eligible, IReadOnlyDictionary<Guid, DateTime?> checkedAt) => eligible
+    .GroupBy(e => e.Id)
+    .Select(g => checkedAt.GetValueOrDefault(g.Key) ?? g.Where(x => x.At > DateTime.MinValue).Select(x => (DateTime?)x.At).Min())
+    .Where(d => d != null).Min();
+
   public async Task<Result<Unit>> MarkChecked(IReadOnlyCollection<Guid> ids, DateTime at)
   {
     try
@@ -116,9 +123,9 @@ public class LateSettlementWatchRepository(MainDbContext db, ILogger<LateSettlem
       var stamps = ids.Count == 0 ? new Dictionary<Guid, DateTime?>()
         : (await db.Withdrawals.AsNoTracking().Where(w => ids.Contains(w.Id)).Select(w => new { w.Id, w.LateWatchCheckedAt }).ToListAsync())
           .ToDictionary(x => x.Id, x => x.LateWatchCheckedAt);
-      // the watch is falling behind when the oldest look of anything still eligible is more than a day old
-      if (stamps.Values.Where(v => v != null).DefaultIfEmpty().Min() is { } oldest && oldest < DateTime.UtcNow.AddHours(-24))
-        logger.LogWarning("Late-settlement watch is falling behind: the oldest look of an eligible withdrawal was {At:O}", oldest);
+      // the watch is falling behind when the oldest look of anything still eligible (never looked at: when it became eligible) is more than a day old
+      if (OldestUnlooked(eligible, stamps) is { } oldest && oldest < DateTime.UtcNow.AddHours(-24))
+        logger.LogWarning("Late-settlement watch is falling behind: the oldest look (or, never looked at, the eligibility) of an eligible withdrawal was {At:O}", oldest);
       return Select(eligible, stamps, limit);
     }
     catch (Exception e)

@@ -152,7 +152,9 @@ public record WithdrawalLegRes(Guid Id, string Rail, string Status, bool Absorbe
   // a Processing leg may only be paid by hand from this time on (a day after it was sent) and only if Airwallex did not pay it
   DateTime? HandPayableFrom = null,
   // round 3: set while a retained live card refund's existence at Airwallex is UNKNOWN: the request key an owner types to resolve past it
-  string? UnknownRefundRequestKey = null);
+  string? UnknownRefundRequestKey = null,
+  // round 5 (4), admin callers only: the method declared when the hold was taken (paynow / bank / card_manual_refund); null = no hold, or a hold made before this existed
+  string? HandHoldPaidVia = null);
 public record PayNowBeneficiaryRes(string? FullName, string? Phone);
 
 public record PayNowDetailsReq(string? PayNowFullName, string? PayNowPhone);

@@ -104,7 +104,12 @@ public partial class WithdrawalLegService
     // freezes the wallet right here (the lock below then refuses this Start: withdrawals_frozen)
     var walletProbe = await ProbeWalletReturns(peek.Get());
     if (walletProbe.IsFailure()) return walletProbe.FailureOrDefault();
-    if (cardCashOut && await HandCardBacking(peek.Get(), leg0!) is { } unbacked) return unbacked;
+    BackingRead? backing = null;
+    if (cardCashOut)
+    {
+      backing = await HandCardBacking(peek.Get(), leg0!);
+      if (backing.Refusal is { } unbacked) return unbacked;
+    }
     var attempted = leg0!.Status != WithdrawalLegStatus.Pending;
 
     // an attempted leg: wait for any send of this withdrawal to finish (the per-withdrawal send lock Approve holds
@@ -142,6 +147,8 @@ public partial class WithdrawalLegService
       }
       // the same gate again on what the lock just read (a lot reclassified meanwhile is still the owner's call)
       if (IsCardCashOut(leg, intended, cardMoneyHeld == true) && CashOutRefusal(isOwner, start.AcknowledgeCardCashOut, note) is { } cashOutNow) return cashOutNow;
+      // round 5 (1a): the money facts the fresh read proved must still be the ones under this lock (no cash-out without that read either)
+      if (IsCardCashOut(leg, intended, cardMoneyHeld == true) && await BackingStillHolds(w, backing) is { } evidenceMoved) return evidenceMoved;
       // the leg is exactly the attempt the gateway read proved: a re-drive or a callback that moved it meanwhile makes that proof stale
       if (attempted && !SameHandAttempt(leg0, leg!))
         return Problem("leg_changed", 409, "This part changed while it was being checked. Reload and try again.");
@@ -206,15 +213,36 @@ public partial class WithdrawalLegService
   // Round 4 (7): card money paid out as CASH needs FRESH backing: the card intent must still back the money (not reversed / refunded away), proven by a
   // forced read of Airwallex, never by the owner's say-so. Unreadable = refused. Same rule as Approve's PayNow funding check; a card rail that is open
   // again is NOT a refusal here (an owner may cash it out). Outside every lock; run at Start and again at the submit.
-  private async Task<Exception?> HandCardBacking(Withdrawal w, WithdrawalLeg leg)
+  // Round 5 (1a): what the fresh read proved, bound to the locked decision: the refusal (null = backed) and a fingerprint of the money facts it was proven
+  // against (every refund fragment of the checked card payments but the part own open one). Under the lock the same fingerprint is taken again: anything
+  // that moved after the read (a new refund, a claim, a status) refuses hand_pay_evidence_changed and holds nothing.
+  private sealed record BackingRead(Exception? Refusal, string? Fingerprint = null, IReadOnlySet<string>? Intents = null, string? OwnRequest = null);
+
+  private static string BackingFingerprint(PiecesSnapshot s, IReadOnlySet<string> intents, string? ownRequest) =>
+    string.Join("|", s.Payments.Values.Where(x => x.Gateway == AirwallexGateway && intents.Contains(x.IntentId)).OrderBy(x => x.IntentId, StringComparer.Ordinal)
+      .Select(x => $"{x.IntentId}:{x.Status}:{x.CapturedAmount}:" + string.Join(",", x.Fragments.Where(f => f.RequestId != ownRequest)
+        .OrderBy(f => f.RequestId, StringComparer.Ordinal).Select(f => $"{f.RequestId}/{(int)f.Status}/{f.Amount}/{f.AirwallexRefundId}"))));
+
+  private async Task<Exception?> BackingStillHolds(Withdrawal w, BackingRead? backing)
+  {
+    if (backing?.Fingerprint is not { } fingerprint || backing.Intents == null) return EvidenceChanged();
+    var now = await piecesRepo.Load(w.Wallet.UserId);
+    if (now.IsFailure() || now.Get() is not { } snapshot) return CardFundingUnverified();
+    return BackingFingerprint(snapshot, backing.Intents, backing.OwnRequest) == fingerprint ? null : EvidenceChanged();
+  }
+
+  private static WithdrawalPiecesException EvidenceChanged() =>
+    Problem("hand_pay_evidence_changed", 409, "The money facts this was checked against changed while it was being checked. Nothing was changed. Reload and try again.");
+
+  private async Task<BackingRead> HandCardBacking(Withdrawal w, WithdrawalLeg leg)
   {
     var intents = leg.Slices.Where(s => s.Source is not (LotSource.PayNow or LotSource.AdminCredit) && s.PaymentIntentId != null)
       .Select(s => s.PaymentIntentId!).Distinct(StringComparer.Ordinal).ToArray();
     var settingsR = await settingsRepo.GetCurrent();
-    if (settingsR.IsFailure()) return CardFundingUnverified();
+    if (settingsR.IsFailure()) return new BackingRead(CardFundingUnverified());
     var settings = settingsR.Get()?.Record ?? WithdrawalSettingsRecord.Default;
     var snapshotR = await piecesRepo.Load(w.Wallet.UserId);
-    if (snapshotR.IsFailure() || snapshotR.Get() is not { } snapshot) return CardFundingUnverified();
+    if (snapshotR.IsFailure() || snapshotR.Get() is not { } snapshot) return new BackingRead(CardFundingUnverified());
     var sync = NoFacts(true).Sync;
     if (intents.Length > 0)
     {
@@ -222,7 +250,7 @@ public partial class WithdrawalLegService
       catch (Exception e) when (e is not OperationCanceledException)
       {
         logger?.LogWarning(e, "Card funding of leg {LegId} could not be read from Airwallex", leg.Id);
-        return CardFundingUnverified();
+        return new BackingRead(CardFundingUnverified());
       }
     }
     var facts = new LegFacts(snapshot.Payments, sync, intents.ToHashSet(StringComparer.Ordinal));
@@ -237,8 +265,10 @@ public partial class WithdrawalLegService
     var (verified, reason) = PayNowFunding(leg, snapshot, rowsByIntent, facts, settings, CardWindow, Now,
       new Dictionary<string, decimal>(StringComparer.Ordinal), new Dictionary<string, decimal>(StringComparer.Ordinal));
     if (reason != null && reason != PieceReason.CardRailAvailable)
-      return Problem("card_funding_not_backed", 409, $"The card payment behind this money no longer backs it ({reason}). It cannot be paid out as cash. Nothing was changed.");
-    return verified ? null : CardFundingUnverified();
+      return new BackingRead(Problem("card_funding_not_backed", 409, $"The card payment behind this money no longer backs it ({reason}). It cannot be paid out as cash. Nothing was changed."));
+    if (!verified) return new BackingRead(CardFundingUnverified());
+    var checkedIntents = intents.ToHashSet(StringComparer.Ordinal);
+    return new BackingRead(null, BackingFingerprint(snapshot, checkedIntents, ownRequest), checkedIntents, ownRequest);
   }
 
   // The holder (or an owner) gives the part back: Approve may send it again, a cancel / reject is possible, a failed
@@ -266,8 +296,23 @@ public partial class WithdrawalLegService
       });
     }));
 
+  // Round 5 (1b): once a hold exists the admin may ALREADY have paid cash. A submit refused for an EVIDENCE reason (the money facts, a frozen wallet, a late settlement,
+  // the own refund or transfer no longer failed) never releases the hold and writes nothing: it answers the same code with words that say what to do next.
+  private static readonly HashSet<string> EvidenceCodes = [ "card_funding_not_backed", "card_funding_unverified", "hand_pay_evidence_changed", "withdrawals_frozen",
+    PieceReason.FundingFrozen, "airwallex_already_paid", "airwallex_in_flight", "leg_unverified", "late_check_unavailable", "refund_failed", "refund_outcome_changed" ];
+
+  private static Exception KeepReceiptNotice(Exception refusal) => refusal is WithdrawalPiecesException { } p && EvidenceCodes.Contains(p.Code)
+    ? new WithdrawalPiecesException(p.Code, p.Status, p.Message + " Do not pay again. Keep the receipt. Finance must resolve this first; then record the receipt here.", p.Quote, p.WithdrawalId, p.Available, p.LegacyWithdrawal)
+    : refusal;
+
   // Never behind the switch either (only Start is): an admin who already paid must be able to record it.
   public async Task<Result<WithdrawalPrincipal>> PayByHand(Guid id, Guid legId, string adminId, HandPayment payment, Stream receipt)
+  {
+    var result = await PayByHandCore(id, legId, adminId, payment, receipt);
+    return result.IsFailure() ? KeepReceiptNotice(result.FailureOrDefault()!) : result;
+  }
+
+  private async Task<Result<WithdrawalPrincipal>> PayByHandCore(Guid id, Guid legId, string adminId, HandPayment payment, Stream receipt)
   {
     var via = HandPaidVia.Normalise(payment.PaidVia);
     if (via == null)
@@ -301,7 +346,12 @@ public partial class WithdrawalLegService
     }
 
     // round 4 (7): card money paid out as cash needs FRESH backing again before the receipt is accepted (outside every lock; unreadable = refused)
-    if (IsCardCashOut(leg0!, via, cardCashEarlyRead.Get()) && await HandCardBacking(peek.Get(), leg0!) is { } unbacked) return unbacked;
+    BackingRead? backing = null;
+    if (IsCardCashOut(leg0!, via, cardCashEarlyRead.Get()))
+    {
+      backing = await HandCardBacking(peek.Get(), leg0!);
+      if (backing.Refusal is { } unbacked) return unbacked;
+    }
 
     // ONE Airwallex GET, outside every lock, for a card refund made by hand
     RefundStatus? seen = null;
@@ -324,6 +374,7 @@ public partial class WithdrawalLegService
       if (cardCashRead.IsFailure()) return cardCashRead.FailureOrDefault();
       var cardCash = cardCashRead.Get();
       if (SubmitRefusal(p, leg, via, note, refundId, payment, adminId, cardCash) is { } refused) return refused;
+      if (IsCardCashOut(leg, via, cardCash) && await BackingStillHolds(w, backing) is { } evidenceMoved) return evidenceMoved;
       var attempted = leg.Attempt > 0 && leg.Status != WithdrawalLegStatus.Pending;
       var now = Now;
       // a card attempt's own fragment that is still open (the gateway proved it failed): close it, whatever the way

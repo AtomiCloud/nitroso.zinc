@@ -45,9 +45,6 @@ public class LateSettlementWatchWorker(
       logger.LogError(listed.FailureOrDefault(), "Late-settlement watch could not list withdrawals; retrying next tick");
       return;
     }
-    // stamp what this run takes (before the gateway work, so a withdrawal that keeps failing still moves to the back of the queue)
-    var stamped = await watch.MarkChecked(listed.Get().ToArray(), DateTime.UtcNow);
-    if (stamped.IsFailure()) logger.LogWarning(stamped.FailureOrDefault(), "Late-settlement watch could not stamp the withdrawals it took");
     var checkedCount = 0;
     foreach (var id in listed.Get())
     {
@@ -62,12 +59,23 @@ public class LateSettlementWatchWorker(
         var result = await legs.Reconcile(id);
         if (result.IsFailure()) logger.LogWarning(result.FailureOrDefault(), "Late-settlement watch: reconcile of withdrawal {WithdrawalId} failed", id);
         checkedCount++;
+        await Stamp(watch, id, pacer);
       }
       catch (Exception e) when (e is not OperationCanceledException)
       {
         logger.LogError(e, "Late-settlement watch: reconcile of withdrawal {WithdrawalId} threw", id);
+        await Stamp(watch, id, pacer);
       }
     }
     logger.LogInformation("Late-settlement watch: {Checked} of {Listed} recently returned withdrawal(s) reconciled", checkedCount, listed.Get().Count);
+  }
+
+  // round 5 (3): stamp only what this run actually READ at the gateway, right after it was read. A withdrawal deferred because the tick gateway budget ran out
+  // (429 on its own reads included) keeps its old stamp and so comes first next tick; one that keeps failing still moves to the back of the queue.
+  private async Task Stamp(ILateSettlementWatch watch, Guid id, GatewayCallPacer pacer)
+  {
+    if (pacer.Exhausted) return;
+    var stamped = await watch.MarkChecked([id], DateTime.UtcNow);
+    if (stamped.IsFailure()) logger.LogWarning(stamped.FailureOrDefault(), "Late-settlement watch could not stamp withdrawal {WithdrawalId}", id);
   }
 }

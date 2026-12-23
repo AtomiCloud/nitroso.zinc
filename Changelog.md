@@ -1,3 +1,23 @@
+## [1.111.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.110.1...v1.111.0) (2026-12-23)
+
+
+### ✨ Features ✨
+
+* **withdrawals:** hold a part before it is paid by hand ([3affd6a](https://github.com/AtomiCloud/nitroso.zinc/commit/3affd6a8753dd31e878141594d5cb55a781a4dba)), closes [#150](https://github.com/AtomiCloud/nitroso.zinc/issues/150) [#13](https://github.com/AtomiCloud/nitroso.zinc/issues/13)
+* **withdrawals:** let an admin pay a part of a new withdrawal by hand ([1f20f2e](https://github.com/AtomiCloud/nitroso.zinc/commit/1f20f2e7960ec9aefc82a497abaee5839d99b108))
+
+
+### 🐛 Bug Fixes 🐛
+
+* **withdrawals:** close the pay-by-hand review gaps, add a switch ([435e26e](https://github.com/AtomiCloud/nitroso.zinc/commit/435e26e5024bf98fa78a20ea0f89b0c2702fe062))
+* **withdrawals:** no hold takeover, checked late events, fail closed ([3998149](https://github.com/AtomiCloud/nitroso.zinc/commit/399814913096c2a88712c21a5f602825b6b990c6)), closes [#4](https://github.com/AtomiCloud/nitroso.zinc/issues/4)
+* **withdrawals:** owner-only card cash-out, the switch gates Start ([c972a78](https://github.com/AtomiCloud/nitroso.zinc/commit/c972a786941ab2c7c13397f98a081a8edac8265d)), closes [#3](https://github.com/AtomiCloud/nitroso.zinc/issues/3)
+
+
+### 🧪 Tests 🧪
+
+* **withdrawals:** Approve to Airwallex PayNow has no owner rule ([db3345a](https://github.com/AtomiCloud/nitroso.zinc/commit/db3345ac801c0e7f3f43ab3f2d5e285e90005929))
+
 ## [1.110.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.110.0...v1.110.1) (2026-12-22)
 
 

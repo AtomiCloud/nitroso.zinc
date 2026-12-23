@@ -836,6 +836,14 @@ public partial class WithdrawalLegService
           return StaleEvent<WithdrawalPrincipal>($"paid event for transfer '{transferId}' but the gateway does not report it paid");
       }
     }
+    if (outcome == PayoutOutcome.Settled)
+    {
+      var again = await withdrawals.Get(id, null);
+      if (again.IsFailure()) return again.FailureOrDefault()!;
+      if (again.Get()?.Principal.Legs.SingleOrDefault(l => l.LegNo == legNo) is { } handDone && PayNowLateTarget(handDone) && handDone.Attempt == attempt
+        && handDone.Payout!.ConfirmationNumber == transferId)
+        return await ReconcilePayNowLate(id, handDone);
+    }
     await using var held = payoutLock != null ? await payoutLock.Lock(id) : null;
     return await ObservePayoutPlain(id, legNo, attempt, transferId, outcome, status, reason);
   }
@@ -913,6 +921,15 @@ public partial class WithdrawalLegService
       Result<WithdrawalPrincipal> step = leg.Rail == WithdrawalLegRail.Card
         ? await ReconcileCard(id, userId, leg, processing, failed, countInconclusive)
         : await ReconcilePayNow(id, userId, leg, processing, failed, countInconclusive);
+      if (step.IsFailure() && !(step.FailureOrDefault() is StalePayoutEventException)) return step;
+      if (step.IsSuccess()) last = step;
+    }
+    // a PayNow part paid by hand whose transfer Airwallex may still pay: one fresh read each (bounded by the same time box)
+    foreach (var leg in w0.Principal.Legs.Where(l => PayNowLateWatched(l, Now)).OrderBy(l => l.LegNo))
+    {
+      if (!countInconclusive && checkedLegs > 0 && budget.Elapsed >= TimeSpan.FromSeconds(8)) break;
+      checkedLegs++;
+      var step = await ReconcilePayNowLate(id, leg);
       if (step.IsFailure() && !(step.FailureOrDefault() is StalePayoutEventException)) return step;
       if (step.IsSuccess()) last = step;
     }
@@ -1072,7 +1089,7 @@ public partial class WithdrawalLegService
     {
       var current = w.Principal.Legs.SingleOrDefault(l => l.LegNo == leg.LegNo);
       if (current == null || current.Attempt != leg.Attempt || current.Status != WithdrawalLegStatus.Failed
-        || current.PostSettlementFailure || current.Receipt != null
+        || current.PostSettlementFailure || current.Receipt != null || current.LateSettledAt != null
         || current.Payout?.ConfirmationNumber is { } confirmed && confirmed != gatewayId
         || current.Refund?.AirwallexRefundId is { } refunded && refunded != gatewayId)
         return w.Principal;
@@ -1323,6 +1340,13 @@ public partial class WithdrawalLegService
         default: // Failed
         {
           var failedWord = FailedWord(word) ? word! : "FAILED";
+          // CR1 / F5: a FAILED after the PAID that parked a held PayNow part is STORED (the owner's resolve re-checks it under the lock)
+          if (IsPaidAfterFailure(leg) && leg.HandHeld)
+          {
+            logger?.LogError("Transfer {TransferId} of withdrawal {WithdrawalId} leg {LegNo} FAILED again after it was paid, while an admin holds the part", transferId, p.Id, legNo);
+            return await SaveAndRollup(w, Replace(p.Legs, leg with { Payout = payout with { GatewayStatus = failedWord, GatewayCheckedAt = now,
+              LastError = Clip("FAILED AGAIN: Airwallex reported this transfer paid and then failed. An owner decides (resolve) after a fresh read.") } }));
+          }
           if (leg.PostSettlementFailure || payout.PostSettlementFailure) return p;
           if (leg.Status == WithdrawalLegStatus.Failed && FailedWord(payout.GatewayStatus)) return p;
           if (leg.Status == WithdrawalLegStatus.Completed)

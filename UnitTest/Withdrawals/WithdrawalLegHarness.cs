@@ -98,9 +98,16 @@ internal sealed class LegGateway : IRefundGateway, IPayoutGateway, IWithdrawalSt
     return Task.FromResult<Result<PayoutConfirmation>>(new PayoutConfirmation { Id = TransferId(request.RequestId), GatewayStatus = "PROCESSING" });
   }
 
-  public Task<Result<PayoutStatus>> GetPayoutStatus(string requestId, string? confirmationNumber) =>
-    PayoutStatusAnswer?.Invoke(requestId, confirmationNumber) ?? Task.FromResult<Result<PayoutStatus>>(PayoutStatuses.TryGetValue(requestId, out var s) ? s
-      : new PayoutStatus { Outcome = PayoutOutcome.InFlight, ConfirmationNumber = confirmationNumber });
+  // runs once the lookup is made (outside every lock): lets a test land a gateway event between a read and a later lock
+  public Func<Task>? AfterPayoutLookup { get; set; }
+
+  public async Task<Result<PayoutStatus>> GetPayoutStatus(string requestId, string? confirmationNumber)
+  {
+    var answer = await (PayoutStatusAnswer?.Invoke(requestId, confirmationNumber) ?? Task.FromResult<Result<PayoutStatus>>(PayoutStatuses.TryGetValue(requestId, out var s) ? s
+      : new PayoutStatus { Outcome = PayoutOutcome.InFlight, ConfirmationNumber = confirmationNumber }));
+    if (AfterPayoutLookup is { } hook) { AfterPayoutLookup = null; await hook(); }
+    return answer;
+  }
 
   // Legacy absence proof: the transfers the gateway holds, by request id (an id
   // not present lists empty), and every request id / transfer id it was asked for.

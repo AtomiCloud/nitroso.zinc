@@ -51,6 +51,7 @@ immutable row in `AdminAuditEvents`. Read access is owner-only (!A174).
 | `POST withdrawals/{id}/legs/{legId}/release-manual`                                                            | `withdrawal.leg.release_manual`                                                            |
 | `POST withdrawals/{id}/legs/{legId}/resolve-late-settlement`                                                   | `withdrawal.leg.resolve_late_settlement`                                                   |
 | `POST withdrawals/{id}/legs/{legId}/resolve-paid-after-failure`                                                | `withdrawal.leg.resolve_paid_after_failure`                                                |
+| system: reconcile / the 6-hourly watch / a PAID event, for a PayNow part paid BY HAND                          | `withdrawal.leg.paid_after_hand_payment`                                                   |
 | `POST withdrawals/reconcile-refunds` (apply; each attached fragment)                                           | `withdrawal.refund_reconcile_attach`                                                       |
 | System: a withdrawal money email whose send outcome is unknown (never resent)                                  | `withdrawal.email_uncertain` (`details`: kind, attempts, first_failed_at, last_error type) |
 | System: a withdrawal money email that failed every retry in 3 days, or a migration-tool email that failed once | `withdrawal.email_gave_up` (same details)                                                  |
@@ -237,17 +238,32 @@ Response (`AdminAuditPageRes`):
     events are only believed after ONE fresh Airwallex read (a reordered or redelivered old event must not freeze a wallet or park
     a withdrawal while Airwallex still says FAILED; a gateway that cannot answer makes the event retry). A reopened part that was not
     paid again yet (still Pending) is treated as Failed for the incident, so the wallet freezes and resolving it completes the
-    part. The parked paid-after-failure part (PayNow, post-settlement failure, payout PAID / SETTLED) is closed by an OWNER:
+    part. The parked paid-after-failure part (a HELD PayNow part with a post-settlement failure) is closed by an OWNER:
     `POST withdrawals/{id}/legs/{legId}/resolve-paid-after-failure` (body `{note}`, 10 to 500 characters;
-    `403 owner_only`, `400 resolve_note_required`). It needs ONE fresh Airwallex read that proves the exact transfer PAID
-    (`409 paid_not_confirmed` otherwise, `502 leg_unverified`), then completes the part as paid by Airwallex (the reserve is
-    consumed once by the normal rollup, the hold is cleared) and audits `withdrawal.leg.resolve_paid_after_failure` with the
-    reason, the transfer id and who held it. A genuine post-settlement failure (PAID, then FAILED) is not this and stays
-    finance's (`409 not_paid_after_failure`). Whatever the admin paid by hand on top is outside zinc's books: the reason says
-    how it was recovered. Both late events are also RE-FOUND by reconcile and the 6-hourly watch: a settled event dropped
-    because the fresh read said "still moving" is found when the refund / transfer settles later (recently FAILED hand
-    refunds are read too, even after the withdrawal was cancelled or rejected; GET only, at most 5 per run). A part whose first hand refund failed has its own fragment request id
-    (`hand-<legId>`, then `hand-<legId>-1`).
+    `403 owner_only`, `400 resolve_note_required`). ONE fresh Airwallex read (outside every lock) decides:
+    - the exact transfer is PAID: the part completes as paid by Airwallex (the reserve is consumed once by the normal rollup,
+      the hold is cleared). The locked commit re-checks that no FAILED word was stored on the part after that read
+      (`409 transfer_failed_after_proof`): a FAILED event after a PAID that parked a held part is stored, never dropped;
+    - the exact transfer is FAILED (it was paid, then FAILED again): the parking is lifted and the held part is payable by hand
+      again (`resolve_paid_after_failure`, outcome `returned_to_payable`);
+    - neither (`409 paid_not_confirmed`), or the gateway cannot answer (`502 leg_unverified`): nothing changes.
+      It audits `withdrawal.leg.resolve_paid_after_failure` with the reason, the transfer id, the gateway word and who held it.
+      A normal post-settlement failure (no hold) is not this and stays finance's (`409 not_paid_after_failure`). Whatever the admin
+      paid by hand on top is outside zinc's books: the reason says how it was recovered.
+      **Both late events are RE-FOUND automatically** (reconcile and the 6-hourly watch), not only by a person pressing Reconcile:
+    - a settled hand refund whose event was dropped because the fresh read said "still moving": hand refunds that FAILED are read
+      for 60 days after they were made (a card refund can fail weeks later), open ones first, the failed ones in a rotation
+      (GET only, at most 5 per run), also after the withdrawal was cancelled or rejected; a part Approve re-claimed meanwhile
+      (Processing) counts as Failed for the incident (the database allows no late settlement on it). A part with a hand refund
+      on record is never switched to PayNow (`409 hand_refund_on_record`);
+    - a held failed PayNow part is listed by the watch (14 days from the hold) and a submit reads the transfer first: PAID answers
+      `409 airwallex_already_paid` and parks the part, an unreadable gateway `502 leg_unverified`.
+      **A PayNow part completed BY HAND (hand-pay submit, or the old mark-paid) that had an Airwallex transfer id is watched for 14
+      days after it was completed.** If Airwallex then PAYS that transfer, the late-settlement incident is raised once (the withdrawal
+      parks, the wallet is frozen until an admin resolves it) and audited as `withdrawal.leg.paid_after_hand_payment`; a PAID
+      event is read once instead of being called stale. The database rule `CK_WithdrawalLegs_LateSettlement` now allows a late
+      settlement on any rail (migration `RelaxLateSettlementRail`; rolling it back needs no PayNow late settlement on record). A part whose first hand refund failed has its own fragment request id
+      (`hand-<legId>`, then `hand-<legId>-1`).
   - `paidVia` `paynow` / `bank` on a CARD part (card money paid out as cash, the stolen-card cash-out): **owner
     only** (`403 card_cash_out_owner_only`), with `acknowledgeCardCashOut: true` (`409 card_cash_out_ack_required`) and a
     note of at least 10 characters (`409 card_cash_out_note_required`). The row carries `cardCashOutAcknowledged`,

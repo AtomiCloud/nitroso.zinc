@@ -139,6 +139,14 @@ public partial class WithdrawalLegService
       var leg = p.Legs.SingleOrDefault(l => l.Id == legId);
       if (p.Source != null) return SingleSourceRefusal();
       if (leg?.HandHeld == true) return Problem("hand_hold_held", 409, "This part is held for payment by hand: release the hold first.");
+      // a part with a hand refund on record (it may still settle) is never switched: a switched part cannot carry a late settlement
+      if (leg != null)
+      {
+        var onRecord = await refunds.ListByWithdrawal(id);
+        if (onRecord.IsFailure()) return onRecord.FailureOrDefault();
+        if (onRecord.Get().Any(f => HandLegId(f.RequestId) == leg.Id))
+          return Problem("hand_refund_on_record", 409, "A refund was made by hand for this part and may still settle: it cannot be switched to PayNow.");
+      }
       if (p.Flow != WithdrawalFlow.Pieces || p.ReserveCollectedAt != null || leg == null
         || leg.Rail != WithdrawalLegRail.Card || leg.PostSettlementFailure
         || !(leg.DefinitivelyFailed && before != null && SameFailedAttempt(before, leg)

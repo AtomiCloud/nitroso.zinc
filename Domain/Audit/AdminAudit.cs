@@ -35,6 +35,8 @@ public static class AdminAuditTypes
   public const string WithdrawalLegReleaseManual = "withdrawal.leg.release_manual";
   public const string WithdrawalLegResolveLateSettlement = "withdrawal.leg.resolve_late_settlement";
   public const string WithdrawalLegResolvePaidAfterFailure = "withdrawal.leg.resolve_paid_after_failure";
+  // a PayNow part completed BY HAND whose Airwallex transfer was PAID afterwards (found by the watch / a PAID event): the customer was paid twice
+  public const string WithdrawalLegPaidAfterHandPayment = "withdrawal.leg.paid_after_hand_payment";
   public const string WithdrawalRefundAttach = "withdrawal.refund_reconcile_attach";
   // legacy card withdrawal whose refunds the card refused: zinc returned the reserve (actor: system for a
   // webhook, else the admin / tin whose reconcile proved it), and each proven refusal recorded (auto or owner)

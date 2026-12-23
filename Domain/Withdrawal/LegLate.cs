@@ -1,4 +1,5 @@
 using CSharp_Result;
+using Domain.Audit;
 using Domain.Exceptions;
 using Microsoft.Extensions.Logging;
 
@@ -39,6 +40,49 @@ public partial class WithdrawalLegService
       _ => p.Complete?.CompletedAt,
     };
     return since != null && now - since.Value <= LateWatchWindow;
+  }
+
+  // Lead decision: a PayNow part completed BY HAND (hand-pay, or the old mark-paid: both leave a receipt) that had an Airwallex transfer id may
+  // still be PAID by Airwallex. It is watched for LateWatchWindow after the hand completion; a PAID raises the late-settlement incident once.
+  private static bool PayNowLateTarget(WithdrawalLeg l) =>
+    l.Rail == WithdrawalLegRail.PayNow && l.Status == WithdrawalLegStatus.Completed && l.Receipt != null
+    && l.Payout?.ConfirmationNumber != null && !l.PostSettlementFailure && l.LateSettledAt == null;
+
+  private static bool PayNowLateWatched(WithdrawalLeg l, DateTime now) =>
+    PayNowLateTarget(l) && l.CompletedAt != null && now - l.CompletedAt.Value <= LateWatchWindow;
+
+  // ONE fresh read of the exact transfer; only a proven PAID raises the incident (never a gateway failure, never a foreign transfer id)
+  private async Task<Result<WithdrawalPrincipal>> ReconcilePayNowLate(Guid id, WithdrawalLeg leg)
+  {
+    var read = await payoutGateway.GetPayoutStatus(leg.GetRequestId(), leg.Payout?.ConfirmationNumber);
+    if (read.IsFailure()) return await Current(id);
+    var status = read.Get();
+    if (status.Outcome != PayoutOutcome.Settled || !string.Equals(status.ConfirmationNumber, leg.Payout!.ConfirmationNumber, StringComparison.Ordinal))
+      return await Current(id);
+    var peek = await PeekPieces(id);
+    if (peek.IsFailure()) return peek.FailureOrDefault();
+    return await Locked<WithdrawalPrincipal>(id, peek.Get().Wallet.UserId, async w =>
+    {
+      var p = w.Principal;
+      var current = p.Legs.SingleOrDefault(l => l.Id == leg.Id);
+      if (current == null || !PayNowLateTarget(current) || current.Payout!.ConfirmationNumber != leg.Payout!.ConfirmationNumber) return p;   // already recorded / changed: a no-op
+      var now = Now;
+      var flagged = current with
+      {
+        LateSettledAt = now,
+        Payout = current.Payout with { GatewayStatus = "PAID", GatewayCheckedAt = now,
+          LastError = Clip($"LATE PAYMENT: Airwallex PAID transfer '{current.Payout.ConfirmationNumber}' after an admin had already paid this part by hand. The customer was paid twice: funds and ledger require manual finance reconciliation.") },
+      };
+      var legs = Replace(p.Legs, flagged);
+      logger?.LogError("Transfer {TransferId} of withdrawal {WithdrawalId} leg {LegNo} was PAID after the part was paid by hand: parked for finance", current.Payout.ConfirmationNumber, p.Id, current.LegNo);
+      var saved = p.Complete == null
+        ? await SaveAndRollup(w, legs)
+        : await legsRepo.Save(p with { Legs = legs, Status = new WithdrawalStatus { Status = WithdrawStatus.RequireManualIntervention }, ManualReason = "late_settlement_after_return" });
+      var entry = LegEntry(w, current, AdminAuditTypes.WithdrawalLegPaidAfterHandPayment, "paid_after_hand_payment");
+      var details = entry.Details.ToDictionary(x => x.Key, x => x.Value);
+      details["transferId"] = current.Payout.ConfirmationNumber; details["handCompletedAt"] = current.CompletedAt?.ToString("O");
+      return await Audited(saved, entry with { Details = details, Beneficiaries = LegBeneficiary(p, current) });
+    });
   }
 
   private async Task<Result<(WithdrawalPrincipal Principal, Exception? Late)>> RecordLateSettlement(Withdrawal w, WithdrawalLeg leg,

@@ -1,3 +1,21 @@
+## [1.114.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.113.0...v1.114.0) (2026-12-23)
+
+
+### 🐛 Bug Fixes 🐛
+
+* **withdrawals:** final review, live refund evidence and late fences ([69bd3db](https://github.com/AtomiCloud/nitroso.zinc/commit/69bd3dbe7c0e3b069519f6f90996d702251b6b10))
+* **withdrawals:** park an unbound settled refund from the first read ([a64414c](https://github.com/AtomiCloud/nitroso.zinc/commit/a64414c043cf815408f46032e58e35425788a3e7))
+* **withdrawals:** resolve reads every refund fresh, fair watch ([4804cc4](https://github.com/AtomiCloud/nitroso.zinc/commit/4804cc4fb367937298ff17b536e219910dac9685))
+* **withdrawals:** round 4 of late refunds and pay by hand Start ([c77442f](https://github.com/AtomiCloud/nitroso.zinc/commit/c77442fece501c43c4877b611ac2db273d4f884c))
+* **withdrawals:** round 5 of pay by hand evidence and watch ([6aa50ec](https://github.com/AtomiCloud/nitroso.zinc/commit/6aa50ec80d5e97154b55010f1b0fce9cd9881e00))
+* **withdrawals:** round 6 of pay by hand, the four blockers ([b7b7007](https://github.com/AtomiCloud/nitroso.zinc/commit/b7b70072a96d113710300eb4542527c350f53f64))
+* **withdrawals:** round 7 of pay by hand, gaps inside B1 to B3 ([b89955b](https://github.com/AtomiCloud/nitroso.zinc/commit/b89955b92431c4faffe25cbe66201dfffd321a8b))
+
+
+### 🧪 Tests 🧪
+
+* **withdrawals:** commit florencia's round 7 acceptance assertions ([b8cbbc3](https://github.com/AtomiCloud/nitroso.zinc/commit/b8cbbc3d122cc97e5095bfb52ea0bd2e8b5d961a))
+
 ## [1.113.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.112.1...v1.113.0) (2026-12-23)
 
 

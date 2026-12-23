@@ -455,7 +455,7 @@ public class PaymentMethodBackfillRepositoryTests
     await PaymentRepositoryRaceTests.WithDatabase(async o =>
     {
       var id = await PaymentRepositoryRaceTests.SeedPending(o);
-      PaymentRecord Event(string? method) =>
+      static PaymentRecord Event(string? method) =>
         new()
         {
           Amount = 40m,

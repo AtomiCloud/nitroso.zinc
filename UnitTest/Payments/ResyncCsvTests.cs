@@ -126,7 +126,7 @@ public class ResyncCsvTests
 
   private static ResyncReport CreditedReport()
   {
-    PaymentRepair R(PaymentRepairKind kind, string? reason) =>
+    static PaymentRepair R(PaymentRepairKind kind, string? reason) =>
       new()
       {
         Kind = kind,

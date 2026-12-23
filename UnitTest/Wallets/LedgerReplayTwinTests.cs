@@ -157,7 +157,7 @@ public class LedgerReplayTwinTests(ITestOutputHelper output)
   [Fact]
   public void Different_facts_live_bookings_and_the_previous_replay_are_never_twins()
   {
-    LedgerReplayTests.Ledger Two(int seed, out Guid a, out Guid b)
+    static LedgerReplayTests.Ledger Two(int seed, out Guid a, out Guid b)
     {
       var f = new LedgerReplayTests.Ledger(seed);
       f.Deposit(10, "card");

@@ -104,7 +104,7 @@ public class WithdrawalEmailRetryRuleTests
   [Fact]
   public void A_retry_only_sends_an_email_that_still_describes_the_withdrawal()
   {
-    string? Why(WithdrawalEmailKind kind, Withdrawal w, Guid? leg = null) =>
+    static string? Why(WithdrawalEmailKind kind, Withdrawal w, Guid? leg = null) =>
       WithdrawalEmailOwed.NotOwedReason(new WithdrawalEmailKey(w.Principal.Id, kind, leg), w);
     Why(WithdrawalEmailKind.Completed, W(WithdrawStatus.Completed)).Should().BeNull();
     Why(WithdrawalEmailKind.Completed, W(WithdrawStatus.Cancel)).Should().Be("status_Cancel");

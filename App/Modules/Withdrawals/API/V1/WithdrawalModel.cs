@@ -154,7 +154,9 @@ public record WithdrawalLegRes(Guid Id, string Rail, string Status, bool Absorbe
   // round 3: set while a retained live card refund's existence at Airwallex is UNKNOWN: the request key an owner types to resolve past it
   string? UnknownRefundRequestKey = null,
   // round 5 (4), admin callers only: the method declared when the hold was taken (paynow / bank / card_manual_refund); null = no hold, or a hold made before this existed
-  string? HandHoldPaidVia = null);
+  string? HandHoldPaidVia = null,
+  // follow-up 7 support, admin callers only: the card-money decision stored with the hold (true = a cash-out of card money, false = not), null = no hold or a hold made before it was stored
+  bool? HandHoldCardMoney = null);
 public record PayNowBeneficiaryRes(string? FullName, string? Phone);
 
 public record PayNowDetailsReq(string? PayNowFullName, string? PayNowPhone);

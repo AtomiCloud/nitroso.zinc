@@ -102,8 +102,10 @@ public partial class WithdrawalLegService
     if (MoneyLeavesWallet(leg0!, intended) && await LossFrozen(peek.Get().Wallet.Id) is { } frozenEarly) return frozenEarly;
     // #14 like Approve: the wallet's recently returned card refunds are read BEFORE the hold, outside every lock; a late settlement found
     // freezes the wallet right here (the lock below then refuses this Start: withdrawals_frozen)
-    var walletProbe = await ProbeWalletReturns(peek.Get());
+    var probedEvidence = new Dictionary<Guid, string>();
+    var walletProbe = await ProbeWalletReturns(peek.Get(), probedEvidence);
     if (walletProbe.IsFailure()) return walletProbe.FailureOrDefault();
+    var returnEvidence = string.Join("|", walletProbe.Get().OrderBy(x => x).Select(c => probedEvidence.TryGetValue(c, out var e) ? e : ReturnFingerprint(c, null)));
     BackingRead? backing = null;
     if (cardCashOut)
     {
@@ -138,6 +140,7 @@ public partial class WithdrawalLegService
       // re-decided under the lock where Approve's claim also decides: a part Approve claimed meanwhile is Processing
       // and a day has not passed, so it is refused here (hand_pay_too_early) without any gateway proof
       if (StartRefusal(p, leg, adminId, Now, isOwner) is { } refused) return refused;
+      if (await ReturnEvidenceStillHolds(w, walletProbe.Get(), returnEvidence) is { } returnMoved) return returnMoved;
       bool? cardMoneyHeld = null;
       if (leg!.Rail == WithdrawalLegRail.PayNow)
       {
@@ -148,7 +151,7 @@ public partial class WithdrawalLegService
       // the same gate again on what the lock just read (a lot reclassified meanwhile is still the owner's call)
       if (IsCardCashOut(leg, intended, cardMoneyHeld == true) && CashOutRefusal(isOwner, start.AcknowledgeCardCashOut, note) is { } cashOutNow) return cashOutNow;
       // round 5 (1a): the money facts the fresh read proved must still be the ones under this lock (no cash-out without that read either)
-      if (IsCardCashOut(leg, intended, cardMoneyHeld == true) && await BackingStillHolds(w, backing) is { } evidenceMoved) return evidenceMoved;
+      if (IsCardCashOut(leg, intended, cardMoneyHeld == true) && await BackingStillHolds(w, leg!, backing) is { } evidenceMoved) return evidenceMoved;
       // the leg is exactly the attempt the gateway read proved: a re-drive or a callback that moved it meanwhile makes that proof stale
       if (attempted && !SameHandAttempt(leg0, leg!))
         return Problem("leg_changed", 409, "This part changed while it was being checked. Reload and try again.");
@@ -218,17 +221,60 @@ public partial class WithdrawalLegService
   // that moved after the read (a new refund, a claim, a status) refuses hand_pay_evidence_changed and holds nothing.
   private sealed record BackingRead(Exception? Refusal, string? Fingerprint = null, IReadOnlySet<string>? Intents = null, string? OwnRequest = null);
 
-  private static string BackingFingerprint(PiecesSnapshot s, IReadOnlySet<string> intents, string? ownRequest) =>
-    string.Join("|", s.Payments.Values.Where(x => x.Gateway == AirwallexGateway && intents.Contains(x.IntentId)).OrderBy(x => x.IntentId, StringComparer.Ordinal)
+  // follow-up 1: the fingerprint also binds the part's OWN fragment (request, status, amount, id: it is left out of the payment's fragments above, so a status change
+  // of it would otherwise go unseen) and the LOT OWNERSHIP of the checked payments (which lots belong to which payment and source).
+  private static string BackingFingerprint(PiecesSnapshot s, IReadOnlySet<string> intents, string? ownRequest, WithdrawalRefundFragment? own)
+  {
+    var payments = s.Payments.Values.Where(x => x.Gateway == AirwallexGateway && intents.Contains(x.IntentId)).ToArray();
+    var paymentIds = payments.Select(x => x.PaymentId).ToHashSet();
+    var facts = string.Join("|", payments.OrderBy(x => x.IntentId, StringComparer.Ordinal)
       .Select(x => $"{x.IntentId}:{x.Status}:{x.CapturedAmount}:" + string.Join(",", x.Fragments.Where(f => f.RequestId != ownRequest)
         .OrderBy(f => f.RequestId, StringComparer.Ordinal).Select(f => $"{f.RequestId}/{(int)f.Status}/{f.Amount}/{f.AirwallexRefundId}"))));
+    var lots = string.Join(",", s.Lots.Where(l => l.PaymentId is { } pid && paymentIds.Contains(pid)).OrderBy(l => l.Id).Select(l => $"{l.Id}:{l.Source}:{l.PaymentId}"));
+    var mine = own == null ? "-" : $"{own.RequestId}/{(int)own.Status}/{own.Amount}/{own.AirwallexRefundId}";
+    return $"{facts}#lots:{lots}#own:{mine}";
+  }
 
-  private async Task<Exception?> BackingStillHolds(Withdrawal w, BackingRead? backing)
+  private async Task<Exception?> BackingStillHolds(Withdrawal w, WithdrawalLeg leg, BackingRead? backing)
   {
     if (backing?.Fingerprint is not { } fingerprint || backing.Intents == null) return EvidenceChanged();
     var now = await piecesRepo.Load(w.Wallet.UserId);
     if (now.IsFailure() || now.Get() is not { } snapshot) return CardFundingUnverified();
-    return BackingFingerprint(snapshot, backing.Intents, backing.OwnRequest) == fingerprint ? null : EvidenceChanged();
+    if (BackingFingerprint(snapshot, backing.Intents, backing.OwnRequest, leg.Refund) != fingerprint) return EvidenceChanged();
+    return null;
+  }
+
+  // follow-up 1 (review of #162): the VERIFIED return attempts, not only their withdrawal ids. For every return candidate the Start's probe covered, each leg's
+  // attempt, status, own refund (request, status, id) and late flags are bound to the locked decision. EVERY Start path takes this check, not only the cash-out.
+  private static string ReturnFingerprint(Guid candidate, Withdrawal? other) =>
+    other == null
+      ? $"{candidate}:gone"
+      : candidate + ":" + string.Join(",", other.Principal.Legs.OrderBy(l => l.LegNo).Select(l =>
+        $"{l.LegNo}/{l.Attempt}/{(int)l.Status}/{l.Refund?.RequestId}/{(int?)l.Refund?.Status}/{l.Refund?.AirwallexRefundId}/{l.LateSettledAt:O}/{l.LateResolvedAt:O}"));
+
+  // read again under the lock only, to compare with the evidence the probe bound (never to build it)
+  private async Task<Result<string>> ReturnEvidence(IEnumerable<Guid> candidates)
+  {
+    var parts = new List<string>();
+    foreach (var candidate in candidates.OrderBy(x => x))
+    {
+      var read = await withdrawals.Get(candidate, null);
+      if (read.IsFailure()) return read.FailureOrDefault()!;
+      parts.Add(ReturnFingerprint(candidate, read.Get()));
+    }
+    return string.Join("|", parts);
+  }
+
+  // under the lock: a return candidate that was NOT among the probed ones was never read for a settled refund; one that was probed but moved since is a different fact
+  private async Task<Exception?> ReturnEvidenceStillHolds(Withdrawal w, IReadOnlySet<Guid> probed, string evidence)
+  {
+    if (lateWatch == null) return null;
+    var candidates = await lateWatch.RecentlyReturnedWithdrawalIdsOfWallet(w.Wallet.Id, Now - LateWatchWindow, 20);
+    if (candidates.IsFailure()) return CardFundingUnverified();
+    if (candidates.Get().Any(c => !probed.Contains(c))) return EvidenceChanged();
+    var now = await ReturnEvidence(probed);
+    if (now.IsFailure()) return CardFundingUnverified();
+    return now.Get() == evidence ? null : EvidenceChanged();
   }
 
   private static WithdrawalPiecesException EvidenceChanged() =>
@@ -268,7 +314,7 @@ public partial class WithdrawalLegService
       return new BackingRead(Problem("card_funding_not_backed", 409, $"The card payment behind this money no longer backs it ({reason}). It cannot be paid out as cash. Nothing was changed."));
     if (!verified) return new BackingRead(CardFundingUnverified());
     var checkedIntents = intents.ToHashSet(StringComparer.Ordinal);
-    return new BackingRead(null, BackingFingerprint(snapshot, checkedIntents, ownRequest), checkedIntents, ownRequest);
+    return new BackingRead(null, BackingFingerprint(snapshot, checkedIntents, ownRequest, leg.Refund), checkedIntents, ownRequest);
   }
 
   // The holder (or an owner) gives the part back: Approve may send it again, a cancel / reject is possible, a failed
@@ -299,7 +345,9 @@ public partial class WithdrawalLegService
   // Round 5 (1b): once a hold exists the admin may ALREADY have paid cash. A submit refused for an EVIDENCE reason (the money facts, a frozen wallet, a late settlement,
   // the own refund or transfer no longer failed) never releases the hold and writes nothing: it answers the same code with words that say what to do next.
   private static readonly HashSet<string> EvidenceCodes = [ "card_funding_not_backed", "card_funding_unverified", "hand_pay_evidence_changed", "withdrawals_frozen",
-    PieceReason.FundingFrozen, "airwallex_already_paid", "airwallex_in_flight", "leg_unverified", "late_check_unavailable", "refund_failed", "refund_outcome_changed" ];
+    PieceReason.FundingFrozen, "airwallex_already_paid", "airwallex_in_flight", "leg_unverified", "late_check_unavailable", "refund_failed", "refund_outcome_changed",
+    // follow-up 2: the same words for the other evidence refusals of a submit
+    "leg_not_payable", "card_money_unverified", "refund_unverified", "refund_not_found" ];
 
   private static Exception KeepReceiptNotice(Exception refusal) => refusal is WithdrawalPiecesException { } p && EvidenceCodes.Contains(p.Code)
     ? new WithdrawalPiecesException(p.Code, p.Status, p.Message + " Do not pay again. Keep the receipt. Finance must resolve this first; then record the receipt here.", p.Quote, p.WithdrawalId, p.Available, p.LegacyWithdrawal)
@@ -372,7 +420,7 @@ public partial class WithdrawalLegService
       if (cardCashRead.IsFailure()) return cardCashRead.FailureOrDefault();
       var cardCash = cardCashRead.Get();
       if (SubmitRefusal(p, leg, via, note, refundId, payment, adminId, cardCash) is { } refused) return refused;
-      if (IsCardCashOut(leg, via, cardCash) && await BackingStillHolds(w, backing) is { } evidenceMoved) return evidenceMoved;
+      if (IsCardCashOut(leg, via, cardCash) && await BackingStillHolds(w, leg, backing) is { } evidenceMoved) return evidenceMoved;
       // round 6 (B1): the attempt proven dead above is still exactly the one under this lock
       if (attempted0 && !SameHandAttempt(leg0!, leg)) return Problem("leg_changed", 409, "This part changed while it was being checked. Reload and try again.");
       var attempted = leg.Attempt > 0 && leg.Status != WithdrawalLegStatus.Pending;
@@ -458,6 +506,7 @@ public partial class WithdrawalLegService
       var details = entry.Details.ToDictionary(x => x.Key, x => x.Value);
       details["paidVia"] = via;
       details["heldAt"] = leg.HandHoldAt?.ToString("O");
+      if (leg.HandHoldBy != null && leg.HandHoldBy != adminId) { details["recordedForHolder"] = leg.HandHoldBy; details["actorRole"] = "owner"; }
       // a card leg paid out as cash: who acknowledged it (the note is the entry's Reason)
       if (IsCardCashOut(leg, via, cardCash))
       {
@@ -535,7 +584,7 @@ public partial class WithdrawalLegService
     if (peek.IsFailure()) return peek.FailureOrDefault();
     // an old success event is only believed after ONE fresh read (like #14), outside every lock: a reordered or redelivered
     // event must not freeze a wallet while Airwallex still says FAILED. A gateway that cannot answer makes the event retry.
-    var read = await refundGateway.GetRefundStatus(refundId);
+    var read = await Metered(() => refundGateway.GetRefundStatus(refundId));
     if (read.IsFailure()) return read.FailureOrDefault()!;
     if (read.Get().Outcome != PayoutOutcome.Settled || !string.Equals(read.Get().ConfirmationNumber, refundId, StringComparison.Ordinal))
       return StaleEvent<WithdrawalPrincipal>($"settled event for hand refund '{refundId}' but the gateway does not report it settled");
@@ -721,37 +770,47 @@ public partial class WithdrawalLegService
           && !HandRefundFinalForFlag(principal, f))).ToList();
     var ordered = candidates.OrderBy(f => f.LateWatchCheckedAt != null).ThenBy(f => f.LateWatchCheckedAt)
       .ThenBy(f => f.Status != RefundFragmentStatus.Created).ThenBy(f => f.RequestId, StringComparer.Ordinal).Take(HandRefundReadsPerReconcile).ToList();
-    var stamped = await refunds.MarkWatchChecked(ordered.Select(f => f.Id).ToArray(), Now);
-    if (stamped.IsFailure()) logger?.LogWarning(stamped.FailureOrDefault(), "Could not stamp the watch time on hand refund(s) of withdrawal {WithdrawalId}", id);
+    var meter = Domain.Payment.WatchMetering.Current;
+    // follow-up 3: a fragment is stamped only when its work was really DONE: the read, and the authoritative observation a settled / failed answer leads to (a
+    // failed read still moves it to the back). A read or an observation the watch's budget gave up on (429) leaves the old stamp: it comes first next time.
+    async Task StampDone(WithdrawalRefundFragment fragment)
+    {
+      var stamped = await refunds.MarkWatchChecked([fragment.Id], Now);
+      if (stamped.IsFailure()) logger?.LogWarning(stamped.FailureOrDefault(), "Could not stamp the watch time on hand refund {RefundId} of withdrawal {WithdrawalId}", fragment.Id, id);
+    }
     foreach (var fragment in ordered)
     {
-      var read = await refundGateway.GetRefundStatus(fragment.AirwallexRefundId!);
-      if (read.IsFailure()) continue;
+      var read = await Metered(() => refundGateway.GetRefundStatus(fragment.AirwallexRefundId!));
+      if (meter is { Deferred: true }) break;
+      if (read.IsFailure()) { await StampDone(fragment); continue; }
       var status = read.Get();
-      if (!string.Equals(status.ConfirmationNumber, fragment.AirwallexRefundId, StringComparison.Ordinal)) continue;
+      if (!string.Equals(status.ConfirmationNumber, fragment.AirwallexRefundId, StringComparison.Ordinal)) { await StampDone(fragment); continue; }
       if (fragment.Status == RefundFragmentStatus.Failed)
       {
         // a FAILED hand refund that SETTLED after all: the incident (LateHandRefund reads once more, outside every lock)
         if (status.Outcome == PayoutOutcome.Settled && HandLegId(fragment.RequestId) is { } failedLeg)
         {
           var late = await LateHandRefund(id, failedLeg, fragment.AirwallexRefundId!, status.AcquirerReferenceNumber);
-          if (late.IsFailure() && late.FailureOrDefault() is not StalePayoutEventException) return late.FailureOrDefault();
+          if (meter is { Deferred: true }) break;
+          if (late.IsFailure() && late.FailureOrDefault() is not StalePayoutEventException) { await StampDone(fragment); return late.FailureOrDefault(); }
           if (late.IsSuccess()) last = late.Get();
         }
+        await StampDone(fragment);
         continue;
       }
       if (status.Outcome == PayoutOutcome.Settled)
       {
         var done = await refunds.Update(fragment.Id, RefundFragmentStatus.Settled, fragment.AirwallexRefundId, Now, status.AcquirerReferenceNumber);
-        if (done.IsFailure()) return done.FailureOrDefault();
+        if (done.IsFailure()) { await StampDone(fragment); return done.FailureOrDefault(); }
       }
       else if (status.Outcome == PayoutOutcome.Failed
         && HandLegId(fragment.RequestId) is { } legId)
       {
         var failed = await FailHandRefund(id, legId, fragment.AirwallexRefundId!, status.GatewayStatus);
-        if (failed.IsFailure() && failed.FailureOrDefault() is not StalePayoutEventException) return failed.FailureOrDefault();
+        if (failed.IsFailure() && failed.FailureOrDefault() is not StalePayoutEventException) { await StampDone(fragment); return failed.FailureOrDefault(); }
         if (failed.IsSuccess()) last = failed.Get();
       }
+      await StampDone(fragment);
     }
     return last;
   }
@@ -831,7 +890,8 @@ public partial class WithdrawalLegService
     if (p.Legs.Any(l => l.LateSettlementOpen)) return WithdrawalsFrozen();
     if (!leg.HandHeld)
       return Problem("hand_hold_required", 409, "Start paying this part by hand first: it must be held for you before you pay it.");
-    if (leg.HandHoldBy != adminId)
+    // follow-up 2: an OWNER may record the receipt of a hold another admin took (the holder is away): audited as recorded for the holder
+    if (leg.HandHoldBy != adminId && !payment.IsOwner)
       return Problem("hand_hold_held", 409, "Another admin holds this part to pay it by hand. Only that admin (or an owner) can release it first.");
     // round 4 (8): the method was decided at Start (its gates ran then): paying another way needs a release and a new Start
     if (MethodDiffers(leg.HandHoldPaidVia, via))
@@ -921,7 +981,11 @@ public partial class WithdrawalLegService
   private static bool SameHandAttempt(WithdrawalLeg a, WithdrawalLeg b) =>
     a.Status == b.Status && a.Attempt == b.Attempt && a.DispatchStartedAt == b.DispatchStartedAt && a.CreateRefused == b.CreateRefused
     && a.RefundFragmentId == b.RefundFragmentId && a.Refund?.AirwallexRefundId == b.Refund?.AirwallexRefundId
-    && a.Payout?.ConfirmationNumber == b.Payout?.ConfirmationNumber && a.ManualClaimedBy == b.ManualClaimedBy;
+    && a.Payout?.ConfirmationNumber == b.Payout?.ConfirmationNumber && a.ManualClaimedBy == b.ManualClaimedBy
+    // follow-up 1: the whole state of the attempt, not only its ids: the own refund (request, status, amount), the transfer status and the post-settlement flags
+    && a.Refund?.RequestId == b.Refund?.RequestId && a.Refund?.Status == b.Refund?.Status && a.Refund?.Amount == b.Refund?.Amount
+    && a.Payout?.GatewayStatus == b.Payout?.GatewayStatus && a.Payout?.PostSettlementFailure == b.Payout?.PostSettlementFailure
+    && a.PostSettlementFailure == b.PostSettlementFailure && a.LateSettledAt == b.LateSettledAt;
 
   // A failed or stuck leg may be held for a hand payment only when the gateway proves it is NOT paid and will not be.
   private async Task<Result<Unit>> ProveHandAttempt(WithdrawalPrincipal p, WithdrawalLeg leg, string adminId)

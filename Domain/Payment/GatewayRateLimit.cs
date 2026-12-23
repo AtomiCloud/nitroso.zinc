@@ -125,3 +125,31 @@ public class GatewayCallPacer(
   private static GatewayRateLimitedException Stopped() =>
     new("Gateway rate limit: this run stopped calling the gateway after repeated HTTP 429");
 }
+
+// Follow-up 3 (review of #162): ONLY the late-settlement watch meters its reconcile reads. The pacer is registered for every DI scope, so a request, a webhook
+// and the automatic reconcile hold one too: they must read exactly as before (no spacing, no 429 retry, no early exhaustion). The watch worker opens a meter for
+// the withdrawal it reconciles; a read made outside one is a plain call. Deferred = the last metered read was rate limited and the pacer gave up: that is NOT an
+// inconclusive check (no strike, no state change), the work simply waits for a later tick.
+public sealed class WatchMeter
+{
+  public bool Deferred { get; set; }
+}
+
+public static class WatchMetering
+{
+  private static readonly AsyncLocal<WatchMeter?> current = new();
+
+  public static WatchMeter? Current => current.Value;
+
+  public static IDisposable Begin()
+  {
+    var meter = new WatchMeter();
+    current.Value = meter;
+    return new End();
+  }
+
+  private sealed class End : IDisposable
+  {
+    public void Dispose() => current.Value = null;
+  }
+}

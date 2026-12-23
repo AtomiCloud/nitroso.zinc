@@ -123,7 +123,8 @@ public static class WithdrawalMapper
       via, cardSlice?.PieceCreatedAt, WithdrawalPiecesMapper.PaymentRef(cardSlice?.PaymentId), leg.HandPaidVia,
       includePayoutDiagnostics && leg.HandPaid ? leg.CompleterId : null,
       leg.HandHeld, includePayoutDiagnostics ? leg.HandHoldBy : null, leg.HandHoldAt, leg.HandPayableFrom(), leg.UnknownRefundRequestKey,
-      includePayoutDiagnostics && leg.HandHeld ? leg.HandHoldPaidVia : null);
+      includePayoutDiagnostics && leg.HandHeld ? leg.HandHoldPaidVia : null,
+      includePayoutDiagnostics && leg.HandHeld ? leg.HandHoldCardMoney : null);
   }
 
   private static PayoutReceiptRes? LegReceipt(WithdrawalLeg leg)

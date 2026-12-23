@@ -50,7 +50,7 @@ public class AppOption
   public string Mode { get; set; } = string.Empty;
 }
 
-// App:PayByHand:Enabled (default FALSE): Start / submit / release of a hand payment answer pay_by_hand_disabled while off.
+// App:PayByHand:Enabled (default FALSE): ONLY Start of a hand payment answers pay_by_hand_disabled while off. A part already held can still be submitted, released and resolved (round 4 rule, LegHandPay.cs StartHandPay).
 // Turn it off BEFORE a rollback, and release or finish every hold first (see docs/admin-audit-trail.md).
 public class PayByHandOption
 {

@@ -28,7 +28,9 @@ public class LateSettlementWatchRepository(MainDbContext db, ILogger<LateSettlem
   public int GroupLimit { get; init; } = 5000;
   // hand-refund fragments read before they are grouped by withdrawal and the already-flagged ones dropped (hand refunds are made by a person, a
   // handful a day: a bound only so a bug can never read the whole table)
-  private const int HandFragmentCap = 50000;
+  public int HandFragmentCap { get; init; } = 50000;
+  // a hand refund (made on the dashboard) normally settles within days: one still open after this is logged
+  private static readonly TimeSpan LongLivedHandRefund = TimeSpan.FromDays(7);
 
   // Round 3 (D): PERSISTENT fairness. Every eligible withdrawal of every group is ONE candidate; the run takes the LEAST RECENTLY LOOKED-AT first
   // (never looked at = first, then the oldest stamp), ties newest-first (the riskiest) and then by id, and the caller stamps them
@@ -80,29 +82,40 @@ public class LateSettlementWatchRepository(MainDbContext db, ILogger<LateSettlem
     try
     {
       var eligible = new List<(Guid Id, DateTime At)>();
-      void Add(string group, IEnumerable<(Guid Id, DateTime At)> rows)
+      // the age of what is eligible, for the warnings ONLY: it never changes who is picked (the priority above keeps its own time per group, as before)
+      var ages = new List<(Guid Id, DateTime At)>();
+      // follow-up 4: a group is read one past its cap, so a group that holds MORE than the cap BEFORE it is cut is seen (a group of exactly the cap is not a warning)
+      void Add(string group, IEnumerable<(Guid Id, DateTime At)> rows, IEnumerable<(Guid Id, DateTime At)>? age = null, bool probed = true)
       {
         var list = rows.ToList();
-        if (list.Count >= GroupLimit)
-          logger.LogWarning("Late-settlement watch group '{Group}' returned its cap of {Cap} ids: the fairness bound is not guaranteed for it", group, GroupLimit);
+        if (probed ? list.Count > GroupLimit : list.Count >= GroupLimit)
+          logger.LogWarning("Late-settlement watch group '{Group}' holds more than its cap of {Cap} ids before the cut: the fairness bound is not guaranteed for it", group, GroupLimit);
+        if (probed && list.Count > GroupLimit) list = list.Take(GroupLimit).ToList();
         eligible.AddRange(list);
+        ages.AddRange(age ?? list);
       }
       // recently returned / cancelled / hand-paid card attempts whose refund failed
       Add("recent-returned", (await Watched(since).GroupBy(l => l.WithdrawalId)
         .Select(g => new { Id = g.Key, At = g.Max(x => x.ReturnedAt ?? x.CompletedAt ?? x.ManualClaimedAt ?? x.HandHoldAt ?? x.Withdrawal.CompletedAt) })
-        .OrderByDescending(x => x.At).Take(GroupLimit).ToListAsync()).Select(x => (x.Id, x.At ?? DateTime.MinValue)));
+        .OrderByDescending(x => x.At).Take(GroupLimit + 1).ToListAsync()).Select(x => (x.Id, x.At ?? DateTime.MinValue)));
       // already parked by an open late settlement, yet a card leg is still moving or failed: tin's sweep no
       // longer lists these (they are RequireManualIntervention), so the watch keeps reconciling them
-      Add("parked-open-late", (await db.WithdrawalLegs.AsNoTracking()
+      // follow-up 4: its PRIORITY time stays what it was (none: it never outranks a group with one); its AGE for the warnings is when the incident was parked (the
+      // oldest open late settlement of the withdrawal), so a parked-only candidate the watch never reached is as visible in the age warning as any other
+      var parked = await db.WithdrawalLegs.AsNoTracking()
         .Where(l => l.Rail == 0 && (l.Status == (byte)WithdrawalLegStatus.Processing || l.Status == (byte)WithdrawalLegStatus.Failed)
           && l.Withdrawal.Legs.Any(o => o.LateSettledAt != null && o.LateResolvedAt == null))
-        .Select(l => l.WithdrawalId).Distinct().Take(GroupLimit).ToListAsync()).Select(x => (x, DateTime.MinValue)));
+        .Select(l => new { Id = l.WithdrawalId, At = l.Withdrawal.Legs.Where(o => o.LateSettledAt != null && o.LateResolvedAt == null).Min(o => o.LateSettledAt) })
+        .Distinct().Take(GroupLimit + 1).ToListAsync();
+      Add("parked-open-late", parked.Select(x => (x.Id, DateTime.MinValue)), parked.Select(x => (x.Id, x.At ?? DateTime.MinValue)));
       // a refund an admin made by hand and attached to a part, still open (its FAILED webhook may have been missed) or recently
       // FAILED (its SETTLED event may have been dropped: the customer would be paid twice)
       var handWindow = DateTime.UtcNow - WithdrawalLegService.HandRefundWatchWindow;
       var handFragments = await db.WithdrawalRefunds.AsNoTracking()
         .Where(r => r.RequestId.StartsWith(WithdrawalLegService.HandFragmentPrefix) && (r.Status == (byte)RefundFragmentStatus.Created || r.Status == (byte)RefundFragmentStatus.Failed) && r.CreatedAt >= handWindow)
         .OrderByDescending(r => r.CreatedAt).Select(r => new { r.WithdrawalId, r.RequestId, r.Status, r.CreatedAt, r.AirwallexRefundId }).Take(HandFragmentCap).ToListAsync();
+      if (handFragments.Count >= HandFragmentCap)
+        logger.LogWarning("Late-settlement watch read its cap of {Cap} hand-refund fragments before grouping: older ones are not watched this tick", HandFragmentCap);
       // round 7 (B2'): by refund identity: a FAILED hand refund is dropped only when it IS the refund that raised the part's late flag (zinc ReconcileHandRefunds skips exactly that one)
       var handWithdrawals = handFragments.Select(h => h.WithdrawalId).Distinct().ToList();
       var flaggedLegs = handWithdrawals.Count == 0 ? [] : await db.WithdrawalLegs.AsNoTracking()
@@ -110,24 +123,28 @@ public class LateSettlementWatchRepository(MainDbContext db, ILogger<LateSettlem
       Add("hand-refunds", handFragments
         .Where(h => h.Status == (byte)RefundFragmentStatus.Created || !(WithdrawalLegService.HandLegId(h.RequestId) is { } hl
           && flaggedLegs.Any(fl => fl.Id == hl && fl.ConfirmationNumber == h.AirwallexRefundId)))
-        .GroupBy(h => h.WithdrawalId).Select(g => (g.Key, g.Max(x => x.CreatedAt))).OrderByDescending(x => x.Item2).Take(GroupLimit));
+        .GroupBy(h => h.WithdrawalId).Select(g => (g.Key, g.Max(x => x.CreatedAt))).OrderByDescending(x => x.Item2).Take(GroupLimit + 1));
+      // follow-up 4: a hand refund that is STILL open long after it was made (card refunds take days) is visible in the log; the eligibility is not touched
+      var longOpen = handFragments.Where(h => h.Status == (byte)RefundFragmentStatus.Created && h.CreatedAt < DateTime.UtcNow - LongLivedHandRefund).ToList();
+      if (longOpen.Count > 0)
+        logger.LogWarning("Late-settlement watch: {Count} hand refund(s) are still open after more than {Days} days (oldest made {At:O})", longOpen.Count, (int)LongLivedHandRefund.TotalDays, longOpen.Min(h => h.CreatedAt));
       Add("held-paynow-failed", (await db.WithdrawalLegs.AsNoTracking()
         .Where(l => l.Rail == 1 && l.Status == (byte)WithdrawalLegStatus.Failed && l.HandHoldAt != null && l.Attempt > 0 && l.HandHoldAt >= since)
-        .GroupBy(l => l.WithdrawalId).Select(g => new { Id = g.Key, At = g.Max(x => x.HandHoldAt) }).OrderByDescending(x => x.At).Take(GroupLimit).ToListAsync())
+        .GroupBy(l => l.WithdrawalId).Select(g => new { Id = g.Key, At = g.Max(x => x.HandHoldAt) }).OrderByDescending(x => x.At).Take(GroupLimit + 1).ToListAsync())
         .Select(x => (x.Id, x.At ?? DateTime.MinValue)));
       // a PayNow part completed by hand (a receipt) that had an Airwallex transfer id: Airwallex may still PAY it (lead decision)
       Add("hand-paid-paynow", (await db.WithdrawalLegs.AsNoTracking()
         .Where(l => l.Rail == 1 && l.Status == (byte)WithdrawalLegStatus.Completed && l.Receipt != null && l.ConfirmationNumber != null
           && !l.PostSettlementFailure && l.LateSettledAt == null && l.CompletedAt >= since)
-        .GroupBy(l => l.WithdrawalId).Select(g => new { Id = g.Key, At = g.Max(x => x.CompletedAt) }).OrderByDescending(x => x.At).Take(GroupLimit).ToListAsync())
+        .GroupBy(l => l.WithdrawalId).Select(g => new { Id = g.Key, At = g.Max(x => x.CompletedAt) }).OrderByDescending(x => x.At).Take(GroupLimit + 1).ToListAsync())
         .Select(x => (x.Id, x.At ?? DateTime.MinValue)));
-      Add("retained-live-open", await RetainedLiveOpen());
+      Add("retained-live-open", await RetainedLiveOpen(), probed: false);
       var ids = eligible.Select(e => e.Id).Distinct().ToList();
       var stamps = ids.Count == 0 ? new Dictionary<Guid, DateTime?>()
         : (await db.Withdrawals.AsNoTracking().Where(w => ids.Contains(w.Id)).Select(w => new { w.Id, w.LateWatchCheckedAt }).ToListAsync())
           .ToDictionary(x => x.Id, x => x.LateWatchCheckedAt);
       // the watch is falling behind when the oldest look of anything still eligible (never looked at: when it became eligible) is more than a day old
-      if (OldestUnlooked(eligible, stamps) is { } oldest && oldest < DateTime.UtcNow.AddHours(-24))
+      if (OldestUnlooked(ages, stamps) is { } oldest && oldest < DateTime.UtcNow.AddHours(-24))
         logger.LogWarning("Late-settlement watch is falling behind: the oldest look (or, never looked at, the eligibility) of an eligible withdrawal was {At:O}", oldest);
       return Select(eligible, stamps, limit);
     }

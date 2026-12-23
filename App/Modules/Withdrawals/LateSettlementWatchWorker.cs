@@ -46,8 +46,11 @@ public class LateSettlementWatchWorker(
       return;
     }
     var checkedCount = 0;
+    // follow-up 3: the watch alone meters its reconcile reads (spacing, 429 retries, give-up); every other caller of the service reads exactly as before
+    using var metered = WatchMetering.Begin();
     foreach (var id in listed.Get())
     {
+      var callsBefore = pacer.GatewayCalls;
       ct.ThrowIfCancellationRequested();
       if (pacer.Exhausted)
       {
@@ -59,12 +62,12 @@ public class LateSettlementWatchWorker(
         var result = await legs.Reconcile(id);
         if (result.IsFailure()) logger.LogWarning(result.FailureOrDefault(), "Late-settlement watch: reconcile of withdrawal {WithdrawalId} failed", id);
         checkedCount++;
-        await Stamp(watch, id, pacer);
+        await Stamp(watch, id, pacer, callsBefore);
       }
       catch (Exception e) when (e is not OperationCanceledException)
       {
         logger.LogError(e, "Late-settlement watch: reconcile of withdrawal {WithdrawalId} threw", id);
-        await Stamp(watch, id, pacer);
+        await Stamp(watch, id, pacer, callsBefore);
       }
     }
     logger.LogInformation("Late-settlement watch: {Checked} of {Listed} recently returned withdrawal(s) reconciled", checkedCount, listed.Get().Count);
@@ -72,9 +75,11 @@ public class LateSettlementWatchWorker(
 
   // round 5 (3): stamp only what this run actually READ at the gateway, right after it was read. A withdrawal deferred because the tick gateway budget ran out
   // (429 on its own reads included) keeps its old stamp and so comes first next tick; one that keeps failing still moves to the back of the queue.
-  private async Task Stamp(ILateSettlementWatch watch, Guid id, GatewayCallPacer pacer)
+  // follow-up 3: AND only when the reconcile really called the gateway (the pacer counts every read of the reconcile paths): a reconcile that returned early or had
+  // nothing to read is no look, so it stays first in the queue and shows in the age warning instead of looking fresh
+  private async Task Stamp(ILateSettlementWatch watch, Guid id, GatewayCallPacer pacer, int callsBefore)
   {
-    if (pacer.Exhausted) return;
+    if (pacer.Exhausted || pacer.GatewayCalls <= callsBefore) return;
     var stamped = await watch.MarkChecked([id], DateTime.UtcNow);
     if (stamped.IsFailure()) logger.LogWarning(stamped.FailureOrDefault(), "Late-settlement watch could not stamp withdrawal {WithdrawalId}", id);
   }

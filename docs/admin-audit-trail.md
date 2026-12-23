@@ -262,6 +262,16 @@ Response (`AdminAuditPageRes`):
     - a part Approve re-claimed that is flagged late (its failed hand refund settled first) keeps being observed: the LIVE refund's
       outcome is stored on the part. If it also settled, both refunds settled: the double payment is audited once
       (`withdrawal.leg.both_refunds_settled`); a settled event for it is believed only after a fresh read;
+    - the live refund of a late-flagged part is matched by its OWN fragment, so a reconcile stores its Settled / Failed exactly like the
+      event path (the late hand refund keeps its id on the part; the live refund keeps its own; the text and the audit row name both).
+      A FAILED live refund that Airwallex later reports SETTLED (fresh read) is both-settled too, audited once; a settled event is
+      believed only after the fresh read, re-checked under the lock;
+    - an owner's RESOLVE of a late settlement on a card part waits until EVERY refund tied to the part is final (`refund_outcome_pending`):
+      one fresh Airwallex read of each open one first, recorded if final; its audit row holds the late refund id and the live refund id
+      with its outcome. Legacy Mark paid and manual Claim refuse an open late settlement (`late_settlement_open`), in the pre-check and
+      under the lock;
+    - the watch rotates inside a group that has more ids than places (a sliding window every 5 minutes, no schema change) and
+      drops a FAILED hand refund of a part that is already flagged;
     - reconcile STORES a FAILED on a parked held PayNow part (it was PAID, then FAILED), so the owner's locked resolve sees it even
       when no event reached zinc in the gap (parked parts are listed by the watch);
     - a held failed PayNow part is listed by the watch (14 days from the hold) and a submit reads the transfer first: PAID answers

@@ -35,6 +35,21 @@ public class LateSettlementWatchRepository(MainDbContext db, ILogger<LateSettlem
     return picked.Concat(recent).Concat(parked).Distinct().Take(cap).ToList();
   }
 
+  // How many ids of one group are read from the database before the rotation takes its share
+  private const int GroupCap = 1000;
+
+  // ROTATION inside a group that has more ids than places: newest first is a fixed list, so the same ids would be looked at on every run and the
+  // rest never. The window slides by its own width every RotationMinutes, so every eligible id is reached after ceil(count / limit) steps.
+  public const int RotationMinutes = 5;
+  public static List<Guid> Rotate(IReadOnlyList<Guid> ids, int limit, DateTime now)
+  {
+    var cap = Math.Max(1, limit);
+    if (ids.Count <= cap) return [.. ids];
+    var step = (long)((now - DateTime.UnixEpoch).TotalMinutes / RotationMinutes);
+    var start = (int)(step * cap % ids.Count);
+    return Enumerable.Range(0, cap).Select(i => ids[(start + i) % ids.Count]).ToList();
+  }
+
   public async Task<Result<IReadOnlyList<Guid>>> RecentlyReturnedWithdrawalIds(DateTime since, int limit)
   {
     try
@@ -45,25 +60,34 @@ public class LateSettlementWatchRepository(MainDbContext db, ILogger<LateSettlem
       var parked = await db.WithdrawalLegs.AsNoTracking()
         .Where(l => l.Rail == 0 && (l.Status == (byte)WithdrawalLegStatus.Processing || l.Status == (byte)WithdrawalLegStatus.Failed)
           && l.Withdrawal.Legs.Any(o => o.LateSettledAt != null && o.LateResolvedAt == null))
-        .Select(l => l.WithdrawalId).Distinct().Take(Math.Max(1, limit)).ToListAsync();
+        .Select(l => l.WithdrawalId).Distinct().Take(GroupCap).ToListAsync();
       // keep a quarter of every run for the parked ones so a long recent list cannot starve them
       var quarter = Math.Max(1, limit / 4);
       // a refund an admin made by hand and attached to a part, still open (its FAILED webhook may have been missed) or recently
       // FAILED (its SETTLED event may have been dropped: the customer would be paid twice)
-      var handOpen = await db.WithdrawalRefunds.AsNoTracking()
-        .Where(r => r.RequestId.StartsWith(WithdrawalLegService.HandFragmentPrefix) && (r.Status == (byte)RefundFragmentStatus.Created || r.Status == (byte)RefundFragmentStatus.Failed) && r.CreatedAt >= DateTime.UtcNow - WithdrawalLegService.HandRefundWatchWindow)
-        .GroupBy(r => r.WithdrawalId).Select(g => new { Id = g.Key, At = g.Max(x => x.CreatedAt) }).OrderByDescending(x => x.At).Select(x => x.Id).Take(Math.Max(1, limit)).ToListAsync();
+      var handWindow = DateTime.UtcNow - WithdrawalLegService.HandRefundWatchWindow;
+      var handFragments = await db.WithdrawalRefunds.AsNoTracking()
+        .Where(r => r.RequestId.StartsWith(WithdrawalLegService.HandFragmentPrefix) && (r.Status == (byte)RefundFragmentStatus.Created || r.Status == (byte)RefundFragmentStatus.Failed) && r.CreatedAt >= handWindow)
+        .OrderByDescending(r => r.CreatedAt).Select(r => new { r.WithdrawalId, r.RequestId, r.Status, r.CreatedAt }).Take(GroupCap * 2).ToListAsync();
+      // a FAILED hand refund of a part that is already flagged late has nothing left to find: dropped (zinc ReconcileHandRefunds skips it too)
+      var handWithdrawals = handFragments.Select(h => h.WithdrawalId).Distinct().ToList();
+      var flaggedLegs = handWithdrawals.Count == 0 ? [] : await db.WithdrawalLegs.AsNoTracking()
+        .Where(l => l.LateSettledAt != null && handWithdrawals.Contains(l.WithdrawalId)).Select(l => l.Id).ToListAsync();
+      var handOpen = handFragments
+        .Where(h => h.Status == (byte)RefundFragmentStatus.Created || !(WithdrawalLegService.HandLegId(h.RequestId) is { } hl && flaggedLegs.Contains(hl)))
+        .GroupBy(h => h.WithdrawalId).Select(g => new { Id = g.Key, At = g.Max(x => x.CreatedAt) }).OrderByDescending(x => x.At).Select(x => x.Id).Take(GroupCap).ToList();
       var heldPayNow = await db.WithdrawalLegs.AsNoTracking()
         .Where(l => l.Rail == 1 && l.Status == (byte)WithdrawalLegStatus.Failed && l.HandHoldAt != null && l.Attempt > 0 && l.HandHoldAt >= since)
-        .GroupBy(l => l.WithdrawalId).Select(g => new { Id = g.Key, At = g.Max(x => x.HandHoldAt) }).OrderByDescending(x => x.At).Select(x => x.Id).Take(Math.Max(1, limit)).ToListAsync();
+        .GroupBy(l => l.WithdrawalId).Select(g => new { Id = g.Key, At = g.Max(x => x.HandHoldAt) }).OrderByDescending(x => x.At).Select(x => x.Id).Take(GroupCap).ToListAsync();
       // a PayNow part completed by hand (a receipt) that had an Airwallex transfer id: Airwallex may still PAY it (lead decision)
       var handPaidPayNow = await db.WithdrawalLegs.AsNoTracking()
         .Where(l => l.Rail == 1 && l.Status == (byte)WithdrawalLegStatus.Completed && l.Receipt != null && l.ConfirmationNumber != null
           && !l.PostSettlementFailure && l.LateSettledAt == null && l.CompletedAt >= since)
-        .GroupBy(l => l.WithdrawalId).Select(g => new { Id = g.Key, At = g.Max(x => x.CompletedAt) }).OrderByDescending(x => x.At).Select(x => x.Id).Take(Math.Max(1, limit)).ToListAsync();
+        .GroupBy(l => l.WithdrawalId).Select(g => new { Id = g.Key, At = g.Max(x => x.CompletedAt) }).OrderByDescending(x => x.At).Select(x => x.Id).Take(GroupCap).ToListAsync();
       // FAIR: the groups are INTERLEAVED (one of each in turn), so no group can take every slot of the parked quarter; the free places
       // the recent list leaves are given to them too
-      return Pick(recent, [heldPayNow, parked, handOpen, handPaidPayNow], limit);
+      var now = DateTime.UtcNow;
+      return Pick(recent, [Rotate(heldPayNow, limit, now), Rotate(parked, limit, now), Rotate(handOpen, limit, now), Rotate(handPaidPayNow, limit, now)], limit);
     }
     catch (Exception e)
     {

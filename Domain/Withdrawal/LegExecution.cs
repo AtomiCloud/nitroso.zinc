@@ -805,7 +805,7 @@ public partial class WithdrawalLegService
     {
       var flagged = await withdrawals.Get(id, null);
       if (flagged.IsFailure()) return flagged.FailureOrDefault()!;
-      if (flagged.Get()?.Principal.Legs.SingleOrDefault(l => l.LegNo == legNo) is { LateSettledAt: not null, Status: WithdrawalLegStatus.Failed, Refund.Status: RefundFragmentStatus.Created } live
+      if (flagged.Get()?.Principal.Legs.SingleOrDefault(l => l.LegNo == legNo) is { LateSettledAt: not null, Status: WithdrawalLegStatus.Failed, Refund.Status: RefundFragmentStatus.Created or RefundFragmentStatus.Failed } live
         && live.Attempt == attempt)
       {
         var seenNow = await refundGateway.GetRefundStatus(refundId);
@@ -1117,18 +1117,21 @@ public partial class WithdrawalLegService
     {
       var current = w.Principal.Legs.SingleOrDefault(l => l.LegNo == leg.LegNo);
       if (current == null || current.Attempt != leg.Attempt || current.Status != WithdrawalLegStatus.Failed
-        || current.PostSettlementFailure || current.Receipt != null
-        || current.Payout?.ConfirmationNumber is { } confirmed && confirmed != gatewayId
-        || current.Refund?.AirwallexRefundId is { } refunded && refunded != gatewayId)
+        || current.PostSettlementFailure || current.Receipt != null)
         return w.Principal;
       var now = Now;
-      // a part flagged late is never revived, but the outcome of its live refund is recorded (finance sees whether the customer got both)
+      // a part flagged late is never revived, but the outcome of its live refund is recorded (finance sees whether the customer got both).
+      // The refund is matched by its OWN fragment (the part's retained Refund), never by the payout confirmation: that holds the id of the late
+      // refund made by hand. A reconcile read is a fresh gateway read, so a SETTLED here counts as verified.
       if (current.LateSettledAt != null)
       {
-        if (current.Rail != WithdrawalLegRail.Card || current.Refund is not { Status: RefundFragmentStatus.Created } liveFragment || outcome == PayoutOutcome.InFlight)
+        if (current.Rail != WithdrawalLegRail.Card || current.Refund is not { } liveFragment || liveFragment.AirwallexRefundId != gatewayId || outcome == PayoutOutcome.InFlight)
           return w.Principal;
-        return await RecordLiveAfterLate(w, current, liveFragment, outcome, gatewayId, arn, now);
+        return await RecordLiveAfterLate(w, current, liveFragment, outcome, gatewayId, arn, now, verified: true);
       }
+      if (current.Payout?.ConfirmationNumber is { } confirmed && confirmed != gatewayId
+        || current.Refund?.AirwallexRefundId is { } refunded && refunded != gatewayId)
+        return w.Principal;
       // an admin claimed this failed leg to pay it by hand (possibly between the unlocked gateway read and this lock):
       // it is never revived, because a revived leg that later settles would complete and collect with no incident
       if (current.HeldForManual)
@@ -1215,10 +1218,11 @@ public partial class WithdrawalLegService
       return StaleEvent<(WithdrawalPrincipal, Exception?)>("A gateway event cannot change a manually completed leg.");
     var now = Now;
     // the LIVE refund of a part flagged late (re-claimed after its hand refund failed): its outcome is recorded, never dropped
-    if (leg.LateSettledAt != null && leg.Status == WithdrawalLegStatus.Failed && fragment.Status == RefundFragmentStatus.Created
+    if (leg.LateSettledAt != null && leg.Status == WithdrawalLegStatus.Failed
+      && (fragment.Status == RefundFragmentStatus.Created || fragment.Status == RefundFragmentStatus.Failed && outcome == PayoutOutcome.Settled)
       && outcome is PayoutOutcome.Settled or PayoutOutcome.Failed)
     {
-      var livePart = await RecordLiveAfterLate(w, leg, fragment, outcome, refundId, arn, now);
+      var livePart = await RecordLiveAfterLate(w, leg, fragment, outcome, refundId, arn, now, verified);
       return livePart.IsFailure() ? livePart.FailureOrDefault() : (livePart.Get(), null);
     }
 

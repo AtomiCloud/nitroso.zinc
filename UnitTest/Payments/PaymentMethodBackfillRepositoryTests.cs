@@ -490,7 +490,7 @@ public class PaymentMethodBackfillRepositoryTests
       Task.FromResult<IReadOnlyDictionary<string, GatewayIntentFact>>(
         intentIds.Contains(fact.IntentId)
           ? new Dictionary<string, GatewayIntentFact> { [fact.IntentId] = fact }
-          : new Dictionary<string, GatewayIntentFact>()
+          : []
       );
   }
 }

@@ -25,7 +25,7 @@ public class CardRefundRefusalRulesTests
   private static UsableMove Move(int at, decimal delta, TransactionType type, Guid? withdrawal = null) =>
     new(T0.AddMinutes(at), delta, withdrawal, type);
 
-  private static readonly Dictionary<Guid, decimal> NoShares = new();
+  private static readonly Dictionary<Guid, decimal> NoShares = [];
 
   [Fact]
   public void The_pool_drops_only_the_refused_money_of_the_refusing_intent()

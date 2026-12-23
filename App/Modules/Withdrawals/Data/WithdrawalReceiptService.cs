@@ -45,7 +45,7 @@ public class ReceiptCardReader(MainDbContext db) : IReceiptCardReader
 {
   public async Task<IReadOnlyDictionary<Guid, ReceiptCardInfo>> Read(IReadOnlyCollection<Guid> paymentIds) =>
     paymentIds.Count == 0
-      ? new Dictionary<Guid, ReceiptCardInfo>()
+      ? []
       : (await db.Payments.AsNoTracking().Where(x => paymentIds.Contains(x.Id))
           .Select(x => new { x.Id, x.CardBrand, x.CardLast4, x.Method }).ToListAsync())
         .ToDictionary(x => x.Id, x => new ReceiptCardInfo(x.CardBrand, x.CardLast4, x.Method));

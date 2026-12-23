@@ -35,10 +35,10 @@ public class InvoicePreviewValidatorTests
         new PreviewPartnerReq("C", "CLEON", "down"),
         new PreviewPartnerReq("Z", "ZOEY", "up"),
       ],
-      new PreviewPriorityReq(new Dictionary<string, PreviewPriorityRouteReq>(), 0m, 0),
+      new PreviewPriorityReq([], 0m, 0),
       new PreviewSurchargeReq(
         new PreviewCoverageReq(100, 100),
-        new Dictionary<string, PreviewPriceLineReq[]>()
+        []
       ),
       new PreviewWithdrawalFeeReq(0m, 0, 0),
       new PreviewPromotionalReq(0, 0m),
@@ -118,7 +118,7 @@ public class InvoicePreviewValidatorTests
     {
       Surcharge = new PreviewSurchargeReq(
         new PreviewCoverageReq(200, 100),
-        new Dictionary<string, PreviewPriceLineReq[]>()
+        []
       ),
     };
     Validator.Validate(broken).IsValid.Should().BeFalse();
@@ -190,7 +190,7 @@ public class InvoicePreviewValidatorTests
     {
       Surcharge = new PreviewSurchargeReq(
         new PreviewCoverageReq(40, 100),
-        new Dictionary<string, PreviewPriceLineReq[]>()
+        []
       ),
     };
     Validator.Validate(partial).IsValid.Should().BeTrue();

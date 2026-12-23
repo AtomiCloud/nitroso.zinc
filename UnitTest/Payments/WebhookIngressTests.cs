@@ -304,7 +304,7 @@ public class WebhookIngressTests
 
   internal sealed class MemoryEventStore : IWebhookEventStore
   {
-    private readonly Dictionary<string, string> state = new();
+    private readonly Dictionary<string, string> state = [];
     public bool ForceInProgress;
     public List<string> Claims { get; } = [];
 

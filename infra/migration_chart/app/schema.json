@@ -119,6 +119,9 @@
         "EmailRetry": {
           "$ref": "#/definitions/EmailRetryOption"
         },
+        "KtmbWalletAlert": {
+          "$ref": "#/definitions/KtmbWalletAlertOption"
+        },
         "PayByHand": {
           "$ref": "#/definitions/PayByHandOption"
         },
@@ -209,6 +212,16 @@
       "properties": {
         "Enabled": {
           "type": "boolean"
+        }
+      }
+    },
+    "KtmbWalletAlertOption": {
+      "title": "KtmbWalletAlertOption",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "OwnerUserId": {
+          "type": "string"
         }
       }
     },

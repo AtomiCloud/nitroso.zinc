@@ -1,3 +1,15 @@
+## [1.115.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.114.0...v1.115.0) (2026-12-23)
+
+
+### ✨ Features ✨
+
+* **ops:** email the configured owner when KTMB wallet is empty ([1ca9673](https://github.com/AtomiCloud/nitroso.zinc/commit/1ca9673b41546373a037f7c2829c3675bfdd4cb2))
+
+
+### 🐛 Bug Fixes 🐛
+
+* **ops:** correct the wallet-empty email copy about refunds and repeat emails ([f2813b2](https://github.com/AtomiCloud/nitroso.zinc/commit/f2813b23c3bb56ae4d09994bb36a0a1486ffa0f0))
+
 ## [1.114.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.113.0...v1.114.0) (2026-12-23)
 
 

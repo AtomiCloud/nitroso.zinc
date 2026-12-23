@@ -55,7 +55,8 @@ public static class AirwallexMethodExtractor
 public class AirwallexPaymentMethodLookup(
   AirWallexClient client,
   ILogger<AirwallexPaymentMethodLookup> logger,
-  TimeSpan? timeout = null
+  TimeSpan? timeout = null,
+  TimeProvider? clock = null
 ) : IPaymentMethodLookup
 {
   public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(4);
@@ -63,13 +64,32 @@ public class AirwallexPaymentMethodLookup(
 
   private static readonly SemaphoreSlim Slots = new(MaxInFlight);
 
+  // slots not held by a lookup (a stalled call holds its slot until it REALLY ends): lets a test wait for that instead of sleeping
+  public static int FreeSlots => Slots.CurrentCount;
+
+  private TimeProvider Time => clock ?? TimeProvider.System;
+
   public async Task<CapturedMethod?> ForIntent(string intentId, CancellationToken ct = default)
   {
     var limit = timeout ?? DefaultTimeout;
-    var started = global::System.Diagnostics.Stopwatch.StartNew();
+    var started = this.Time.GetTimestamp();
+    // true while THIS call holds the slot and has not yet handed it to the completion continuation: the finally below frees it
+    var owned = false;
+    CancellationTokenSource? deadline = null;
+    CancellationTokenSource? cts = null;
+    Task<Result<AirwallexPaymentIntentRes?>> work;
     try
     {
-      if (!await Slots.WaitAsync(limit, ct))
+      try
+      {
+        // waiting for a slot is cut by the same one deadline (on this clock)
+        using var slotDeadline = new CancellationTokenSource(limit, this.Time);
+        using var slotWait = CancellationTokenSource.CreateLinkedTokenSource(ct, slotDeadline.Token);
+        await Slots.WaitAsync(slotWait.Token);
+        // owned from here: even disposing the wait timers (at the end of this scope) can no longer lose the slot
+        owned = true;
+      }
+      catch (OperationCanceledException) when (!owned && !ct.IsCancellationRequested)
       {
         logger.LogWarning(
           "Payment method lookup for intent '{IntentId}' gave up waiting for a free slot",
@@ -77,51 +97,77 @@ public class AirwallexPaymentMethodLookup(
         );
         return null;
       }
-    }
-    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-    {
-      return null;
-    }
-    // the rest of the one deadline
-    limit = limit - started.Elapsed;
-    if (limit < TimeSpan.FromMilliseconds(1))
-      limit = TimeSpan.FromMilliseconds(1);
-    var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-    Task<Result<AirwallexPaymentIntentRes?>> work;
-    try
-    {
-      cts.CancelAfter(limit);
+      // everything after the permit is taken runs inside this guarded scope: whatever fails there frees the permit
+      // the rest of the one deadline
+      limit = limit - this.Time.GetElapsedTime(started);
+      if (limit < TimeSpan.FromMilliseconds(1))
+        limit = TimeSpan.FromMilliseconds(1);
+      deadline = new CancellationTokenSource(limit, this.Time);
+      cts = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
+      var callToken = cts.Token;
       work = Task.Run(
         async () =>
         {
           // a call that was abandoned while waiting on the token never sends
-          cts.Token.ThrowIfCancellationRequested();
-          return await client.GetPaymentIntent(intentId, cts.Token);
+          callToken.ThrowIfCancellationRequested();
+          return await client.GetPaymentIntent(intentId, callToken);
         },
-        cts.Token
+        callToken
       );
+      var linked = cts;
+      var timer = deadline;
+      // runs when the call really ends: observes its fault, frees the slot and
+      // the timer (the slot is freed even when disposing a timer throws)
+      _ = work.ContinueWith(
+        t =>
+        {
+          _ = t.Exception;
+          try
+          {
+            try
+            {
+              linked.Dispose();
+            }
+            finally
+            {
+              timer.Dispose();
+            }
+          }
+          finally
+          {
+            Slots.Release();
+          }
+        },
+        TaskScheduler.Default
+      );
+      // the continuation is attached: it owns the slot and the timers now
+      owned = false;
     }
-    catch
+    finally
     {
-      cts.Dispose();
-      Slots.Release();
-      throw;
-    }
-    // runs when the call really ends: observes its fault, frees the slot and
-    // the timer
-    _ = work.ContinueWith(
-      t =>
+      if (owned)
       {
-        _ = t.Exception;
-        cts.Dispose();
-        Slots.Release();
-      },
-      TaskScheduler.Default
-    );
+        try
+        {
+          try
+          {
+            cts?.Dispose();
+          }
+          finally
+          {
+            deadline?.Dispose();
+          }
+        }
+        finally
+        {
+          Slots.Release();
+        }
+      }
+    }
 
     try
     {
-      var intent = await work.WaitAsync(limit, ct);
+      var intent = await work.WaitAsync(limit, this.Time, ct);
       if (!intent.IsSuccess())
       {
         logger.LogWarning(

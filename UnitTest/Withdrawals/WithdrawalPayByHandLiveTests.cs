@@ -507,7 +507,7 @@ public class WithdrawalPayByHandLiveTests(WalletPiecesLivePostgres postgres)
     var p = await rig.Create((fund, 20));
     // Approve's claim committed (Processing, attempt 1) but the process died before any send
     await using (var db = pg.Context())
-      await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE \"WithdrawalLegs\" SET \"Status\" = 1, \"Attempt\" = 1, \"PayoutFee\" = 0.5, \"PayoutAttempt\" = 1, \"PayoutRequestedAt\" = now() at time zone 'utc' WHERE \"WithdrawalId\" = {p.Id}");
+      await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE \"WithdrawalLegs\" SET \"Status\" = 1, \"Attempt\" = 1, \"PayoutFee\" = 0.5, \"PayoutAttempt\" = 1, \"PayoutRequestedAt\" = now() WHERE \"WithdrawalId\" = {p.Id}");
     var leg = (await rig.Read(p.Id)).Legs.Single();
     rig.Gateway.PayoutStatuses[leg.GetRequestId()] = new PayoutStatus { Outcome = PayoutOutcome.NotFound, ConfirmationNumber = null };
 
@@ -926,7 +926,7 @@ public class WithdrawalPayByHandLiveTests(WalletPiecesLivePostgres postgres)
     // a card leg of ANOTHER withdrawal of this wallet carries an open late settlement
     await using (var db = pg.Context())
       await db.Database.ExecuteSqlInterpolatedAsync(
-        $"UPDATE \"WithdrawalLegs\" SET \"Status\" = 5, \"LateSettledAt\" = now() at time zone 'utc' WHERE \"WithdrawalId\" = {p1.Id}");
+        $"UPDATE \"WithdrawalLegs\" SET \"Status\" = 5, \"LateSettledAt\" = now() WHERE \"WithdrawalId\" = {p1.Id}");
 
     Code(await Start(rig, p2.Id, p2.Legs.Single().Id)).Should().Be("withdrawals_frozen");
 

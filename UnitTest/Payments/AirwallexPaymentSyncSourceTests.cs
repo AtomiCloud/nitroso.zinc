@@ -3,6 +3,7 @@ using System.Text;
 using App.Modules.Payments.Airwallex;
 using CSharp_Result;
 using FluentAssertions;
+using UnitTest.Common;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -65,13 +66,22 @@ public class AirwallexPaymentSyncSourceTests
 
   private sealed class StubAuthenticator : IGatewayAuthenticator
   {
-    // blocks the calling thread (not awaitable): a token fetch that hangs
-    public TimeSpan BlockFor = TimeSpan.Zero;
+    // blocks the calling thread (not awaitable) until the test lets it go: a token fetch that hangs. Backed by a
+    // TaskCompletionSource, which is never disposed: a worker that enters late (after a failed test already released the
+    // gate) still passes straight through instead of waiting on a disposed event.
+    public TaskCompletionSource? Hold;
+    public volatile bool Entered;
+    // the blocked call has really been let go and left
+    public volatile bool Left;
 
     public Task<Result<string>> GetToken()
     {
-      if (this.BlockFor > TimeSpan.Zero)
-        Thread.Sleep(this.BlockFor);
+      if (this.Hold is { } hold)
+      {
+        this.Entered = true;
+        hold.Task.Wait();
+        this.Left = true;
+      }
       return Task.FromResult("token".ToResult());
     }
   }
@@ -110,7 +120,8 @@ public class AirwallexPaymentSyncSourceTests
     IMemoryCache? cache = null,
     TimeSpan? timeout = null,
     ILogger<AirwallexPaymentSyncSource>? logger = null,
-    IGatewayAuthenticator? authenticator = null
+    IGatewayAuthenticator? authenticator = null,
+    TimeProvider? clock = null
   ) =>
     new(
       new AirWallexClient(
@@ -120,7 +131,8 @@ public class AirwallexPaymentSyncSourceTests
       ),
       cache ?? new MemoryCache(new MemoryCacheOptions()),
       logger ?? NullLogger<AirwallexPaymentSyncSource>.Instance,
-      timeout ?? TimeSpan.FromSeconds(2)
+      timeout ?? TimeSpan.FromSeconds(2),
+      clock
     );
 
   [Fact]
@@ -284,16 +296,49 @@ public class AirwallexPaymentSyncSourceTests
   [Fact]
   public async Task A_token_fetch_that_blocks_is_cut_off_by_the_call_timeout()
   {
+    // VIRTUAL time: nothing sleeps and no real timer races a busy runner. The token fetch hangs until released; the 150 ms
+    // call timeout is only moved by Advance: one tick short it is still waiting, on the tick it is cut off.
     var handler = new StubHandler();
-    var auth = new StubAuthenticator { BlockFor = TimeSpan.FromSeconds(3) };
-    var source = Source(handler, timeout: TimeSpan.FromMilliseconds(150), authenticator: auth);
+    var time = new ControllableTime();
+    var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var auth = new StubAuthenticator { Hold = hold };
+    var source = Source(handler, timeout: TimeSpan.FromMilliseconds(150), authenticator: auth, clock: time);
+    try
+    {
+      var fetch = source.Fetch(Wallet, ["int_1"], fresh: true);
+      // both clocks are armed: the call deadline (cancellation) and the wait timer
+      await ControllableTime.Until(() => auth.Entered && time.ArmedTimers >= 2);
 
-    var started = DateTime.UtcNow;
+      time.Advance(TimeSpan.FromMilliseconds(149));
+      await Task.Yield();
+      fetch.IsCompleted.Should().BeFalse("one tick before the call timeout it is still waiting");
+      time.ArmedTimers.Should().Be(2, "neither the call deadline nor the wait timer has fired yet");
+      handler.Requests.Should().BeEmpty();
+
+      time.Advance(TimeSpan.FromMilliseconds(1));
+      var r = await fetch.WaitAsync(TimeSpan.FromMinutes(1));
+
+      r.Should().BeEmpty();
+      handler.Requests.Should().BeEmpty();
+    }
+    finally
+    {
+      hold.TrySetResult(); // a worker that enters later passes straight through: nothing is disposed under it
+      await ControllableTime.Until(() => !auth.Entered || auth.Left);
+    }
+  }
+
+  [Fact]
+  public async Task A_call_that_cannot_build_its_deadline_gives_its_permit_back()
+  {
+    await ControllableTime.Until(() => AirwallexPaymentSyncSource.FreeGateSlots == AirwallexPaymentSyncSource.MaxInFlight);
+    // the very first timer (the call deadline) cannot be created: that happens AFTER the permit was taken
+    var source = Source(new StubHandler(), clock: new FailingTimers(failOn: 1));
+
     var r = await source.Fetch(Wallet, ["int_1"], fresh: true);
 
-    (DateTime.UtcNow - started).Should().BeLessThan(TimeSpan.FromSeconds(2));
-    r.Should().BeEmpty();
-    handler.Requests.Should().BeEmpty();
+    r.Should().BeEmpty("the call failed");
+    await ControllableTime.Until(() => AirwallexPaymentSyncSource.FreeGateSlots == AirwallexPaymentSyncSource.MaxInFlight);
   }
 
   [Fact]

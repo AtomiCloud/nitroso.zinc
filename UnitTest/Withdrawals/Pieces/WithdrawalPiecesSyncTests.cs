@@ -1,5 +1,7 @@
 using App.Modules.Withdrawals.Data;
 using Domain.Payment;
+using FluentAssertions;
+using UnitTest.Common;
 using Domain.Withdrawal.Pieces;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -347,7 +349,11 @@ public class WithdrawalPiecesSyncTests
   [Fact]
   public async Task Queueing_for_the_wallet_does_not_eat_the_reads_own_budget()
   {
-    var (sync, source, clock) = Make(TimeSpan.FromSeconds(3));
+    // VIRTUAL time (ControllableTime): the 3 s wait budget and the read's own budget only move when the test advances them
+    var time = new ControllableTime();
+    var source = new FakeSource();
+    var sync = new WithdrawalPiecesSync(source, new MemoryCache(new MemoryCacheOptions()),
+      new FakePiecesConfig { SyncTimeout = TimeSpan.FromSeconds(3) }, NullLogger<WithdrawalPiecesSync>.Instance, time);
     var release = new TaskCompletionSource();
     var first = true;
     source.Behave = async (ids, ct) =>
@@ -358,18 +364,45 @@ public class WithdrawalPiecesSyncTests
         await release.Task; // the request in front holds the turn for a while
       }
       else
-        await Task.Delay(120, ct); // a read that needs 120 ms
+        await Task.Delay(TimeSpan.FromMilliseconds(120), time, ct); // a read that needs 120 ms
       return ids.ToDictionary(i => i, i => Fact(i, 5m));
     };
-    var front = sync.Sync(WalletId0, "u", ["int_A"], true);
-    SpinWait.SpinUntil(() => source.Calls >= 1, 10000).Should().BeTrue();
-    var queued = sync.Sync(WalletId0, "u", ["int_B"], true);
-    await Task.Delay(250); // the queued one has waited most of ITS wait budget
-    release.SetResult();
-    await front;
-    var r = await queued;
-    r.Facts["int_B"].Verified.Should().BeTrue(); // and still got its own full read budget
-    clock[0] = Now.AddSeconds(1);
+    // test-owned token for both calls + both tasks: the finally can always stop and drain them, so a failed check can never
+    // leave the queued read holding the (static, shared) wallet lock on a clock nobody advances
+    using var cts = new CancellationTokenSource();
+    Task<PiecesSyncResult>? front = null;
+    Task<PiecesSyncResult>? queued = null;
+    try
+    {
+      front = sync.Sync(WalletId0, "u", ["int_A"], true, cts.Token);
+      // front in its read: its wait budget and its chunk budget are armed
+      await ControllableTime.Until(() => source.Calls >= 1 && time.ArmedTimers == 2);
+      queued = sync.Sync(WalletId0, "u", ["int_B"], true, cts.Token);
+      await ControllableTime.Until(() => time.ArmedTimers == 3); // the queued one is waiting for the turn with its own wait budget
+      time.Advance(TimeSpan.FromMilliseconds(2900)); // it has waited almost all of ITS wait budget
+      release.TrySetResult();
+      await front.WaitAsync(TimeSpan.FromMinutes(1));
+      // the queued one now holds the turn: wait budget (still armed), its own read budget, and the 120 ms read
+      await ControllableTime.Until(() => source.Calls >= 2 && time.ArmedTimers >= 3);
+      time.Advance(TimeSpan.FromMilliseconds(120)); // the read ends, past the point where the shared wait budget would have run out
+      var r = await queued.WaitAsync(TimeSpan.FromMinutes(1));
+      r.Facts["int_B"].Verified.Should().BeTrue(); // and still got its own full read budget
+    }
+    finally
+    {
+      release.TrySetResult(); // never leaves the front request parked behind a failed assertion
+      cts.Cancel(); // and stops a queued read that took the turn but waits on a clock that will not move
+      foreach (var task in new[] { front, queued })
+      {
+        if (task is null)
+          continue;
+        try
+        {
+          await task.WaitAsync(TimeSpan.FromMinutes(1)); // bounded drain: the wallet lock is free again when this returns
+        }
+        catch (Exception e) when (e is OperationCanceledException or TimeoutException) { }
+      }
+    }
   }
 
   [Fact]

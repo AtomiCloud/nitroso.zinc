@@ -624,6 +624,23 @@ public class WithdrawalLegLiveTests(WalletPiecesLivePostgres postgres) : IClassF
     (await kit.Books(wallet)).Rows.Count(t => t.TransactionType == (short)TransactionType.WithdrawComplete).Should().Be(1);
   }
 
+  // Gives the second create the chance to park on the wallet row's FOR UPDATE, by watching Postgres itself report a backend blocked on a lock. A
+  // condition, not a fixed delay, and NOT an assertion: on a starved runner the second create may not even have been scheduled yet, and what the
+  // test proves (one wins, nobody deadlocks, the books are exact) holds whichever way the two interleave. The bound only caps how long contention is awaited.
+  private async Task<bool> SecondIsParkedOnTheWalletRow()
+  {
+    var give = System.Diagnostics.Stopwatch.StartNew();
+    while (give.Elapsed < TimeSpan.FromSeconds(5))
+    {
+      await using var probe = postgres.Context();
+      var blocked = await probe.Database.SqlQuery<int>(
+        $"SELECT COUNT(*)::int AS \"Value\" FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'").SingleAsync();
+      if (blocked > 0) return true;
+      await Task.Delay(20);   // a polling pace, not an expectation about how long the second create takes
+    }
+    return false;
+  }
+
   [LocalPostgresFact]
   public async Task Concurrent_creates_on_the_same_piece_serialise_on_the_wallet_lock_and_only_one_wins()
   {
@@ -633,7 +650,6 @@ public class WithdrawalLegLiveTests(WalletPiecesLivePostgres postgres) : IClassF
     var second = await kit.Principal(wallet, null, Card(piece, 10));
     var firstHolds = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     var secondStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-    var order = new List<string>();
 
     async Task<Result<WithdrawalPrincipal>> Winner()
     {
@@ -642,9 +658,8 @@ public class WithdrawalLegLiveTests(WalletPiecesLivePostgres postgres) : IClassF
       {
         firstHolds.TrySetResult();
         await secondStarted.Task.WaitAsync(TimeSpan.FromSeconds(30));
-        await Task.Delay(500); // second is now parked on the wallet row's FOR UPDATE
+        await SecondIsParkedOnTheWalletRow(); // observed in Postgres, not guessed with a sleep
       });
-      lock (order) order.Add("first-done");
       return r;
     }
     async Task<Result<WithdrawalPrincipal>> Loser()
@@ -653,7 +668,6 @@ public class WithdrawalLegLiveTests(WalletPiecesLivePostgres postgres) : IClassF
       await using var db = postgres.Context();
       secondStarted.TrySetResult();
       var r = await kit.Reserve(db, user, second);
-      lock (order) order.Add("second-done");
       return r;
     }
     var results = await Task.WhenAll(Task.Run(Winner), Task.Run(Loser)).WaitAsync(TimeSpan.FromSeconds(60));
@@ -661,7 +675,7 @@ public class WithdrawalLegLiveTests(WalletPiecesLivePostgres postgres) : IClassF
     results[0].IsSuccess().Should().BeTrue(results[0].FailureOrDefault()?.ToString());
     results[1].IsFailure().Should().BeTrue("the piece was already reserved by the first create");
     LegLiveKit.Is(results[1].FailureOrDefault(), PostgresErrorCodes.DeadlockDetected).Should().BeFalse("wallet-first lock order must not deadlock");
-    order.Should().Equal("first-done", "second-done");
+    // the order the two tasks' continuations ran in AFTER the commit is a scheduling race on a busy runner, so it is not asserted.
 
     var books = await kit.Books(wallet);
     books.Wallet.WithdrawReserve.Should().Be(10);

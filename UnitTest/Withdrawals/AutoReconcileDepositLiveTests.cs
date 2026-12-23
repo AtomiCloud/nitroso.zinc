@@ -264,7 +264,7 @@ public class AutoReconcileDepositLiveTests(WalletPiecesLivePostgres postgres) : 
     var oldAuto = this.Worker(old);
     (await oldAuto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
     old.Gateway.Calls.Should().Be(0, "past DepositMaxAgeHours (72): the intent has expired");
-    (await Books(old)).Item1.Should().Be(0);
+    (await Books(old)).Deposits.Should().Be(0);
   }
 
   [LocalPostgresFact]
@@ -294,7 +294,7 @@ public class AutoReconcileDepositLiveTests(WalletPiecesLivePostgres postgres) : 
     var (svc2, db2) = this.Scope(rig);
     await using (db2)
       (await svc2.SyncOne(rig.Payment, audited: true)).Get().Outcome.Should().Be(PaymentSyncOutcome.AlreadyCredited);
-    (await Books(rig)).Item1.Should().Be(1);
+    (await Books(rig)).Deposits.Should().Be(1);
   }
 
   [LocalPostgresFact]
@@ -337,7 +337,7 @@ public class AutoReconcileDepositLiveTests(WalletPiecesLivePostgres postgres) : 
       (await AutoReconcileKit.Backoff(db, rig.Payment, AutoReconcileKinds.Payment))!.GaveUpAt.Should().NotBeNull();
       (await AdminAuditKit.Rows(db, q => q.Where(x => x.SubjectId == rig.Payment))).Should().BeEmpty("an unpaid checkout is not worth a human");
     }
-    (await Books(rig)).Item1.Should().Be(0);
+    (await Books(rig)).Deposits.Should().Be(0);
   }
 
   [LocalPostgresFact]
@@ -374,7 +374,7 @@ public class AutoReconcileDepositLiveTests(WalletPiecesLivePostgres postgres) : 
     (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
 
     a.Gateway.Calls.Should().Be(1, "one token, one Airwallex call");
-    var credited = new[] { (await Books(a)).Item1, (await Books(b)).Item1 };
+    var credited = new[] { (await Books(a)).Deposits, (await Books(b)).Deposits };
     credited.Sum().Should().Be(1);
     await using (var db = postgres.Context())
     {
@@ -385,7 +385,7 @@ public class AutoReconcileDepositLiveTests(WalletPiecesLivePostgres postgres) : 
     budget.Left = 10;
     auto.NextCycle();
     (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
-    ((await Books(a)).Item1 + (await Books(b)).Item1).Should().Be(2);
+    ((await Books(a)).Deposits + (await Books(b)).Deposits).Should().Be(2);
   }
 
   [LocalPostgresFact]
@@ -399,7 +399,7 @@ public class AutoReconcileDepositLiveTests(WalletPiecesLivePostgres postgres) : 
 
     (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
     budget.Pauses.Should().Equal(TimeSpan.FromSeconds(120));
-    (await Books(rig)).Item1.Should().Be(0);
+    (await Books(rig)).Deposits.Should().Be(0);
     await using (var db = postgres.Context())
       (await AutoReconcileKit.Backoff(db, rig.Payment, AutoReconcileKinds.Payment)).Should().BeNull("a 429 says nothing about the deposit");
 
@@ -414,7 +414,7 @@ public class AutoReconcileDepositLiveTests(WalletPiecesLivePostgres postgres) : 
     rig.Gateway.Answer429 = null;
     auto.NextCycle();
     (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
-    (await Books(rig)).Item1.Should().Be(1);
+    (await Books(rig)).Deposits.Should().Be(1);
   }
 
   [LocalPostgresFact]
@@ -494,7 +494,7 @@ public class AutoReconcileDepositLiveTests(WalletPiecesLivePostgres postgres) : 
 
     (await auto.Worker.TickOnce(CancellationToken.None)).Should().BeTrue();
 
-    (await Books(rig)).Item1.Should().Be(0);
+    (await Books(rig)).Deposits.Should().Be(0);
     await using (var db = postgres.Context())
     {
       var b = (await AutoReconcileKit.Backoff(db, rig.Payment, AutoReconcileKinds.Payment))!;

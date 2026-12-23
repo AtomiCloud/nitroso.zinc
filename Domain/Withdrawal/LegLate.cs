@@ -458,7 +458,9 @@ public partial class WithdrawalLegService
   // Before money leaves the wallet: every recently returned attempt of THIS wallet that is not flagged yet is
   // read once. A settled one is parked (and the wallet frozen) right here; one the gateway cannot answer for
   // blocks the approval instead of being guessed, so an approval can never race ahead of an undetected late settlement.
-  private async Task<Result<IReadOnlySet<Guid>>> ProbeWalletReturns(Withdrawal before)
+  // `evidence` (follow-up 1, round 2): the rows this probe actually READ, per candidate, taken before its gateway calls (a row the probe itself changed by
+  // parking a late settlement is re-read right after that write), so a Start binds the verified state and not a later re-read.
+  private async Task<Result<IReadOnlySet<Guid>>> ProbeWalletReturns(Withdrawal before, Dictionary<Guid, string>? evidence = null)
   {
     if (lateWatch == null) return new Result<IReadOnlySet<Guid>>(new HashSet<Guid>());
     var listed = await lateWatch.RecentlyReturnedWithdrawalIdsOfWallet(before.Wallet.Id, Now - LateWatchWindow, 20);
@@ -467,7 +469,8 @@ public partial class WithdrawalLegService
     {
       var read = await withdrawals.Get(otherId, null);
       if (read.IsFailure()) return read.FailureOrDefault()!;
-      if (read.Get() is not { } other) continue;
+      if (read.Get() is not { } other) { if (evidence != null) evidence[otherId] = ReturnFingerprint(otherId, null); continue; }
+      if (evidence != null) evidence[otherId] = ReturnFingerprint(otherId, other);
       foreach (var leg in other.Principal.Legs.Where(l => LateWatched(other.Principal, l, Now)))
       {
         var probe = await Probe(leg);
@@ -477,6 +480,12 @@ public partial class WithdrawalLegService
         {
           var observed = await ObserveRefundGuarded(otherId, leg.LegNo, leg.Attempt, settled.RefundId, PayoutOutcome.Settled, settled.GatewayStatus, settled.Arn, verified: true);
           if (observed.IsFailure() && observed.FailureOrDefault() is not StalePayoutEventException) return observed.FailureOrDefault()!;
+          if (evidence != null)
+          {
+            var after = await withdrawals.Get(otherId, null);
+            if (after.IsFailure()) return after.FailureOrDefault()!;
+            evidence[otherId] = ReturnFingerprint(otherId, after.Get());
+          }
         }
       }
     }

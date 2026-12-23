@@ -102,10 +102,10 @@ public partial class WithdrawalLegService
     if (MoneyLeavesWallet(leg0!, intended) && await LossFrozen(peek.Get().Wallet.Id) is { } frozenEarly) return frozenEarly;
     // #14 like Approve: the wallet's recently returned card refunds are read BEFORE the hold, outside every lock; a late settlement found
     // freezes the wallet right here (the lock below then refuses this Start: withdrawals_frozen)
-    var walletProbe = await ProbeWalletReturns(peek.Get());
+    var probedEvidence = new Dictionary<Guid, string>();
+    var walletProbe = await ProbeWalletReturns(peek.Get(), probedEvidence);
     if (walletProbe.IsFailure()) return walletProbe.FailureOrDefault();
-    var returnEvidence = await ReturnEvidence(walletProbe.Get());
-    if (returnEvidence.IsFailure()) return returnEvidence.FailureOrDefault();
+    var returnEvidence = string.Join("|", walletProbe.Get().OrderBy(x => x).Select(c => probedEvidence.TryGetValue(c, out var e) ? e : ReturnFingerprint(c, null)));
     BackingRead? backing = null;
     if (cardCashOut)
     {
@@ -140,7 +140,7 @@ public partial class WithdrawalLegService
       // re-decided under the lock where Approve's claim also decides: a part Approve claimed meanwhile is Processing
       // and a day has not passed, so it is refused here (hand_pay_too_early) without any gateway proof
       if (StartRefusal(p, leg, adminId, Now, isOwner) is { } refused) return refused;
-      if (await ReturnEvidenceStillHolds(w, walletProbe.Get(), returnEvidence.Get()) is { } returnMoved) return returnMoved;
+      if (await ReturnEvidenceStillHolds(w, walletProbe.Get(), returnEvidence) is { } returnMoved) return returnMoved;
       bool? cardMoneyHeld = null;
       if (leg!.Rail == WithdrawalLegRail.PayNow)
       {
@@ -246,6 +246,13 @@ public partial class WithdrawalLegService
 
   // follow-up 1 (review of #162): the VERIFIED return attempts, not only their withdrawal ids. For every return candidate the Start's probe covered, each leg's
   // attempt, status, own refund (request, status, id) and late flags are bound to the locked decision. EVERY Start path takes this check, not only the cash-out.
+  private static string ReturnFingerprint(Guid candidate, Withdrawal? other) =>
+    other == null
+      ? $"{candidate}:gone"
+      : candidate + ":" + string.Join(",", other.Principal.Legs.OrderBy(l => l.LegNo).Select(l =>
+        $"{l.LegNo}/{l.Attempt}/{(int)l.Status}/{l.Refund?.RequestId}/{(int?)l.Refund?.Status}/{l.Refund?.AirwallexRefundId}/{l.LateSettledAt:O}/{l.LateResolvedAt:O}"));
+
+  // read again under the lock only, to compare with the evidence the probe bound (never to build it)
   private async Task<Result<string>> ReturnEvidence(IEnumerable<Guid> candidates)
   {
     var parts = new List<string>();
@@ -253,9 +260,7 @@ public partial class WithdrawalLegService
     {
       var read = await withdrawals.Get(candidate, null);
       if (read.IsFailure()) return read.FailureOrDefault()!;
-      if (read.Get() is not { } other) { parts.Add($"{candidate}:gone"); continue; }
-      parts.Add(candidate + ":" + string.Join(",", other.Principal.Legs.OrderBy(l => l.LegNo).Select(l =>
-        $"{l.LegNo}/{l.Attempt}/{(int)l.Status}/{l.Refund?.RequestId}/{(int?)l.Refund?.Status}/{l.Refund?.AirwallexRefundId}/{l.LateSettledAt:O}/{l.LateResolvedAt:O}")));
+      parts.Add(ReturnFingerprint(candidate, read.Get()));
     }
     return string.Join("|", parts);
   }

@@ -4042,6 +4042,50 @@ public class WithdrawalPayByHandLiveTests(WalletPiecesLivePostgres postgres)
     (await rig.Read(p.Id)).Legs.Single().HandHeld.Should().BeFalse("nothing was held");
   }
 
+  // review of #162, round 2 (item 1): the evidence is built from the rows the PROBE read, so an attempt that moves WHILE the gateway answers is a different fact than the one verified
+  [LocalPostgresFact]
+  public async Task Fu1_a_return_attempt_that_moves_during_its_own_verification_refuses_the_start_and_holds_nothing()
+  {
+    var rig = await NewRig();
+    await rig.Card(30);
+    var returned = await rig.CreateSource(Visa, 30m);
+    await rig.ApproveOk(returned.Id);
+    await rig.FailCard(returned.Id, 1);
+    var n = await rig.PayNow(20); var p = await rig.Create((n, 20)); var paynow = p.Legs.Single();
+    var moved = 0;
+    rig.Gateway.RefundStatusAnswer = async id =>
+    {
+      await using var db = pg.Context();
+      moved += await db.WithdrawalLegs.Where(l => l.WithdrawalId == returned.Id).ExecuteUpdateAsync(x => x.SetProperty(l => l.Attempt, l => l.Attempt + 1));
+      return new RefundStatus { Outcome = PayoutOutcome.Failed, ConfirmationNumber = id, GatewayStatus = "FAILED", AcquirerReferenceNumber = null };
+    };
+
+    Code(await Start(rig, p.Id, paynow.Id)).Should().Be("hand_pay_evidence_changed");
+    moved.Should().BeGreaterThan(0);
+    (await rig.Read(p.Id)).Legs.Single().HandHeld.Should().BeFalse("nothing was held");
+  }
+
+  // the status of a verified return attempt alone is bound too (the amount and attempt are unchanged)
+  [LocalPostgresFact]
+  public async Task Fu1_a_status_only_move_of_a_verified_return_attempt_refuses_the_start_and_holds_nothing()
+  {
+    var rig = await NewRig();
+    await rig.Card(30);
+    var returned = await rig.CreateSource(Visa, 30m);
+    await rig.ApproveOk(returned.Id);
+    await rig.FailCard(returned.Id, 1);
+    var n = await rig.PayNow(20); var p = await rig.Create((n, 20)); var paynow = p.Legs.Single();
+    var probe = rig.ProbeNextLegLock(pause: true);
+    var start = Task.Run(() => Start(rig, p.Id, paynow.Id));
+    await probe.Reached.Task.WaitAsync(TimeSpan.FromSeconds(120));
+    await using (var db = pg.Context())
+      (await db.WithdrawalLegs.Where(l => l.WithdrawalId == returned.Id).ExecuteUpdateAsync(x => x.SetProperty(l => l.Status, (byte)WithdrawalLegStatus.Cancelled))).Should().Be(1);
+    probe.Release();
+
+    Code(await start).Should().Be("hand_pay_evidence_changed");
+    (await rig.Read(p.Id)).Legs.Single().HandHeld.Should().BeFalse("nothing was held");
+  }
+
   // FIX FIRST 3: the authoritative observation of a settled FAILED hand refund is metered too: when it is deferred, nothing is stamped as looked at
   [LocalPostgresFact]
   public async Task Fu3_a_hand_refund_whose_authoritative_observation_was_deferred_is_not_stamped()

@@ -686,8 +686,14 @@ public partial class WithdrawalLegService
     var since = Now - HandRefundWatchWindow;
     return listed.Get().Any(f => f.RequestId.StartsWith(HandFragmentPrefix, StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(f.AirwallexRefundId)
       && (f.Status == RefundFragmentStatus.Created || f.Status == RefundFragmentStatus.Failed && f.CreatedAt >= since
-        && principal.Legs.SingleOrDefault(l => HandLegId(f.RequestId) == l.Id) is { LateSettledAt: null }));
+        && !HandRefundFinalForFlag(principal, f)));
   }
+
+  // Round 7 (B2'): hand refunds are watched by REFUND IDENTITY. A Failed one is only final for a late flag when it IS the very refund that raised that flag
+  // (the leg's Payout keeps its id); a DIFFERENT hand refund of a flagged part that settles later is still a second payment to find.
+  private static bool HandRefundFinalForFlag(WithdrawalPrincipal principal, WithdrawalRefundFragment f) =>
+    principal.Legs.SingleOrDefault(l => HandLegId(f.RequestId) == l.Id) is { LateSettledAt: not null } flagged
+    && string.Equals(flagged.Payout?.ConfirmationNumber, f.AirwallexRefundId, StringComparison.Ordinal);
 
   // the leg a hand fragment belongs to: "hand-<legId N>" or "hand-<legId N>-<n>" after an earlier hand refund of it failed
   public static Guid? HandLegId(string requestId) =>
@@ -712,7 +718,7 @@ public partial class WithdrawalLegService
       && !string.IsNullOrWhiteSpace(f.AirwallexRefundId)
       && (f.Status == RefundFragmentStatus.Created
         || f.Status == RefundFragmentStatus.Failed && f.CreatedAt >= since
-          && principal.Legs.SingleOrDefault(l => HandLegId(f.RequestId) == l.Id) is { LateSettledAt: null })).ToList();
+          && !HandRefundFinalForFlag(principal, f))).ToList();
     var ordered = candidates.OrderBy(f => f.LateWatchCheckedAt != null).ThenBy(f => f.LateWatchCheckedAt)
       .ThenBy(f => f.Status != RefundFragmentStatus.Created).ThenBy(f => f.RequestId, StringComparer.Ordinal).Take(HandRefundReadsPerReconcile).ToList();
     var stamped = await refunds.MarkWatchChecked(ordered.Select(f => f.Id).ToArray(), Now);
@@ -960,10 +966,27 @@ public partial class WithdrawalLegService
             if (parked.IsFailure()) return parked.FailureOrDefault();
           }
         }
-        else if ((leg.Refund?.AirwallexRefundId ?? leg.Payout?.ConfirmationNumber) is { } refundId)
+        else
         {
-          var parked = await ObserveRefund(id, leg.LegNo, leg.Attempt, refundId, PayoutOutcome.Settled, "SETTLED");
-          if (parked.IsFailure() && parked.FailureOrDefault() is not StalePayoutEventException) return parked.FailureOrDefault();
+          // round 7 (B1'): an UNBOUND original refund found SETTLED by the exact request listing is bound and parked exactly like the bound case
+          var refundId = leg.Refund?.AirwallexRefundId ?? leg.Payout?.ConfirmationNumber;
+          if (refundId == null && leg.Refund is { } unbound)
+          {
+            var listed = await refundGateway.ListRefundsByPaymentIntent(unbound.PaymentIntentId);
+            var matches = listed.IsSuccess() ? listed.Get().Where(r => string.Equals(r.RequestId, unbound.RequestId, StringComparison.Ordinal)).ToArray() : [];
+            if (matches.Length == 1 && matches[0].Outcome == PayoutOutcome.Settled && !string.IsNullOrWhiteSpace(matches[0].Id)
+              && matches[0].PaymentIntentId == unbound.PaymentIntentId && matches[0].Amount == unbound.Amount)
+            {
+              var bound = await refunds.Update(unbound.Id, null, matches[0].Id, null, matches[0].AcquirerReferenceNumber);
+              if (bound.IsFailure()) return bound.FailureOrDefault();
+              refundId = matches[0].Id;
+            }
+          }
+          if (refundId != null)
+          {
+            var parked = await ObserveRefund(id, leg.LegNo, leg.Attempt, refundId, PayoutOutcome.Settled, "SETTLED");
+            if (parked.IsFailure() && parked.FailureOrDefault() is not StalePayoutEventException) return parked.FailureOrDefault();
+          }
         }
         return Problem("airwallex_already_paid", 409, "Airwallex already paid this part. Nothing was recorded.");
       }
@@ -1020,6 +1043,9 @@ public partial class WithdrawalLegService
     var matches = listed.Get().Where(r => r.RequestId == fragment.RequestId).ToArray();
     if (matches.Length == 0) return neverSent ? HandGatewayState.NotPaid : HandGatewayState.Unknown;
     if (matches.Length > 1) return HandGatewayState.Unknown;
+    // round 7 (B1''): the same exact identity rule as ProveFailure: the listed refund must carry a real id and be on THIS payment intent for exactly the fragment's amount,
+    // whatever its outcome. A mismatch proves nothing: unverified, and it never authorises a receipt.
+    if (string.IsNullOrWhiteSpace(matches[0].Id) || matches[0].PaymentIntentId != fragment.PaymentIntentId || matches[0].Amount != fragment.Amount) return HandGatewayState.Unknown;
     return matches[0].Outcome switch
     {
       PayoutOutcome.Settled => HandGatewayState.Paid,

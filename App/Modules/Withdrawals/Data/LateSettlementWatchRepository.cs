@@ -102,13 +102,14 @@ public class LateSettlementWatchRepository(MainDbContext db, ILogger<LateSettlem
       var handWindow = DateTime.UtcNow - WithdrawalLegService.HandRefundWatchWindow;
       var handFragments = await db.WithdrawalRefunds.AsNoTracking()
         .Where(r => r.RequestId.StartsWith(WithdrawalLegService.HandFragmentPrefix) && (r.Status == (byte)RefundFragmentStatus.Created || r.Status == (byte)RefundFragmentStatus.Failed) && r.CreatedAt >= handWindow)
-        .OrderByDescending(r => r.CreatedAt).Select(r => new { r.WithdrawalId, r.RequestId, r.Status, r.CreatedAt }).Take(HandFragmentCap).ToListAsync();
-      // a FAILED hand refund of a part that is already flagged late has nothing left to find: dropped (zinc ReconcileHandRefunds skips it too)
+        .OrderByDescending(r => r.CreatedAt).Select(r => new { r.WithdrawalId, r.RequestId, r.Status, r.CreatedAt, r.AirwallexRefundId }).Take(HandFragmentCap).ToListAsync();
+      // round 7 (B2'): by refund identity: a FAILED hand refund is dropped only when it IS the refund that raised the part's late flag (zinc ReconcileHandRefunds skips exactly that one)
       var handWithdrawals = handFragments.Select(h => h.WithdrawalId).Distinct().ToList();
       var flaggedLegs = handWithdrawals.Count == 0 ? [] : await db.WithdrawalLegs.AsNoTracking()
-        .Where(l => l.LateSettledAt != null && handWithdrawals.Contains(l.WithdrawalId)).Select(l => l.Id).ToListAsync();
+        .Where(l => l.LateSettledAt != null && handWithdrawals.Contains(l.WithdrawalId)).Select(l => new { l.Id, l.ConfirmationNumber }).ToListAsync();
       Add("hand-refunds", handFragments
-        .Where(h => h.Status == (byte)RefundFragmentStatus.Created || !(WithdrawalLegService.HandLegId(h.RequestId) is { } hl && flaggedLegs.Contains(hl)))
+        .Where(h => h.Status == (byte)RefundFragmentStatus.Created || !(WithdrawalLegService.HandLegId(h.RequestId) is { } hl
+          && flaggedLegs.Any(fl => fl.Id == hl && fl.ConfirmationNumber == h.AirwallexRefundId)))
         .GroupBy(h => h.WithdrawalId).Select(g => (g.Key, g.Max(x => x.CreatedAt))).OrderByDescending(x => x.Item2).Take(GroupLimit));
       Add("held-paynow-failed", (await db.WithdrawalLegs.AsNoTracking()
         .Where(l => l.Rail == 1 && l.Status == (byte)WithdrawalLegStatus.Failed && l.HandHoldAt != null && l.Attempt > 0 && l.HandHoldAt >= since)

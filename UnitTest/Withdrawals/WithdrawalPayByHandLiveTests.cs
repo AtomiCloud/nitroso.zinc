@@ -2488,16 +2488,21 @@ public class WithdrawalPayByHandLiveTests(WalletPiecesLivePostgres postgres)
   }
 
   [LocalPostgresFact]
-  public async Task F6_a_failed_hand_refund_of_an_already_flagged_part_is_not_watched()
+  public async Task F6_a_failed_hand_refund_that_raised_the_flag_is_not_watched_but_a_different_one_is()
   {
     var (rig, p, card, _, fund) = await Mixed();
     await FailFirstHandRefund(rig, p, card, fund, "rfd_f6");
     (await WatchList()).Should().Contain(p.Id, "a failed hand refund of an unflagged part is watched");
 
     await using (var db = pg.Context())
-      await db.WithdrawalLegs.Where(l => l.Id == card.Id).ExecuteUpdateAsync(x => x.SetProperty(l => l.Status, (byte)2).SetProperty(l => l.LateSettledAt, DateTime.UtcNow));
+      await db.WithdrawalLegs.Where(l => l.Id == card.Id).ExecuteUpdateAsync(x => x.SetProperty(l => l.Status, (byte)2).SetProperty(l => l.LateSettledAt, DateTime.UtcNow).SetProperty(l => l.ConfirmationNumber, "rfd_f6"));
 
-    (await WatchList()).Should().NotContain(p.Id, "the incident is already raised: nothing left to find");
+    // round 7 (B2'): by refund identity: this IS the refund that raised the flag (the leg's payout keeps its id): nothing left to find
+    (await WatchList()).Should().NotContain(p.Id, "the incident is already raised by this very refund: nothing left to find");
+    // a flag raised by ANOTHER refund does not make this one final: it may still settle
+    await using (var db = pg.Context())
+      await db.WithdrawalLegs.Where(l => l.Id == card.Id).ExecuteUpdateAsync(x => x.SetProperty(l => l.ConfirmationNumber, "rfd_other"));
+    (await WatchList()).Should().Contain(p.Id, "a different hand refund of a flagged part is still watched");
   }
 
   // ================================================================ round 2 on #156 (jeannette's re-review + CodeRabbit 2, 3, 4)
@@ -2985,6 +2990,119 @@ public class WithdrawalPayByHandLiveTests(WalletPiecesLivePostgres postgres)
 
     Code(await submit).Should().Be("leg_changed");
     (await rig.Read(p.Id)).Legs.Single().HandHeld.Should().BeTrue();
+    (await Ledger(rig.Wallet)).Should().Be(books);
+  }
+
+  // ================================================================ round 7: residual gaps inside B1-B3 (florencia, on b7b7007)
+
+  // B1': the ORIGINAL card refund has no stored id and the exact request listing shows it SETTLED: it is bound and parked like the bound case
+  [LocalPostgresFact]
+  public async Task Rr7_B1_an_unbound_original_card_refund_found_settled_is_bound_parked_and_the_hold_kept()
+  {
+    var (rig, p, card, _, fund) = await Mixed();
+    await rig.ApproveOk(p.Id);
+    await rig.FailCard(p.Id, card.LegNo);
+    var leg = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id); var original = LegGateway.RefundId(leg.GetRequestId());
+    rig.Gateway.RefundStatuses[original] = Refund(original, fund.Intent, card.Net, PayoutOutcome.Failed, "FAILED", null);
+    (await Start(rig, p.Id, card.Id)).IsSuccess().Should().BeTrue();
+    var books = await Ledger(rig.Wallet);
+    await using (var db = pg.Context())
+    {
+      await db.WithdrawalRefunds.Where(r => r.Id == leg.RefundFragmentId).ExecuteUpdateAsync(x => x.SetProperty(r => r.AirwallexRefundId, (string?)null));
+      await db.WithdrawalLegs.Where(l => l.Id == card.Id).ExecuteUpdateAsync(x => x.SetProperty(l => l.ConfirmationNumber, (string?)null));
+    }
+    var fragment = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).Refund!;
+    fragment.AirwallexRefundId.Should().BeNull();
+    ListsAtAirwallex(rig, fragment, original, PayoutOutcome.Settled);
+    rig.Gateway.RefundStatuses[original] = Refund(original, fund.Intent, card.Net);   // by id it reads the same SETTLED once it is bound
+    rig.Gateway.RefundStatuses["rfd_hand_r7"] = Refund("rfd_hand_r7", fund.Intent, card.Net);
+
+    Code(await Submit(rig, p.Id, card.Id, Pay("card_manual_refund", refund: "rfd_hand_r7"))).Should().Be("airwallex_already_paid");
+
+    var after = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id);
+    (after.HandHeld, after.LateSettlementOpen).Should().Be((true, true), "the settlement is parked for finance and the hold stays");
+    after.Refund!.AirwallexRefundId.Should().Be(original, "the id was bound");
+    (await WalletFrozen(rig)).Should().BeTrue();
+    (await Ledger(rig.Wallet)).Should().Be(books);
+  }
+
+  // B2': a DIFFERENT hand refund of an already flagged and resolved part settles with NO webhook: the real watch finds it by refund identity
+  [LocalPostgresFact]
+  public async Task Rr7_B2_a_different_hand_refund_settling_with_no_webhook_is_found_by_the_watch_and_reopens_once()
+  {
+    var (rig, p, card, _, fund) = await Mixed();
+    var a = "rfd_a_" + Guid.NewGuid().ToString("N")[..8]; var b = "rfd_b_" + Guid.NewGuid().ToString("N")[..8];
+    await FailFirstHandRefund(rig, p, card, fund, a);
+    rig.Gateway.RefundStatuses[a] = Refund(a, fund.Intent, card.Net);
+    (await Webhook(rig, RefundEvent("refund.settled", a, fund.Intent!, "SETTLED", card.Net))).IsSuccess().Should().BeTrue();
+    (await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", "finance confirmed the first hand refund"))).IsSuccess().Should().BeTrue();
+    var leg = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id); var slice = leg.Slices.Single();
+    var second = new WithdrawalRefundFragment
+    {
+      Id = Guid.NewGuid(), WithdrawalId = p.Id, PaymentId = slice.PaymentId!.Value, PaymentIntentId = slice.PaymentIntentId!, AirwallexRefundId = b,
+      RequestId = WithdrawalLegService.HandFragmentPrefix + card.Id.ToString("N") + "-1", Amount = card.Net, Status = RefundFragmentStatus.Failed, CreatedAt = DateTime.UtcNow, SettledAt = null, GatewayStatus = "FAILED",
+    };
+    await using (var db = pg.Context())
+      (await new WithdrawalRefundRepository(db, NullLogger<WithdrawalRefundRepository>.Instance).CreateMany([second])).IsSuccess().Should().BeTrue();
+    (await WatchList()).Should().Contain(p.Id, "a different Failed hand refund of a flagged part is still watched");
+    rig.Gateway.RefundStatuses[b] = Refund(b, fund.Intent, card.Net);
+
+    (await rig.WatchTick()).Should().BeTrue();
+    (await rig.WatchTick()).Should().BeTrue();
+
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).LateSettlementOpen.Should().BeTrue("the second payment re-opened the resolved incident");
+    (await WalletFrozen(rig)).Should().BeTrue();
+    (await Audit(p.Id, AdminAuditTypes.WithdrawalLegBothRefundsSettled)).Count(r => Details(r).GetValueOrDefault("secondHandRefundId") == b).Should().Be(1);
+  }
+
+  // B3': a retained refund recorded FAILED with no id and none listed is genuinely unknown: the response carries its key, only the owner resolves it
+  [LocalPostgresFact]
+  public async Task Rr7_B3_a_failed_retained_refund_without_id_and_not_listed_shows_its_key_and_only_the_owner_resolves_it()
+  {
+    var (rig, p, card, _, _, _) = await ReclaimedWithLiveRefund();
+    await ForgetLiveRefundId(p.Id, card.Id, old: true);
+    var fragment = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).Refund!;
+    await using (var db = pg.Context())
+      await db.WithdrawalRefunds.Where(r => r.Id == fragment.Id).ExecuteUpdateAsync(x => x.SetProperty(r => r.Status, (byte)RefundFragmentStatus.Failed));
+    rig.Gateway.ListRefundsAnswer = _ => Task.FromResult<Result<List<GatewayRefund>>>(new List<GatewayRefund>());
+
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).UnknownRefundRequestKey.Should().Be(fragment.RequestId);
+    Code(await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "admin-1", Checked, false, fragment.RequestId))).Should().Be("owner_only");
+    (await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", Checked, true, fragment.RequestId))).IsSuccess().Should().BeTrue();
+    Details((await Audit(p.Id, AdminAuditTypes.WithdrawalLegResolveLateSettlement)).Single())["ownerOverride"].Should().Be("no_refund_for_request_key");
+    (await WalletFrozen(rig)).Should().BeFalse();
+  }
+
+  // B1'': listing evidence for an UNBOUND original refund must carry a real id and be on this intent for exactly this amount, or it proves nothing
+  [LocalPostgresFact] public Task Rr7_B1b_a_listing_with_the_wrong_amount_cannot_authorise_a_receipt() => WrongListing("amount");
+  [LocalPostgresFact] public Task Rr7_B1b_a_listing_with_the_wrong_intent_cannot_authorise_a_receipt() => WrongListing("intent");
+  [LocalPostgresFact] public Task Rr7_B1b_a_listing_without_an_id_cannot_authorise_a_receipt() => WrongListing("id");
+  private async Task WrongListing(string wrong)
+  {
+    var (rig, p, card, _, fund) = await Mixed();
+    await rig.ApproveOk(p.Id);
+    await rig.FailCard(p.Id, card.LegNo);
+    var leg = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id); var original = LegGateway.RefundId(leg.GetRequestId());
+    rig.Gateway.RefundStatuses[original] = Refund(original, fund.Intent, card.Net, PayoutOutcome.Failed, "FAILED", null);
+    (await Start(rig, p.Id, card.Id)).IsSuccess().Should().BeTrue();
+    var books = await Ledger(rig.Wallet);
+    await using (var db = pg.Context())
+    {
+      await db.WithdrawalRefunds.Where(r => r.Id == leg.RefundFragmentId).ExecuteUpdateAsync(x => x.SetProperty(r => r.AirwallexRefundId, (string?)null));
+      await db.WithdrawalLegs.Where(l => l.Id == card.Id).ExecuteUpdateAsync(x => x.SetProperty(l => l.ConfirmationNumber, (string?)null));
+    }
+    var fragment = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).Refund!;
+    rig.Gateway.ListRefundsAnswer = _ => Task.FromResult<Result<List<GatewayRefund>>>(new List<GatewayRefund> { new GatewayRefund
+    {
+      Id = wrong == "id" ? "" : original, PaymentIntentId = wrong == "intent" ? "pi_other" : fragment.PaymentIntentId, Amount = wrong == "amount" ? fragment.Amount + 1 : fragment.Amount,
+      Outcome = PayoutOutcome.Failed, AcquirerReferenceNumber = null, CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow, RequestId = fragment.RequestId,
+    } });
+    rig.Gateway.RefundStatuses["rfd_hand_r7b"] = Refund("rfd_hand_r7b", fund.Intent, card.Net);
+
+    var response = await Submit(rig, p.Id, card.Id, Pay("card_manual_refund", refund: "rfd_hand_r7b"));
+
+    Code(response).Should().Be("leg_unverified");
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).HandHeld.Should().BeTrue();
     (await Ledger(rig.Wallet)).Should().Be(books);
   }
   // and a tick reads its fresh status by id, with NO webhook. Settled = incident re-opened + one audit; failed = recorded + the one new audit row.

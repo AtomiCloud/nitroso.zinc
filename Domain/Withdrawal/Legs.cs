@@ -85,7 +85,7 @@ public record WithdrawalLeg
   // is flagged late and the refund's existence is UNKNOWN. Null otherwise. The owner types this key to resolve past it.
   public string? UnknownRefundRequestKey =>
     Rail == WithdrawalLegRail.Card && LateSettledAt != null && Attempt > 0
-    && Refund is { Status: RefundFragmentStatus.Created } f && string.IsNullOrWhiteSpace(f.AirwallexRefundId)
+    && Refund is { Status: RefundFragmentStatus.Created or RefundFragmentStatus.Failed } f && string.IsNullOrWhiteSpace(f.AirwallexRefundId)
     && !f.RequestId.StartsWith(WithdrawalLegService.HandFragmentPrefix, StringComparison.Ordinal) ? f.RequestId : null;
   // held for a manual payment, by the older #13 claim or by a pay-by-hand hold: nothing else may move this leg
   public bool HeldForManual => ManualClaimed || HandHeld;

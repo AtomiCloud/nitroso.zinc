@@ -498,7 +498,7 @@ public partial class WithdrawalLegService
     var listed = await refundGateway.ListRefundsByPaymentIntent(fragment.PaymentIntentId);
     if (listed.IsFailure()) return refuse;
     var matches = listed.Get().Where(r => r.RequestId == fragment.RequestId).ToArray();
-    if (matches.Length > 1 || matches.Any(r => r.PaymentIntentId != fragment.PaymentIntentId
+    if (matches.Length > 1 || matches.Any(r => string.IsNullOrWhiteSpace(r.Id) || r.PaymentIntentId != fragment.PaymentIntentId
       || r.Amount != fragment.Amount || r.Outcome != PayoutOutcome.Failed)) return refuse;
     return new Unit();
   }

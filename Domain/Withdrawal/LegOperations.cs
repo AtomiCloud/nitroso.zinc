@@ -395,11 +395,13 @@ public partial class WithdrawalLegService
       return Problem("late_resolution_note_required", 400, "Resolving needs the admin and a short note (up to 500 characters).");
     var peek = await PeekPieces(id);
     if (peek.IsFailure()) return peek.FailureOrDefault();
-    // every refund tied to a card part must be final first (one fresh read of each open one, outside every lock)
+    // every refund tied to a card part must be final first (one fresh read of each retained one, outside every lock)
+    var freshReads = "";
     if (peek.Get().Principal.Legs.SingleOrDefault(l => l.Id == legId) is { LateSettlementOpen: true, Rail: WithdrawalLegRail.Card } cardPart)
     {
-      var pending = await SettleOpenRefunds(id, cardPart);
-      if (pending != null) return pending;
+      var (refusal, reads) = await SettleOpenRefunds(id, peek.Get().Wallet.UserId, cardPart);
+      if (refusal != null) return refusal;
+      freshReads = reads;
     }
     return await AfterCommit(await Locked<WithdrawalPrincipal>(id, peek.Get().Wallet.UserId, async w =>
     {
@@ -426,6 +428,7 @@ public partial class WithdrawalLegService
       // the audit row holds every refund of the part with its outcome (what finance reconciled against)
       var resolvedDetails = entry.Details.ToDictionary(x => x.Key, x => x.Value);
       resolvedDetails["lateRefundId"] = leg.Payout?.ConfirmationNumber;
+      if (freshReads.Length > 0) resolvedDetails["refundReads"] = freshReads;
       if (leg.Refund != null) { resolvedDetails["liveRefundId"] = leg.Refund.AirwallexRefundId; resolvedDetails["liveRefundOutcome"] = leg.Refund.Status.ToString(); }
       entry = entry with { Details = resolvedDetails };
       if (p.Complete == null) return await Audited(await SaveAndRollup(w, legs), entry);

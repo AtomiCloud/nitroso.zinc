@@ -270,8 +270,20 @@ Response (`AdminAuditPageRes`):
       one fresh Airwallex read of each open one first, recorded if final; its audit row holds the late refund id and the live refund id
       with its outcome. Legacy Mark paid and manual Claim refuse an open late settlement (`late_settlement_open`), in the pre-check and
       under the lock;
-    - the watch rotates inside a group that has more ids than places (a sliding window every 5 minutes, no schema change) and
-      drops a FAILED hand refund of a part that is already flagged;
+    - round 2: the resolve reads EVERY retained refund of the part fresh (the live refund and every hand refund, Created AND locally
+      Failed). A locally FAILED one that Airwallex now says SETTLED is recorded and audited once as both_refunds_settled, the incident stays
+      OPEN and the resolve is refused (`refund_outcome_changed`, no money moves). The resolve audit row lists each read (`refundReads`:
+      id and fresh outcome). A hand refund is written only if its row still holds the status that was read (a stale FAILED never overwrites a
+      SETTLED);
+    - a live refund with NO gateway id on a late-flagged part is looked up READ-ONLY by its exact request key on the payment intent (the
+      resolve and the reconcile of the flagged part): a unique match is bound and its final outcome recorded; none listed for a refund
+      older than 10 minutes proves nothing was created and marks it Failed so the resolve can finish; several, a mismatch or an unreadable list
+      leave it open. A refund is never created there;
+    - the watch rotates inside a group that has more ids than places, sized to that group's SHARE of the parked places and advanced once per
+      worker tick (the clock divided by the 6-hour interval, ids in their own stable order): every eligible id is reached within
+      ceil(count / share) ticks (80 ids: 4 ticks, 200: 8, with one group and a full recent list). Ids are read up to 5000 per group
+      (the oldest wait beyond that); hand-refund fragments are read up to 50000 before they are grouped and the already-flagged dropped.
+      No schema change (a persisted cursor was not needed).
     - reconcile STORES a FAILED on a parked held PayNow part (it was PAID, then FAILED), so the owner's locked resolve sees it even
       when no event reached zinc in the gap (parked parts are listed by the watch);
     - a held failed PayNow part is listed by the watch (14 days from the hold) and a submit reads the transfer first: PAID answers

@@ -1032,6 +1032,12 @@ public partial class WithdrawalLegService
     var fragmentR = await refunds.GetByRequestId(leg.GetRequestId());
     if (fragmentR.IsFailure()) return fragmentR.FailureOrDefault();
     var fragment = fragmentR.Get();
+    // a late-flagged part's retained live refund with NO gateway id has its id looked up by the exact request key (read only, never created)
+    if (leg.LateSettledAt != null && leg.Rail == WithdrawalLegRail.Card && fragment is { Status: RefundFragmentStatus.Created } lost && string.IsNullOrWhiteSpace(lost.AirwallexRefundId))
+    {
+      await RecoverLateLiveRefund(id, userId, leg, lost);
+      return await Current(id);
+    }
     var refundId = fragment?.AirwallexRefundId ?? leg.Refund?.AirwallexRefundId ?? leg.Payout?.ConfirmationNumber;
     // No refund id (the create response was lost): look the refund up by its exact request key.
     if (refundId == null) return processing ? await RecoverLostRefundId(id, userId, leg, fragment, countInconclusive) : await Current(id);

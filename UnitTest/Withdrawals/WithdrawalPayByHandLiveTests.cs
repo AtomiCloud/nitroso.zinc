@@ -1,3 +1,4 @@
+using App.Modules.Withdrawals;
 using System.Text.Json;
 using App.Modules.Admin.Data;
 using App.Modules.Payments.Airwallex;
@@ -2492,10 +2493,35 @@ public class WithdrawalPayByHandLiveTests(WalletPiecesLivePostgres postgres)
     var ids = Enumerable.Range(0, 10).Select(_ => Guid.NewGuid()).ToList();
     var seen = new HashSet<Guid>();
     var t0 = new DateTime(2026, 12, 23, 0, 0, 0, DateTimeKind.Utc);
-    for (var step = 0; step < 3; step++) foreach (var id in LateSettlementWatchRepository.Rotate(ids, 4, t0.AddMinutes(step * LateSettlementWatchRepository.RotationMinutes))) seen.Add(id);
-    seen.Should().BeEquivalentTo(ids, "ceil(10 / 4) = 3 steps reach all of them");
-    LateSettlementWatchRepository.Rotate(ids, 4, t0).Should().HaveCount(4).And.OnlyHaveUniqueItems();
-    LateSettlementWatchRepository.Rotate(ids.Take(3).ToList(), 4, t0).Should().Equal(ids.Take(3), "a group that fits is untouched");
+    // limit 16: a quarter = 4 places for the one group, so ceil(10 / 4) = 3 ticks reach all of them
+    for (var step = 0; step < 3; step++) foreach (var id in LateSettlementWatchRepository.Rotate(ids, 16, t0 + LateSettlementWatchWorker.BaseInterval * step)) seen.Add(id);
+    seen.Should().BeEquivalentTo(ids, "ceil(10 / 4) = 3 ticks reach all of them");
+    LateSettlementWatchRepository.Rotate(ids, 16, t0).Should().HaveCount(4).And.OnlyHaveUniqueItems();
+    LateSettlementWatchRepository.Rotate(ids.Take(3).ToList(), 16, t0).Should().BeEquivalentTo(ids.Take(3), "a group that fits is untouched");
+  }
+
+  // 6 (round 2): several groups share the parked places; each group's window is sized to ITS share, so every group is reached
+  [Theory]
+  [InlineData(80, 1)]
+  [InlineData(200, 1)]
+  [InlineData(80, 4)]
+  [InlineData(200, 4)]
+  public void F6_the_worker_pick_reaches_every_id_of_every_group_within_the_stated_bound(int perGroup, int groups)
+  {
+    var cap = LateSettlementWatchWorker.MaxPerRun;
+    var recent = Enumerable.Range(0, cap).Select(_ => Guid.NewGuid()).ToList();
+    var all = Enumerable.Range(0, groups).Select(_ => Enumerable.Range(0, perGroup).Select(_ => Guid.NewGuid()).ToList()).ToList();
+    var share = LateSettlementWatchRepository.Share(cap, groups, recent.Count);
+    var bound = (int)Math.Ceiling(perGroup / (double)share);
+    var reached = new HashSet<Guid>();
+    var start = new DateTime(2026, 12, 23, 0, 0, 0, DateTimeKind.Utc);
+    for (var i = 0; i < bound; i++)
+    {
+      var now = start + LateSettlementWatchWorker.BaseInterval * i;
+      var pages = all.Select(g => (IReadOnlyList<Guid>)LateSettlementWatchRepository.Rotate(g, cap, now, groups, recent.Count)).ToList();
+      reached.UnionWith(LateSettlementWatchRepository.Pick(recent, pages, cap));
+    }
+    all.SelectMany(g => g).Count(reached.Contains).Should().Be(perGroup * groups, $"every id of every group is looked at within {bound} ticks");
   }
 
   [LocalPostgresFact]
@@ -2510,4 +2536,165 @@ public class WithdrawalPayByHandLiveTests(WalletPiecesLivePostgres postgres)
 
     (await WatchList()).Should().NotContain(p.Id, "the incident is already raised: nothing left to find");
   }
+
+  // ================================================================ round 2 on #156 (jeannette's re-review + CodeRabbit 2, 3, 4)
+
+  // romel's / jeannette's proof, verbatim
+  [LocalPostgresFact]
+  public async Task Rr156_resolve_refreshes_the_retained_refund_with_a_recorded_final_failure()
+  {
+    var (rig, p, card, fund, _, live) = await ReclaimedWithLiveRefund();
+    rig.Gateway.RefundStatuses[live] = Refund(live, fund.Intent, card.Net, PayoutOutcome.Failed, "FAILED", null);
+    (await rig.Run(s => s.ObserveRefund(p.Id, card.LegNo, 1, live, PayoutOutcome.Failed, "FAILED"))).IsSuccess().Should().BeTrue();
+    rig.Gateway.RefundLookups.Clear();
+    (await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", "finance confirmed both outcomes"))).IsSuccess().Should().BeTrue();
+    rig.Gateway.RefundLookups.Count(x => x == live).Should().Be(1, "resolve must refresh the retained refund before recording the outcome");
+  }
+
+  [LocalPostgresFact]
+  public async Task R2_resolve_audit_row_lists_every_refund_read_with_its_fresh_outcome()
+  {
+    var (rig, p, card, fund, old, live) = await ReclaimedWithLiveRefund();
+    rig.Gateway.RefundStatuses[live] = Refund(live, fund.Intent, card.Net, PayoutOutcome.Failed, "FAILED", null);
+    (await rig.Run(s => s.ObserveRefund(p.Id, card.LegNo, 1, live, PayoutOutcome.Failed, "FAILED"))).IsSuccess().Should().BeTrue();
+
+    (await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", "finance confirmed both outcomes"))).IsSuccess().Should().BeTrue();
+
+    var d = Details((await Audit(p.Id, AdminAuditTypes.WithdrawalLegResolveLateSettlement)).Single());
+    d["lateRefundId"].Should().Be(old);
+    d["refundReads"].Should().Contain($"live:{live}:failed");
+  }
+
+  // CodeRabbit 2: a locally FAILED live refund that Airwallex now says SETTLED is both-settled: recorded + audited ONCE, the incident
+  // STAYS OPEN, no money moves, the resolve is refused with a clear code
+  [LocalPostgresFact]
+  public async Task R2_a_failed_live_refund_that_airwallex_now_settled_is_audited_once_and_keeps_the_incident_open()
+  {
+    var (rig, p, card, fund, _, live) = await ReclaimedWithLiveRefund();
+    rig.Gateway.RefundStatuses[live] = Refund(live, fund.Intent, card.Net, PayoutOutcome.Failed, "FAILED", null);
+    (await rig.Run(s => s.ObserveRefund(p.Id, card.LegNo, 1, live, PayoutOutcome.Failed, "FAILED"))).IsSuccess().Should().BeTrue();
+    var before = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id);
+
+    rig.Gateway.RefundStatuses[live] = Refund(live, fund.Intent, card.Net);
+    Code(await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", "finance confirmed both outcomes"))).Should().Be("refund_outcome_changed");
+
+    var leg = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id);
+    (leg.Refund!.Status, leg.LateSettlementOpen, leg.Status).Should().Be((RefundFragmentStatus.Settled, true, before.Status), "recorded, incident open, nothing moved");
+    (await Audit(p.Id, AdminAuditTypes.WithdrawalLegBothRefundsSettled)).Should().ContainSingle();
+    (await Audit(p.Id, AdminAuditTypes.WithdrawalLegResolveLateSettlement)).Should().BeEmpty();
+    // asking again does not audit it twice; the owner can now resolve with the audit in front of them
+    (await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", "finance confirmed both outcomes"))).IsSuccess().Should().BeTrue();
+    (await Audit(p.Id, AdminAuditTypes.WithdrawalLegBothRefundsSettled)).Should().ContainSingle();
+  }
+
+  // CodeRabbit 2/3 + jeannette: a retained refund with NO gateway id
+  private async Task ForgetLiveRefundId(Guid withdrawalId, Guid legId, bool old)
+  {
+    await using var db = pg.Context();
+    var leg = (await db.WithdrawalLegs.AsNoTracking().SingleAsync(l => l.Id == legId));
+    await db.WithdrawalRefunds.Where(r => r.Id == leg.RefundFragmentId)
+      .ExecuteUpdateAsync(x => x.SetProperty(r => r.AirwallexRefundId, (string?)null).SetProperty(r => r.CreatedAt, old ? DateTime.UtcNow.AddHours(-3) : DateTime.UtcNow));
+  }
+
+  private static void ListsAtAirwallex(Rig rig, WithdrawalRefundFragment fragment, string id, PayoutOutcome outcome)
+  {
+    rig.Gateway.ListRefundsAnswer = _ => Task.FromResult<Result<List<GatewayRefund>>>(new List<GatewayRefund> { new GatewayRefund
+    {
+      Id = id, PaymentIntentId = fragment.PaymentIntentId, Amount = fragment.Amount, Outcome = outcome, AcquirerReferenceNumber = null,
+      CreatedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow, RequestId = fragment.RequestId,
+    } });
+  }
+
+  [LocalPostgresFact]
+  public async Task R2_missing_id_the_refund_exists_at_airwallex_resolve_binds_it_and_records_its_outcome()
+  {
+    var (rig, p, card, fund, _, live) = await ReclaimedWithLiveRefund();
+    await ForgetLiveRefundId(p.Id, card.Id, old: true);
+    var fragment = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).Refund!;
+    ListsAtAirwallex(rig, fragment, live, PayoutOutcome.Settled);
+
+    (await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", "finance confirmed both outcomes"))).IsSuccess().Should().BeTrue();
+
+    var leg = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id);
+    (leg.Refund!.AirwallexRefundId, leg.Refund.Status).Should().Be((live, RefundFragmentStatus.Settled));
+    (await Audit(p.Id, AdminAuditTypes.WithdrawalLegBothRefundsSettled)).Should().ContainSingle();
+    rig.Gateway.RefundCalls.Where(c => c.RequestId == fragment.RequestId).Should().BeEmpty("a refund is never created here");
+  }
+
+  [LocalPostgresFact]
+  public async Task R2_missing_id_nothing_at_airwallex_is_proven_failed_so_resolve_can_finish()
+  {
+    var (rig, p, card, _, _, _) = await ReclaimedWithLiveRefund();
+    await ForgetLiveRefundId(p.Id, card.Id, old: true);
+    var fragment = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).Refund!;
+    rig.Gateway.ListRefundsAnswer = _ => Task.FromResult<Result<List<GatewayRefund>>>(new List<GatewayRefund>());
+    var calls = rig.Gateway.RefundCalls.Count;
+
+    (await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", "finance confirmed both outcomes"))).IsSuccess().Should().BeTrue();
+
+    var leg = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id);
+    (leg.Refund!.Status, leg.LateSettlementOpen).Should().Be((RefundFragmentStatus.Failed, false));
+    rig.Gateway.RefundCalls.Count.Should().Be(calls, "nothing is created");
+    (await Audit(p.Id, AdminAuditTypes.WithdrawalLegBothRefundsSettled)).Should().BeEmpty();
+  }
+
+  [LocalPostgresFact]
+  public async Task R2_missing_id_a_young_refund_or_an_unreadable_list_never_proves_anything()
+  {
+    var (rig, p, card, _, _, _) = await ReclaimedWithLiveRefund();
+    await ForgetLiveRefundId(p.Id, card.Id, old: false);
+    rig.Gateway.ListRefundsAnswer = _ => Task.FromResult<Result<List<GatewayRefund>>>(new List<GatewayRefund>());
+    Code(await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", "finance confirmed both outcomes"))).Should().Be("refund_outcome_pending", "too young to prove");
+
+    await ForgetLiveRefundId(p.Id, card.Id, old: true);
+    rig.Gateway.ListRefundsAnswer = _ => Task.FromResult<Result<List<GatewayRefund>>>(new HttpRequestException("gateway timeout"));
+    Code(await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", "finance confirmed both outcomes"))).Should().Be("refund_outcome_pending", "unreadable");
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).Refund!.Status.Should().Be(RefundFragmentStatus.Created);
+  }
+
+  [LocalPostgresFact]
+  public async Task R2_a_reconcile_of_a_flagged_part_binds_the_lost_live_refund_id()
+  {
+    var (rig, p, card, _, _, live) = await ReclaimedWithLiveRefund();
+    await ForgetLiveRefundId(p.Id, card.Id, old: true);
+    var fragment = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).Refund!;
+    ListsAtAirwallex(rig, fragment, live, PayoutOutcome.InFlight);
+
+    (await rig.Run(s => s.Reconcile(p.Id))).IsSuccess().Should().BeTrue();
+
+    var leg = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id);
+    (leg.Refund!.AirwallexRefundId, leg.Refund.Status).Should().Be((live, RefundFragmentStatus.Created));
+  }
+
+  // CodeRabbit 4: a hand refund's stale FAILED read never overwrites a SETTLED recorded in between
+  [LocalPostgresFact]
+  public async Task R2_a_stale_failed_read_never_overwrites_a_settled_hand_refund_recorded_meanwhile()
+  {
+    var (rig, p, card, fund, _, live) = await ReclaimedWithLiveRefund();
+    rig.Gateway.RefundStatuses[live] = Refund(live, fund.Intent, card.Net, PayoutOutcome.Failed, "FAILED", null);
+    (await rig.Run(s => s.ObserveRefund(p.Id, card.LegNo, 1, live, PayoutOutcome.Failed, "FAILED"))).IsSuccess().Should().BeTrue();
+    var leg = (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id);
+    const string second = "rfd_hand_second";
+    var fragment = new WithdrawalRefundFragment
+    {
+      Id = Guid.NewGuid(), WithdrawalId = p.Id, PaymentId = leg.Slices.Single().PaymentId!.Value, PaymentIntentId = leg.Slices.Single().PaymentIntentId!,
+      AirwallexRefundId = second, RequestId = "hand-" + leg.Id.ToString("N") + "-2", Amount = leg.Net, Status = RefundFragmentStatus.Created,
+      CreatedAt = DateTime.UtcNow, SettledAt = null, GatewayStatus = "ACCEPTED",
+    };
+    await using (var db = pg.Context())
+      (await new WithdrawalRefundRepository(db, NullLogger<WithdrawalRefundRepository>.Instance).CreateMany([fragment])).IsSuccess().Should().BeTrue();
+    rig.Gateway.RefundStatuses[second] = Refund(second, fund.Intent, card.Net, PayoutOutcome.Failed, "FAILED", null);
+    // the gap: a concurrent reconcile records SETTLED right after the owner's read said FAILED
+    rig.Gateway.AfterRefundLookup = async _ =>
+    {
+      await using var db = pg.Context();
+      await db.WithdrawalRefunds.Where(r => r.Id == fragment.Id).ExecuteUpdateAsync(x => x.SetProperty(r => r.Status, (byte)RefundFragmentStatus.Settled));
+    };
+
+    await rig.Run(s => s.ResolveLateSettlement(p.Id, card.Id, "owner-1", "finance confirmed both outcomes"));
+
+    await using var check = pg.Context();
+    (await check.WithdrawalRefunds.AsNoTracking().SingleAsync(r => r.Id == fragment.Id)).Status.Should().Be((byte)RefundFragmentStatus.Settled, "the stale FAILED never overwrites it");
+  }
+
 }

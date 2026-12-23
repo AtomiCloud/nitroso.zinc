@@ -1,3 +1,10 @@
+## [1.112.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.112.0...v1.112.1) (2026-12-23)
+
+
+### 🐛 Bug Fixes 🐛
+
+* **withdrawals:** never return a part with an open late settlement ([5495151](https://github.com/AtomiCloud/nitroso.zinc/commit/5495151be0fbc48c34abfe863529c7a2455ee5e3))
+
 ## [1.112.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.111.0...v1.112.0) (2026-12-23)
 
 

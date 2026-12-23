@@ -327,8 +327,8 @@ public static class WithdrawalReceiptBuilder
     // the reconciliation attached; when neither exists every fragment counts
     var prefix = FormattableString.Invariant($"{p.Id}-{p.Payout?.Attempt ?? 0}-");
     var current = w.Refunds.Where(r => r.RequestId.StartsWith(prefix, StringComparison.Ordinal) || IsRecon(r)).ToList();
-    if (current.Count == 0) current = w.Refunds.ToList();
-    current = current.OrderBy(r => r.RequestId, StringComparer.Ordinal).ToList();
+    if (current.Count == 0) current = [.. w.Refunds];
+    current = [.. current.OrderBy(r => r.RequestId, StringComparer.Ordinal)];
 
     if (p.Status.Status == WithdrawStatus.Completed)
     {

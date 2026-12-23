@@ -21,7 +21,7 @@ public static class RoleTestKit
   }
 
   public static string[] Roles(ClaimsPrincipal p, string issuer = Issuer) =>
-    p.FindAll(c => c.Type == ClaimTypes.Role && c.Issuer == issuer).Select(c => c.Value).Order().ToArray();
+    [.. p.FindAll(c => c.Type == ClaimTypes.Role && c.Issuer == issuer).Select(c => c.Value).Order()];
 }
 
 public sealed class FakeClock(DateTimeOffset start) : TimeProvider

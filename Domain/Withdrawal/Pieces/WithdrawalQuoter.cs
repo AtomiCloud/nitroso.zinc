@@ -61,11 +61,10 @@ public static class WithdrawalQuoter
     PieceSettings settings,
     DateTime now
   ) =>
-    inputs
+    [.. inputs
       .Select(i => Piece(i, settings, now))
       .OrderBy(p => p.CreatedAt)
-      .ThenBy(p => p.LotId)
-      .ToImmutableArray();
+      .ThenBy(p => p.LotId)];
 
   // Why a Card piece is wholly off the card rail (null = the card rail is open
   // for it). The one place the precedence lives; the service uses it too, so a

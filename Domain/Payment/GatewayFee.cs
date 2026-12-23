@@ -307,7 +307,7 @@ public class GatewayFeeSyncService(
     return new GatewayFeeSyncResult
     {
       Synced = synced,
-      Missing = missing.ToArray(),
+      Missing = [.. missing],
       HasMore = hasMore,
       RateLimited = rateLimited,
     };

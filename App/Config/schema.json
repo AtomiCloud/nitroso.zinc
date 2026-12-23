@@ -1589,6 +1589,16 @@
             "Timeout": {
               "type": "integer",
               "format": "int32"
+            },
+            "RestrictRecipients": {
+              "type": "boolean",
+              "default": false,
+              "description": "Suppress mail unless every recipient is allowed. An empty allow-list suppresses all mail."
+            },
+            "AllowedRecipients": {
+              "type": "string",
+              "default": "",
+              "description": "Comma, semicolon or whitespace separated exact addresses or @domain entries, case-insensitive. Domain entries do not allow subdomains."
             }
           }
         }

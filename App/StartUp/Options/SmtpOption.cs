@@ -29,4 +29,9 @@ public class SmtpOption
   public bool UseDefaultCredentials { get; set; } = false;
 
   public int Timeout { get; set; } = 30000;
+
+  public bool RestrictRecipients { get; set; } = false;
+
+  // Comma, semicolon or whitespace separated exact addresses or @domain entries (no subdomains).
+  public string AllowedRecipients { get; set; } = "";
 }

@@ -1,3 +1,17 @@
+## [1.112.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.111.0...v1.112.0) (2026-12-23)
+
+
+### ✨ Features ✨
+
+* **withdrawals:** owner resolve of a paid-after-failure part, re-find ([1e82131](https://github.com/AtomiCloud/nitroso.zinc/commit/1e821316ca354063608f889ae7fe09169fe20505)), closes [#4](https://github.com/AtomiCloud/nitroso.zinc/issues/4)
+
+
+### 🐛 Bug Fixes 🐛
+
+* **withdrawals:** fair watch, live refund kept, FAILED stored on parked ([a1fa9dc](https://github.com/AtomiCloud/nitroso.zinc/commit/a1fa9dc9a4eb9c2a2ca6273862839c92fea6cc86))
+* **withdrawals:** find held and hand-paid PayNow late payments, resolve ([9ee96a0](https://github.com/AtomiCloud/nitroso.zinc/commit/9ee96a04257d967b764d080274484a58654fb5b7))
+* **withdrawals:** old FAILED, parked release, retried PAID event ([4b41d54](https://github.com/AtomiCloud/nitroso.zinc/commit/4b41d54aaca146e459f7941483d1ea329f1a5f46))
+
 ## [1.111.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.110.1...v1.111.0) (2026-12-23)
 
 

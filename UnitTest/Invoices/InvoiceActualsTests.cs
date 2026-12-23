@@ -248,13 +248,15 @@ public class InvoiceActualsTests
   }
 
   [Fact]
-  public void A_missing_or_repeated_route_is_refused()
+  public void A_missing_repeated_or_unknown_route_is_refused()
   {
     var a = Build(Dec);
     var m = Input();
     InvoiceActualsCalculator.Mismatch(m, a).Should().BeNull();
     InvoiceActualsCalculator.Mismatch(m with { Routes = m.Routes[..1] }, a).Should().Contain("wjb");
     InvoiceActualsCalculator.Mismatch(m with { Routes = [m.Routes[0], m.Routes[1], m.Routes[1]] }, a).Should().Contain("once");
+    InvoiceActualsCalculator.Mismatch(m with { Routes = [.. m.Routes, m.Routes[0] with { Key = "extra" }] }, a)
+      .Should().Contain("extra", "its terminated figures would be the caller's own");
   }
 
   // ---- the document ----

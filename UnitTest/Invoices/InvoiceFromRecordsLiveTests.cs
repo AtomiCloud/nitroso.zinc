@@ -430,6 +430,69 @@ public class InvoiceFromRecordsLiveTests(WalletPiecesLivePostgres pg) : IClassFi
     jan.Routes.Single(r => r.Key == "wjb").Kept.Should().Be(5m);
   }
 
+  // Runs `then` once, right after the first command whose SQL contains `marker`.
+  private sealed class After(string marker, Action then) : ILoggerFactory, ILogger
+  {
+    private bool done;
+    public void AddProvider(ILoggerProvider provider) { }
+    public ILogger CreateLogger(string categoryName) => this;
+    public void Dispose() { }
+    public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+    public bool IsEnabled(LogLevel logLevel) => true;
+    public void Log<TState>(LogLevel level, EventId id, TState state, Exception? e, Func<TState, Exception?, string> format)
+    {
+      if (this.done || id.Id != Microsoft.EntityFrameworkCore.Diagnostics.RelationalEventId.CommandExecuted.Id
+        || !format(state, e).Contains(marker))
+        return;
+      this.done = true;
+      then();
+    }
+  }
+
+  // A ticket terminated between the read of the terminated tickets and the read of the month's totals.
+  [LocalPostgresFact]
+  public async Task A_ticket_terminated_while_the_invoice_is_being_read_is_still_counted()
+  {
+    await this.Seed();
+    var fired = false;
+    await using var db = pg.Context(new After("nearby", () =>
+    {
+      using var other = pg.Context();
+      other.Database.ExecuteSqlRaw(
+        """
+        UPDATE "Bookings" SET "Status" = 5, "CompletedAt" = '2027-01-03T04:00:00Z'
+        WHERE "Id" = (SELECT "Id" FROM "Bookings" WHERE "Status" = 2 AND "Direction" = 2 AND "CompletedAt" >= '2026-12-01' LIMIT 1)
+        """).Should().Be(1);
+      fired = true;
+    }));
+    var row = (await Inputs(db).Gather(new InvoiceInputQuery { Month = Dec })).Get();
+    fired.Should().BeTrue();
+    row.Routes.Single(r => r.Key == "wjb").Tickets.Should().Be(10);
+  }
+
+  // Without a real rate for the month that booked the ticket there is no right amount to take back.
+  [LocalPostgresFact]
+  public async Task An_earlier_month_without_a_real_rate_is_refused()
+  {
+    await Refused(
+      """DELETE FROM "KtmbTopups" WHERE "PostedAt" < '2026-11-30T16:00:00Z'""", "*top-up*11-2026*");
+    // one of November's Woodlands to JB tickets unpriced: under the 99% a measured fare needs
+    await Refused(
+      """
+      UPDATE "Bookings" SET "KtmbAmount" = NULL, "KtmbCurrency" = NULL WHERE "Id" = (SELECT "Id" FROM "Bookings"
+        WHERE "Status" = 2 AND "Direction" = 2 AND "CompletedAt" < '2026-11-30T16:00:00Z' LIMIT 1)
+      """, "*fare*wjb*11-2026*");
+
+    async Task Refused(string spoil, string message)
+    {
+      await this.Seed();
+      await using (var db = pg.Context())
+        (await db.Database.ExecuteSqlRawAsync(spoil)).Should().Be(1);
+      var act = () => this.Actuals(Dec);
+      await act.Should().ThrowAsync<InvalidOperationException>().WithMessage(message);
+    }
+  }
+
   // ---- the P&L page ----
 
   // The invoice and the P&L page read the same rows, so every line they share must be the same number, to

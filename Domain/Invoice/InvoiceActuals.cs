@@ -394,16 +394,19 @@ public static class InvoiceActualsCalculator
     : null;
 
   // Why the recorded figures cannot be placed on this input, or null. A route the caller left out (or
-  // sent twice) would drop (or double) real money without a trace.
+  // sent twice) would drop (or double) real money without a trace, and one zinc has no records for would
+  // carry the caller's own terminated figures into the profit.
   public static string? Mismatch(InvoiceMonthInput input, InvoiceActuals actuals)
   {
     var keys = input.Routes.Select(r => r.Key).ToArray();
     if (keys.Distinct().Count() != keys.Length)
       return "Each route may be sent only once";
-    var missing = actuals.Routes.Select(r => r.Key).Except(keys).ToArray();
-    return missing.Length == 0
-      ? null
-      : $"The month needs every route; missing: {string.Join(", ", missing)}";
+    var known = actuals.Routes.Select(r => r.Key).ToArray();
+    var missing = known.Except(keys).ToArray();
+    if (missing.Length > 0)
+      return $"The month needs every route; missing: {string.Join(", ", missing)}";
+    var unknown = keys.Except(known).ToArray();
+    return unknown.Length == 0 ? null : $"Unknown route: {string.Join(", ", unknown)}";
   }
 
   // Put the recorded figures in place of whatever the caller sent for the lines they own. The caller's

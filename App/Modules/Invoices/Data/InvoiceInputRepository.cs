@@ -1,3 +1,4 @@
+using System.Data;
 using App.Modules.Bookings.Data;
 using App.StartUp.Database;
 using App.Utility;
@@ -191,6 +192,10 @@ public class InvoiceInputRepository(MainDbContext db, ILogger<InvoiceInputReposi
 
   private async Task<(InvoiceInputRow Row, InvoiceActuals Actuals)> WithActuals(DateOnly month)
   {
+    // One snapshot for every read. A ticket terminated between the two would otherwise be in neither: not
+    // terminated yet for the first, no longer completed for the second. Read-only, so nothing to commit.
+    await using var snapshot = await db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead);
+
     var tickets = await this.TerminatedTickets(month);
     var row = await this.Row(month, InvoiceActualsCalculator.StillCounted(tickets, month));
 
@@ -201,7 +206,14 @@ public class InvoiceInputRepository(MainDbContext db, ILogger<InvoiceInputReposi
     foreach (var m in earlier)
       rates[m] = await this.Rates(m);
 
-    return (row, InvoiceActualsCalculator.Build(month, tickets, Fares(row), rates));
+    // A ticket with no recorded fare takes the month's own. While the month is open that is the average so
+    // far; the document marks it as an estimate either way. A route with neither is left out, so pricing a
+    // ticket on it fails loudly instead of costing nothing.
+    var fares = row
+      .Routes.Where(r => (r.KtmbFare ?? r.MeasuredFare) is not null)
+      .ToDictionary(r => r.Key, r => (r.KtmbFare ?? r.MeasuredFare)!.Value);
+
+    return (row, InvoiceActualsCalculator.Build(month, tickets, fares, rates));
   }
 
   // What `month` priced its tickets at. An issued invoice says so itself; without one the rates are
@@ -222,10 +234,24 @@ public class InvoiceInputRepository(MainDbContext db, ILogger<InvoiceInputReposi
       };
     }
 
+    // a later month is asking, so this one is over
     var row = await this.Row(
       month,
-      InvoiceActualsCalculator.StillCounted(await this.TerminatedTickets(month), month)
+      InvoiceActualsCalculator.StillCounted(await this.TerminatedTickets(month), month),
+      InvoiceCutOver.EndUtc(month)
     );
+
+    // Taking a profit back at a rate of zero, or at a fare averaged over a few tickets, would take back the
+    // wrong amount. Only what that month's invoice could itself have used will do.
+    if (row.Topups.Myr <= 0 || row.Topups.Sgd <= 0)
+      throw new InvalidOperationException(
+        $"No KTMB top-up is recorded for {month:MM-yyyy}, so its tickets cannot be taken back"
+      );
+    if (row.Routes.FirstOrDefault(r => r.Tickets > 0 && r.KtmbFare is null) is { } unpriced)
+      throw new InvalidOperationException(
+        $"No KTMB fare is known for route '{unpriced.Key}' in {month:MM-yyyy}, so its tickets cannot be taken back"
+      );
+
     return new InvoiceMonthRates
     {
       FxRate = InvoiceCalculator.FxRate(row.Topups.Myr, row.Topups.Sgd),
@@ -233,14 +259,9 @@ public class InvoiceInputRepository(MainDbContext db, ILogger<InvoiceInputReposi
         InvoiceRounding.R(row.Fees.Gateway + row.Fees.PaymentMethod),
         row.GrossDeposits
       ),
-      FareRm = Fares(row),
+      FareRm = row.Routes.Where(r => r.KtmbFare is not null).ToDictionary(r => r.Key, r => r.KtmbFare!.Value),
     };
   }
-
-  // A route with no fare is left out, so pricing a ticket on it fails loudly instead of costing nothing.
-  private static Dictionary<string, decimal> Fares(InvoiceInputRow row) =>
-    row.Routes.Where(r => (r.KtmbFare ?? r.MeasuredFare) is not null)
-      .ToDictionary(r => r.Key, r => (r.KtmbFare ?? r.MeasuredFare)!.Value);
 
   // Every ticket Terminated today that was terminated in the month or completed in it.
   //
@@ -325,7 +346,8 @@ public class InvoiceInputRepository(MainDbContext db, ILogger<InvoiceInputReposi
   // completed; empty for a settled month, which then reads exactly as it always has.
   private async Task<InvoiceInputRow> Row(
     DateOnly month,
-    IEnumerable<InvoiceTerminatedTicket> stillCounted
+    IEnumerable<InvoiceTerminatedTicket> stillCounted,
+    DateTime? now = null
   )
   {
     var sgt = TimeZoneInfo.FindSystemTimeZoneById("Asia/Singapore");
@@ -575,7 +597,7 @@ public class InvoiceInputRepository(MainDbContext db, ILogger<InvoiceInputReposi
       sums.Concat(stillCounted.Select(InvoiceActualsCalculator.AsCompleted)),
       month,
       ktmbCosts,
-      DateTime.UtcNow
+      now ?? DateTime.UtcNow
     );
   }
 }

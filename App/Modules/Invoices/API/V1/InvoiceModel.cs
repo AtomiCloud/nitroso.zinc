@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace App.Modules.Invoices.API.V1;
 
 // which SGT month to gather, as "MM-yyyy" (the wire date convention used by
@@ -48,7 +50,53 @@ public record InvoiceInputRowRes(
   decimal RefundFeesExcluded,
   IEnumerable<InvoiceInputRouteRes> Routes,
   InvoiceInputWithdrawalsRes Withdrawals,
-  InvoiceInputTopupsRes Topups
+  InvoiceInputTopupsRes Topups,
+  // December 2026 on. Absent, not null, for an earlier month.
+  [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  InvoiceActualsRes? Actuals = null
+);
+
+// What zinc has on record for the month's terminated tickets. Informative:
+// a preview or a draft reads these itself, so sending them back does nothing.
+public record InvoiceActualsRes(
+  IEnumerable<InvoiceActualRouteRes> Routes,
+  // tickets an earlier month's invoice counted at full profit
+  IEnumerable<InvoiceTakeBackRes> TakeBacks,
+  // terminated tickets whose completion month is unknown; never taken back
+  int UnknownCompletions
+);
+
+public record InvoiceActualRouteRes(
+  string Key,
+  int Count,
+  decimal Paid,
+  decimal Refunded,
+  decimal Kept,
+  // refund to the rider not on record: estimated at half the price
+  int EstimatedRefunds,
+  decimal FareRm,
+  decimal FareSgd,
+  decimal KtmbRefundRm,
+  decimal KtmbRefundSgd,
+  // KTMB refund not on record: estimated at half the fare
+  int EstimatedKtmbRefunds,
+  // fare not on record: the month's own fare used
+  int AssumedFares,
+  int BoostCount,
+  decimal BoostFees
+);
+
+public record InvoiceTakeBackRes(
+  // MM-yyyy
+  string Month,
+  string Key,
+  int Tickets,
+  decimal Revenue,
+  int BoostCount,
+  decimal BoostFees,
+  decimal FareRm,
+  decimal FxRate,
+  decimal FeeRatePct
 );
 
 // ---- settings ----
@@ -133,6 +181,8 @@ public record PreviewTopupReq(string Date, decimal Rm, decimal Sgd);
 
 public record PreviewFeesReq(decimal Gateway, decimal PaymentMethod);
 
+// From December 2026 these three, and Priority.KeptOnCancelled(Count), are
+// ignored on a request: zinc puts its own records in their place.
 public record PreviewTerminatedReq(int Count, decimal KeptRevenue, decimal HalfFareSgd);
 
 public record PreviewRouteReq(
@@ -341,7 +391,28 @@ public record InvoiceComputedRes(
   InvoiceAdjustmentsRes Adjustments,
   InvoiceAncillaryRes Ancillary,
   InvoiceRecoveryRes Recovery,
-  InvoiceResultRes Result
+  InvoiceResultRes Result,
+  // December 2026 on: profit an earlier invoice booked on tickets terminated
+  // since. Already subtracted from Result. Absent for an earlier month.
+  [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  InvoiceTakenBackRes? TakenBack = null
+);
+
+public record InvoiceTakenBackRes(
+  int Tickets,
+  decimal Total,
+  IEnumerable<InvoiceTakenBackLineRes> Lines
+);
+
+public record InvoiceTakenBackLineRes(
+  // MM-yyyy, the month that counted them
+  string Month,
+  string Key,
+  int Tickets,
+  decimal Income,
+  decimal TicketFaresSgd,
+  decimal ProcessingFee,
+  decimal Profit
 );
 
 // ---- stored invoices ----

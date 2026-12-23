@@ -1,0 +1,305 @@
+using App.Modules.Invoices.API.V1;
+using Domain.Invoice;
+
+namespace UnitTest.Invoices;
+
+// The December 2026 rules on made-up tickets: what is kept, what KTMB really gave back, and which
+// tickets are taken back out of an earlier month.
+public class InvoiceActualsTests
+{
+  private static readonly DateOnly Nov = new(2026, 11, 1);
+  private static readonly DateOnly Dec = new(2026, 12, 1);
+  private static readonly DateOnly Jan = new(2027, 1, 1);
+
+  private static readonly Dictionary<string, decimal> Fares = new() { ["jbw"] = 5m, ["wjb"] = 16m };
+
+  private static readonly Dictionary<DateOnly, InvoiceMonthRates> Rates = new[]
+    {
+      new DateOnly(2026, 9, 1), new DateOnly(2026, 10, 1), Nov, Dec,
+    }
+    .ToDictionary(m => m, _ => new InvoiceMonthRates { FxRate = 0.32m, FeeRatePct = 4m, FareRm = Fares });
+
+  // SGT wall clock
+  private static DateTime Sgt(int y, int mo, int d, int h = 12, int mi = 0) =>
+    new DateTimeOffset(y, mo, d, h, mi, 0, TimeSpan.FromHours(8)).UtcDateTime;
+
+  private static InvoiceTerminatedTicket Ticket(DateTime? completed, DateTime terminated) => new()
+  {
+    Direction = InvoiceDirection.WoodlandsToJb,
+    CompletedAt = completed,
+    TerminatedAt = terminated,
+    Paid = 14m,
+    Refunded = 9m,
+    Fare = 16m,
+    FareCurrency = "MYR",
+    KtmbRefund = 10m,
+    KtmbRefundCurrency = "MYR",
+  };
+
+  private static InvoiceActuals Build(DateOnly month, params InvoiceTerminatedTicket[] tickets) =>
+    InvoiceActualsCalculator.Build(month, tickets, Fares, Rates);
+
+  private static InvoiceActualRoute Wjb(InvoiceActuals a) => a.Routes.Single(r => r.Key == "wjb");
+
+  // ---- the cut-over ----
+
+  [Theory]
+  [InlineData(2026, 7, false)]
+  [InlineData(2026, 11, false)]
+  [InlineData(2026, 12, true)]
+  [InlineData(2027, 1, true)]
+  public void The_rules_start_with_december_2026(int year, int month, bool expected)
+  {
+    InvoiceCutOver.UsesActuals(new DateOnly(year, month, 28)).Should().Be(expected);
+  }
+
+  [Fact]
+  public void Months_are_singapore_months()
+  {
+    InvoiceCutOver.MonthOf(new DateTime(2026, 11, 30, 15, 59, 59, DateTimeKind.Utc)).Should().Be(Nov);
+    InvoiceCutOver.MonthOf(new DateTime(2026, 11, 30, 16, 0, 0, DateTimeKind.Utc)).Should().Be(Dec);
+    InvoiceCutOver.EndUtc(Dec).Should().Be(new DateTime(2026, 12, 31, 16, 0, 0, DateTimeKind.Utc));
+  }
+
+  // ---- kept, KTMB, boosts ----
+
+  [Fact]
+  public void Kept_is_what_was_not_refunded_and_the_loss_is_what_ktmb_did_not_give_back()
+  {
+    var r = Wjb(Build(Dec, Ticket(Sgt(2026, 12, 3), Sgt(2026, 12, 9))));
+    (r.Count, r.Paid, r.Refunded, r.Kept).Should().Be((1, 14m, 9m, 5m), "half would be 7");
+    (r.FareRm, r.KtmbRefundRm, r.EstimatedKtmbRefunds, r.EstimatedRefunds, r.AssumedFares).Should().Be((16m, 10m, 0, 0, 0));
+  }
+
+  [Fact]
+  public void A_figure_that_was_never_recorded_is_estimated_and_counted()
+  {
+    var t = Ticket(Sgt(2026, 12, 3), Sgt(2026, 12, 9));
+    var r = Wjb(Build(Dec,
+      t with { KtmbRefund = null, KtmbRefundCurrency = null },
+      t with { Fare = null, FareCurrency = null },
+      t with { Refunded = null },
+      t with { KtmbRefund = 3m, KtmbRefundCurrency = "USD" }));
+    (r.FareRm, r.KtmbRefundRm).Should().Be((64m, 8m + 10m + 10m + 8m));
+    (r.EstimatedKtmbRefunds, r.AssumedFares, r.EstimatedRefunds).Should().Be((2, 1, 1));
+    r.Kept.Should().Be(5m + 5m + 7m + 5m);
+  }
+
+  [Fact]
+  public void Ringgit_and_singapore_dollars_are_never_added_together()
+  {
+    var t = Ticket(Sgt(2026, 12, 3), Sgt(2026, 12, 9));
+    var actuals = Build(Dec, t,
+      t with { Fare = 5m, FareCurrency = "SGD", KtmbRefund = 3m, KtmbRefundCurrency = "SGD" },
+      // no refund recorded: half the fare, in the fare's own currency
+      t with { Fare = 5m, FareCurrency = "SGD", KtmbRefund = null });
+    var r = Wjb(actuals);
+    (r.FareRm, r.FareSgd, r.KtmbRefundRm, r.KtmbRefundSgd).Should().Be((16m, 10m, 10m, 5.5m));
+
+    var m = InvoiceActualsCalculator.Apply(Input(), actuals);
+    m.Routes.Single(x => x.Key == "wjb").Terminated.HalfFareSgd.Should().Be(6m * 0.31m + 4.5m);
+  }
+
+  [Fact]
+  public void A_ticket_with_no_fare_in_a_month_with_no_fare_is_refused_not_priced_at_zero()
+  {
+    var act = () => InvoiceActualsCalculator.Build(
+      Dec, [Ticket(Sgt(2026, 12, 3), Sgt(2026, 12, 9)) with { Fare = null }], new Dictionary<string, decimal>(), Rates);
+    act.Should().Throw<InvalidOperationException>().WithMessage("*wjb*");
+  }
+
+  [Fact]
+  public void Only_a_paid_boost_is_kept()
+  {
+    var t = Ticket(Sgt(2026, 12, 3), Sgt(2026, 12, 9));
+    var r = Wjb(Build(Dec, t, t with { Boosted = true }, t with { Boosted = true, BoostFee = 10m }));
+    (r.BoostCount, r.BoostFees).Should().Be((1, 10m));
+  }
+
+  // ---- never counted twice ----
+
+  [Fact]
+  public void A_ticket_completed_and_terminated_in_the_same_month_is_not_taken_back()
+  {
+    var a = Build(Dec, Ticket(Sgt(2026, 12, 1, 0), Sgt(2026, 12, 31, 23, 59)));
+    a.TakeBacks.Should().BeEmpty();
+    Wjb(a).Count.Should().Be(1);
+  }
+
+  // November's figures were taken on 4 Dec, 08:00 SGT. A November ticket terminated before that was
+  // already gone from November's invoice; one terminated from then on was paid for in it.
+  [Fact]
+  public void A_november_ticket_is_taken_back_only_when_it_ended_after_novembers_figures_were_taken()
+  {
+    var cut = InvoiceCutOver.NovemberTakenAtUtc;
+    cut.Should().Be(Sgt(2026, 12, 4, 8));
+
+    Build(Dec, Ticket(Sgt(2026, 11, 20), cut.AddTicks(-1))).TakeBacks.Should().BeEmpty();
+    var t = Build(Dec, Ticket(Sgt(2026, 11, 20), cut)).TakeBacks.Should().ContainSingle().Subject;
+    (t.Month, t.Key, t.Tickets, t.Revenue).Should().Be((Nov, "wjb", 1, 14m));
+  }
+
+  [Fact]
+  public void An_older_ticket_ended_in_december_is_taken_back_from_its_own_month()
+  {
+    var a = Build(Dec, Ticket(Sgt(2026, 10, 20), Sgt(2026, 12, 1, 0)), Ticket(Sgt(2026, 9, 20), Sgt(2026, 12, 1, 1)));
+    a.TakeBacks.Select(t => (t.Month, t.Tickets))
+      .Should().Equal((new DateOnly(2026, 9, 1), 1), (new DateOnly(2026, 10, 1), 1));
+  }
+
+  [Fact]
+  public void From_december_a_month_counts_a_ticket_as_it_stood_when_the_month_ended()
+  {
+    var lastSecond = Ticket(Sgt(2026, 12, 20), InvoiceCutOver.EndUtc(Dec).AddTicks(-1));
+    var newYear = Ticket(Sgt(2026, 12, 20), InvoiceCutOver.EndUtc(Dec));
+
+    InvoiceActualsCalculator.StillCounted([lastSecond, newYear], Dec).Should().Equal(newYear);
+    Wjb(Build(Dec, lastSecond, newYear)).Count.Should().Be(1);
+
+    // and January gives back exactly the one December kept
+    var jan = Build(Jan, lastSecond, newYear);
+    jan.TakeBacks.Should().ContainSingle().Which.Should().Match<InvoiceTakeBack>(t => t.Month == Dec && t.Tickets == 1);
+    Wjb(jan).Count.Should().Be(1);
+  }
+
+  [Fact]
+  public void A_ticket_with_no_completion_record_is_counted_and_not_taken_back()
+  {
+    var a = Build(Dec, Ticket(null, Sgt(2026, 12, 9)));
+    (a.UnknownCompletions, a.TakeBacks.Length, Wjb(a).Count).Should().Be((1, 0, 1));
+  }
+
+  // The whole life of one ticket over two invoices earns exactly what the termination left.
+  [Fact]
+  public void Across_the_two_months_a_terminated_ticket_earns_only_what_it_left()
+  {
+    var t = Ticket(Sgt(2026, 12, 20), Sgt(2027, 1, 5)) with { Boosted = true, BoostFee = 10m };
+    var none = new InvoicePriorityRouteInput { Paid = 0, Fee = 0m, Free = 0 };
+    var empty = Input();
+    empty = empty with
+    {
+      Priority = empty.Priority with
+      {
+        PerRoute = new Dictionary<string, InvoicePriorityRouteInput> { ["jbw"] = none, ["wjb"] = none },
+      },
+    };
+    var withTicket = empty with
+    {
+      Routes = empty.Routes.Select(r => r.Key != "wjb" ? r : r with { Tickets = r.Tickets + 1, Revenue = r.Revenue + 14m }).ToArray(),
+      Priority = empty.Priority with
+      {
+        PerRoute = new Dictionary<string, InvoicePriorityRouteInput> { ["jbw"] = none, ["wjb"] = none with { Paid = 1, Fee = 10m } },
+      },
+    };
+    decimal Net(InvoiceMonthInput m, InvoiceActuals a) =>
+      InvoiceCalculator.Compute(InvoiceActualsCalculator.Apply(m, a)).Result.NetProfit;
+    var decRates = new Dictionary<DateOnly, InvoiceMonthRates>
+    {
+      [Dec] = new() { FxRate = 0.31m, FeeRatePct = 3m, FareRm = Fares },
+    };
+    InvoiceActuals For(DateOnly m, params InvoiceTerminatedTicket[] ts) => InvoiceActualsCalculator.Build(m, ts, Fares, decRates);
+
+    var december = Net(withTicket, For(Dec, t)) - Net(empty, For(Dec));
+    var january = Net(empty, For(Jan, t)) - Net(empty, For(Jan));
+
+    december.Should().Be(14m + 10m - 16m * 0.31m - 0.42m - 0.30m);
+    (december + january).Should().Be(5m + 10m - 6m * 0.31m, "kept 5, the boost 10, and RM 6 KTMB did not give back");
+  }
+
+  // ---- onto the invoice ----
+
+  private static InvoiceMonthInput Input()
+  {
+    var m = InvoiceOldRulesFixture.Input("2026-11");
+    return m with
+    {
+      Period = new InvoicePeriod { Label = "1–31 Dec 2026", MonthName = "December 2026", Seq = "1201" },
+      Topups = [new InvoiceTopup { Date = "", Rm = 1000m, Sgd = 310m }],
+      Fees = new InvoiceFeesInput { Gateway = 10m, PaymentMethod = 20m },
+      GrossDeposits = 1000m,
+      Routes = m.Routes.Select(r => r with { FareRm = Fares[r.Key], Revenue = r.Tickets * 10m }).ToArray(),
+      PartnerRecovery = null,
+    };
+  }
+
+  [Fact]
+  public void What_the_caller_sent_for_the_recorded_lines_is_discarded()
+  {
+    var m = InvoiceActualsCalculator.Apply(Input(), Build(Dec, Ticket(Sgt(2026, 12, 3), Sgt(2026, 12, 9))));
+    m.Routes.Single(r => r.Key == "wjb").Terminated
+      .Should().Be(new InvoiceTerminatedInput { Count = 1, KeptRevenue = 5m, HalfFareSgd = 1.86m });
+    m.Routes.Single(r => r.Key == "jbw").Terminated
+      .Should().Be(new InvoiceTerminatedInput { Count = 0, KeptRevenue = 0m, HalfFareSgd = 0m });
+    (m.Priority.KeptOnCancelled, m.Priority.KeptOnCancelledCount).Should().Be((0m, 0), "10.00 was typed by hand");
+  }
+
+  [Fact]
+  public void The_taken_back_profit_leaves_net_profit_at_the_earlier_months_rates()
+  {
+    var t = Ticket(Sgt(2026, 11, 20), Sgt(2026, 12, 9)) with { Boosted = true, BoostFee = 10m };
+    var with = InvoiceCalculator.Compute(InvoiceActualsCalculator.Apply(Input(), Build(Dec, t)));
+    var without = InvoiceCalculator.Compute(InvoiceActualsCalculator.Apply(Input(), Build(Dec, t) with { TakeBacks = [] }));
+
+    // 24.00 income - RM 16 @ 0.32 - 4% of 14.00 and of 10.00
+    with.TakenBack!.Total.Should().Be(24m - 5.12m - 0.56m - 0.40m);
+    (without.Result.NetProfit - with.Result.NetProfit).Should().Be(with.TakenBack.Total);
+    with.Result.Shares.Sum(s => s.Earned).Should().Be(with.Result.MarketingSharePool);
+    with.ToRes().TakenBack!.Lines.Single().Month.Should().Be("11-2026");
+  }
+
+  [Fact]
+  public void A_missing_or_repeated_route_is_refused()
+  {
+    var a = Build(Dec);
+    var m = Input();
+    InvoiceActualsCalculator.Mismatch(m, a).Should().BeNull();
+    InvoiceActualsCalculator.Mismatch(m with { Routes = m.Routes[..1] }, a).Should().Contain("wjb");
+    InvoiceActualsCalculator.Mismatch(m with { Routes = [m.Routes[0], m.Routes[1], m.Routes[1]] }, a).Should().Contain("once");
+  }
+
+  // ---- the document ----
+
+  private static string Html(params InvoiceTerminatedTicket[] tickets)
+  {
+    var c = InvoiceCalculator.Compute(InvoiceActualsCalculator.Apply(Input(), Build(Dec, tickets)));
+    return InvoiceHtml.Render(c, c.Result.Shares[0]);
+  }
+
+  [Fact]
+  public void The_december_document_describes_the_records_and_not_the_old_halves()
+  {
+    var html = Html(Ticket(Sgt(2026, 11, 20), Sgt(2026, 12, 9)), Ticket(Sgt(2026, 12, 3), Sgt(2026, 12, 9)));
+    foreach (var old in new[] { "Assumes 50%", "you keep 50%", "RefundPercentage", "&frac12;", "KTMB refund 50% of fare", "ESTIMATED", "Estimated" })
+      html.Should().NotContain(old);
+    html.Should().Contain("Recorded KTMB refunds</span>")
+      .And.Contain("Riders had paid SGD 28.00 and got SGD 18.00 back in their wallets, so SGD 10.00 was really kept")
+      .And.Contain("KTMB was paid RM 32.00 for these tickets and gave back RM 20.00")
+      .And.Contain("Taken back &middot; 1 ticket counted in November 2026, terminated since")
+      .And.Contain("<li>Taken back (1).")
+      .And.Contain("recorded on 2 of 2 terminated tickets");
+  }
+
+  [Fact]
+  public void An_estimate_says_so_everywhere_it_is_used()
+  {
+    var html = Html(Ticket(Sgt(2026, 12, 3), Sgt(2026, 12, 9)) with { KtmbRefund = null });
+    html.Should().Contain("Recorded KTMB refunds, 1 estimated</span>")
+      .And.Contain("1 ticket had no recorded KTMB refund, so half the fare is assumed")
+      .And.Contain("KTMB refund on 1 ticket &mdash; ESTIMATED at 50% of the fare")
+      .And.Contain("recorded on 0 of 1 terminated tickets")
+      .And.NotContain("Taken back");
+  }
+
+  [Fact]
+  public void Money_in_minus_money_out_is_still_the_net_profit()
+  {
+    var c = InvoiceCalculator.Compute(InvoiceActualsCalculator.Apply(Input(),
+      Build(Dec, Ticket(Sgt(2026, 11, 20), Sgt(2026, 12, 9)))));
+    var html = InvoiceHtml.Render(c, c.Result.Shares[0]);
+    decimal Total(string label) => decimal.Parse(
+      System.Text.RegularExpressions.Regex.Match(html, $"<td>{label}</td>(?:<td>&mdash;</td>)+<td>([-0-9.,]+)</td>").Groups[1].Value,
+      System.Globalization.CultureInfo.InvariantCulture);
+    c.TakenBack!.Total.Should().BePositive();
+    (Total("Total in") - Total("Total out")).Should().Be(c.Result.NetProfit);
+  }
+}

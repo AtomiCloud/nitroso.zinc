@@ -6,6 +6,7 @@ using Domain;
 using Domain.Booking;
 using Domain.Invoice;
 using Domain.Payment;
+using Domain.Transaction;
 using Microsoft.EntityFrameworkCore;
 
 namespace App.Modules.Invoices.Data;
@@ -28,9 +29,11 @@ namespace App.Modules.Invoices.Data;
 // summed separately and the engine decides whether to charge processing fee
 // on it.
 //
-// TERMINATIONS: this reports what was COLLECTED. The refund share is applied
+// TERMINATIONS until November 2026: this reports what was COLLECTED. The refund share is applied
 // by InvoiceInputCalculator.TerminationRefundRate so the policy lives in one
-// place rather than being spread into SQL.
+// place rather than being spread into SQL. From December 2026 they are read
+// ticket by ticket instead, from the ledger and the recorded KTMB refund: see
+// TerminatedTickets below and Domain/Invoice/InvoiceActuals.cs.
 //
 // BUCKETING: SGT calendar day on the source event — payment CreatedAt,
 // booking CompletedAt, gateway-fee TransactedAt, withdrawal CompletedAt,
@@ -112,261 +115,467 @@ public class InvoiceInputRepository(MainDbContext db, ILogger<InvoiceInputReposi
     public decimal PricedMyr { get; set; }
   }
 
+  // One terminated booking with the ledger rows that settled it.
+  private sealed class TerminatedTicketDto
+  {
+    public int Direction { get; set; }
+
+    public DateTime TerminatedAt { get; set; }
+
+    public DateTime? CompletedAt { get; set; }
+
+    public decimal Paid { get; set; }
+
+    public decimal? Refunded { get; set; }
+
+    public bool Boosted { get; set; }
+
+    public decimal BoostFee { get; set; }
+
+    public decimal? Fare { get; set; }
+
+    public string? FareCurrency { get; set; }
+
+    public decimal? KtmbRefund { get; set; }
+
+    public string? KtmbRefundCurrency { get; set; }
+  }
+
   public async Task<Result<InvoiceInputRow>> Gather(InvoiceInputQuery query)
   {
     try
     {
       logger.LogInformation("Gathering invoice inputs with {@Query}", query.ToJson());
-      var sgt = TimeZoneInfo.FindSystemTimeZoneById("Asia/Singapore");
-      var month = new DateOnly(query.Month.Year, query.Month.Month, 1);
-      var after = (DateOnly?)month;
-      var before = (DateOnly?)month.AddMonths(1);
-      var afterUtc = after.ToUtcRangeStart(sgt);
-      // exclusive upper bound: first instant of the following month
-      var beforeUtc = before.ToUtcRangeStart(sgt);
+      var month = InvoiceCutOver.First(query.Month);
 
-      var completedBooking = (byte)BookStatus.Completed;
-      var terminatedBooking = (byte)BookStatus.Terminated;
-      var payment = (byte)GatewayFeeSourceType.Payment;
-      var accountFee = (byte)GatewayFeeSourceType.AccountFee;
-      var refund = (byte)GatewayFeeSourceType.Refund;
-      var completedWithdrawal = (byte)Domain.Withdrawal.WithdrawStatus.Completed;
+      // settled months: today's statuses and the flat half, as they were invoiced
+      if (!InvoiceCutOver.UsesActuals(month))
+        return await this.Row(month, []);
 
-      var days = await db
-        .Database.SqlQuery<InvoiceInputDayDto>(
-          $"""
-          SELECT
-            CAST((p."CreatedAt" AT TIME ZONE 'UTC' + INTERVAL '8 hours') AS date) AS "Date",
-            CAST(0 AS int) AS "Direction",
-            SUM(p."CapturedAmount") AS "Deposits",
-            CAST(0 AS numeric) AS "PaymentMethodFees",
-            CAST(0 AS numeric) AS "GatewayFees",
-            CAST(0 AS numeric) AS "RefundFees",
-            CAST(0 AS int) AS "CompletedCount",
-            CAST(0 AS numeric) AS "CompletedRevenue",
-            CAST(0 AS int) AS "PriorityPaidCount",
-            CAST(0 AS numeric) AS "PriorityFee",
-            CAST(0 AS int) AS "PriorityFreeCount",
-            CAST(0 AS int) AS "TerminatedCount",
-            CAST(0 AS numeric) AS "TerminatedCollected",
-            CAST(0 AS int) AS "WithdrawalCount",
-            CAST(0 AS numeric) AS "WithdrawalTotal",
-            CAST(0 AS numeric) AS "WithdrawalFeeIncome",
-            CAST(0 AS int) AS "WithdrawalWithFeeCount",
-            CAST(0 AS numeric) AS "TopupMyr",
-            CAST(0 AS numeric) AS "TopupSgd",
-            CAST(0 AS int) AS "PricedCount",
-            CAST(0 AS numeric) AS "PricedMyr"
-          FROM "Payments" p
-          WHERE p."Status" = 'SUCCEEDED'
-            AND p."CreatedAt" >= {afterUtc}
-            AND p."CreatedAt" < {beforeUtc}
-          GROUP BY 1
-
-          UNION ALL
-
-          SELECT
-            CAST((g."TransactedAt" AT TIME ZONE 'UTC' + INTERVAL '8 hours') AS date) AS "Date",
-            CAST(0 AS int) AS "Direction",
-            CAST(0 AS numeric) AS "Deposits",
-            COALESCE(SUM(g."Fee") FILTER (WHERE g."SourceType" = {payment}), 0)
-              AS "PaymentMethodFees",
-            COALESCE(SUM(g."Fee") FILTER (WHERE g."SourceType" = {accountFee}), 0)
-              AS "GatewayFees",
-            COALESCE(SUM(g."Fee") FILTER (WHERE g."SourceType" = {refund}), 0)
-              AS "RefundFees",
-            CAST(0 AS int) AS "CompletedCount",
-            CAST(0 AS numeric) AS "CompletedRevenue",
-            CAST(0 AS int) AS "PriorityPaidCount",
-            CAST(0 AS numeric) AS "PriorityFee",
-            CAST(0 AS int) AS "PriorityFreeCount",
-            CAST(0 AS int) AS "TerminatedCount",
-            CAST(0 AS numeric) AS "TerminatedCollected",
-            CAST(0 AS int) AS "WithdrawalCount",
-            CAST(0 AS numeric) AS "WithdrawalTotal",
-            CAST(0 AS numeric) AS "WithdrawalFeeIncome",
-            CAST(0 AS int) AS "WithdrawalWithFeeCount",
-            CAST(0 AS numeric) AS "TopupMyr",
-            CAST(0 AS numeric) AS "TopupSgd",
-            CAST(0 AS int) AS "PricedCount",
-            CAST(0 AS numeric) AS "PricedMyr"
-          FROM "GatewayFees" g
-          WHERE g."TransactedAt" >= {afterUtc} AND g."TransactedAt" < {beforeUtc}
-          GROUP BY 1
-
-          UNION ALL
-
-          SELECT
-            CAST((b."CompletedAt" AT TIME ZONE 'UTC' + INTERVAL '8 hours') AS date) AS "Date",
-            b."Direction" AS "Direction",
-            CAST(0 AS numeric) AS "Deposits",
-            CAST(0 AS numeric) AS "PaymentMethodFees",
-            CAST(0 AS numeric) AS "GatewayFees",
-            CAST(0 AS numeric) AS "RefundFees",
-            CAST(COUNT(*) AS int) AS "CompletedCount",
-            SUM(t."Amount") AS "CompletedRevenue",
-            CAST(
-              COUNT(*) FILTER (WHERE b."Priority" AND COALESCE(b."PriorityFee", 0) > 0) AS int
-            ) AS "PriorityPaidCount",
-            COALESCE(
-              SUM(CASE WHEN b."Priority" THEN COALESCE(b."PriorityFee", 0) ELSE 0 END), 0
-            ) AS "PriorityFee",
-            CAST(
-              COUNT(*) FILTER (WHERE b."Priority" AND COALESCE(b."PriorityFee", 0) = 0) AS int
-            ) AS "PriorityFreeCount",
-            CAST(0 AS int) AS "TerminatedCount",
-            CAST(0 AS numeric) AS "TerminatedCollected",
-            CAST(0 AS int) AS "WithdrawalCount",
-            CAST(0 AS numeric) AS "WithdrawalTotal",
-            CAST(0 AS numeric) AS "WithdrawalFeeIncome",
-            CAST(0 AS int) AS "WithdrawalWithFeeCount",
-            CAST(0 AS numeric) AS "TopupMyr",
-            CAST(0 AS numeric) AS "TopupSgd",
-            CAST(
-              COUNT(*) FILTER (WHERE b."KtmbAmount" IS NOT NULL AND b."KtmbCurrency" = 'MYR') AS int
-            ) AS "PricedCount",
-            COALESCE(
-              SUM(b."KtmbAmount") FILTER (WHERE b."KtmbAmount" IS NOT NULL AND b."KtmbCurrency" = 'MYR'), 0
-            ) AS "PricedMyr"
-          FROM "Bookings" b
-          JOIN "Transactions" t ON t."Id" = b."TransactionId"
-          WHERE b."Status" = {completedBooking}
-            AND b."CompletedAt" IS NOT NULL
-            AND b."CompletedAt" >= {afterUtc}
-            AND b."CompletedAt" < {beforeUtc}
-          GROUP BY 1, 2
-
-          UNION ALL
-
-          SELECT
-            CAST((b."CompletedAt" AT TIME ZONE 'UTC' + INTERVAL '8 hours') AS date) AS "Date",
-            b."Direction" AS "Direction",
-            CAST(0 AS numeric) AS "Deposits",
-            CAST(0 AS numeric) AS "PaymentMethodFees",
-            CAST(0 AS numeric) AS "GatewayFees",
-            CAST(0 AS numeric) AS "RefundFees",
-            CAST(0 AS int) AS "CompletedCount",
-            CAST(0 AS numeric) AS "CompletedRevenue",
-            CAST(0 AS int) AS "PriorityPaidCount",
-            CAST(0 AS numeric) AS "PriorityFee",
-            CAST(0 AS int) AS "PriorityFreeCount",
-            CAST(COUNT(*) AS int) AS "TerminatedCount",
-            SUM(t."Amount") AS "TerminatedCollected",
-            CAST(0 AS int) AS "WithdrawalCount",
-            CAST(0 AS numeric) AS "WithdrawalTotal",
-            CAST(0 AS numeric) AS "WithdrawalFeeIncome",
-            CAST(0 AS int) AS "WithdrawalWithFeeCount",
-            CAST(0 AS numeric) AS "TopupMyr",
-            CAST(0 AS numeric) AS "TopupSgd",
-            CAST(0 AS int) AS "PricedCount",
-            CAST(0 AS numeric) AS "PricedMyr"
-          FROM "Bookings" b
-          JOIN "Transactions" t ON t."Id" = b."TransactionId"
-          WHERE b."Status" = {terminatedBooking}
-            AND b."CompletedAt" IS NOT NULL
-            AND b."CompletedAt" >= {afterUtc}
-            AND b."CompletedAt" < {beforeUtc}
-          GROUP BY 1, 2
-
-          UNION ALL
-
-          SELECT
-            CAST((w."CompletedAt" AT TIME ZONE 'UTC' + INTERVAL '8 hours') AS date) AS "Date",
-            CAST(0 AS int) AS "Direction",
-            CAST(0 AS numeric) AS "Deposits",
-            CAST(0 AS numeric) AS "PaymentMethodFees",
-            CAST(0 AS numeric) AS "GatewayFees",
-            CAST(0 AS numeric) AS "RefundFees",
-            CAST(0 AS int) AS "CompletedCount",
-            CAST(0 AS numeric) AS "CompletedRevenue",
-            CAST(0 AS int) AS "PriorityPaidCount",
-            CAST(0 AS numeric) AS "PriorityFee",
-            CAST(0 AS int) AS "PriorityFreeCount",
-            CAST(0 AS int) AS "TerminatedCount",
-            CAST(0 AS numeric) AS "TerminatedCollected",
-            CAST(COUNT(*) AS int) AS "WithdrawalCount",
-            SUM(w."Amount") AS "WithdrawalTotal",
-            SUM(COALESCE(w."Fee", 0)) AS "WithdrawalFeeIncome",
-            CAST(COUNT(*) FILTER (WHERE COALESCE(w."Fee", 0) > 0) AS int)
-              AS "WithdrawalWithFeeCount",
-            CAST(0 AS numeric) AS "TopupMyr",
-            CAST(0 AS numeric) AS "TopupSgd",
-            CAST(0 AS int) AS "PricedCount",
-            CAST(0 AS numeric) AS "PricedMyr"
-          FROM "Withdrawals" w
-          WHERE w."Status" = {completedWithdrawal}
-            AND w."CompletedAt" IS NOT NULL
-            AND w."CompletedAt" >= {afterUtc}
-            AND w."CompletedAt" < {beforeUtc}
-          GROUP BY 1
-
-          UNION ALL
-
-          SELECT
-            CAST((k."PostedAt" AT TIME ZONE 'UTC' + INTERVAL '8 hours') AS date) AS "Date",
-            CAST(0 AS int) AS "Direction",
-            CAST(0 AS numeric) AS "Deposits",
-            CAST(0 AS numeric) AS "PaymentMethodFees",
-            CAST(0 AS numeric) AS "GatewayFees",
-            CAST(0 AS numeric) AS "RefundFees",
-            CAST(0 AS int) AS "CompletedCount",
-            CAST(0 AS numeric) AS "CompletedRevenue",
-            CAST(0 AS int) AS "PriorityPaidCount",
-            CAST(0 AS numeric) AS "PriorityFee",
-            CAST(0 AS int) AS "PriorityFreeCount",
-            CAST(0 AS int) AS "TerminatedCount",
-            CAST(0 AS numeric) AS "TerminatedCollected",
-            CAST(0 AS int) AS "WithdrawalCount",
-            CAST(0 AS numeric) AS "WithdrawalTotal",
-            CAST(0 AS numeric) AS "WithdrawalFeeIncome",
-            CAST(0 AS int) AS "WithdrawalWithFeeCount",
-            SUM(k."AmountMyr") AS "TopupMyr",
-            SUM(k."AmountSgd") AS "TopupSgd",
-            CAST(0 AS int) AS "PricedCount",
-            CAST(0 AS numeric) AS "PricedMyr"
-          FROM "KtmbTopups" k
-          WHERE k."PostedAt" >= {afterUtc}
-            AND k."PostedAt" < {beforeUtc}
-          GROUP BY 1
-          """
-        )
-        .ToArrayAsync();
-
-      var sums = days.Select(d => new InvoiceInputDailySum
+      var (row, actuals) = await this.WithActuals(month);
+      return row with
       {
-        Date = d.Date,
-        Direction = d.Direction,
-        Deposits = d.Deposits,
-        PaymentMethodFees = d.PaymentMethodFees,
-        GatewayFees = d.GatewayFees,
-        RefundFees = d.RefundFees,
-        CompletedCount = d.CompletedCount,
-        CompletedRevenue = d.CompletedRevenue,
-        PriorityPaidCount = d.PriorityPaidCount,
-        PriorityFee = d.PriorityFee,
-        PriorityFreeCount = d.PriorityFreeCount,
-        TerminatedCount = d.TerminatedCount,
-        TerminatedCollected = d.TerminatedCollected,
-        WithdrawalCount = d.WithdrawalCount,
-        WithdrawalTotal = d.WithdrawalTotal,
-        WithdrawalFeeIncome = d.WithdrawalFeeIncome,
-        WithdrawalWithFeeCount = d.WithdrawalWithFeeCount,
-        TopupMyr = d.TopupMyr,
-        TopupSgd = d.TopupSgd,
-        PricedCount = d.PricedCount,
-        PricedMyr = d.PricedMyr,
-      });
-
-      // the fare schedule is a handful of admin-entered rows; the calculator
-      // picks the one in force at the month's end per direction
-      var ktmbCosts = (await db.KtmbCosts.ToArrayAsync()).Select(x => x.ToChange());
-
-      return InvoiceInputCalculator.Gather(sums, month, ktmbCosts, DateTime.UtcNow);
+        Actuals = actuals,
+        Routes = row.Routes.Select(r =>
+          {
+            var a = actuals.Routes.Single(x => x.Key == r.Key);
+            return r with
+            {
+              Terminated = new InvoiceInputTerminated { Count = a.Count, KeptRevenue = a.Kept },
+            };
+          })
+          .ToArray(),
+      };
     }
     catch (Exception e)
     {
       logger.LogError(e, "Failed to gather invoice inputs with {@Query}", query.ToJson());
       throw;
     }
+  }
+
+  public async Task<Result<InvoiceActuals?>> Actuals(DateOnly month)
+  {
+    try
+    {
+      if (!InvoiceCutOver.UsesActuals(month))
+        return (InvoiceActuals?)null;
+      return (await this.WithActuals(InvoiceCutOver.First(month))).Actuals;
+    }
+    catch (Exception e)
+    {
+      logger.LogError(e, "Failed to gather the terminated tickets of {Month}", month);
+      throw;
+    }
+  }
+
+  private async Task<(InvoiceInputRow Row, InvoiceActuals Actuals)> WithActuals(DateOnly month)
+  {
+    var tickets = await this.TerminatedTickets(month);
+    var row = await this.Row(month, InvoiceActualsCalculator.StillCounted(tickets, month));
+
+    var rates = new Dictionary<DateOnly, InvoiceMonthRates>();
+    var earlier = InvoiceActualsCalculator.CountedBefore(tickets, month)
+      .Select(t => InvoiceCutOver.MonthOf(t.CompletedAt!.Value))
+      .Distinct();
+    foreach (var m in earlier)
+      rates[m] = await this.Rates(m);
+
+    return (row, InvoiceActualsCalculator.Build(month, tickets, Fares(row), rates));
+  }
+
+  // What `month` priced its tickets at. An issued invoice says so itself; without one the rates are
+  // worked out again from the records, with the tickets that month still counted put back in.
+  private async Task<InvoiceMonthRates> Rates(DateOnly month)
+  {
+    var issued = await db.InvoiceDocuments.AsNoTracking().FirstOrDefaultAsync(x =>
+      x.PeriodMonth == month && x.Status == (byte)InvoiceStatus.Issued
+    );
+    if (issued is not null)
+    {
+      var c = issued.ToDomain().ToComputed();
+      return new InvoiceMonthRates
+      {
+        FxRate = c.Fx.FxRate,
+        FeeRatePct = c.Fee.FeeRatePct,
+        FareRm = c.Routes.ToDictionary(r => r.Key, r => r.FareRm),
+      };
+    }
+
+    var row = await this.Row(
+      month,
+      InvoiceActualsCalculator.StillCounted(await this.TerminatedTickets(month), month)
+    );
+    return new InvoiceMonthRates
+    {
+      FxRate = InvoiceCalculator.FxRate(row.Topups.Myr, row.Topups.Sgd),
+      FeeRatePct = InvoiceCalculator.FeeRatePct(
+        InvoiceRounding.R(row.Fees.Gateway + row.Fees.PaymentMethod),
+        row.GrossDeposits
+      ),
+      FareRm = Fares(row),
+    };
+  }
+
+  // A route with no fare is left out, so pricing a ticket on it fails loudly instead of costing nothing.
+  private static Dictionary<string, decimal> Fares(InvoiceInputRow row) =>
+    row.Routes.Where(r => (r.KtmbFare ?? r.MeasuredFare) is not null)
+      .ToDictionary(r => r.Key, r => (r.KtmbFare ?? r.MeasuredFare)!.Value);
+
+  // Every ticket Terminated today that was terminated in the month or completed in it.
+  //
+  // Completion time: the BookingComplete ledger row, because terminating overwrites CompletedAt.
+  // Refund: the booking's own BookingTerminated rows. Older rows carry no BookingId; those are matched
+  // by wallet and moment, which the Terminate flow writes together.
+  private async Task<InvoiceTerminatedTicket[]> TerminatedTickets(DateOnly month)
+  {
+    var startUtc = InvoiceCutOver.StartUtc(month);
+    var endUtc = InvoiceCutOver.EndUtc(month);
+    var terminated = (byte)BookStatus.Terminated;
+    var completeLedger = (short)TransactionType.BookingComplete;
+    var refundLedger = (short)TransactionType.BookingTerminated;
+
+    var rows = await db
+      .Database.SqlQuery<TerminatedTicketDto>(
+        $"""
+        SELECT
+          b."Direction" AS "Direction",
+          b."CompletedAt" AS "TerminatedAt",
+          done."At" AS "CompletedAt",
+          t."Amount" AS "Paid",
+          COALESCE(linked."Amount", nearby."Amount") AS "Refunded",
+          b."Priority" AS "Boosted",
+          COALESCE(b."PriorityFee", 0) AS "BoostFee",
+          b."KtmbAmount" AS "Fare",
+          b."KtmbCurrency" AS "FareCurrency",
+          b."KtmbRefundAmount" AS "KtmbRefund",
+          b."KtmbRefundCurrency" AS "KtmbRefundCurrency"
+        FROM "Bookings" b
+        JOIN "Transactions" t ON t."Id" = b."TransactionId"
+        LEFT JOIN LATERAL (
+          SELECT MAX(x."CreatedAt") AS "At"
+          FROM "Transactions" x
+          WHERE x."BookingId" = b."Id" AND x."TransactionType" = {completeLedger}
+        ) done ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT SUM(x."Amount") AS "Amount"
+          FROM "Transactions" x
+          WHERE x."BookingId" = b."Id" AND x."TransactionType" = {refundLedger}
+        ) linked ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT x."Amount" AS "Amount"
+          FROM "Transactions" x
+          WHERE linked."Amount" IS NULL
+            AND x."BookingId" IS NULL
+            AND x."WalletId" = t."WalletId"
+            AND x."TransactionType" = {refundLedger}
+            AND x."CreatedAt" BETWEEN b."CompletedAt" - INTERVAL '5 seconds'
+              AND b."CompletedAt" + INTERVAL '5 seconds'
+          ORDER BY ABS(EXTRACT(EPOCH FROM (x."CreatedAt" - b."CompletedAt"))), x."Id"
+          LIMIT 1
+        ) nearby ON TRUE
+        WHERE b."Status" = {terminated}
+          AND b."CompletedAt" >= {startUtc}
+          AND (
+            b."CompletedAt" < {endUtc}
+            OR (done."At" >= {startUtc} AND done."At" < {endUtc})
+          )
+        """
+      )
+      .ToArrayAsync();
+
+    return rows.Select(r => new InvoiceTerminatedTicket
+      {
+        Direction = (InvoiceDirection)r.Direction,
+        TerminatedAt = r.TerminatedAt,
+        CompletedAt = r.CompletedAt,
+        Paid = r.Paid,
+        Refunded = r.Refunded,
+        Boosted = r.Boosted,
+        BoostFee = r.BoostFee,
+        Fare = r.Fare,
+        FareCurrency = r.FareCurrency,
+        KtmbRefund = r.KtmbRefund,
+        KtmbRefundCurrency = r.KtmbRefundCurrency,
+      })
+      .ToArray();
+  }
+
+  // The month's aggregates. `stillCounted`: tickets that are Terminated today but that the month counts as
+  // completed; empty for a settled month, which then reads exactly as it always has.
+  private async Task<InvoiceInputRow> Row(
+    DateOnly month,
+    IEnumerable<InvoiceTerminatedTicket> stillCounted
+  )
+  {
+    var sgt = TimeZoneInfo.FindSystemTimeZoneById("Asia/Singapore");
+    var after = (DateOnly?)month;
+    var before = (DateOnly?)month.AddMonths(1);
+    var afterUtc = after.ToUtcRangeStart(sgt);
+    // exclusive upper bound: first instant of the following month
+    var beforeUtc = before.ToUtcRangeStart(sgt);
+
+    var completedBooking = (byte)BookStatus.Completed;
+    var terminatedBooking = (byte)BookStatus.Terminated;
+    var payment = (byte)GatewayFeeSourceType.Payment;
+    var accountFee = (byte)GatewayFeeSourceType.AccountFee;
+    var refund = (byte)GatewayFeeSourceType.Refund;
+    var completedWithdrawal = (byte)Domain.Withdrawal.WithdrawStatus.Completed;
+
+    var days = await db
+      .Database.SqlQuery<InvoiceInputDayDto>(
+        $"""
+        SELECT
+          CAST((p."CreatedAt" AT TIME ZONE 'UTC' + INTERVAL '8 hours') AS date) AS "Date",
+          CAST(0 AS int) AS "Direction",
+          SUM(p."CapturedAmount") AS "Deposits",
+          CAST(0 AS numeric) AS "PaymentMethodFees",
+          CAST(0 AS numeric) AS "GatewayFees",
+          CAST(0 AS numeric) AS "RefundFees",
+          CAST(0 AS int) AS "CompletedCount",
+          CAST(0 AS numeric) AS "CompletedRevenue",
+          CAST(0 AS int) AS "PriorityPaidCount",
+          CAST(0 AS numeric) AS "PriorityFee",
+          CAST(0 AS int) AS "PriorityFreeCount",
+          CAST(0 AS int) AS "TerminatedCount",
+          CAST(0 AS numeric) AS "TerminatedCollected",
+          CAST(0 AS int) AS "WithdrawalCount",
+          CAST(0 AS numeric) AS "WithdrawalTotal",
+          CAST(0 AS numeric) AS "WithdrawalFeeIncome",
+          CAST(0 AS int) AS "WithdrawalWithFeeCount",
+          CAST(0 AS numeric) AS "TopupMyr",
+          CAST(0 AS numeric) AS "TopupSgd",
+          CAST(0 AS int) AS "PricedCount",
+          CAST(0 AS numeric) AS "PricedMyr"
+        FROM "Payments" p
+        WHERE p."Status" = 'SUCCEEDED'
+          AND p."CreatedAt" >= {afterUtc}
+          AND p."CreatedAt" < {beforeUtc}
+        GROUP BY 1
+
+        UNION ALL
+
+        SELECT
+          CAST((g."TransactedAt" AT TIME ZONE 'UTC' + INTERVAL '8 hours') AS date) AS "Date",
+          CAST(0 AS int) AS "Direction",
+          CAST(0 AS numeric) AS "Deposits",
+          COALESCE(SUM(g."Fee") FILTER (WHERE g."SourceType" = {payment}), 0)
+            AS "PaymentMethodFees",
+          COALESCE(SUM(g."Fee") FILTER (WHERE g."SourceType" = {accountFee}), 0)
+            AS "GatewayFees",
+          COALESCE(SUM(g."Fee") FILTER (WHERE g."SourceType" = {refund}), 0)
+            AS "RefundFees",
+          CAST(0 AS int) AS "CompletedCount",
+          CAST(0 AS numeric) AS "CompletedRevenue",
+          CAST(0 AS int) AS "PriorityPaidCount",
+          CAST(0 AS numeric) AS "PriorityFee",
+          CAST(0 AS int) AS "PriorityFreeCount",
+          CAST(0 AS int) AS "TerminatedCount",
+          CAST(0 AS numeric) AS "TerminatedCollected",
+          CAST(0 AS int) AS "WithdrawalCount",
+          CAST(0 AS numeric) AS "WithdrawalTotal",
+          CAST(0 AS numeric) AS "WithdrawalFeeIncome",
+          CAST(0 AS int) AS "WithdrawalWithFeeCount",
+          CAST(0 AS numeric) AS "TopupMyr",
+          CAST(0 AS numeric) AS "TopupSgd",
+          CAST(0 AS int) AS "PricedCount",
+          CAST(0 AS numeric) AS "PricedMyr"
+        FROM "GatewayFees" g
+        WHERE g."TransactedAt" >= {afterUtc} AND g."TransactedAt" < {beforeUtc}
+        GROUP BY 1
+
+        UNION ALL
+
+        SELECT
+          CAST((b."CompletedAt" AT TIME ZONE 'UTC' + INTERVAL '8 hours') AS date) AS "Date",
+          b."Direction" AS "Direction",
+          CAST(0 AS numeric) AS "Deposits",
+          CAST(0 AS numeric) AS "PaymentMethodFees",
+          CAST(0 AS numeric) AS "GatewayFees",
+          CAST(0 AS numeric) AS "RefundFees",
+          CAST(COUNT(*) AS int) AS "CompletedCount",
+          SUM(t."Amount") AS "CompletedRevenue",
+          CAST(
+            COUNT(*) FILTER (WHERE b."Priority" AND COALESCE(b."PriorityFee", 0) > 0) AS int
+          ) AS "PriorityPaidCount",
+          COALESCE(
+            SUM(CASE WHEN b."Priority" THEN COALESCE(b."PriorityFee", 0) ELSE 0 END), 0
+          ) AS "PriorityFee",
+          CAST(
+            COUNT(*) FILTER (WHERE b."Priority" AND COALESCE(b."PriorityFee", 0) = 0) AS int
+          ) AS "PriorityFreeCount",
+          CAST(0 AS int) AS "TerminatedCount",
+          CAST(0 AS numeric) AS "TerminatedCollected",
+          CAST(0 AS int) AS "WithdrawalCount",
+          CAST(0 AS numeric) AS "WithdrawalTotal",
+          CAST(0 AS numeric) AS "WithdrawalFeeIncome",
+          CAST(0 AS int) AS "WithdrawalWithFeeCount",
+          CAST(0 AS numeric) AS "TopupMyr",
+          CAST(0 AS numeric) AS "TopupSgd",
+          CAST(
+            COUNT(*) FILTER (WHERE b."KtmbAmount" IS NOT NULL AND b."KtmbCurrency" = 'MYR') AS int
+          ) AS "PricedCount",
+          COALESCE(
+            SUM(b."KtmbAmount") FILTER (WHERE b."KtmbAmount" IS NOT NULL AND b."KtmbCurrency" = 'MYR'), 0
+          ) AS "PricedMyr"
+        FROM "Bookings" b
+        JOIN "Transactions" t ON t."Id" = b."TransactionId"
+        WHERE b."Status" = {completedBooking}
+          AND b."CompletedAt" IS NOT NULL
+          AND b."CompletedAt" >= {afterUtc}
+          AND b."CompletedAt" < {beforeUtc}
+        GROUP BY 1, 2
+
+        UNION ALL
+
+        SELECT
+          CAST((b."CompletedAt" AT TIME ZONE 'UTC' + INTERVAL '8 hours') AS date) AS "Date",
+          b."Direction" AS "Direction",
+          CAST(0 AS numeric) AS "Deposits",
+          CAST(0 AS numeric) AS "PaymentMethodFees",
+          CAST(0 AS numeric) AS "GatewayFees",
+          CAST(0 AS numeric) AS "RefundFees",
+          CAST(0 AS int) AS "CompletedCount",
+          CAST(0 AS numeric) AS "CompletedRevenue",
+          CAST(0 AS int) AS "PriorityPaidCount",
+          CAST(0 AS numeric) AS "PriorityFee",
+          CAST(0 AS int) AS "PriorityFreeCount",
+          CAST(COUNT(*) AS int) AS "TerminatedCount",
+          SUM(t."Amount") AS "TerminatedCollected",
+          CAST(0 AS int) AS "WithdrawalCount",
+          CAST(0 AS numeric) AS "WithdrawalTotal",
+          CAST(0 AS numeric) AS "WithdrawalFeeIncome",
+          CAST(0 AS int) AS "WithdrawalWithFeeCount",
+          CAST(0 AS numeric) AS "TopupMyr",
+          CAST(0 AS numeric) AS "TopupSgd",
+          CAST(0 AS int) AS "PricedCount",
+          CAST(0 AS numeric) AS "PricedMyr"
+        FROM "Bookings" b
+        JOIN "Transactions" t ON t."Id" = b."TransactionId"
+        WHERE b."Status" = {terminatedBooking}
+          AND b."CompletedAt" IS NOT NULL
+          AND b."CompletedAt" >= {afterUtc}
+          AND b."CompletedAt" < {beforeUtc}
+        GROUP BY 1, 2
+
+        UNION ALL
+
+        SELECT
+          CAST((w."CompletedAt" AT TIME ZONE 'UTC' + INTERVAL '8 hours') AS date) AS "Date",
+          CAST(0 AS int) AS "Direction",
+          CAST(0 AS numeric) AS "Deposits",
+          CAST(0 AS numeric) AS "PaymentMethodFees",
+          CAST(0 AS numeric) AS "GatewayFees",
+          CAST(0 AS numeric) AS "RefundFees",
+          CAST(0 AS int) AS "CompletedCount",
+          CAST(0 AS numeric) AS "CompletedRevenue",
+          CAST(0 AS int) AS "PriorityPaidCount",
+          CAST(0 AS numeric) AS "PriorityFee",
+          CAST(0 AS int) AS "PriorityFreeCount",
+          CAST(0 AS int) AS "TerminatedCount",
+          CAST(0 AS numeric) AS "TerminatedCollected",
+          CAST(COUNT(*) AS int) AS "WithdrawalCount",
+          SUM(w."Amount") AS "WithdrawalTotal",
+          SUM(COALESCE(w."Fee", 0)) AS "WithdrawalFeeIncome",
+          CAST(COUNT(*) FILTER (WHERE COALESCE(w."Fee", 0) > 0) AS int)
+            AS "WithdrawalWithFeeCount",
+          CAST(0 AS numeric) AS "TopupMyr",
+          CAST(0 AS numeric) AS "TopupSgd",
+          CAST(0 AS int) AS "PricedCount",
+          CAST(0 AS numeric) AS "PricedMyr"
+        FROM "Withdrawals" w
+        WHERE w."Status" = {completedWithdrawal}
+          AND w."CompletedAt" IS NOT NULL
+          AND w."CompletedAt" >= {afterUtc}
+          AND w."CompletedAt" < {beforeUtc}
+        GROUP BY 1
+
+        UNION ALL
+
+        SELECT
+          CAST((k."PostedAt" AT TIME ZONE 'UTC' + INTERVAL '8 hours') AS date) AS "Date",
+          CAST(0 AS int) AS "Direction",
+          CAST(0 AS numeric) AS "Deposits",
+          CAST(0 AS numeric) AS "PaymentMethodFees",
+          CAST(0 AS numeric) AS "GatewayFees",
+          CAST(0 AS numeric) AS "RefundFees",
+          CAST(0 AS int) AS "CompletedCount",
+          CAST(0 AS numeric) AS "CompletedRevenue",
+          CAST(0 AS int) AS "PriorityPaidCount",
+          CAST(0 AS numeric) AS "PriorityFee",
+          CAST(0 AS int) AS "PriorityFreeCount",
+          CAST(0 AS int) AS "TerminatedCount",
+          CAST(0 AS numeric) AS "TerminatedCollected",
+          CAST(0 AS int) AS "WithdrawalCount",
+          CAST(0 AS numeric) AS "WithdrawalTotal",
+          CAST(0 AS numeric) AS "WithdrawalFeeIncome",
+          CAST(0 AS int) AS "WithdrawalWithFeeCount",
+          SUM(k."AmountMyr") AS "TopupMyr",
+          SUM(k."AmountSgd") AS "TopupSgd",
+          CAST(0 AS int) AS "PricedCount",
+          CAST(0 AS numeric) AS "PricedMyr"
+        FROM "KtmbTopups" k
+        WHERE k."PostedAt" >= {afterUtc}
+          AND k."PostedAt" < {beforeUtc}
+        GROUP BY 1
+        """
+      )
+      .ToArrayAsync();
+
+    var sums = days.Select(d => new InvoiceInputDailySum
+    {
+      Date = d.Date,
+      Direction = d.Direction,
+      Deposits = d.Deposits,
+      PaymentMethodFees = d.PaymentMethodFees,
+      GatewayFees = d.GatewayFees,
+      RefundFees = d.RefundFees,
+      CompletedCount = d.CompletedCount,
+      CompletedRevenue = d.CompletedRevenue,
+      PriorityPaidCount = d.PriorityPaidCount,
+      PriorityFee = d.PriorityFee,
+      PriorityFreeCount = d.PriorityFreeCount,
+      TerminatedCount = d.TerminatedCount,
+      TerminatedCollected = d.TerminatedCollected,
+      WithdrawalCount = d.WithdrawalCount,
+      WithdrawalTotal = d.WithdrawalTotal,
+      WithdrawalFeeIncome = d.WithdrawalFeeIncome,
+      WithdrawalWithFeeCount = d.WithdrawalWithFeeCount,
+      TopupMyr = d.TopupMyr,
+      TopupSgd = d.TopupSgd,
+      PricedCount = d.PricedCount,
+      PricedMyr = d.PricedMyr,
+    });
+
+    // the fare schedule is a handful of admin-entered rows; the calculator
+    // picks the one in force at the month's end per direction
+    var ktmbCosts = (await db.KtmbCosts.ToArrayAsync()).Select(x => x.ToChange());
+
+    return InvoiceInputCalculator.Gather(
+      sums.Concat(stillCounted.Select(InvoiceActualsCalculator.AsCompleted)),
+      month,
+      ktmbCosts,
+      DateTime.UtcNow
+    );
   }
 }

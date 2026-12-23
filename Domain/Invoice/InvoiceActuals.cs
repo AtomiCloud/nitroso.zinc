@@ -1,0 +1,442 @@
+using Domain.Booking;
+
+namespace Domain.Invoice;
+
+// The rules for terminated tickets from December 2026 on.
+//
+// Until November 2026 the invoice ASSUMED three things about a terminated ticket: we keep half of what the
+// rider paid, KTMB gives half the fare back, and the ticket was in no earlier invoice. None of them holds.
+// The termination fee has a maximum (a row in the Fees table), KTMB's real refund is recorded per ticket,
+// and a ticket completed in one month and terminated after that month was invoiced earned its full profit
+// once and its "kept" half again the month after.
+//
+// From December 2026 zinc states these figures from its own records, ticket by ticket. They travel as one
+// block, InvoiceActuals, attached to the month's input on the SERVER. Its presence is what turns the new
+// rules on, for the calculator, the document and a stored invoice alike, so an invoice frozen before
+// December can never be re-read under them.
+//
+// Settled months are left alone (owner's decision, 23 Dec 2026).
+public static class InvoiceCutOver
+{
+  // the first SGT month under the new rules
+  public static readonly DateOnly FirstMonth = new(2026, 12, 1);
+
+  // When November 2026's figures were taken: 4 Dec 2026, 08:00 SGT. November was sent and paid without a
+  // stored document, so this instant is the only record of which November tickets had already been
+  // terminated (and so were never in it). Rebuilding the month as of any moment from 00:19 to 13:59 SGT
+  // that day reproduces what was paid, to the cent.
+  public static readonly DateTime NovemberTakenAtUtc = new(2026, 12, 4, 0, 0, 0, DateTimeKind.Utc);
+
+  public static bool UsesActuals(DateOnly month) => First(month) >= FirstMonth;
+
+  // The instant after which a termination can no longer be missing from `month`'s own invoice: a ticket
+  // completed in `month` and terminated at or after it WAS counted there at full profit.
+  //
+  //   December 2026 on  the end of the month. The month counts a ticket by how it stood when the month
+  //                     ended, so its figures are the same whenever the invoice is made, and no stored
+  //                     document is needed to know what it contained.
+  //   November 2026     the moment its figures were taken (above).
+  //   earlier           all invoiced before December began, so every December termination is after them.
+  public static DateTime CountedUntilUtc(DateOnly month)
+  {
+    var m = First(month);
+    if (m >= FirstMonth)
+      return EndUtc(m);
+    return m == FirstMonth.AddMonths(-1) ? NovemberTakenAtUtc : StartUtc(FirstMonth);
+  }
+
+  private static readonly TimeSpan Sgt = TimeSpan.FromHours(8);
+
+  public static DateOnly First(DateOnly d) => new(d.Year, d.Month, 1);
+
+  public static DateOnly DateOf(DateTime utc) => DateOnly.FromDateTime(utc + Sgt);
+
+  // the SGT month an instant falls in
+  public static DateOnly MonthOf(DateTime utc) => First(DateOf(utc));
+
+  public static DateTime StartUtc(DateOnly month) =>
+    DateTime.SpecifyKind(First(month).ToDateTime(TimeOnly.MinValue) - Sgt, DateTimeKind.Utc);
+
+  // exclusive: the first instant of the next month
+  public static DateTime EndUtc(DateOnly month) => StartUtc(First(month).AddMonths(1));
+}
+
+// One terminated ticket as the records hold it. Null means "not recorded", never zero.
+public record InvoiceTerminatedTicket
+{
+  public required InvoiceDirection Direction { get; init; }
+
+  public required DateTime TerminatedAt { get; init; }
+
+  // when the ticket was completed (its BookingComplete ledger row). Null only for a ticket an admin
+  // completed without collecting: that writes no ledger row.
+  public DateTime? CompletedAt { get; init; }
+
+  // the booking's request amount
+  public required decimal Paid { get; init; }
+
+  // the sum of its BookingTerminated ledger rows
+  public decimal? Refunded { get; init; }
+
+  public bool Boosted { get; init; }
+
+  // 0 on a boost given free
+  public decimal BoostFee { get; init; }
+
+  public decimal? Fare { get; init; }
+
+  public string? FareCurrency { get; init; }
+
+  public decimal? KtmbRefund { get; init; }
+
+  public string? KtmbRefundCurrency { get; init; }
+}
+
+// One direction's terminated tickets, added up.
+public record InvoiceActualRoute
+{
+  public required string Key { get; init; }
+
+  public required int Count { get; init; }
+
+  // what the riders had paid, and what went back to their wallets
+  public required decimal Paid { get; init; }
+
+  public required decimal Refunded { get; init; }
+
+  // Paid - Refunded
+  public required decimal Kept { get; init; }
+
+  // tickets with no refund row, whose refund is ESTIMATED at the old half
+  public required int EstimatedRefunds { get; init; }
+
+  // KTMB: fares paid, and what KTMB gave back. The two currencies are never added together.
+  public required decimal FareRm { get; init; }
+
+  public required decimal FareSgd { get; init; }
+
+  public required decimal KtmbRefundRm { get; init; }
+
+  public required decimal KtmbRefundSgd { get; init; }
+
+  // tickets with no recorded KTMB refund, ESTIMATED at half the fare; already inside KtmbRefundRm/Sgd
+  public required int EstimatedKtmbRefunds { get; init; }
+
+  // tickets with no recorded fare, priced at the month's own fare; already inside FareRm
+  public required int AssumedFares { get; init; }
+
+  // boost fees on these tickets. The boost was used, so it is not refunded.
+  public required int BoostCount { get; init; }
+
+  public required decimal BoostFees { get; init; }
+}
+
+// Tickets that were in an earlier month's invoice at full profit and terminated in this one, with that
+// month's own rates: what was booked there is what comes back out here.
+public record InvoiceTakeBack
+{
+  // the month they were counted in
+  public required DateOnly Month { get; init; }
+
+  public required string Key { get; init; }
+
+  public required int Tickets { get; init; }
+
+  public required decimal Revenue { get; init; }
+
+  public required int BoostCount { get; init; }
+
+  public required decimal BoostFees { get; init; }
+
+  public required decimal FareRm { get; init; }
+
+  public required decimal FxRate { get; init; }
+
+  public required decimal FeeRatePct { get; init; }
+}
+
+public record InvoiceActuals
+{
+  public required DateOnly Month { get; init; }
+
+  public required InvoiceActualRoute[] Routes { get; init; }
+
+  public required InvoiceTakeBack[] TakeBacks { get; init; }
+
+  // terminated tickets whose completion month is unknown; none of them is taken back
+  public required int UnknownCompletions { get; init; }
+}
+
+// what one month priced a ticket at
+public record InvoiceMonthRates
+{
+  public required decimal FxRate { get; init; }
+
+  public required decimal FeeRatePct { get; init; }
+
+  // RM per ticket, by route key
+  public required IReadOnlyDictionary<string, decimal> FareRm { get; init; }
+}
+
+// ---- computed ----
+
+public record InvoiceTakenBackLine
+{
+  public required DateOnly Month { get; init; }
+
+  public required string Key { get; init; }
+
+  public required int Tickets { get; init; }
+
+  // price + boost fees that month booked
+  public required decimal Income { get; init; }
+
+  public required decimal TicketFaresSgd { get; init; }
+
+  public required decimal ProcessingFee { get; init; }
+
+  // Income - fares - fee: the profit that month booked, taken back now
+  public required decimal Profit { get; init; }
+}
+
+public record InvoiceTakenBack
+{
+  public required int Tickets { get; init; }
+
+  public required decimal Total { get; init; }
+
+  public required InvoiceTakenBackLine[] Lines { get; init; }
+}
+
+public static class InvoiceActualsCalculator
+{
+  // the old assumption, now only a fallback for a ticket whose figure was never recorded
+  public const decimal EstimatedRefundRate = 0.50m;
+
+  private const string Rm = "MYR";
+  private const string Sgd = "SGD";
+
+  // The tickets `month` still counts as completed although they are Terminated today: completed in the
+  // month and terminated once it no longer mattered to its invoice.
+  public static IEnumerable<InvoiceTerminatedTicket> StillCounted(
+    IEnumerable<InvoiceTerminatedTicket> tickets,
+    DateOnly month
+  ) =>
+    tickets.Where(t =>
+      t.CompletedAt is { } at
+      && InvoiceCutOver.MonthOf(at) == InvoiceCutOver.First(month)
+      && t.TerminatedAt >= InvoiceCutOver.CountedUntilUtc(month)
+    );
+
+  // The tickets terminated in `month` that an earlier invoice already counted.
+  public static IEnumerable<InvoiceTerminatedTicket> CountedBefore(
+    IEnumerable<InvoiceTerminatedTicket> tickets,
+    DateOnly month
+  ) =>
+    TerminatedIn(tickets, month)
+      .Where(t =>
+        t.CompletedAt is { } at
+        && InvoiceCutOver.MonthOf(at) < InvoiceCutOver.First(month)
+        && t.TerminatedAt >= InvoiceCutOver.CountedUntilUtc(InvoiceCutOver.MonthOf(at))
+      );
+
+  public static IEnumerable<InvoiceTerminatedTicket> TerminatedIn(
+    IEnumerable<InvoiceTerminatedTicket> tickets,
+    DateOnly month
+  ) => tickets.Where(t => InvoiceCutOver.MonthOf(t.TerminatedAt) == InvoiceCutOver.First(month));
+
+  // One such ticket as the completed ticket its month counts it as.
+  public static InvoiceInputDailySum AsCompleted(InvoiceTerminatedTicket t)
+  {
+    var priced = t.Fare is not null && string.Equals(t.FareCurrency, Rm, StringComparison.Ordinal);
+    return new InvoiceInputDailySum
+    {
+      Date = InvoiceCutOver.DateOf(t.CompletedAt!.Value),
+      Direction = (int)t.Direction,
+      Deposits = 0,
+      PaymentMethodFees = 0,
+      GatewayFees = 0,
+      RefundFees = 0,
+      CompletedCount = 1,
+      CompletedRevenue = t.Paid,
+      PriorityPaidCount = PaidBoost(t) ? 1 : 0,
+      PriorityFee = t.Boosted ? t.BoostFee : 0,
+      PriorityFreeCount = t.Boosted && t.BoostFee == 0 ? 1 : 0,
+      TerminatedCount = 0,
+      TerminatedCollected = 0,
+      WithdrawalCount = 0,
+      WithdrawalTotal = 0,
+      WithdrawalFeeIncome = 0,
+      WithdrawalWithFeeCount = 0,
+      TopupMyr = 0,
+      TopupSgd = 0,
+      PricedCount = priced ? 1 : 0,
+      PricedMyr = priced ? t.Fare!.Value : 0,
+    };
+  }
+
+  // `fares`: the month's own RM fare per route, for a ticket with none recorded.
+  // `rates`: what each earlier month named by a take-back priced its tickets at.
+  public static InvoiceActuals Build(
+    DateOnly month,
+    IReadOnlyCollection<InvoiceTerminatedTicket> tickets,
+    IReadOnlyDictionary<string, decimal> fares,
+    IReadOnlyDictionary<DateOnly, InvoiceMonthRates> rates
+  )
+  {
+    var terminated = TerminatedIn(tickets, month).ToArray();
+    return new InvoiceActuals
+    {
+      Month = InvoiceCutOver.First(month),
+      Routes = new[] { InvoiceDirection.JbToWoodlands, InvoiceDirection.WoodlandsToJb }
+        .Select(d => Route(d, terminated.Where(t => t.Direction == d).ToArray(), fares))
+        .ToArray(),
+      TakeBacks = CountedBefore(tickets, month)
+        .GroupBy(t => (Month: InvoiceCutOver.MonthOf(t.CompletedAt!.Value), t.Direction))
+        .OrderBy(g => g.Key.Month)
+        .ThenBy(g => g.Key.Direction)
+        .Select(g =>
+        {
+          var key = InvoiceInputCalculator.RouteKey(g.Key.Direction);
+          var r = rates[g.Key.Month];
+          return new InvoiceTakeBack
+          {
+            Month = g.Key.Month,
+            Key = key,
+            Tickets = g.Count(),
+            Revenue = g.Sum(t => t.Paid),
+            BoostCount = g.Count(PaidBoost),
+            BoostFees = g.Where(PaidBoost).Sum(t => t.BoostFee),
+            FareRm = r.FareRm[key],
+            FxRate = r.FxRate,
+            FeeRatePct = r.FeeRatePct,
+          };
+        })
+        .ToArray(),
+      UnknownCompletions = terminated.Count(t => t.CompletedAt is null),
+    };
+  }
+
+  private static bool PaidBoost(InvoiceTerminatedTicket t) => t.Boosted && t.BoostFee > 0;
+
+  private static InvoiceActualRoute Route(
+    InvoiceDirection direction,
+    InvoiceTerminatedTicket[] tickets,
+    IReadOnlyDictionary<string, decimal> fares
+  )
+  {
+    var key = InvoiceInputCalculator.RouteKey(direction);
+    decimal refunded = 0, fareRm = 0, fareSgd = 0, backRm = 0, backSgd = 0;
+    int estRefunds = 0, estKtmb = 0, assumedFares = 0;
+
+    foreach (var t in tickets)
+    {
+      if (t.Refunded is { } r)
+        refunded += r;
+      else
+      {
+        refunded += t.Paid * EstimatedRefundRate;
+        estRefunds++;
+      }
+
+      var fare = Known(t.Fare, t.FareCurrency);
+      if (fare is null)
+        assumedFares++;
+      // no fare on the ticket and none for the month either: refuse, because a fare of zero would book the
+      // whole ticket price as profit
+      var (amount, currency) =
+        fare
+        ?? (
+          fares.TryGetValue(key, out var monthFare)
+            ? (monthFare, Rm)
+            : throw new InvalidOperationException($"No KTMB fare is known for route '{key}' this month")
+        );
+      if (currency == Sgd)
+        fareSgd += amount;
+      else
+        fareRm += amount;
+
+      var back = Known(t.KtmbRefund, t.KtmbRefundCurrency);
+      if (back is null)
+        estKtmb++;
+      var (returned, backCurrency) = back ?? (amount * EstimatedRefundRate, currency);
+      if (backCurrency == Sgd)
+        backSgd += returned;
+      else
+        backRm += returned;
+    }
+
+    var paid = tickets.Sum(t => t.Paid);
+    return new InvoiceActualRoute
+    {
+      Key = key,
+      Count = tickets.Length,
+      Paid = paid,
+      Refunded = refunded,
+      Kept = paid - refunded,
+      EstimatedRefunds = estRefunds,
+      FareRm = fareRm,
+      FareSgd = fareSgd,
+      KtmbRefundRm = backRm,
+      KtmbRefundSgd = backSgd,
+      EstimatedKtmbRefunds = estKtmb,
+      AssumedFares = assumedFares,
+      BoostCount = tickets.Count(PaidBoost),
+      BoostFees = tickets.Where(PaidBoost).Sum(t => t.BoostFee),
+    };
+  }
+
+  // an amount in a currency the invoice cannot convert is as good as not recorded
+  private static (decimal Amount, string Currency)? Known(decimal? amount, string? currency) =>
+    amount is not { } a ? null
+    : string.Equals(currency, Rm, StringComparison.OrdinalIgnoreCase) ? (a, Rm)
+    : string.Equals(currency, Sgd, StringComparison.OrdinalIgnoreCase) ? (a, Sgd)
+    : null;
+
+  // Why the recorded figures cannot be placed on this input, or null. A route the caller left out (or
+  // sent twice) would drop (or double) real money without a trace.
+  public static string? Mismatch(InvoiceMonthInput input, InvoiceActuals actuals)
+  {
+    var keys = input.Routes.Select(r => r.Key).ToArray();
+    if (keys.Distinct().Count() != keys.Length)
+      return "Each route may be sent only once";
+    var missing = actuals.Routes.Select(r => r.Key).Except(keys).ToArray();
+    return missing.Length == 0
+      ? null
+      : $"The month needs every route; missing: {string.Join(", ", missing)}";
+  }
+
+  // Put the recorded figures in place of whatever the caller sent for the lines they own. The caller's
+  // half, half-fare and hand-typed boost figures are DISCARDED, not merged: from December on these lines
+  // cannot be typed.
+  public static InvoiceMonthInput Apply(InvoiceMonthInput input, InvoiceActuals actuals)
+  {
+    var fx = InvoiceCalculator.FxRate(input.Topups);
+    var byKey = actuals.Routes.ToDictionary(r => r.Key);
+    return input with
+    {
+      Routes = input.Routes.Select(rt =>
+          byKey.TryGetValue(rt.Key, out var a)
+            ? rt with
+            {
+              Terminated = new InvoiceTerminatedInput
+              {
+                Count = a.Count,
+                KeptRevenue = a.Kept,
+                HalfFareSgd = InvoiceRounding.R(
+                  (a.FareRm - a.KtmbRefundRm) * fx + a.FareSgd - a.KtmbRefundSgd
+                ),
+              },
+            }
+            : rt
+        )
+        .ToArray(),
+      Priority = input.Priority with
+      {
+        KeptOnCancelled = actuals.Routes.Sum(r => r.BoostFees),
+        KeptOnCancelledCount = actuals.Routes.Sum(r => r.BoostCount),
+      },
+      Actuals = actuals,
+    };
+  }
+}

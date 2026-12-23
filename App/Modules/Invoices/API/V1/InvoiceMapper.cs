@@ -45,7 +45,40 @@ public static class InvoiceMapper
         r.Withdrawals.Income,
         r.Withdrawals.WithFee
       ),
-      new InvoiceInputTopupsRes(r.Topups.Myr, r.Topups.Sgd)
+      new InvoiceInputTopupsRes(r.Topups.Myr, r.Topups.Sgd),
+      r.Actuals?.ToRes()
+    );
+
+  public static InvoiceActualsRes ToRes(this InvoiceActuals a) =>
+    new(
+      a.Routes.Select(r => new InvoiceActualRouteRes(
+        r.Key,
+        r.Count,
+        r.Paid,
+        r.Refunded,
+        r.Kept,
+        r.EstimatedRefunds,
+        r.FareRm,
+        r.FareSgd,
+        r.KtmbRefundRm,
+        r.KtmbRefundSgd,
+        r.EstimatedKtmbRefunds,
+        r.AssumedFares,
+        r.BoostCount,
+        r.BoostFees
+      )),
+      a.TakeBacks.Select(t => new InvoiceTakeBackRes(
+        t.Month.ToString(MonthFormat, CultureInfo.InvariantCulture),
+        t.Key,
+        t.Tickets,
+        t.Revenue,
+        t.BoostCount,
+        t.BoostFees,
+        t.FareRm,
+        t.FxRate,
+        t.FeeRatePct
+      )),
+      a.UnknownCompletions
     );
 
   // ---- settings ----
@@ -142,6 +175,28 @@ public static class InvoiceMapper
     );
 
   // ---- preview ----
+
+  // A previewed month names itself only as text, "December 2026". Which rules
+  // apply hangs on it, so a name that does not parse is refused (see the
+  // validator) and never guessed.
+  public const string MonthNameFormat = "MMMM yyyy";
+
+  public static bool TryToMonth(string? monthName, out DateOnly month) =>
+    DateOnly.TryParseExact(
+      monthName,
+      MonthNameFormat,
+      CultureInfo.InvariantCulture,
+      DateTimeStyles.AllowWhiteSpaces,
+      out month
+    );
+
+  public static DateOnly ToMonth(string monthName) =>
+    DateOnly.ParseExact(
+      monthName,
+      MonthNameFormat,
+      CultureInfo.InvariantCulture,
+      DateTimeStyles.AllowWhiteSpaces
+    );
 
   public const string LinePolicy = "policy";
   public const string LineDiscount = "discount";
@@ -385,7 +440,22 @@ public static class InvoiceMapper
           s.Advance,
           s.Amount
         ))
-      )
+      ),
+      c.TakenBack is null
+        ? null
+        : new InvoiceTakenBackRes(
+          c.TakenBack.Tickets,
+          c.TakenBack.Total,
+          c.TakenBack.Lines.Select(l => new InvoiceTakenBackLineRes(
+            l.Month.ToString(MonthFormat, CultureInfo.InvariantCulture),
+            l.Key,
+            l.Tickets,
+            l.Income,
+            l.TicketFaresSgd,
+            l.ProcessingFee,
+            l.Profit
+          ))
+        )
     );
 
   // Domain -> wire request. The inverse of the ToDomain above, needed because

@@ -1,4 +1,5 @@
 using System.Globalization;
+using Domain.Invoice;
 using FluentValidation;
 
 namespace App.Modules.Invoices.API.V1;
@@ -80,6 +81,13 @@ public class PreviewInvoiceReqValidator : AbstractValidator<PreviewInvoiceReq>
     this.RuleFor(x => x.WithdrawalFee).NotNull();
     this.RuleFor(x => x.Promotional).NotNull();
     this.RuleFor(x => x.Duplicates).NotNull();
+
+    // The month decides which rules the invoice is computed under (see
+    // InvoiceCutOver), so it has to be readable.
+    this.RuleFor(x => x.Period.MonthName)
+      .Must(n => InvoiceMapper.TryToMonth(n, out _))
+      .WithMessage("Period.MonthName must be a month and year, like 'December 2026'")
+      .When(x => x.Period is not null);
 
     this.RuleFor(x => x.MarketingSharePct).InclusiveBetween(0m, 100m);
 
@@ -210,6 +218,28 @@ public class SaveInvoiceDraftReqValidator : AbstractValidator<SaveInvoiceDraftRe
     this.RuleFor(x => x.TicketBasis).NotEmpty().MaximumLength(32);
 
     this.RuleFor(x => x.Inputs).NotNull().SetValidator(new PreviewInvoiceReqValidator()!);
+
+    this.RuleFor(x => x)
+      .Must(x => SameRules(x.PeriodMonth, x.Inputs))
+      .WithMessage(DifferentMonths);
+  }
+
+  internal const string DifferentMonths =
+    "PeriodMonth and Inputs.Period.MonthName name different months";
+
+  // From December 2026 the two names of the month must agree: the figures are
+  // read for PeriodMonth, and the document prints MonthName. (An unreadable
+  // value is the other rules' business.)
+  internal static bool SameRules(string periodMonth, PreviewInvoiceReq? inputs)
+  {
+    if (
+      !BeADate(periodMonth)
+      || !InvoiceMapper.TryToMonth(inputs?.Period?.MonthName, out var printed)
+    )
+      return true;
+    var period = InvoiceCutOver.First(InvoiceMapper.ToDate(periodMonth));
+    return period == printed
+      || (!InvoiceCutOver.UsesActuals(period) && !InvoiceCutOver.UsesActuals(printed));
   }
 
   private const string DateMessage = "Date must be dd-MM-yyyy";
@@ -258,6 +288,10 @@ public class TranscribeInvoiceReqValidator : AbstractValidator<TranscribeInvoice
       .WithMessage("IssuedAt cannot be in the future — this records an invoice already sent");
 
     this.RuleFor(x => x.Inputs).NotNull().SetValidator(new PreviewInvoiceReqValidator()!);
+
+    this.RuleFor(x => x)
+      .Must(x => SaveInvoiceDraftReqValidator.SameRules(x.PeriodMonth, x.Inputs))
+      .WithMessage(SaveInvoiceDraftReqValidator.DifferentMonths);
 
     this.RuleFor(x => x.Attest).NotNull();
 

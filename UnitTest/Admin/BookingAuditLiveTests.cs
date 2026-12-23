@@ -23,7 +23,7 @@ namespace UnitTest.Admin;
 // prioritize. REAL Postgres (opt-in: ZINC_TEST_POSTGRES_BIN) and the REAL BookingService, wallet, ledger and
 // booking repositories: one audit row per action, in the action's own transaction; a refused or failed action
 // writes none and rolls back; the owner acting on their own booking is self-service and writes none.
-public class BookingAuditLiveTests(WalletPiecesLivePostgres postgres) : IClassFixture<WalletPiecesLivePostgres>
+public partial class BookingAuditLiveTests(WalletPiecesLivePostgres postgres) : IClassFixture<WalletPiecesLivePostgres>
 {
   private const decimal Cost = 20m;
   private const decimal Fee = 5m;
@@ -46,7 +46,11 @@ public class BookingAuditLiveTests(WalletPiecesLivePostgres postgres) : IClassFi
     new App.Modules.Withdrawals.FeeCalculator(new HalfTerminationFee()), new Terminator(), new NoCdc(), new Notifier(),
     new PrioritySettingsRepository(db, NullLogger<PrioritySettingsRepository>.Instance),
     new PriorityAccessRepository(db, NullLogger<PriorityAccessRepository>.Instance),
-    null!, NullLogger<BookingService>.Instance, audit: audit);
+    null!, NullLogger<BookingService>.Instance, audit: audit,
+    ktmbChecks: Checks(db));
+
+  private static BookingKtmbCheckRepository Checks(MainDbContext db) =>
+    new(db, NullLogger<BookingKtmbCheckRepository>.Instance);
 
   private IAdminAuditLog Log(MainDbContext db, TestAuditActor actor) => AdminAuditKit.Log(db, actor);
 

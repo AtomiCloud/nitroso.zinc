@@ -32,6 +32,9 @@ public interface IBookingService
 
   Task<Result<BookingPrincipal?>> Buying(Guid id);
 
+  // tin is about to pay KTMB for this booking; refused = do not pay
+  Task<Result<BookingPrincipal?>> PaymentStarted(Guid id);
+
   Task<Result<BookingPrincipal?>> Recovering(Guid id);
 
   Task<Result<BookingPrincipal?>> Duplicate(Guid id);
@@ -100,7 +103,12 @@ public interface IBookingService
     string ticketNo,
     Stream ticketFile);
 
+  // from manual intervention: KtmbCheckRequiredException unless KTMB has just
+  // said it has no ticket for the booking
   Task<Result<BookingPrincipal?>> Cancel(string? userId, Guid id);
+
+  // an admin's refund from manual intervention without that answer; the reason is audited
+  Task<Result<BookingPrincipal?>> CancelOverride(Guid id, string reason);
 
   Task<Result<BookingPrincipal>> Terminate(string? userId, Guid id, DateTime referenceTime);
 

@@ -61,7 +61,9 @@ public class BookingRepository(
     }
 
     if (search.BuyingBefore != null)
-      query = query.Where(x => x.LastBuyingAt != null && x.LastBuyingAt < search.BuyingBefore);
+      query = query.Where(x =>
+        x.LastBuyingAt != null && x.LastBuyingAt < search.BuyingBefore && x.PaymentStartedAt == null
+      );
 
     // ticket-repair worklist: Completed bookings that carry no ticket file
     // reference. DB-level only — storage is deliberately never probed here

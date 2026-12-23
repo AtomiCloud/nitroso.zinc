@@ -26,7 +26,9 @@ public class BookingService(
   IUserRepository userRepo,
   ILogger<BookingService> logger,
   TimeProvider? timeProvider = null,
-  IAdminAuditLog? audit = null
+  IAdminAuditLog? audit = null,
+  // null (tests that do not wire it) = no KTMB answer is ever known: refuse
+  IBookingKtmbCheckRepository? ktmbChecks = null
 ) : IBookingService
 {
   private TimeProvider Clock { get; } = timeProvider ?? TimeProvider.System;
@@ -180,6 +182,51 @@ public class BookingService(
     );
   }
 
+  // PaymentStarted is tin saying "I am about to pay KTMB for this booking",
+  // written BEFORE the Pay call. From here KTMB may hold a paid ticket even if
+  // tin never hears back (timeout, killed pod), so the reverter refuses the
+  // booking until the recoverer has an answer. Repeatable within an attempt (the
+  // data layer keeps the first stamp). A refusal here means tin must NOT pay.
+  public Task<Result<BookingPrincipal?>> PaymentStarted(Guid id)
+  {
+    return transaction.Start(
+      () =>
+        repo.Get(null, id)
+          .NullToError(id.ToString())
+          .DoAwait(
+            DoType.MapErrors,
+            b =>
+            {
+              if (
+                b.Principal.Status.Status == BookStatus.Buying
+                && b.Principal.Complete.BookingNumber == null
+              )
+                return Task.FromResult((Result<int>)0);
+              var r = new InvalidBookingOperationException(
+                "Starting a payment requires an uncaptured booking in 'Buying' Status",
+                b.Principal.Status.Status,
+                BookingOperations.StartPayment
+              );
+              return Task.FromResult((Result<int>)r);
+            }
+          )
+          .ThenAwait(_ =>
+            repo.Update(
+              null,
+              id,
+              new BookingStatus
+              {
+                Status = BookStatus.Buying,
+                CompletedAt = null,
+                PaymentStartedAt = this.Clock.GetUtcNow().UtcDateTime,
+              },
+              null,
+              null
+            )
+          )
+    );
+  }
+
   // Revert moves a stuck Buying booking back to Pending so it re-enters the
   // demand pool for another attempt (e.g. after a transient KTMB failure like
   // an insufficient wallet balance, where no ticket was ever bought). The guard
@@ -194,6 +241,8 @@ public class BookingService(
   // requires the booking to have sat in Buying for more than StuckThreshold,
   // so the cron can never race the buyer's live purchase window. Bookings
   // predating the LastBuyingAt column (null stamp) are refused — never guess.
+  // A booking whose payment was started is refused too, however old: KTMB may
+  // hold a paid ticket for it, and only the recoverer can find out.
   // force = true (admin UI): no age check, and RequireManualIntervention is
   // also accepted; a human has judged the booking safe to re-expose.
   public static readonly TimeSpan StuckThreshold = TimeSpan.FromMinutes(5);
@@ -215,6 +264,7 @@ public class BookingService(
                   && uncaptured
                 : status == BookStatus.Buying
                   && uncaptured
+                  && b.Principal.Status.PaymentStartedAt == null
                   && b.Principal.Status.LastBuyingAt != null
                   && DateTime.UtcNow - b.Principal.Status.LastBuyingAt > StuckThreshold;
               if (allowed)
@@ -222,7 +272,7 @@ public class BookingService(
               var r = new InvalidBookingOperationException(
                 force
                   ? "Revert requires an uncaptured booking in 'Buying' or 'RequireManualIntervention' Status"
-                  : "Revert (non-force) requires an uncaptured booking stuck in 'Buying' Status for more than 5 minutes",
+                  : "Revert (non-force) requires an uncaptured booking stuck in 'Buying' Status for more than 5 minutes with no payment started",
                 b.Principal.Status.Status,
                 BookingOperations.Revert
               );
@@ -259,6 +309,10 @@ public class BookingService(
   // ends it as Duplicate. A successful recycle fires CDC so tin's demand counts
   // see the booking as Pending again right away (otherwise the reserver only
   // learns about it on some unrelated booking event).
+  //
+  // A booking parked because its KTMB payment had no clear answer is different:
+  // the recoverer asks for this only once KTMB clearly has no ticket, and there
+  // was no duplicate passport. It always goes back on sale and uses up no budget.
   public Task<Result<BookingPrincipal?>> RecoverRevert(Guid id, RecoveryPolicy policy)
   {
     return transaction
@@ -283,6 +337,9 @@ public class BookingService(
                 return Task.FromResult((Result<int>)r);
               }
 
+              if (b.Principal.Status.PaymentStartedAt != null)
+                return Task.FromResult((Result<int>)0);
+
               var reason = policy.Exhausted(b.Principal, this.Clock.GetUtcNow(), countRetries: true);
               if (reason != null)
               {
@@ -298,7 +355,11 @@ public class BookingService(
               return Task.FromResult((Result<int>)0);
             }
           )
-          .ThenAwait(_ => repo.IncrementRecoveryRetries(id))
+          .ThenAwait(b =>
+            b.Principal.Status.PaymentStartedAt != null
+              ? Task.FromResult((Result<BookingPrincipal?>)b.Principal)
+              : repo.IncrementRecoveryRetries(id)
+          )
           .NullToError(id.ToString())
           .ThenAwait(_ =>
             repo.Update(
@@ -890,8 +951,82 @@ public class BookingService(
       });
   }
 
-  // When user cancels the tickets before booking succeeded
-  public Task<Result<BookingPrincipal?>> Cancel(string? userId, Guid id)
+  // how long KTMB's "no ticket" answer may be used for
+  public static readonly TimeSpan KtmbAnswerFresh = TimeSpan.FromMinutes(10);
+
+  // how long after a purchase attempt KTMB's "no ticket" starts to count: its
+  // ticket list can lag behind a payment
+  public static readonly TimeSpan KtmbListLag = TimeSpan.FromMinutes(10);
+
+  // A booking in manual intervention may have a paid KTMB ticket nobody recorded
+  // (lost answer, failed print), so its money may only go back once KTMB has
+  // just said it has no ticket. Read inside the refund's own transaction.
+  private async Task<Result<Unit>> NoKtmbTicket(Booking b)
+  {
+    if (b.Principal.Status.Status != BookStatus.RequireManualIntervention)
+      return new Unit();
+    BookingKtmbCheck? last = null;
+    if (ktmbChecks != null)
+    {
+      var latest = await ktmbChecks.Latest(b.Principal.Id);
+      if (latest.IsFailure())
+        return latest.FailureOrDefault()!;
+      last = latest.SuccessOrDefault();
+    }
+    var now = this.Clock.GetUtcNow().UtcDateTime;
+    if (
+      last is { Status: KtmbCheckStatus.NotFound, CheckedAt: { } at }
+      && now - Utc(at) <= KtmbAnswerFresh
+      && (b.Principal.Status.LastBuyingAt is not { } bought || Utc(at) - Utc(bought) >= KtmbListLag)
+    )
+      return new Unit();
+    return new KtmbCheckRequiredException(b.Principal.Id, last?.Status);
+  }
+
+  private static DateTime Utc(DateTime d) => DateTime.SpecifyKind(d, DateTimeKind.Utc);
+
+  // When user cancels the tickets before booking succeeded. From manual
+  // intervention this needs KTMB's fresh "no ticket" answer (NoKtmbTicket)
+  public Task<Result<BookingPrincipal?>> Cancel(string? userId, Guid id) =>
+    this.CancelWhen(
+      userId,
+      id,
+      b =>
+        (b.Principal.Status.Status == BookStatus.Pending && !HasTicket(b.Principal))
+        || (
+          b.Principal.Status.Status == BookStatus.RequireManualIntervention
+          && b.Principal.Complete.BookingNumber == null
+        ),
+      "Cancellation requires an uncaptured booking in 'Pending' or 'RequireManualIntervention' Status",
+      this.NoKtmbTicket,
+      AdminAuditTypes.BookingCancel
+    );
+
+  // An admin refunds a booking in manual intervention although KTMB did not
+  // confirm it has no ticket (the check fails, or the train has left). The
+  // reason is kept in the audit trail, always: never self-service.
+  public Task<Result<BookingPrincipal?>> CancelOverride(Guid id, string reason) =>
+    this.CancelWhen(
+      null,
+      id,
+      b =>
+        b.Principal.Status.Status == BookStatus.RequireManualIntervention
+        && b.Principal.Complete.BookingNumber == null,
+      "Cancelling without a KTMB answer requires an uncaptured booking in 'RequireManualIntervention' Status",
+      _ => Task.FromResult((Result<Unit>)new Unit()),
+      AdminAuditTypes.BookingCancelOverride,
+      reason
+    );
+
+  private Task<Result<BookingPrincipal?>> CancelWhen(
+    string? userId,
+    Guid id,
+    Func<Booking, bool> allowed,
+    string refusal,
+    Func<Booking, Task<Result<Unit>>> evidence,
+    string auditType,
+    string? reason = null
+  )
   {
     return transaction
       .Start(
@@ -906,22 +1041,17 @@ public class BookingService(
               DoType.MapErrors,
               b =>
               {
-                if (
-                  (b.Principal.Status.Status == BookStatus.Pending && !HasTicket(b.Principal))
-                  || (
-                    b.Principal.Status.Status == BookStatus.RequireManualIntervention
-                    && b.Principal.Complete.BookingNumber == null
-                  )
-                )
+                if (allowed(b))
                   return Task.FromResult((Result<int>)0);
                 var r = new InvalidBookingOperationException(
-                  "Cancellation requires an uncaptured booking in 'Pending' or 'RequireManualIntervention' Status",
+                  refusal,
                   b.Principal.Status.Status,
                   BookingOperations.Cancel
                 );
                 return Task.FromResult((Result<int>)r);
               }
             )
+            .DoAwait(DoType.MapErrors, evidence)
             // Restore this booking’s reserved slices and record the same ledger.
             .DoAwait(
               DoType.MapErrors,
@@ -929,8 +1059,8 @@ public class BookingService(
                 b,
                 transactionGenerator.CancelBooking(b.Transaction.Record, b.Principal.Record),
                 collect: false,
-                AdminAuditTypes.BookingCancel, "cancelled", AdminAuditDirections.Credit,
-                selfService: true
+                auditType, "cancelled", AdminAuditDirections.Credit,
+                selfService: reason == null, reason: reason
               )
             )
             // return the priority fee: the user backed out before delivery,
@@ -1015,6 +1145,9 @@ public class BookingService(
                 return Task.FromResult((Result<int>)r);
               }
             )
+            // the same refund by another name: from manual intervention it needs
+            // KTMB's answer too (the recoverer comes from Recovering, with its own scan)
+            .DoAwait(DoType.MapErrors, this.NoKtmbTicket)
             // Restore this booking’s reserved slices and record the same ledger.
             .DoAwait(
               DoType.MapErrors,
@@ -1286,7 +1419,7 @@ public class BookingService(
 
   private static AdminAuditEntry BookingAudit(
     Booking b, string type, string outcome, string direction, Guid? ledgerId = null, decimal? amount = null,
-    decimal? fee = null, bool selfService = false, IReadOnlyDictionary<string, string?>? extra = null)
+    decimal? fee = null, bool selfService = false, IReadOnlyDictionary<string, string?>? extra = null, string? reason = null)
   {
     var details = new Dictionary<string, string?>(BookingDetails(b.Principal.Record, b));
     foreach (var (k, v) in extra ?? new Dictionary<string, string?>()) details[k] = v;
@@ -1295,19 +1428,19 @@ public class BookingService(
       Type = type, Outcome = outcome, WalletId = b.Wallet.Id, UserId = b.Principal.UserId,
       SubjectId = b.Principal.Id, SubjectKind = "Booking", LedgerTransactionId = ledgerId,
       Amount = amount ?? b.Transaction.Record.Amount, Fee = fee, Direction = direction, Details = details,
-      StaffOnly = true, SelfServiceUserId = selfService ? b.Principal.UserId : null,
+      Reason = reason, StaffOnly = true, SelfServiceUserId = selfService ? b.Principal.UserId : null,
     };
   }
 
   // SettleBooking, then its audit row (the ledger row it just wrote is the one the audit row points at)
   private async Task<Result<TransactionPrincipal>> SettleAudited(
     Booking b, TransactionRecord generated, bool collect, string type, string outcome, string direction,
-    bool selfService = false)
+    bool selfService = false, string? reason = null)
   {
     var settled = await this.SettleBooking(b, generated, collect);
     if (settled.IsFailure()) return settled;
     var recorded = await audit.RecordOrSkip(BookingAudit(b, type, outcome, direction,
-      ledgerId: settled.SuccessOrDefault().Id, selfService: selfService));
+      ledgerId: settled.SuccessOrDefault().Id, selfService: selfService, reason: reason));
     return recorded.IsFailure() ? recorded.FailureOrDefault()! : settled;
   }
 

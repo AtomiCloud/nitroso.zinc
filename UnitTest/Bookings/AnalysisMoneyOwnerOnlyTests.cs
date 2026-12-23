@@ -105,7 +105,7 @@ public class AnalysisMoneyOwnerOnlyTests
   private static BookingController Controller(params string[] roles) =>
     new(
       null!, null!, null!, null!, null!, null!, null!, null!, null!, null!, null!,
-      new FakeRepo(), null!, null!, null!, null!, null!, null!, null!, null!, null!, null!, null!,
+      new FakeRepo(), null!, null!, null!, null!, null!, null!, null!, null!, null!, null!, null!, null!,
       new FakeAuthHelper(roles)
     )
     {

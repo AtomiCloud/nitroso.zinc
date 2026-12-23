@@ -79,6 +79,10 @@ public static class AdminAuditTypes
   public const string BookingDuplicate = "booking.duplicate";
   public const string BookingRecoveryExpire = "booking.recovery_expire";
   public const string BookingCancel = "booking.cancel";
+  // an admin refunded a booking in manual intervention WITHOUT a fresh "KTMB has no ticket" answer (reason required)
+  public const string BookingCancelOverride = "booking.cancel_override";
+  // KTMB turned out to hold a live ticket for a booking that was already refunded: give the ticket back at KTMB
+  public const string BookingTicketAfterRefund = "booking.ticket_after_refund";
   public const string BookingTerminate = "booking.terminate";
   public const string BookingPurchase = "booking.purchase";
   public const string BookingPrioritize = "booking.prioritize";

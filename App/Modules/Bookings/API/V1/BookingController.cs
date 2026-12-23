@@ -45,6 +45,7 @@ public class BookingController(
   IOptions<RecoveryOption> recoveryOptions,
   IBookingKtmbCheckService ktmbCheckService,
   BookingKtmbCheckResultReqValidator ktmbCheckResultValidator,
+  CancelOverrideReqValidator cancelOverrideReqValidator,
   ILogger<BookingController> logger,
   IBookingImageEnricher enrich,
   ITimingRepository timingRepo,
@@ -404,6 +405,16 @@ public class BookingController(
     );
   }
 
+  // refunded bookings KTMB still holds a ticket for (train not gone yet): the
+  // admin notice "give this ticket back at KTMB"
+  [Authorize(Policy = AuthPolicies.OnlyAdmin)]
+  [HttpGet("ktmb-check/after-refund")]
+  public async Task<ActionResult<IEnumerable<BookingTicketAfterRefundRes>>> TicketsAfterRefund()
+  {
+    var x = await ktmbCheckService.TicketsAfterRefund().Then(x => x.Select(t => t.ToRes()), Errors.MapNone);
+    return this.ReturnResult(x);
+  }
+
   // tin's answer to a queued KTMB check; the first answer wins
   [Authorize(Policy = AuthPolicies.AdminOrTin)]
   [HttpPost("ktmb-check/{checkId:guid}/result")]
@@ -426,7 +437,9 @@ public class BookingController(
   [HttpPost("duplicate/{id:guid}")]
   public async Task<ActionResult<BookingPrincipalRes>> Duplicate(Guid id)
   {
-    var x = await service.Duplicate(id).Then(x => x?.ToRes(), Errors.MapAll);
+    var x = await ktmbCheckService
+      .OrCheck(id, this.Sub(), () => service.Duplicate(id))
+      .Then(x => x?.ToRes(), Errors.MapAll);
     return this.ReturnNullableResult(
       x,
       new EntityNotFound("Booking not found", typeof(Booking), id.ToString())
@@ -695,11 +708,24 @@ public class BookingController(
     );
   }
 
+  // tin, right before it pays KTMB for a Buying booking. Anything but 200 means
+  // do not pay. Until KTMB's answer is known the reverter leaves the booking alone.
+  [Authorize(Policy = AuthPolicies.AdminOrTin), HttpPost("paying/{id:guid}")]
+  public async Task<ActionResult<BookingPrincipalRes>> PaymentStarted(Guid id)
+  {
+    var x = await service.PaymentStarted(id).Then(x => x?.ToRes(), Errors.MapAll);
+    return this.ReturnNullableResult(
+      x,
+      new EntityNotFound("Booking not found", typeof(Booking), id.ToString())
+    );
+  }
+
   // Atomically revert a stuck Buying booking back to Pending (guarded Buying-only
   // + uncaptured in the service). Used to recycle bookings that failed for a
   // transient reason such as an insufficient KTMB wallet balance.
   // force=false (default, used by the reverter cron) additionally requires the
-  // booking to have been in Buying for over 5 minutes; force=true (admin UI)
+  // booking to have been in Buying for over 5 minutes and refuses one whose
+  // KTMB payment was started (the recoverer settles those); force=true (admin UI)
   // skips the age check and also accepts RequireManualIntervention.
   [Authorize(Policy = AuthPolicies.AdminOrTin), HttpPost("revert/{id:guid}")]
   public async Task<ActionResult<BookingPrincipalRes>> Revert(Guid id, [FromQuery] bool force = false)
@@ -806,12 +832,39 @@ public class BookingController(
     return this.ReturnResult(p);
   }
 
-  // cancel
+  // cancel. From manual intervention KTMB must have just said it has no ticket
+  // for the booking: otherwise 409 ktmb_check_required, and that check is started
+  // (a ticket it finds completes the booking instead)
   [HttpPost("cancel/{id:guid}")]
   public async Task<ActionResult<BookingPrincipalRes>> Cancel(Guid id, string? userId)
   {
     var p = await this.GuardOrAllAsync(userId, AuthRoles.Field, AuthRoles.Admin)
-      .ThenAwait(cr => service.Cancel(userId, id))
+      .ThenAwait(cr => ktmbCheckService.OrCheck(id, this.Sub(), () => service.Cancel(userId, id)))
+      .Then(b => b?.ToRes(), Errors.MapNone);
+
+    return this.ReturnNullableResult(
+      p,
+      new EntityNotFound(
+        "Cannot find booking to be cancelled",
+        typeof(BookingPrincipal),
+        id.ToString()
+      )
+    );
+  }
+
+  // an admin refunds a booking in manual intervention WITHOUT KTMB's "no ticket"
+  // answer. We may lose the ticket's price; the reason goes into the audit trail.
+  // Our KTMB account is then checked once more, so a ticket that turns up is reported
+  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("cancel-override/{id:guid}")]
+  public async Task<ActionResult<BookingPrincipalRes>> CancelOverride(
+    Guid id,
+    [FromBody] CancelOverrideReq req
+  )
+  {
+    var p = await cancelOverrideReqValidator
+      .ValidateAsyncResult(req, "Invalid CancelOverrideReq")
+      .ThenAwait(r => service.CancelOverride(id, r.Reason.Trim()))
+      .DoAwait(DoType.Ignore, _ => ktmbCheckService.Request(id, this.Sub()))
       .Then(b => b?.ToRes(), Errors.MapNone);
 
     return this.ReturnNullableResult(

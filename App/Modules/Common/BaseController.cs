@@ -69,6 +69,10 @@ public class AtomiControllerBase(IAuthHelper h) : ControllerBase
           rree.Reason.ToString()
         )
       ),
+      KtmbCheckRequiredException kcre => this.Error(
+        HttpStatusCode.Conflict,
+        new KtmbCheckRequired(kcre.Message, kcre.BookingId.ToString(), kcre.LastCheck?.ToString())
+      ),
       PayoutRejectedException pre => this.Error(HttpStatusCode.BadRequest, new PayoutGatewayProblem(pre.Message)),
       PayoutUnconfirmedException pue => this.Error(HttpStatusCode.BadGateway, new PayoutGatewayProblem(pue.Message)),
       WithdrawalPiecesException wpe => this.Error(

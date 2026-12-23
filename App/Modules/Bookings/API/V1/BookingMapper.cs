@@ -48,7 +48,8 @@ public static class BookingMapper
       p.Status.Status.ToRes(),
       p.Priority,
       p.RecoveryRetries,
-      p.Status.FirstRecoveringAt
+      p.Status.FirstRecoveringAt,
+      p.Status.PaymentStartedAt
     );
   }
 
@@ -461,6 +462,18 @@ public static class BookingKtmbCheckApiMapper
       c.ClaimedByBookingId,
       c.ClaimedByBookingId != null && c.ClaimedByBookingId == c.BookingId,
       c.Error
+    );
+
+  public static BookingTicketAfterRefundRes ToRes(this BookingTicketAfterRefund t) =>
+    new(
+      t.BookingId,
+      t.Date.ToStandardDateFormat(),
+      t.Time.ToStandardTimeFormat(),
+      t.Direction.ToRes(),
+      t.Status.ToRes(),
+      t.KtmbBookingNo,
+      t.KtmbTicketNo,
+      t.CheckedAt
     );
 
   public static BookingKtmbCheckResult ToDomain(this BookingKtmbCheckResultReq r) =>

@@ -1,4 +1,5 @@
 using App.Modules.Common;
+using App.Modules.Timings.Data;
 using App.StartUp.Database;
 using App.StartUp.Options;
 using App.StartUp.Registry;
@@ -124,6 +125,57 @@ public class BookingKtmbCheckRepository(
     catch (Exception e)
     {
       logger.LogError(e, "Failed to record KTMB check '{CheckId}'", checkId);
+      return e;
+    }
+  }
+
+  public async Task<Result<IEnumerable<BookingTicketAfterRefund>>> TicketsAfterRefund(DateTime after)
+  {
+    try
+    {
+      byte[] refunded = [(byte)BookStatus.Cancelled, (byte)BookStatus.Refunded, (byte)BookStatus.Duplicate];
+      var date = DateOnly.FromDateTime(after);
+      var time = TimeOnly.FromDateTime(after);
+      var rows = await db
+        .BookingKtmbChecks.AsNoTracking()
+        .Where(c =>
+          c.Status == (byte)KtmbCheckStatus.Found
+          && c.ClaimedByBookingId == null
+          && refunded.Contains(c.Booking.Status)
+          && (c.Booking.Date > date || (c.Booking.Date == date && c.Booking.Time > time))
+          // a later failed or unanswered check does not take the notice away
+          && !db.BookingKtmbChecks.Any(n =>
+            n.BookingId == c.BookingId
+            && n.RequestedAt > c.RequestedAt
+            && (n.Status == (byte)KtmbCheckStatus.Found || n.Status == (byte)KtmbCheckStatus.NotFound)
+          )
+        )
+        .OrderBy(c => c.Booking.Date)
+        .ThenBy(c => c.Booking.Time)
+        .ThenBy(c => c.Id)
+        .Select(c => new
+        {
+          c.BookingId, c.Booking.Date, c.Booking.Time, c.Booking.Direction, c.Booking.Status,
+          c.KtmbBookingNo, c.KtmbTicketNo, c.CheckedAt, c.RequestedAt,
+        })
+        .ToListAsync();
+      return rows
+        .Select(r => new BookingTicketAfterRefund
+        {
+          BookingId = r.BookingId,
+          Date = r.Date,
+          Time = r.Time,
+          Direction = r.Direction.ToTrainDirection(),
+          Status = (BookStatus)r.Status,
+          KtmbBookingNo = r.KtmbBookingNo,
+          KtmbTicketNo = r.KtmbTicketNo,
+          CheckedAt = r.CheckedAt ?? r.RequestedAt,
+        })
+        .ToArray();
+    }
+    catch (Exception e)
+    {
+      logger.LogError(e, "Failed to list KTMB tickets of refunded bookings");
       return e;
     }
   }

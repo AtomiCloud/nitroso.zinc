@@ -35,6 +35,7 @@ public static class BookingMapper
       CompletedAt = data.CompletedAt,
       LastBuyingAt = data.LastBuyingAt,
       FirstRecoveringAt = data.FirstRecoveringAt,
+      PaymentStartedAt = data.PaymentStartedAt,
     };
 
   public static BookingComplete ToComplete(this BookingData data) =>
@@ -138,11 +139,20 @@ public static class BookingMapper
   {
     // stamp the Buying entry time at the single status-write choke point;
     // callers cannot set it and other transitions preserve the last stamp
-    if (status.Status == BookStatus.Buying && (BookStatus)data.Status != BookStatus.Buying)
+    var newAttempt = status.Status == BookStatus.Buying && (BookStatus)data.Status != BookStatus.Buying;
+    if (newAttempt)
       data.LastBuyingAt = DateTime.UtcNow;
+    // the payment stamp belongs to ONE attempt: gone once the booking is back on
+    // sale or a new attempt starts, otherwise the first stamp stays
+    if (newAttempt || status.Status == BookStatus.Pending)
+      data.PaymentStartedAt = null;
+    else
+      data.PaymentStartedAt ??= status.PaymentStartedAt;
     // stamp the FIRST entry into Recovering once (the recovery window's start);
-    // later recycles keep the original stamp so retries cannot extend it
-    if (status.Status == BookStatus.Recovering && data.FirstRecoveringAt == null)
+    // later recycles keep the original stamp so retries cannot extend it. A
+    // booking parked because its payment had no clear answer is not a
+    // duplicate-passport rejection: it must not start that window
+    if (status.Status == BookStatus.Recovering && data.FirstRecoveringAt == null && data.PaymentStartedAt == null)
       data.FirstRecoveringAt = DateTime.UtcNow;
     data.Status = (byte)status.Status;
     data.CompletedAt = status.CompletedAt;

@@ -112,6 +112,32 @@ public class BookingServiceRecoverRevertTests
   }
 
   [Fact]
+  public async Task RecoverRevert_after_an_unclear_payment_always_reverts_and_uses_no_budget()
+  {
+    // every budget is spent (retries, window, departure): an unpaid booking must
+    // still go back on sale, not end as a duplicate
+    var booking = BookingWith(BookStatus.Recovering, bookingNumber: null, retries: 99);
+    booking = booking with
+    {
+      Principal = booking.Principal with
+      {
+        Record = booking.Principal.Record with { Date = new DateOnly(2026, 7, 1), Time = new TimeOnly(20, 30) },
+        Status = booking.Principal.Status with
+        {
+          FirstRecoveringAt = Now.UtcDateTime.AddDays(-1), PaymentStartedAt = Now.UtcDateTime.AddMinutes(-11),
+        },
+      },
+    };
+    var repo = new FakeBookingRepository(booking);
+
+    var result = await MakeService(repo).RecoverRevert(booking.Principal.Id, Policy(10));
+
+    result.IsSuccess().Should().BeTrue(result.FailureOrDefault()?.ToString());
+    repo.IncrementCalls.Should().Be(0);
+    repo.LastStatusWritten!.Status.Should().Be(BookStatus.Pending);
+  }
+
+  [Fact]
   public async Task RecoverRevert_from_recovering_increments_counter_and_reverts_to_pending()
   {
     var booking = BookingWith(BookStatus.Recovering, bookingNumber: null, retries: 0);

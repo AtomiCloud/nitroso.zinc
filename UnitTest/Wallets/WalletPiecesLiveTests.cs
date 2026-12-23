@@ -1471,7 +1471,8 @@ public sealed class WalletPiecesLivePostgres : IAsyncLifetime
     using var process = Process.Start(start)!;
     var output = process.StandardOutput.ReadToEndAsync();
     var error = process.StandardError.ReadToEndAsync();
-    await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+    // a bound only against a hung postgres tool: initdb / pg_ctl take a minute on a loaded runner, so it is NOT a speed check
+    await process.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(5));
     process.ExitCode.Should().Be(0, await output + await error);
   }
 

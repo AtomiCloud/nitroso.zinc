@@ -49,11 +49,16 @@ public sealed class ControllableTime : TimeProvider
   // waits (by yielding, not sleeping) until a condition holds; the real-time bound only stops a broken test from hanging forever
   public static async Task Until(Func<bool> condition)
   {
-    var wait = Task.Run(async () =>
+    var watchdog = global::System.Diagnostics.Stopwatch.StartNew();
+    // the loop itself stops at the watchdog (it never keeps spinning on a pool thread after the test has failed)
+    await Task.Run(async () =>
     {
-      while (!condition()) await Task.Yield();
+      while (!condition())
+      {
+        if (watchdog.Elapsed > TimeSpan.FromMinutes(1)) throw new TimeoutException("the condition never became true");
+        await Task.Yield();
+      }
     });
-    await wait.WaitAsync(TimeSpan.FromMinutes(1));
   }
 
   private sealed class VirtualTimer(ControllableTime owner, TimerCallback callback, object? state) : ITimer
@@ -98,5 +103,18 @@ public sealed class ControllableTime : TimeProvider
       Dispose();
       return ValueTask.CompletedTask;
     }
+  }
+}
+
+// A TimeProvider whose Nth CreateTimer call throws (the others are real timers): proves code that takes a permit and THEN builds its deadline
+// gives the permit back when the build fails.
+public sealed class FailingTimers(int failOn) : TimeProvider
+{
+  private int created;
+
+  public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+  {
+    if (Interlocked.Increment(ref this.created) == failOn) throw new InvalidOperationException("no timer for you");
+    return base.CreateTimer(callback, state, dueTime, period);
   }
 }

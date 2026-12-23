@@ -69,6 +69,8 @@ public class AirwallexPaymentSyncSourceTests
     // blocks the calling thread (not awaitable) until the test lets it go: a token fetch that hangs
     public ManualResetEventSlim? Hold;
     public volatile bool Entered;
+    // the blocked call has really been let go and left (so the test can dispose the event only after the thread is out of Wait)
+    public volatile bool Left;
 
     public Task<Result<string>> GetToken()
     {
@@ -76,6 +78,7 @@ public class AirwallexPaymentSyncSourceTests
       {
         this.Entered = true;
         hold.Wait();
+        this.Left = true;
       }
       return Task.FromResult("token".ToResult());
     }
@@ -301,12 +304,14 @@ public class AirwallexPaymentSyncSourceTests
     try
     {
       var fetch = source.Fetch(Wallet, ["int_1"], fresh: true);
-      await ControllableTime.Until(() => auth.Entered && time.ArmedTimers >= 1);
+      // both clocks are armed: the call deadline (cancellation) and the wait timer
+      await ControllableTime.Until(() => auth.Entered && time.ArmedTimers >= 2);
 
       time.Advance(TimeSpan.FromMilliseconds(149));
       await Task.Yield();
       fetch.IsCompleted.Should().BeFalse("one tick before the call timeout it is still waiting");
       time.ArmedTimers.Should().Be(2, "neither the call deadline nor the wait timer has fired yet");
+      handler.Requests.Should().BeEmpty();
 
       time.Advance(TimeSpan.FromMilliseconds(1));
       var r = await fetch.WaitAsync(TimeSpan.FromMinutes(1));
@@ -317,7 +322,22 @@ public class AirwallexPaymentSyncSourceTests
     finally
     {
       hold.Set();
+      // drain the blocked call before the event is disposed (its thread must be out of Wait)
+      await ControllableTime.Until(() => !auth.Entered || auth.Left);
     }
+  }
+
+  [Fact]
+  public async Task A_call_that_cannot_build_its_deadline_gives_its_permit_back()
+  {
+    await ControllableTime.Until(() => AirwallexPaymentSyncSource.FreeGateSlots == AirwallexPaymentSyncSource.MaxInFlight);
+    // the very first timer (the call deadline) cannot be created: that happens AFTER the permit was taken
+    var source = Source(new StubHandler(), clock: new FailingTimers(failOn: 1));
+
+    var r = await source.Fetch(Wallet, ["int_1"], fresh: true);
+
+    r.Should().BeEmpty("the call failed");
+    await ControllableTime.Until(() => AirwallexPaymentSyncSource.FreeGateSlots == AirwallexPaymentSyncSource.MaxInFlight);
   }
 
   [Fact]

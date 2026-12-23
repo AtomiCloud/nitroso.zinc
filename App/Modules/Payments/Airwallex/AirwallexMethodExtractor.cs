@@ -92,25 +92,29 @@ public class AirwallexPaymentMethodLookup(
     limit = limit - this.Time.GetElapsedTime(started);
     if (limit < TimeSpan.FromMilliseconds(1))
       limit = TimeSpan.FromMilliseconds(1);
-    var deadline = new CancellationTokenSource(limit, this.Time);
-    var cts = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
+    // everything built after the permit is taken is built inside the guarded scope: whatever fails there frees the permit
+    CancellationTokenSource? deadline = null;
+    CancellationTokenSource? cts = null;
     Task<Result<AirwallexPaymentIntentRes?>> work;
     try
     {
+      deadline = new CancellationTokenSource(limit, this.Time);
+      cts = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
+      var callToken = cts.Token;
       work = Task.Run(
         async () =>
         {
           // a call that was abandoned while waiting on the token never sends
-          cts.Token.ThrowIfCancellationRequested();
-          return await client.GetPaymentIntent(intentId, cts.Token);
+          callToken.ThrowIfCancellationRequested();
+          return await client.GetPaymentIntent(intentId, callToken);
         },
-        cts.Token
+        callToken
       );
     }
     catch
     {
-      cts.Dispose();
-      deadline.Dispose();
+      cts?.Dispose();
+      deadline?.Dispose();
       Slots.Release();
       throw;
     }

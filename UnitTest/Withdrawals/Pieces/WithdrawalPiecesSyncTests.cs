@@ -367,19 +367,26 @@ public class WithdrawalPiecesSyncTests
         await Task.Delay(TimeSpan.FromMilliseconds(120), time, ct); // a read that needs 120 ms
       return ids.ToDictionary(i => i, i => Fact(i, 5m));
     };
-    var front = sync.Sync(WalletId0, "u", ["int_A"], true);
-    // front in its read: its wait budget and its chunk budget are armed
-    await ControllableTime.Until(() => source.Calls >= 1 && time.ArmedTimers == 2);
-    var queued = sync.Sync(WalletId0, "u", ["int_B"], true);
-    await ControllableTime.Until(() => time.ArmedTimers == 3); // the queued one is waiting for the turn with its own wait budget
-    time.Advance(TimeSpan.FromMilliseconds(2900)); // it has waited almost all of ITS wait budget
-    release.SetResult();
-    await front.WaitAsync(TimeSpan.FromMinutes(1));
-    // the queued one now holds the turn: wait budget (still armed), its own read budget, and the 120 ms read
-    await ControllableTime.Until(() => source.Calls >= 2 && time.ArmedTimers >= 3);
-    time.Advance(TimeSpan.FromMilliseconds(120)); // the read ends, past the point where the shared wait budget would have run out
-    var r = await queued.WaitAsync(TimeSpan.FromMinutes(1));
-    r.Facts["int_B"].Verified.Should().BeTrue(); // and still got its own full read budget
+    try
+    {
+      var front = sync.Sync(WalletId0, "u", ["int_A"], true);
+      // front in its read: its wait budget and its chunk budget are armed
+      await ControllableTime.Until(() => source.Calls >= 1 && time.ArmedTimers == 2);
+      var queued = sync.Sync(WalletId0, "u", ["int_B"], true);
+      await ControllableTime.Until(() => time.ArmedTimers == 3); // the queued one is waiting for the turn with its own wait budget
+      time.Advance(TimeSpan.FromMilliseconds(2900)); // it has waited almost all of ITS wait budget
+      release.TrySetResult();
+      await front.WaitAsync(TimeSpan.FromMinutes(1));
+      // the queued one now holds the turn: wait budget (still armed), its own read budget, and the 120 ms read
+      await ControllableTime.Until(() => source.Calls >= 2 && time.ArmedTimers >= 3);
+      time.Advance(TimeSpan.FromMilliseconds(120)); // the read ends, past the point where the shared wait budget would have run out
+      var r = await queued.WaitAsync(TimeSpan.FromMinutes(1));
+      r.Facts["int_B"].Verified.Should().BeTrue(); // and still got its own full read budget
+    }
+    finally
+    {
+      release.TrySetResult(); // never leaves the front request parked behind a failed assertion
+    }
   }
 
   [Fact]

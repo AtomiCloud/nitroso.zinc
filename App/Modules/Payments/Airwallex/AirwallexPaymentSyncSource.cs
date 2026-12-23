@@ -35,6 +35,10 @@ public class AirwallexPaymentSyncSource(
   private static readonly TimeSpan LastKnownFor = TimeSpan.FromHours(24);
 
   private static readonly SemaphoreSlim Gate = new(4);
+
+  // permits not held by a call (a stalled call holds its permit until it REALLY ends): lets a test observe that instead of sleeping
+  public const int MaxInFlight = 4;
+  public static int FreeGateSlots => Gate.CurrentCount;
   private static readonly ConcurrentDictionary<Guid, SemaphoreSlim> WalletLocks = new();
 
   private TimeSpan Timeout => callTimeout ?? DefaultCallTimeout;
@@ -217,17 +221,21 @@ public class AirwallexPaymentSyncSource(
     where T : class
   {
     await Gate.WaitAsync(ct);
-    var deadline = new CancellationTokenSource(this.Timeout, this.Time);
-    var cts = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
+    // everything built after the permit is taken is built inside the guarded scope: whatever fails there frees the permit
+    CancellationTokenSource? deadline = null;
+    CancellationTokenSource? cts = null;
     Task<Result<T>> work;
     try
     {
-      work = Task.Run(() => call(cts.Token), cts.Token);
+      deadline = new CancellationTokenSource(this.Timeout, this.Time);
+      cts = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
+      var callToken = cts.Token;
+      work = Task.Run(() => call(callToken), callToken);
     }
     catch
     {
-      cts.Dispose();
-      deadline.Dispose();
+      cts?.Dispose();
+      deadline?.Dispose();
       Gate.Release();
       throw;
     }

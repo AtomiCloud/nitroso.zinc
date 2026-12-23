@@ -402,30 +402,58 @@ public class PaymentMethodCaptureTests
     (await Lookup(new Stub { Reply = _ => (HttpStatusCode.OK, "not json") }).ForIntent("int_abc")).Should().BeNull();
   }
 
-  private sealed class SlowToken : IGatewayAuthenticator
-  {
-    // a token fetch that blocks the calling thread and cannot be cancelled
-    public Task<Result<string>> GetToken()
-    {
-      Thread.Sleep(1500);
-      return Task.FromResult("token".ToResult());
-    }
-  }
-
   [Fact]
   public async Task A_stalled_token_fetch_cannot_hold_the_lookup_past_its_timeout()
   {
+    // VIRTUAL time: the token fetch blocks a thread and cannot be cancelled; the 150 ms timeout only moves when the test advances it
+    var time = new ControllableTime();
+    var gate = new GatedToken();
     var stub = new Stub { Reply = _ => (HttpStatusCode.OK, "{}") };
     var lookup = new AirwallexPaymentMethodLookup(
-      new AirWallexClient(new Factory(stub), new SlowToken(), NullLogger<AirWallexClient>.Instance),
+      new AirWallexClient(new Factory(stub), gate, NullLogger<AirWallexClient>.Instance),
       NullLogger<AirwallexPaymentMethodLookup>.Instance,
-      TimeSpan.FromMilliseconds(150)
+      TimeSpan.FromMilliseconds(150),
+      time
     );
-    var clock = System.Diagnostics.Stopwatch.StartNew();
+    await ControllableTime.Until(() => AirwallexPaymentMethodLookup.FreeSlots == AirwallexPaymentMethodLookup.MaxInFlight);
+    try
+    {
+      var found = lookup.ForIntent("int_abc");
+      await ControllableTime.Until(() => gate.Entered == 1 && time.ArmedTimers == 2); // call deadline + wait on the call
+      time.Advance(TimeSpan.FromMilliseconds(149));
+      await Task.Yield();
+      found.IsCompleted.Should().BeFalse("one tick before the timeout it is still waiting");
+      time.ArmedTimers.Should().Be(2);
 
-    (await lookup.ForIntent("int_abc")).Should().BeNull();
+      time.Advance(TimeSpan.FromMilliseconds(1));
 
-    clock.Elapsed.Should().BeLessThan(TimeSpan.FromMilliseconds(1000));
+      (await found.WaitAsync(TimeSpan.FromMinutes(1))).Should().BeNull("a stalled token fetch cannot hold the lookup past its timeout");
+      stub.Requests.Should().BeEmpty();
+    }
+    finally
+    {
+      gate.Release.Set();
+    }
+    await ControllableTime.Until(() => AirwallexPaymentMethodLookup.FreeSlots == AirwallexPaymentMethodLookup.MaxInFlight);
+  }
+
+  [Fact]
+  public async Task A_lookup_that_cannot_build_its_deadline_gives_its_slot_back()
+  {
+    await ControllableTime.Until(() => AirwallexPaymentMethodLookup.FreeSlots == AirwallexPaymentMethodLookup.MaxInFlight);
+    var stub = new Stub { Reply = _ => (HttpStatusCode.OK, "{}") };
+    // the 1st timer (the slot wait) is real; the 2nd (the call deadline) cannot be created: that happens AFTER the slot was taken
+    var lookup = new AirwallexPaymentMethodLookup(
+      new AirWallexClient(new Factory(stub), new Token(), NullLogger<AirWallexClient>.Instance),
+      NullLogger<AirwallexPaymentMethodLookup>.Instance,
+      TimeSpan.FromSeconds(4),
+      new FailingTimers(failOn: 2)
+    );
+
+    var act = () => lookup.ForIntent("int_abc");
+
+    await act.Should().ThrowAsync<InvalidOperationException>();
+    await ControllableTime.Until(() => AirwallexPaymentMethodLookup.FreeSlots == AirwallexPaymentMethodLookup.MaxInFlight);
   }
 
   [Fact]
@@ -588,19 +616,25 @@ public class PaymentMethodCaptureTests
     {
       // MaxInFlight calls stall inside the token fetch; each returns unknown at its deadline
       var stalled = Enumerable.Range(0, AirwallexPaymentMethodLookup.MaxInFlight).Select(_ => Make().ForIntent("int_abc")).ToArray();
-      await ControllableTime.Until(() => gate.Entered == AirwallexPaymentMethodLookup.MaxInFlight);
+      // each stalled lookup has TWO virtual timers: its call deadline and the wait on the call (a lookup that waited without the clock would
+      // arm one only and sit on a real timer instead)
+      await ControllableTime.Until(() => gate.Entered == AirwallexPaymentMethodLookup.MaxInFlight && time.ArmedTimers == 2 * AirwallexPaymentMethodLookup.MaxInFlight);
       time.Advance(TimeSpan.FromMilliseconds(99));
       await Task.Yield();
       stalled.Should().OnlyContain(t => !t.IsCompleted, "one tick before their deadline they are still waiting");
+      time.ArmedTimers.Should().Be(2 * AirwallexPaymentMethodLookup.MaxInFlight, "neither timer of any stalled lookup has fired at 99 ms");
       time.Advance(TimeSpan.FromMilliseconds(1));
       (await Task.WhenAll(stalled).WaitAsync(TimeSpan.FromMinutes(1))).Should().AllBeEquivalentTo((CapturedMethod?)null);
 
       // their slots are still held (the calls have not really ended): the next
       // lookup waits for one only within its own deadline, then is unknown
       var extra = Make().ForIntent("int_abc");
-      await ControllableTime.Until(() => time.ArmedTimers >= 1);
-      extra.IsCompleted.Should().BeFalse("it is waiting for a slot");
-      time.Advance(TimeSpan.FromMilliseconds(100));
+      await ControllableTime.Until(() => time.ArmedTimers == 1); // its slot-wait deadline (the stalled ones' timers have all fired)
+      time.Advance(TimeSpan.FromMilliseconds(99));
+      await Task.Yield();
+      extra.IsCompleted.Should().BeFalse("it is still waiting for a slot one tick before its own deadline");
+      time.ArmedTimers.Should().Be(1, "the slot deadline has not fired at 99 ms");
+      time.Advance(TimeSpan.FromMilliseconds(1));
       (await extra.WaitAsync(TimeSpan.FromMinutes(1))).Should().BeNull();
       gate.Entered.Should().Be(AirwallexPaymentMethodLookup.MaxInFlight, "the extra lookup was skipped, never queued into a call");
     }
@@ -612,13 +646,15 @@ public class PaymentMethodCaptureTests
     await ControllableTime.Until(() => AirwallexPaymentMethodLookup.FreeSlots == AirwallexPaymentMethodLookup.MaxInFlight);
     stub.Requests.Should().BeEmpty("calls abandoned past their deadline never send the GET");
     var free = new Stub { Reply = _ => (HttpStatusCode.OK, "{ \"id\":\"i\",\"latest_payment_attempt\": " + CardAttempt + " }") };
+    // on the virtual clock too: no real 2 s deadline can expire on a busy runner (a real watchdog bounds a hang)
     var again = new AirwallexPaymentMethodLookup(
       new AirWallexClient(new Factory(free), new Token(), NullLogger<AirWallexClient>.Instance),
       NullLogger<AirwallexPaymentMethodLookup>.Instance,
-      TimeSpan.FromSeconds(2)
+      TimeSpan.FromSeconds(2),
+      time
     );
     PaymentMethods.Normalise("x").Should().Be("x");
-    var got = await again.ForIntent("int_abc");
+    var got = await again.ForIntent("int_abc").WaitAsync(TimeSpan.FromMinutes(1));
     got!.Method.Should().Be("card", "capacity is restored once the stalled calls end");
   }
 

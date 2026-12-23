@@ -1,3 +1,15 @@
+## [1.113.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.112.1...v1.113.0) (2026-12-23)
+
+
+### 🐛 Bug Fixes 🐛
+
+* free the slot on every failure after it is taken (round 3) ([0e3f4de](https://github.com/AtomiCloud/nitroso.zinc/commit/0e3f4de6b51e28f9aa6123f0db672a8eb7766797))
+
+
+### 🧪 Tests 🧪
+
+* **withdrawals:** write timestamptz with now() in pay-by-hand tests ([77fe653](https://github.com/AtomiCloud/nitroso.zinc/commit/77fe6539425de6dafe625de2f0bb7b83c02e7e39)), closes [#157](https://github.com/AtomiCloud/nitroso.zinc/issues/157)
+
 ## [1.112.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.112.0...v1.112.1) (2026-12-23)
 
 

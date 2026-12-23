@@ -50,7 +50,7 @@ public class BookingAnalysisCalculatorTests
 
   private static readonly KtmbActualCoverage NoKtmbCoverage = new() { WithActual = 0, Total = 0 };
 
-  private static readonly Dictionary<string, MonthlyExternalSums> NoExternal = new();
+  private static readonly Dictionary<string, MonthlyExternalSums> NoExternal = [];
 
   [Fact]
   public void Totals_sum_across_rows()

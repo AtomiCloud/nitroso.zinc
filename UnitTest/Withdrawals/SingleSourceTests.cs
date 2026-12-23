@@ -545,7 +545,7 @@ public class SingleSourceTests
     var picks = LegWorld.Picks((1, 10m));
     var original = await w.Create(picks); // created before the upgrade (v1 picks)
     var key = original.ClientRequestId!.Value;
-    CreatePiecesWithdrawal Retry(Guid k, IReadOnlyList<QuotePick> p) =>
+    static CreatePiecesWithdrawal Retry(Guid k, IReadOnlyList<QuotePick> p) =>
       new(p, "any-hash", LegWorld.Name, LegWorld.Phone, k) { ReplayOnly = true };
 
     var replay = await w.Svc.CreateWithOutcome(LegWorld.UserId, Retry(key, picks));

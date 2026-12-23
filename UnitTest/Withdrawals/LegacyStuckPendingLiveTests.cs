@@ -37,7 +37,7 @@ public partial class LegacyWithdrawalLiveTests
       : status is "FAILED" or "CANCELLED" or "REJECTED" or "RETURNED" ? PayoutOutcome.Failed : PayoutOutcome.InFlight,
   };
 
-  private static string[] Candidates(Guid id, int attempt) => LegacyPayoutProof.CandidateRequestIds(id, attempt).ToArray();
+  private static string[] Candidates(Guid id, int attempt) => [.. LegacyPayoutProof.CandidateRequestIds(id, attempt)];
 
   private async Task<Rig> StuckRig() { var rig = await NewRig(); await rig.PayNowDeposit(50); return rig; }
 

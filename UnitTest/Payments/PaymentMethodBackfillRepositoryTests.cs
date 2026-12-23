@@ -366,7 +366,7 @@ public class PaymentMethodBackfillRepositoryTests
       await using var c = PaymentRepositoryRaceTests.Ctx(o);
       var repo = Repo(c);
       var wallets = (await repo.WalletIdsWithMethodCandidates(null, 10)).Get();
-      var walletOf = async (Guid id) =>
+      async Task<Guid> walletOf(Guid id) =>
         await c.Payments.AsNoTracking().Where(x => x.Id == id).Select(x => x.WalletId).SingleAsync();
       wallets.Should().ContainSingle().Which.Should().Be(await walletOf(candidate));
       (await repo.WalletIdsWithMethodCandidates(wallets[0], 10)).Get().Should().BeEmpty("strictly after the cursor");
@@ -455,7 +455,7 @@ public class PaymentMethodBackfillRepositoryTests
     await PaymentRepositoryRaceTests.WithDatabase(async o =>
     {
       var id = await PaymentRepositoryRaceTests.SeedPending(o);
-      PaymentRecord Event(string? method) =>
+      static PaymentRecord Event(string? method) =>
         new()
         {
           Amount = 40m,
@@ -490,7 +490,7 @@ public class PaymentMethodBackfillRepositoryTests
       Task.FromResult<IReadOnlyDictionary<string, GatewayIntentFact>>(
         intentIds.Contains(fact.IntentId)
           ? new Dictionary<string, GatewayIntentFact> { [fact.IntentId] = fact }
-          : new Dictionary<string, GatewayIntentFact>()
+          : []
       );
   }
 }

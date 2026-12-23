@@ -52,7 +52,7 @@ public class AllCardsSourceLiveTests(WalletPiecesLivePostgres postgres)
     await kit.AssertInvariant(rig.Wallet);
 
     await rig.ApproveOk(p.Id);
-    rig.Gateway.RefundCalls.Select(r => (r.PaymentIntentId, r.Amount)).Should().Equal(new[] { (a.Intent!, 5m), (b1.Intent!, 2.80m) },
+    rig.Gateway.RefundCalls.Select(r => (r.PaymentIntentId, r.Amount)).Should().Equal([(a.Intent!, 5m), (b1.Intent!, 2.80m)],
       "one refund per payment, each against its OWN intent, never merged");
     (await rig.Sources()).AllCards!.Available.Should().Be(7m);
     await kit.AssertInvariant(rig.Wallet);

@@ -148,6 +148,6 @@ public class AdminAuditLog(
     WalletId = d.WalletId, UserId = d.UserId, WithdrawalId = d.WithdrawalId, LegId = d.LegId,
     LedgerTransactionId = d.LedgerTransactionId, SubjectId = d.SubjectId, SubjectKind = d.SubjectKind,
     Amount = d.Amount, Fee = d.Fee, Direction = d.Direction, Reason = d.Reason, BeneficiaryHash = d.BeneficiaryHash,
-    Details = JsonSerializer.Deserialize<Dictionary<string, string?>>(d.Details) ?? new Dictionary<string, string?>(),
+    Details = JsonSerializer.Deserialize<Dictionary<string, string?>>(d.Details) ?? [],
   };
 }

@@ -36,7 +36,7 @@ public class ExportWithdrawalQueryValidator : AbstractValidator<ExportWithdrawal
   }
 }
 
-file static class WithdrawalQueryRules
+static file class WithdrawalQueryRules
 {
   private static readonly string[] Statuses = Enum.GetNames<WithdrawStatus>();
 

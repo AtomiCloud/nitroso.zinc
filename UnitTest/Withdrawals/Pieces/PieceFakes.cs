@@ -42,7 +42,7 @@ internal sealed class FakePiecesSync(PiecesSyncResult? result = null) : IWithdra
 
   public Task<PiecesSyncResult> Sync(Guid walletId, string userId, IReadOnlyCollection<string> intentIds, bool fresh, CancellationToken ct = default, bool exhaustive = false)
   {
-    Calls.Add(intentIds.ToArray());
+    Calls.Add([.. intentIds]);
     var answer = Answer?.Invoke(intentIds) ?? result!;
     if (answer.FetchedAt.Count == 0) answer = answer with { FetchedAt = answer.Facts.Keys.ToDictionary(i => i, _ => answer.SyncedAt) };
     return Task.FromResult(answer);

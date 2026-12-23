@@ -87,8 +87,7 @@ public class CashFloatRepository(MainDbContext db, IAdminAuditLog audit, ILogger
       var matches = await db.Users.AsNoTracking()
         .Where(u => u.WipedAt == null && (u.Id == key || (u.Email != null && u.Email.ToLower() == key.ToLower())))
         .Select(u => new { u.Id, u.Username, u.Email }).Take(2).ToListAsync();
-      var user = matches.FirstOrDefault(m => m.Id == key) ?? (matches.Count == 1 ? matches[0] : null);
-      if (user == null) throw CashFloatException.UserNotFound(key);
+      var user = (matches.FirstOrDefault(m => m.Id == key) ?? (matches.Count == 1 ? matches[0] : null)) ?? throw CashFloatException.UserNotFound(key);
       if (await db.Set<CashFloatExclusionData>().AnyAsync(x => x.UserId == user.Id))
         throw CashFloatException.AlreadyExcluded(user.Id);
 
@@ -137,8 +136,7 @@ public class CashFloatRepository(MainDbContext db, IAdminAuditLog audit, ILogger
     try
     {
       await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted);
-      var row = await db.Set<CashFloatExclusionData>().FirstOrDefaultAsync(x => x.UserId == userId);
-      if (row == null) throw CashFloatException.NotExcluded(userId);
+      var row = await db.Set<CashFloatExclusionData>().FirstOrDefaultAsync(x => x.UserId == userId) ?? throw CashFloatException.NotExcluded(userId);
       var wallet = await db.Wallets.AsNoTracking().Where(w => w.UserId == userId).FirstOrDefaultAsync();
       db.Remove(row);
       await db.SaveChangesAsync();

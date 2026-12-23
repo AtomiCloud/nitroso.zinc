@@ -895,7 +895,7 @@ public class WithdrawalService(
               )
               .ThenAwait(p => audit.Pass(p, AdminAuditPass.ForWithdrawal(w, AdminAuditTypes.WithdrawalManualComplete, "completed",
                 new Dictionary<string, string?> { ["releasedFragments"] = (release?.Count ?? 0).ToString() }
-                  .Concat(cardCashOut ? new Dictionary<string, string?> { ["cardCashOutAcknowledged"] = "true", ["actorRole"] = "owner" } : new Dictionary<string, string?>())
+                  .Concat(cardCashOut ? new Dictionary<string, string?> { ["cardCashOutAcknowledged"] = "true", ["actorRole"] = "owner" } : [])
                   .ToDictionary(x => x.Key, x => x.Value)) with
                 {
                   Fee = fee, Direction = AdminAuditDirections.Debit, Reason = string.IsNullOrEmpty(note) ? null : note,

@@ -51,7 +51,7 @@ public class WithdrawalLegWebhookTests
   {
     var id = Guid.NewGuid();
     var adapter = new AirwallexEventAdapter();
-    AirwallexEvent Event(string request, string status) => new() {
+    static AirwallexEvent Event(string request, string status) => new() {
       Data = new() { Object = new() { RequestId = request, Id = "synthetic-gateway-id", Status = status } },
     };
     adapter.ProcessRefundEvent(Event($"{id}-2-0", "SETTLED")).WithdrawalId.Should().Be(id);

@@ -407,7 +407,7 @@ public class WithdrawalQuoterTests
   public void Hash_changes_when_any_leg_or_input_changes()
   {
     var pieces = Build(null, Card(1, 20m, 20m), Plain(2, LotSource.PayNow, 26m));
-    string H(IReadOnlyList<WithdrawablePiece> p, decimal fee, string user = "user-1", FeeSpec? spec = null, params QuotePick[] picks) =>
+    static string H(IReadOnlyList<WithdrawablePiece> p, decimal fee, string user = "user-1", FeeSpec? spec = null, params QuotePick[] picks) =>
       WithdrawalQuoter.Quote((Input(p, fee, picks) with { UserId = user, FeeSpec = spec ?? TwoAndHalf })).Get().QuoteHash;
     var picks = new[] { new QuotePick(Id(1), 20m), new QuotePick(Id(2), 26m) };
     var baseline = H(pieces, 1.15m, picks: picks);

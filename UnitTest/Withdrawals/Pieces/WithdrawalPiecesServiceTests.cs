@@ -141,7 +141,7 @@ public class WithdrawalPiecesServiceTests
   public async Task Withdrawal_settings_shape_the_rails()
   {
     var snap = Snapshot([CardLot(1, 10m, Now.AddDays(-3)), Lot(2, LotSource.PayNow, 10m, Now.AddDays(-2))], Payment(1, 10m));
-    var sync = () => new FakePiecesSync(Synced(true, Fact("int_1", 10m)));
+    static FakePiecesSync sync() => new(Synced(true, Fact("int_1", 10m)));
 
     var noCard = (await Service(snap, sync(), settings: new() { CardRefundEnabled = false, PayNowMode = PayNowMode.Enabled, SweepEnabled = false }).Pieces("u")).Get();
     noCard.Pieces[0].PayNowReason.Should().Be("card_refund_disabled");
@@ -257,8 +257,10 @@ public class WithdrawalPiecesServiceTests
   public async Task The_fee_is_read_after_the_gateway_sync_not_before()
   {
     var order = new List<string>();
-    var sync = new FakePiecesSync(Synced(true, Fact("int_1", 10m)));
-    sync.Answer = _ => { order.Add("sync"); return Synced(true, Fact("int_1", 10m)); };
+    var sync = new FakePiecesSync(Synced(true, Fact("int_1", 10m)))
+    {
+      Answer = _ => { order.Add("sync"); return Synced(true, Fact("int_1", 10m)); }
+    };
     var svc = new WithdrawalPiecesService(
       new FakePiecesRepo(Snapshot([CardLot(1, 10m)], Payment(1, 10m))), sync, new FakeWithdrawalSettingsRepository(null),
       new OrderedFees(order), new FakePiecesConfig(), new FixedClock(Now));

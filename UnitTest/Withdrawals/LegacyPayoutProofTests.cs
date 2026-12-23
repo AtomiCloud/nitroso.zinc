@@ -32,7 +32,7 @@ public class LegacyPayoutProofTests
     new() { Id = id, RequestId = requestId, Outcome = outcome, GatewayStatus = outcome.ToString().ToUpperInvariant() };
 
   private static Dictionary<string, IReadOnlyList<GatewayPayout>?> AllEmpty(IReadOnlyList<string> ids) =>
-    ids.ToDictionary(x => x, _ => (IReadOnlyList<GatewayPayout>?)Array.Empty<GatewayPayout>());
+    ids.ToDictionary(x => x, _ => (IReadOnlyList<GatewayPayout>?)[]);
 
   private static readonly (bool, bool, GatewayPayout?) NotAsked = (false, false, null);
 
@@ -108,7 +108,7 @@ public class LegacyPayoutProofTests
   [Fact]
   public void A_terminal_word_retires_alone_only_when_there_was_one_attempt()
   {
-    WithdrawalPayout P(int attempt, string? word, int? proven = null) =>
+    static WithdrawalPayout P(int attempt, string? word, int? proven = null) =>
       new() { ConfirmationNumber = null, Fee = 0.25m, Attempt = attempt, GatewayStatus = word, ProvenAttempt = proven };
     LegacyPayoutProof.IsRetired(P(1, "REJECTED")).Should().BeTrue();
     LegacyPayoutProof.IsRetired(P(1, null)).Should().BeFalse();

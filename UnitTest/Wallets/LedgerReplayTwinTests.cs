@@ -157,7 +157,7 @@ public class LedgerReplayTwinTests(ITestOutputHelper output)
   [Fact]
   public void Different_facts_live_bookings_and_the_previous_replay_are_never_twins()
   {
-    LedgerReplayTests.Ledger Two(int seed, out Guid a, out Guid b)
+    static LedgerReplayTests.Ledger Two(int seed, out Guid a, out Guid b)
     {
       var f = new LedgerReplayTests.Ledger(seed);
       f.Deposit(10, "card");
@@ -408,8 +408,8 @@ public class LedgerReplayTwinTests(ITestOutputHelper output)
       if (now.Issues.Any(i => i.Reason == LedgerReplay.InterchangeableReason)) continue;
       foreach (var link in now.Links.Where(l => truth.ContainsKey(l.TransactionId)))
       {
-        if (link.ReversesTransactionId != null) link.ReversesTransactionId.Should().Be(truth[link.TransactionId], $"seed {seed}");
-        if (link.BookingId != null) link.BookingId.Should().Be(bookingOf[truth[link.TransactionId]], $"seed {seed}");
+        link.ReversesTransactionId?.Should().Be(truth[link.TransactionId], $"seed {seed}");
+        link.BookingId?.Should().Be(bookingOf[truth[link.TransactionId]], $"seed {seed}");
       }
       now.State.Lots.Should().Equal(real.State.Lots, $"seed {seed}");
       now.Movements.Should().Equal(real.Movements, $"seed {seed}");

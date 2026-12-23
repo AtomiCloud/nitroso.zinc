@@ -70,7 +70,7 @@ public static class RefundPool
     var fragmentsByPayment = activeFragments
       .Where(f => f.Status != RefundFragmentStatus.Failed)
       .ToLookup(f => f.PaymentId);
-    return payments
+    return [.. payments
       .OrderBy(p => p.CreatedAt)
       .Select(p =>
       {
@@ -98,7 +98,6 @@ public static class RefundPool
         };
       })
       .Where(p => p.Refundable > 0)
-      .OrderBy(p => p.CreatedAt)
-      .ToList();
+      .OrderBy(p => p.CreatedAt)];
   }
 }

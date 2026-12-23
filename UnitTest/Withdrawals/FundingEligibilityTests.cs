@@ -55,8 +55,10 @@ public class FundingEligibilityTests
   public async Task F2_unverified_last_known_fact_never_turns_card_shortfall_into_paynow()
   {
     // card refunds are off, so the card piece would go PayNow, but its fact is only last-known
-    var w = new LegWorld(x => { x.Card(1, 50m); x.Settings = CardRefundsOff; });
-    w.SyncVerified = false; // last-known, not vouched for
+    var w = new LegWorld(x => { x.Card(1, 50m); x.Settings = CardRefundsOff; })
+    {
+      SyncVerified = false // last-known, not vouched for
+    };
     var piece = await Piece(w, 1);
     (piece.CardAmount, piece.PayNowAmount, piece.BlockedAmount, piece.BlockedReason).Should().Be((0m, 0m, 50m, PieceReason.FundingUnverified));
   }

@@ -127,9 +127,7 @@ public class RoleGrantRepository(MainDbContext db, IAdminAuditLog audit, ILogger
     {
       var canonical = StaffRoles.Normalize(role) ?? throw RoleGrantException.InvalidRole(role);
       var row = await db.Set<UserRoleGrantData>()
-        .FirstOrDefaultAsync(x => x.UserId == userId && x.Role == canonical && x.RevokedAt == null);
-      if (row == null) throw RoleGrantException.NotGranted(userId, canonical);
-
+        .FirstOrDefaultAsync(x => x.UserId == userId && x.Role == canonical && x.RevokedAt == null) ?? throw RoleGrantException.NotGranted(userId, canonical);
       if (canonical == StaffRoles.Owner)
       {
         // Owners zinc can still see AFTER this revoke: other active zinc owner grants, JWT owners seen

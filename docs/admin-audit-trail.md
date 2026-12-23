@@ -199,8 +199,13 @@ Response (`AdminAuditPageRes`):
   appears later answers `hand_pay_evidence_changed`, nothing held); the submit compares the whole attempt state. The evidence refusals
   `leg_not_payable`, `card_money_unverified`, `refund_unverified` and `refund_not_found` keep the hold and say "Do not pay
   again". An owner may record the receipt of a hold another admin took (the row carries `recordedForHolder`, `actorRole: owner`).
-  The watch stamps only what it really read at the gateway (per hand-refund fragment, and per withdrawal only when the reconcile
-  called the gateway); parked-only candidates have the age of their incident; a warning is logged at the hand-fragment read cap.
+  Only the late-settlement WATCH meters its reconcile reads (spacing, 429 retries, giving up when Airwallex keeps answering 429): a
+  request, a webhook and the automatic reconcile read exactly as before, and a read the watch gave up on is deferred work, never a
+  strike or a state change. The watch stamps only work that was really done (per hand-refund fragment, including its authoritative
+  observation, and per withdrawal only when the reconcile called the gateway). The verified return attempts of the wallet (status,
+  own refund, late flags) are bound to the locked Start decision on every Start path. Telemetry: the age warning counts parked-only
+  candidates from when their incident was parked (this never changes who is picked), a group larger than its cap is reported before
+  the cut, a hand refund still open after 7 days is reported, and the hand-fragment read cap logs a warning.
   The admin leg response carries `handHoldCardMoney` (only while held, never to customers; null for a legacy hold).
 - **Pay by hand, round 4: Start decides, from fresh facts, before anything is paid.** `POST .../pay-by-hand/start` takes a JSON body
   `{ "paidVia": "paynow" | "bank" | "card_manual_refund", "acknowledgeCardCashOut": bool, "note": string }` (the older query `?paidVia=` is read only when the

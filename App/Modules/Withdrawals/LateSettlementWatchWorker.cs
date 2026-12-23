@@ -46,6 +46,8 @@ public class LateSettlementWatchWorker(
       return;
     }
     var checkedCount = 0;
+    // follow-up 3: the watch alone meters its reconcile reads (spacing, 429 retries, give-up); every other caller of the service reads exactly as before
+    using var metered = WatchMetering.Begin();
     foreach (var id in listed.Get())
     {
       var callsBefore = pacer.GatewayCalls;

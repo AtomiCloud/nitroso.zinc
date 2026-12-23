@@ -2277,4 +2277,35 @@ public class WithdrawalPayByHandLiveTests(WalletPiecesLivePostgres postgres)
     var (rig, p, leg, t) = await ParkedPaidAfterFailure();
     (await WatchList()).Should().Contain(p.Id);
   }
+  // CodeRabbit: a Failed card part with an open late settlement is never returned to the wallet by Sync / Reconcile
+  [LocalPostgresFact]
+  public async Task A_part_with_an_open_late_settlement_is_never_returned_to_the_wallet()
+  {
+    // a single-source card withdrawal: its only card part failed (refund on record FAILED, gateway agrees) and a hand refund settled late
+    var rig = await NewRig(); var fund = await rig.Card(30);
+    var p = await rig.CreateSource(Visa, 30); var card = p.Legs.Single();
+    const string refundId = "rfd_ret_only";
+    var failed = new WithdrawalRefundFragment
+    {
+      Id = Guid.NewGuid(), WithdrawalId = p.Id, PaymentId = card.Slices.Single().PaymentId!.Value, PaymentIntentId = card.Slices.Single().PaymentIntentId!,
+      AirwallexRefundId = refundId, RequestId = WithdrawalLegRequestId.Format(p.Id, card.LegNo, 1), Amount = card.Net, Status = RefundFragmentStatus.Failed,
+      CreatedAt = DateTime.UtcNow, SettledAt = null, GatewayStatus = "FAILED",
+    };
+    await using (var db = pg.Context())
+    {
+      (await new WithdrawalRefundRepository(db, NullLogger<WithdrawalRefundRepository>.Instance).CreateMany([failed])).IsSuccess().Should().BeTrue();
+      await db.WithdrawalLegs.Where(l => l.Id == card.Id).ExecuteUpdateAsync(x => x.SetProperty(l => l.Status, (byte)3).SetProperty(l => l.Attempt, 1)
+        .SetProperty(l => l.RefundFragmentId, failed.Id).SetProperty(l => l.LateSettledAt, DateTime.UtcNow));
+    }
+    rig.Gateway.RefundStatuses[refundId] = Refund(refundId, fund.Intent, card.Net, PayoutOutcome.Failed, "FAILED", null);
+    var before = (await rig.Read(p.Id)).Legs.Single();
+    (before.LateSettlementOpen, before.Status, before.DefinitivelyFailed).Should().Be((true, WithdrawalLegStatus.Failed, true));
+
+    (await rig.Run(s => s.Reconcile(p.Id))).IsSuccess().Should().BeTrue();
+    (await rig.Run(s => s.Sync(p.Id))).IsSuccess().Should().BeTrue();
+
+    var after = await rig.Read(p.Id);
+    after.Legs.Single(l => l.Id == card.Id).Status.Should().NotBe(WithdrawalLegStatus.ReturnedToWallet, "the customer may already hold the card refund");
+    after.Legs.Single(l => l.Id == card.Id).LateSettlementOpen.Should().BeTrue();
+  }
 }

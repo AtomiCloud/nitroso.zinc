@@ -223,7 +223,7 @@ public record InvoiceMonthRates
 
   public required decimal FeeRatePct { get; init; }
 
-  // RM per ticket, by route key
+  // RM per ticket, by route key; a route is left out when the month had none
   public required IReadOnlyDictionary<string, decimal> FareRm { get; init; }
 }
 
@@ -395,7 +395,11 @@ public static class InvoiceActualsCalculator
           var key = InvoiceInputCalculator.RouteKey(g.Key.Direction);
           var r = rates[g.Key.Month];
           var byTicket = InvoiceCutOver.UsesActuals(g.Key.Month);
-          var fares = g.Select(t => Known(t.Fare, t.FareCurrency) ?? (r.FareRm[key], Rm)).ToArray();
+          decimal MonthFare() => r.FareRm.TryGetValue(key, out var fare) ? fare : throw NoFare(key);
+          // ticket by ticket, the month's own fare matters only to a ticket with none recorded
+          var fares = byTicket
+            ? g.Select(t => Known(t.Fare, t.FareCurrency) ?? (MonthFare(), Rm)).ToArray()
+            : [];
           return new InvoiceTakeBack
           {
             RecordedFaresRm = byTicket ? fares.Where(f => f.Item2 == Rm).Sum(f => f.Item1) : null,
@@ -406,7 +410,7 @@ public static class InvoiceActualsCalculator
             Revenue = g.Sum(t => t.Paid),
             BoostCount = g.Count(PaidBoost),
             BoostFees = g.Where(PaidBoost).Sum(t => t.BoostFee),
-            FareRm = r.FareRm[key],
+            FareRm = byTicket ? r.FareRm.GetValueOrDefault(key) : MonthFare(),
             FxRate = r.FxRate,
             FeeRatePct = r.FeeRatePct,
           };

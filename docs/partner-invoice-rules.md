@@ -39,6 +39,9 @@ It is estimated, counted, and marked on the document. Never treated as zero.
 The month's own fare is the owner's override (`KtmbCosts`), else the average recorded one. From December it
 prices only tickets with no recorded fare.
 
+A take-back reads today's records too. A fare recorded only after the earlier invoice was made is taken back as
+recorded, not as that invoice estimated it.
+
 An earlier month that has a ticket to take back but no top-up, or no usable fare, is refused with a 400 that
 names what is missing.
 

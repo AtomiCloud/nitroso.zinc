@@ -318,6 +318,13 @@ public class InvoiceActualsTests
     var back = Build(Jan, t with { Fare = 17.50m }, t with { Fare = 5m, FareCurrency = "SGD" }, t with { Fare = null }).TakeBacks.Single();
     (back.RecordedFaresRm, back.RecordedFaresSgd).Should().Be((33.50m, 5m), "RM 17.50, and RM 16 for the one with none recorded");
 
+    // December had no RM fare at all: only a ticket with none recorded needs one
+    var noFare = Rates.ToDictionary(r => r.Key, r => r.Value with { FareRm = new Dictionary<string, decimal>() });
+    InvoiceActuals TakenBackIn(InvoiceTerminatedTicket x) => InvoiceActualsCalculator.Build(Jan, [x], Delivered(Input()), noFare);
+    TakenBackIn(t with { Fare = 5m, FareCurrency = "SGD" }).TakeBacks.Single().RecordedFaresSgd.Should().Be(5m);
+    var act = () => TakenBackIn(t with { Fare = null });
+    act.Should().Throw<InvoiceRecordsException>().WithMessage("*wjb*");
+
     var nov = Build(Dec, Ticket(Sgt(2026, 11, 20), Sgt(2026, 12, 9)) with { Fare = 17.50m }).TakeBacks.Single();
     (nov.RecordedFaresRm, nov.RecordedFaresSgd, nov.FareRm).Should().Be((null, null, 16m), "November was invoiced at the average fare");
   }

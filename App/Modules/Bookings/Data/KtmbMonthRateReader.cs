@@ -40,6 +40,8 @@ public static class KtmbMonthRateReader
   {
     var firstUtc = InvoiceCutOver.StartUtc(InvoiceCutOver.FirstMonth);
     var completed = (byte)BookStatus.Completed;
+    var terminated = (byte)BookStatus.Terminated;
+    // averaged over completed tickets, but a month that has only terminated ones needs its override too
     var months = await db
       .Database.SqlQuery<FareDto>(
         $"""
@@ -48,10 +50,14 @@ public static class KtmbMonthRateReader
             'month', b."CompletedAt" AT TIME ZONE 'UTC' + INTERVAL '8 hours'
           ) AS date) AS "Month",
           b."Direction" AS "Direction",
-          CAST(COUNT(b."KtmbAmount") FILTER (WHERE b."KtmbCurrency" = 'MYR') AS int) AS "Priced",
-          COALESCE(SUM(b."KtmbAmount") FILTER (WHERE b."KtmbCurrency" = 'MYR'), 0) AS "Myr"
+          CAST(COUNT(b."KtmbAmount") FILTER (
+            WHERE b."KtmbCurrency" = 'MYR' AND b."Status" = {completed}
+          ) AS int) AS "Priced",
+          COALESCE(SUM(b."KtmbAmount") FILTER (
+            WHERE b."KtmbCurrency" = 'MYR' AND b."Status" = {completed}
+          ), 0) AS "Myr"
         FROM "Bookings" b
-        WHERE b."Status" = {completed} AND b."CompletedAt" >= {firstUtc}
+        WHERE b."Status" IN ({completed}, {terminated}) AND b."CompletedAt" >= {firstUtc}
         GROUP BY 1, b."Direction"
         """
       )

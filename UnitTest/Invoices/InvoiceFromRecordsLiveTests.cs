@@ -477,6 +477,47 @@ public class InvoiceFromRecordsLiveTests(WalletPiecesLivePostgres pg) : IClassFi
       Month = Dec, Key = "wjb", Tickets = 1, Revenue = 13m, BoostCount = 0, BoostFees = 0m, FareRm = 16m, FxRate = 0.31m, FeeRatePct = 3m,
     });
     jan.Routes.Single(r => r.Key == "wjb").Kept.Should().Be(5m);
+
+    // one of December's fares missing: December's own invoice accepts that, so January must too
+    await using (var db = pg.Context())
+      (await db.Database.ExecuteSqlRawAsync(
+        """
+        UPDATE "Bookings" SET "KtmbAmount" = NULL, "KtmbCurrency" = NULL WHERE "Id" = (SELECT "Id" FROM "Bookings"
+          WHERE "Status" = 2 AND "Direction" = 2 AND "CompletedAt" >= '2026-11-30T16:00:00Z' LIMIT 1)
+        """)).Should().Be(1);
+    (await this.Actuals(Dec))!.Routes.Single(r => r.Key == "wjb").Completed.AssumedFares.Should().Be(1);
+    (await this.Actuals(Jan))!.TakeBacks.Should().ContainSingle().Which.RecordedFaresRm.Should().Be(16m);
+
+    // and the ticket's own: back out at the average December priced it at (January's is another)
+    await this.Add(new T(Wjb, 10m, Sgt(2027, 1, 5)) { Fare = 18m });
+    await using (var db = pg.Context())
+      (await db.Database.ExecuteSqlRawAsync(
+        """
+        UPDATE "Bookings" SET "KtmbAmount" = NULL, "KtmbCurrency" = NULL
+        WHERE "Status" = 5 AND "CompletedAt" >= '2026-12-31T16:00:00Z'
+        """)).Should().Be(1);
+    (await this.Actuals(Jan))!.TakeBacks.Should().ContainSingle().Which.RecordedFaresRm.Should().Be(16m);
+  }
+
+  // January has one ticket, and it was terminated: no completed one to say which fares the month needs.
+  [LocalPostgresFact]
+  public async Task A_month_with_only_terminated_tickets_still_prices_a_missing_fare_at_the_override()
+  {
+    await this.Seed();
+    await this.Money(Jan, 500m, 5m, 0m, 100m, 33m, 10m, 1m);
+    await this.Add(new T(Jbw, 10m, Sgt(2027, 1, 3)) { Terminated = Sgt(2027, 1, 9), Refunds = [5m], Fare = null, KtmbRefund = 2m });
+    await using var db = pg.Context();
+    db.KtmbCosts.Add(new KtmbCostData
+    {
+      Id = Guid.NewGuid(), Direction = Jbw, Cost = 5m, EffectiveAt = Sgt(2027, 1, 1), CreatedAt = Sgt(2027, 1, 1),
+    });
+    await db.SaveChangesAsync();
+
+    var route = (await this.Actuals(Jan))!.Routes.Single(r => r.Key == "jbw");
+    (route.FareRm, route.KtmbRefundRm).Should().Be((5m, 2m));
+    var pnl = await new BookingAnalysisRepository(db, NullLogger<BookingAnalysisRepository>.Instance)
+      .PnlTerminal(new PnlTerminalQuery { After = Jan, Before = new DateOnly(2027, 1, 31) });
+    pnl.Get().Single().Terminated.KtmbCostNet.Should().Be(3m * 0.33m);
   }
 
   // Runs `then` once, right after the first command whose SQL contains `marker`.

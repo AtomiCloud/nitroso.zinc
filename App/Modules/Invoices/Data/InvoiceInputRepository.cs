@@ -293,7 +293,7 @@ public class InvoiceInputRepository(MainDbContext db, ILogger<InvoiceInputReposi
       {
         FxRate = c.Fx.FxRate,
         FeeRatePct = c.Fee.FeeRatePct,
-        FareRm = c.Routes.ToDictionary(r => r.Key, r => r.FareRm),
+        FareRm = c.Routes.Where(r => r.FareRm > 0).ToDictionary(r => r.Key, r => r.FareRm),
       };
     }
 
@@ -310,7 +310,14 @@ public class InvoiceInputRepository(MainDbContext db, ILogger<InvoiceInputReposi
       throw new InvoiceRecordsException(
         $"No KTMB top-up is recorded for {month:MM-yyyy}, so its tickets cannot be taken back"
       );
-    if (row.Routes.FirstOrDefault(r => r.Tickets > 0 && r.KtmbFare is null) is { } unpriced)
+    // A month invoiced ticket by ticket used its own fare only where none was recorded, and then the average
+    // did too: see InvoiceActualsCalculator.Completed.
+    decimal? Fare(InvoiceInputRoute r) =>
+      InvoiceCutOver.UsesActuals(month) ? r.KtmbFare ?? r.MeasuredFare : r.KtmbFare;
+    if (
+      !InvoiceCutOver.UsesActuals(month)
+      && row.Routes.FirstOrDefault(r => r.Tickets > 0 && r.KtmbFare is null) is { } unpriced
+    )
       throw new InvoiceRecordsException(
         $"No KTMB fare is known for route '{unpriced.Key}' in {month:MM-yyyy}, so its tickets cannot be taken back"
       );
@@ -322,7 +329,7 @@ public class InvoiceInputRepository(MainDbContext db, ILogger<InvoiceInputReposi
         InvoiceRounding.R(row.Fees.Gateway + row.Fees.PaymentMethod),
         row.GrossDeposits
       ),
-      FareRm = row.Routes.Where(r => r.KtmbFare is not null).ToDictionary(r => r.Key, r => r.KtmbFare!.Value),
+      FareRm = row.Routes.Where(r => Fare(r) is not null).ToDictionary(r => r.Key, r => Fare(r)!.Value),
     };
   }
 

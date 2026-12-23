@@ -1,3 +1,12 @@
+## [1.115.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.115.0...v1.115.1) (2026-12-23)
+
+
+### 🐛 Bug Fixes 🐛
+
+* **withdrawals:** bind the verified return rows, not a later re-read ([#162](https://github.com/AtomiCloud/nitroso.zinc/issues/162) round 3) ([4b96082](https://github.com/AtomiCloud/nitroso.zinc/commit/4b960827e1eddc907ccf2f1e8ccc924b2180e5f5))
+* **withdrawals:** follow-ups round 2, watch-only pacing and evidence ([88d3698](https://github.com/AtomiCloud/nitroso.zinc/commit/88d36983896948819073fb51303aeaba5b3805a9))
+* **withdrawals:** pay by hand follow-ups after switch ON ([7692727](https://github.com/AtomiCloud/nitroso.zinc/commit/76927273d7d05f3d11cbeb2908bb738e0fe6b693))
+
 ## [1.115.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.114.0...v1.115.0) (2026-12-23)
 
 

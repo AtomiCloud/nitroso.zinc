@@ -495,6 +495,15 @@ public partial class AirwallexWebhookService(
       }
       return null;
     }
+    // a hand refund that FAILED earlier (its part was paid again another way) and now settles: the customer was paid twice
+    if (parsed.Outcome == TransferOutcome.Settled && own.Status == RefundFragmentStatus.Failed
+      && legService != null && WithdrawalLegService.HandLegId(own.RequestId) is { } failedLegId)
+    {
+      var late = await legService.LateHandRefund(own.WithdrawalId, failedLegId, parsed.RefundId, parsed.AcquirerReferenceNumber);
+      if (late.IsFailure() && late.FailureOrDefault() is not StalePayoutEventException)
+        return new PayoutPokeInfraException("late hand refund could not be recorded: " + late.FailureOrDefault().GetType().Name + ": " + late.FailureOrDefault().Message);
+      return new Unit();
+    }
     logger.LogInformation("Airwallex refund event '{Name}' (refund '{RefundId}') belongs to the hand-paid leg fragment '{FragmentId}'",
       evt.Name, parsed.RefundId, own.Id);
     var arn = parsed.AcquirerReferenceNumber;

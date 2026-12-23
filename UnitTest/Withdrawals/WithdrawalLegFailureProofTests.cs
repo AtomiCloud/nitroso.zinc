@@ -61,7 +61,7 @@ public class WithdrawalLegFailureProofTests
     var (w, p, leg) = await FailedCard();
     // The callback says Failed, but a fresh authoritative read is still live.
     foreach (var result in new[] {
-      await w.Svc.SwitchToPayNow(p.Id, leg.Id), await w.Svc.Reject(p.Id, "admin", "no"),
+      await w.Svc.SwitchToPayNow(p.Id, leg.Id, true, "owner switches the card money"), await w.Svc.Reject(p.Id, "admin", "no"),
       await w.Svc.MarkPaid(p.Id, leg.Id, "admin", new MemoryStream([1]), HandPayments.CashOut),
     })
       result.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Which.Code.Should().Be("leg_not_failed");
@@ -97,7 +97,7 @@ public class WithdrawalLegFailureProofTests
     var card = w.Now_(p.Id).Legs.Single(l => l.Rail == WithdrawalLegRail.Card);
     await w.Ok(w.Svc.ObserveRefund(p.Id, card.LegNo, card.Attempt, card.Refund!.AirwallexRefundId!, PayoutOutcome.Failed, "FAILED"));
     w.Gateway.ConfirmFailedRefund(card.Refund!.AirwallexRefundId!);
-    await w.Ok(w.Svc.SwitchToPayNow(p.Id, card.Id));
+    await w.Ok(w.Svc.SwitchToPayNow(p.Id, card.Id, true, "owner switches the card money"));
     var result = await w.Approve(p.Id, "OTHER PERSON");
     result.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Which.Status.Should().Be(400);
     w.Gateway.PayoutCalls.Should().ContainSingle();

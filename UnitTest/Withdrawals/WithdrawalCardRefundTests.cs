@@ -638,7 +638,7 @@ public class WithdrawalCardRefundTests
     w = w with { Principal = w.Principal with { Record = w.Principal.Record with { Amount = 10.005m } } };
     var h = Make(w);
 
-    var result = await h.Service.Complete(w.Principal.Id, "admin-1", "hand paid", new MemoryStream([1]));
+    var result = await h.Service.Complete(w.Principal.Id, "admin-1", "hand paid", new MemoryStream([1]), HandPayments.CashOut);
 
     result.IsFailure().Should().BeTrue();
     result.FailureOrDefault().Should().BeOfType<WithdrawalPiecesException>().Which.Code.Should().Be("amount_invalid");
@@ -1553,7 +1553,7 @@ public class WithdrawalCardRefundTests
   // ---- Manual complete (receipt upload) of a parked card withdrawal ----
 
   private static Task<Result<WithdrawalPrincipal>> CompleteByHand(Harness h, Withdrawal w) =>
-    h.Service.Complete(w.Principal.Id, "admin-1", "hand refund + PayNow", new MemoryStream([1]));
+    h.Service.Complete(w.Principal.Id, "admin-1", "hand refund + PayNow", new MemoryStream([1]), HandPayments.CashOut);
 
   [Fact]
   public async Task Manual_complete_from_rmi_releases_dead_fragments_and_collects_the_reserve()

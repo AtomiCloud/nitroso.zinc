@@ -486,14 +486,17 @@ public partial class WithdrawalController(
   [Authorize(Policy = AuthPolicies.OnlyAdmin)]
   [HttpPost("{id:guid}/complete")]
   [Consumes(MediaTypeNames.Multipart.FormData)]
-  public async Task<ActionResult<WithdrawalPrincipalRes>> Complete(Guid id, IFormFile file)
+  public async Task<ActionResult<WithdrawalPrincipalRes>> Complete(Guid id, IFormFile file,
+    [FromForm] string? note, [FromForm] bool acknowledgeCardCashOut)
   {
     var userId = this.Sub();
     using var stream = new MemoryStream();
 
     await file.CopyToAsync(stream);
     var x = await service
-      .Complete(id, userId!, "", stream)
+      .Complete(id, userId!, "", stream,
+        // a back-to-card withdrawal holds card money: owner only + acknowledgement + reason (the role is read from the claims)
+        new HandPayment { PaidVia = HandPaidVia.PayNow, Note = note, AcknowledgeCardCashOut = acknowledgeCardCashOut, IsOwner = IsOwner })
       .Then(x => x.ToRes(this.CanSeePayoutDiagnostics), Errors.MapNone)
       .ThenAwait(enrich.Enrich);
     return this.ReturnResult(x);

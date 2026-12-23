@@ -56,7 +56,7 @@ public class PiecesManualLateTests
     var (w, p, leg) = await FailedUnproven();
     w.Gateway.ConfirmFailedRefund(RefundOf(leg));
 
-    var claimed = await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by hand, card is closed"));
+    var claimed = await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by hand, card is closed", true));
 
     (claimed.Status.Status, claimed.ManualReason).Should().Be((WithdrawStatus.RequireManualIntervention, "manual_resolution_claimed"));
     var held = w.Now_(p.Id).Legs.Single();
@@ -82,25 +82,25 @@ public class PiecesManualLateTests
   {
     var (w, p, leg) = await FailedUnproven();
     w.Gateway.ConfirmFailedRefund(RefundOf(leg));
-    Code(await w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "  ")).Should().Be("manual_claim_note_required");
-    Code(await w.Svc.ClaimManualResolution(p.Id, leg.Id, "", "why")).Should().Be("manual_claim_note_required");
-    Code(await w.Svc.ClaimManualResolution(p.Id, Guid.NewGuid(), "admin-1", "why")).Should().Be("manual_claim_not_applicable");
+    Code(await w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "  ", true)).Should().Be("manual_claim_note_required");
+    Code(await w.Svc.ClaimManualResolution(p.Id, leg.Id, "", "why", true)).Should().Be("manual_claim_note_required");
+    Code(await w.Svc.ClaimManualResolution(p.Id, Guid.NewGuid(), "admin-1", "why", true)).Should().Be("manual_claim_not_applicable");
     // an unprovable failure cannot be claimed (the gateway must still confirm the exact attempt)
     w.Gateway.RefundStatuses.Clear();
-    Code(await w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "why")).Should().Be("leg_not_failed");
+    Code(await w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "why", true)).Should().Be("leg_not_failed");
 
     w.Gateway.ConfirmFailedRefund(RefundOf(leg));
-    await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "why"));
-    (await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "again"))).Id.Should().Be(p.Id, "the same admin re-claiming is a no-op");
+    await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "why", true));
+    (await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "again", true))).Id.Should().Be(p.Id, "the same admin re-claiming is a no-op");
     w.Now_(p.Id).Legs.Single().ManualClaimNote.Should().Be("why");
-    Code(await w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-2", "mine")).Should().Be("manual_claim_held");
+    Code(await w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-2", "mine", true)).Should().Be("manual_claim_held");
   }
 
   [Fact]
   public async Task A_claim_after_the_return_is_refused_so_nobody_pays_by_hand_on_top()
   {
     var (w, p, leg) = await Returned();
-    Code(await w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "why")).Should().Be("leg_already_returned");
+    Code(await w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "why", true)).Should().Be("leg_already_returned");
     Code(await w.Svc.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([1]))).Should().Be("leg_not_failed");
     w.State.Balance.Usable.Should().Be(50m, "the returned 30 plus the separate PayNow 20");
     w.State.Balance.WithdrawReserve.Should().Be(0m);
@@ -111,7 +111,7 @@ public class PiecesManualLateTests
   {
     var (w, p, leg) = await FailedUnproven();
     w.Gateway.ConfirmFailedRefund(RefundOf(leg));
-    await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "looking into it"));
+    await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "looking into it", true));
     (await w.Svc.ReleaseManualResolution(Guid.NewGuid(), leg.Id, "admin-1")).IsFailure().Should().BeTrue();
 
     await w.Ok(w.Svc.ReleaseManualResolution(p.Id, leg.Id, "admin-1"));
@@ -257,7 +257,7 @@ public class PiecesManualLateTests
   {
     var (w, p, leg) = await FailedUnproven(payNowFunds: true);
     w.Gateway.ConfirmFailedRefund(RefundOf(leg));
-    await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "bank transfer"));
+    await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "bank transfer", true));
     (await w.Ok(w.Svc.MarkPaid(p.Id, leg.Id, "admin-1", new MemoryStream([1]), HandPayments.CashOut))).Status.Status.Should().Be(WithdrawStatus.Completed);
     // days later the card refund SETTLES after all: the customer was paid twice
     w.Gateway.RefundStatuses[RefundOf(leg)] = SettledAnswer(RefundOf(leg));
@@ -280,7 +280,7 @@ public class PiecesManualLateTests
   {
     var (w, p, leg) = await FailedUnproven(payNowFunds: true);
     w.Gateway.ConfirmFailedRefund(RefundOf(leg));
-    await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by bank"));
+    await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by bank", true));
     // the admin pays by hand, then the refund settles after all
     w.Gateway.RefundStatuses[RefundOf(leg)] = SettledAnswer(RefundOf(leg));
 
@@ -341,7 +341,7 @@ public class PiecesManualLateTests
   {
     var (w, p, leg) = await FailedUnproven(payNowFunds: true);
     w.Gateway.ConfirmFailedRefund(RefundOf(leg));
-    await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by bank"));
+    await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by bank", true));
     w.Gateway.RefundStatuses[RefundOf(leg)] = new RefundStatus { Outcome = PayoutOutcome.InFlight, ConfirmationNumber = RefundOf(leg), GatewayStatus = "IN_FLIGHT", AcquirerReferenceNumber = null };
 
     await w.Ok(w.Svc.Reconcile(p.Id));
@@ -365,7 +365,7 @@ public class PiecesManualLateTests
     var svc = w.RebuildWithLock(new OnceLock(async () =>
     {
       w.Gateway.ConfirmFailedRefund(RefundOf(leg));
-      await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by bank"));
+      await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by bank", true));
       w.Gateway.RefundStatuses[RefundOf(leg)] = SettledAnswer(RefundOf(leg));
     }));
     w.Gateway.RefundStatuses[RefundOf(leg)] = SettledAnswer(RefundOf(leg));
@@ -385,7 +385,7 @@ public class PiecesManualLateTests
     var (w, p, leg) = await FailedUnproven(payNowFunds: true);
     // a stale SETTLED event for a still-failed, unclaimed leg: the peek sees no late target, so no gateway read happens
     w.Gateway.ConfirmFailedRefund(RefundOf(leg));
-    var svc = w.RebuildWithLock(new OnceLock(async () => await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by bank"))));
+    var svc = w.RebuildWithLock(new OnceLock(async () => await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by bank", true))));
 
     var r = await svc.ObserveRefund(p.Id, 1, leg.Attempt, RefundOf(leg), PayoutOutcome.Settled, "SETTLED", "ARN-LATE");
 
@@ -403,7 +403,7 @@ public class PiecesManualLateTests
   {
     var (w, p, leg) = await FailedUnproven(payNowFunds: true);
     w.Gateway.ConfirmFailedRefund(RefundOf(leg));
-    await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by bank"));
+    await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by bank", true));
     w.Gateway.RefundStatuses[RefundOf(leg)] = SettledAnswer(RefundOf(leg));
     await w.Ok(w.Svc.Reconcile(p.Id));
 
@@ -416,7 +416,7 @@ public class PiecesManualLateTests
   {
     var (w, p, leg) = await FailedUnproven();
     w.Gateway.ConfirmFailedRefund(RefundOf(leg));
-    await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by hand"));
+    await w.Ok(w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "paying by hand", true));
 
     // admin B cannot reject the withdrawal away while admin A is paying the leg by hand
     Code(await w.Svc.Reject(p.Id, "admin-2", "looks stuck")).Should().Be("withdrawal_in_flight");

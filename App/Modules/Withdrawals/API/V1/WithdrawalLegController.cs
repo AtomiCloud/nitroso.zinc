@@ -86,9 +86,10 @@ public partial class WithdrawalController
     this.ReturnResult(await FullLegResponse(await legs.Sync(id)));
 
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/switch-to-paynow")]
+  // OWNER only, with a typed reason (body {note}): it turns card money into a PayNow payout
   public async Task<ActionResult<WithdrawalRes>> SwitchLegToPayNow(Guid id, Guid legId,
-    [FromServices] IWithdrawalLegService legs) =>
-    this.ReturnResult(await FullLegResponse(await legs.SwitchToPayNow(id, legId)));
+    [FromServices] IWithdrawalLegService legs, [FromBody] LegNoteReq? req = null) =>
+    this.ReturnResult(await FullLegResponse(await legs.SwitchToPayNow(id, legId, IsOwner, req?.Note)));
 
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/mark-paid")]
   [Consumes(MediaTypeNames.Multipart.FormData)]
@@ -128,24 +129,24 @@ public partial class WithdrawalController
   // holds the part for this admin (Approve, cancel, reject, the automatic return and other admins are refused meanwhile).
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/pay-by-hand/start")]
   public async Task<ActionResult<WithdrawalRes>> StartLegPayByHand(Guid id, Guid legId, [FromServices] IWithdrawalLegService legs, [FromQuery] string? paidVia = null) =>
-    this.ReturnResult(await FullLegResponse(await legs.StartHandPay(id, legId, this.Sub() ?? string.Empty, paidVia)));
+    this.ReturnResult(await FullLegResponse(await legs.StartHandPay(id, legId, this.Sub() ?? string.Empty, paidVia, IsOwner)));
 
   // Gives the part back: the holder, or an owner (audited). Approve may send it again; a cancel / reject is possible.
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/pay-by-hand/release")]
   public async Task<ActionResult<WithdrawalRes>> ReleaseLegPayByHand(Guid id, Guid legId, [FromServices] IWithdrawalLegService legs) =>
     this.ReturnResult(await FullLegResponse(await legs.ReleaseHandPay(id, legId, this.Sub() ?? string.Empty, IsOwner)));
 
-  // #13: claim a failed single-source card leg for manual resolution BEFORE paying it by hand
+  // #13: claim a failed single-source card leg for manual resolution BEFORE paying it by hand (OWNER only: it exists to pay card money as cash)
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/claim-manual")]
   public async Task<ActionResult<WithdrawalRes>> ClaimLegManual(Guid id, Guid legId, [FromBody] LegNoteReq req,
     [FromServices] IWithdrawalLegService legs) =>
-    this.ReturnResult(await FullLegResponse(await legs.ClaimManualResolution(id, legId, this.Sub() ?? string.Empty, req.Note ?? string.Empty)));
+    this.ReturnResult(await FullLegResponse(await legs.ClaimManualResolution(id, legId, this.Sub() ?? string.Empty, req.Note ?? string.Empty, IsOwner)));
 
   // gives the leg back to the automatic return to the wallet
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/release-manual")]
   public async Task<ActionResult<WithdrawalRes>> ReleaseLegManual(Guid id, Guid legId,
     [FromServices] IWithdrawalLegService legs) =>
-    this.ReturnResult(await FullLegResponse(await legs.ReleaseManualResolution(id, legId, this.Sub() ?? string.Empty)));
+    this.ReturnResult(await FullLegResponse(await legs.ReleaseManualResolution(id, legId, this.Sub() ?? string.Empty, IsOwner)));
 
   // #14: closes the finance incident of a refund that settled after its leg went back to the wallet
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/resolve-late-settlement")]

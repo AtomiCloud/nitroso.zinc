@@ -24,7 +24,7 @@ public class WithdrawalLegReceiptTests(WalletPiecesLivePostgres postgres)
     await rig.Do(s => s.ObserveRefund(p.Id, cardLeg.LegNo, cardLeg.Attempt,
       LegGateway.RefundId(cardLeg.GetRequestId()), PayoutOutcome.Failed, "FAILED"));
     rig.Gateway.ConfirmFailedRefund(LegGateway.RefundId(cardLeg.GetRequestId()));
-    p = await rig.Do(s => s.SwitchToPayNow(p.Id, cardLeg.Id));
+    p = await rig.Do(s => s.SwitchToPayNow(p.Id, cardLeg.Id, true, "owner switches the card money"));
     p = await rig.ApproveOk(p.Id);
     await rig.Settle(p.Id, paynowLeg.LegNo);
     var second = p.Legs.Single(l => l.Rail == WithdrawalLegRail.PayNow && l.Id != paynowLeg.Id);
@@ -196,7 +196,7 @@ public class WithdrawalLegReceiptTests(WalletPiecesLivePostgres postgres)
     await rig.Do(s => s.ObserveRefund(p.Id, failed.LegNo, failed.Attempt,
       LegGateway.RefundId(failed.GetRequestId()), PayoutOutcome.Failed, "FAILED"));
     rig.Gateway.ConfirmFailedRefund(LegGateway.RefundId(failed.GetRequestId()));
-    p = await rig.Do(s => s.SwitchToPayNow(p.Id, failed.Id));
+    p = await rig.Do(s => s.SwitchToPayNow(p.Id, failed.Id, true, "owner switches the card money"));
     p = await rig.ApproveOk(p.Id);
     foreach (var leg in p.Legs.Where(l => l.Rail == WithdrawalLegRail.PayNow)) await rig.Settle(p.Id, leg.LegNo);
     return (rig, await rig.Read(p.Id));

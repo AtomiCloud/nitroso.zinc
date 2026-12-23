@@ -251,7 +251,7 @@ public class WithdrawalLegExecutionTests
     w.State.Balance.WithdrawReserve.Should().Be(30, "a failed refund keeps the reserve");
 
     w.Gateway.ConfirmFailedRefund(LegGateway.RefundId($"{p.Id}-L1-1"));
-    var switched = await w.Ok(w.Svc.SwitchToPayNow(p.Id, failed.Legs.Single().Id));
+    var switched = await w.Ok(w.Svc.SwitchToPayNow(p.Id, failed.Legs.Single().Id, true, "owner switches the card money"));
     switched.Status.Status.Should().Be(WithdrawStatus.RequireManualIntervention);
     switched.ManualReason.Should().Be("paynow_details_required");
     switched.Legs.Single(l => l.LegNo == 1).Status.Should().Be(WithdrawalLegStatus.SwitchedToPayNow);
@@ -283,10 +283,10 @@ public class WithdrawalLegExecutionTests
     var w = new LegWorld().Card(1, 30);
     var p = await w.Create(LegWorld.Picks((1, 30)), null, null);
     var pendingLeg = p.Legs.Single().Id;
-    Code(await w.Svc.SwitchToPayNow(p.Id, pendingLeg)).Should().Be("leg_not_failed");
+    Code(await w.Svc.SwitchToPayNow(p.Id, pendingLeg, true, "owner switches the card money")).Should().Be("leg_not_failed");
     await w.Ok(w.Approve(p.Id));
-    Code(await w.Svc.SwitchToPayNow(p.Id, pendingLeg)).Should().Be("leg_not_failed", "in flight is not failed");
-    Code(await w.Svc.SwitchToPayNow(p.Id, Guid.NewGuid())).Should().Be("leg_not_failed");
+    Code(await w.Svc.SwitchToPayNow(p.Id, pendingLeg, true, "owner switches the card money")).Should().Be("leg_not_failed", "in flight is not failed");
+    Code(await w.Svc.SwitchToPayNow(p.Id, Guid.NewGuid(), true, "owner switches the card money")).Should().Be("leg_not_failed");
     w.Now_(p.Id).Legs.Should().ContainSingle();
     w.Count(TransactionType.WithdrawComplete).Should().Be(0);
   }
@@ -308,7 +308,7 @@ public class WithdrawalLegExecutionTests
       .Select(l => l.Id != card.Id ? l : l with { Attempt = 1, Status = WithdrawalLegStatus.Failed, RefundFragmentId = fragment.Id, Refund = fragment }).ToArray() };
 
     w.Gateway.ConfirmFailedRefund("rfd_seed");
-    var merged = await w.Ok(w.Svc.SwitchToPayNow(p.Id, card.Id));
+    var merged = await w.Ok(w.Svc.SwitchToPayNow(p.Id, card.Id, true, "owner switches the card money"));
     var pnLegs = merged.Legs.Where(l => l.Rail == WithdrawalLegRail.PayNow).ToArray();
     pnLegs.Should().ContainSingle("a pending PayNow leg absorbs the switched slices");
     var pn = pnLegs.Single();
@@ -337,7 +337,7 @@ public class WithdrawalLegExecutionTests
     await w.Ok(w.Svc.ObserveRefund(p.Id, 1, 1, LegGateway.RefundId($"{p.Id}-L1-1"), PayoutOutcome.Failed, "FAILED"));
 
     w.Gateway.ConfirmFailedRefund(LegGateway.RefundId($"{p.Id}-L1-1"));
-    var switched = await w.Ok(w.Svc.SwitchToPayNow(p.Id, cardLeg.Id));
+    var switched = await w.Ok(w.Svc.SwitchToPayNow(p.Id, cardLeg.Id, true, "owner switches the card money"));
     var legs = switched.Legs.OrderBy(l => l.LegNo).ToArray();
     legs.Should().HaveCount(3);
     legs[1].Status.Should().Be(WithdrawalLegStatus.Processing, "a submitted transfer is never changed");
@@ -451,7 +451,7 @@ public class WithdrawalLegExecutionTests
     var legId = Guid.NewGuid();
 
     foreach (var result in new[] {
-      await w.Svc.SwitchToPayNow(p.Id, legId), await w.Svc.MarkPaid(p.Id, legId, "admin", new MemoryStream([1]), HandPayments.CashOut),
+      await w.Svc.SwitchToPayNow(p.Id, legId, true, "owner switches the card money"), await w.Svc.MarkPaid(p.Id, legId, "admin", new MemoryStream([1]), HandPayments.CashOut),
       await w.Approve(p.Id), await w.Svc.Sync(p.Id),
     })
       result.IsFailure().Should().BeTrue();

@@ -42,7 +42,7 @@ public partial class WithdrawalLegService
   }
 
   private async Task<Result<(WithdrawalPrincipal Principal, Exception? Late)>> RecordLateSettlement(Withdrawal w, WithdrawalLeg leg,
-    WithdrawalRefundFragment fragment, string refundId, string? arn, DateTime now)
+    WithdrawalRefundFragment fragment, string refundId, string? arn, DateTime now, bool keepRefund = false)
   {
     var p = w.Principal;
     if (leg.LateSettledAt != null) return (p, null); // already recorded (or resolved): replays are no-ops
@@ -55,7 +55,7 @@ public partial class WithdrawalLegService
     }
     var flagged = leg with
     {
-      LateSettledAt = now, Refund = settled,
+      LateSettledAt = now, Refund = keepRefund ? leg.Refund : settled,
       Payout = (leg.Payout ?? NewPayout(leg, leg.Attempt, now)) with { ConfirmationNumber = refundId, GatewayStatus = "SETTLED", GatewayCheckedAt = now,
         LastError = Clip($"LATE SETTLEMENT: refund '{refundId}' settled after this leg's money already reached the customer another way. Funds and ledger require manual finance reconciliation.") },
     };

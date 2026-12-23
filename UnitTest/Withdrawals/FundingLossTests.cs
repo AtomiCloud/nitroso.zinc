@@ -140,11 +140,11 @@ public class FundingLossTests
     w.Gateway.ConfirmFailedRefund(refundId);
     w.Frozen = true;
 
-    Code(await w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "bank transfer")).Should().Be(PieceReason.FundingFrozen);
+    Code(await w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "bank transfer", true)).Should().Be(PieceReason.FundingFrozen);
     w.Now_(p.Id).Legs.Single().ManualClaimed.Should().BeFalse();
 
     w.Frozen = false; // an admin resolved the loss
-    (await w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "bank transfer")).IsSuccess().Should().BeTrue();
+    (await w.Svc.ClaimManualResolution(p.Id, leg.Id, "admin-1", "bank transfer", true)).IsSuccess().Should().BeTrue();
     w.Now_(p.Id).Legs.Single().ManualClaimed.Should().BeTrue();
   }
 

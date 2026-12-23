@@ -1274,6 +1274,19 @@ public partial class WithdrawalLegService
 
         case PayoutOutcome.Settled:
         {
+          // A FAILED transfer that Airwallex then PAID, on a part an admin holds to pay by hand: the customer may be paid twice.
+          // Never a quiet stale event: the part is parked for finance (the submit is refused as leg_not_payable) and it is logged.
+          if (leg.Status == WithdrawalLegStatus.Failed && leg.HandHeld && !leg.PostSettlementFailure && !payout.PostSettlementFailure)
+          {
+            logger?.LogError("Transfer {TransferId} of withdrawal {WithdrawalId} leg {LegNo} was PAID after it failed, while an admin holds the part to pay it by hand: parked for finance", transferId, p.Id, legNo);
+            var paidAfterFail = leg with
+            {
+              PostSettlementFailure = true,
+              Payout = payout with { ConfirmationNumber = transferId, PostSettlementFailure = true, GatewayStatus = word is "PAID" or "SETTLED" ? word : "PAID", GatewayCheckedAt = now,
+                LastError = Clip("PAID AFTER FAILING: Airwallex paid this transfer after it had failed, while an admin was paying the part by hand. Do not pay it twice: finance reconciles it by hand.") },
+            };
+            return await SaveAndRollup(w, Replace(p.Legs, paidAfterFail));
+          }
           // A terminal failure dominates an older settlement event.
           if (FailedWord(payout.GatewayStatus) || payout.PostSettlementFailure || leg.PostSettlementFailure || leg.Status == WithdrawalLegStatus.Failed)
             return StaleEvent<WithdrawalPrincipal>($"settled event for transfer '{transferId}' but leg {legNo} already failed");

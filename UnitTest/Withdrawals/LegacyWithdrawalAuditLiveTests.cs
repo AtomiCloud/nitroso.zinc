@@ -137,8 +137,8 @@ public partial class LegacyWithdrawalLiveTests
     await rig.PayNowDeposit(50);
     var id = await rig.Seed(30, WithdrawalMethod.PayNow);
 
-    Rig.Ok(await rig.Run(s => s.Complete(id, rig.Admin, "", new MemoryStream([1]))));
-    (await rig.Run(s => s.Complete(id, rig.Admin, "", new MemoryStream([1])))).IsFailure().Should().BeTrue();
+    Rig.Ok(await rig.Run(s => s.Complete(id, rig.Admin, "", new MemoryStream([1]), HandPayments.CashOut)));
+    (await rig.Run(s => s.Complete(id, rig.Admin, "", new MemoryStream([1]), HandPayments.CashOut))).IsFailure().Should().BeTrue();
 
     var row = (await Audit(id)).Should().ContainSingle().Subject;
     (row.Type, row.Direction, row.Amount).Should().Be((AdminAuditTypes.WithdrawalManualComplete, AdminAuditDirections.Debit, 30m));

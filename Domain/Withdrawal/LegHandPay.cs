@@ -3,6 +3,7 @@ using CSharp_Result;
 using Domain.Audit;
 using Domain.Exceptions;
 using Domain.Payment;
+using Domain.Wallet.Lots;
 using Domain.Withdrawal.Pieces;
 
 namespace Domain.Withdrawal;
@@ -52,7 +53,7 @@ public partial class WithdrawalLegService
   // Only the holder submits; the holder or an owner releases (ReleaseHandPay, audited).
   // paidVia (optional): how the admin means to pay. It lets Start refuse a cash-out of card money on a frozen wallet before
   // anything is paid (a verified card refund made on the dashboard is exempt from the freeze, so it may still start).
-  public async Task<Result<WithdrawalPrincipal>> StartHandPay(Guid id, Guid legId, string adminId, string? paidVia = null)
+  public async Task<Result<WithdrawalPrincipal>> StartHandPay(Guid id, Guid legId, string adminId, string? paidVia = null, bool isOwner = false)
   {
     if (!config.PayByHandEnabled) return PayByHandDisabled();
     var peek = await withdrawals.Get(id, null).NullToError(id.ToString());
@@ -62,8 +63,11 @@ public partial class WithdrawalLegService
     var intended = HandPaidVia.Normalise(paidVia);
     // asking again for a part you already hold answers the same
     if (leg0 is { HandHeld: true } && leg0.HandHoldBy == adminId) return before;
-    var early = StartRefusal(before, leg0, adminId, Now);
+    var early = StartRefusal(before, leg0, adminId, Now, isOwner);
     if (early != null) return early;
+    // a PayNow part funded by card money is a cash-out of card money: decided HERE from fresh facts, owner only (never after the admin paid)
+    if (leg0!.Rail == WithdrawalLegRail.PayNow && !isOwner && await CardMoneyOnPayNow(peek.Get(), leg0))
+      return CardCashOutOwnerOnly();
     // no money leaves a frozen wallet: say so BEFORE the admin pays (the submit checks again, but then the cash is gone)
     if (MoneyLeavesWallet(leg0!, intended) && await LossFrozen(peek.Get().Wallet.Id) is { } frozenEarly) return frozenEarly;
     var attempted = leg0!.Status != WithdrawalLegStatus.Pending;
@@ -86,7 +90,8 @@ public partial class WithdrawalLegService
       if (leg is { HandHeld: true } && leg.HandHoldBy == adminId) return p;
       // re-decided under the lock where Approve's claim also decides: a part Approve claimed meanwhile is Processing
       // and a day has not passed, so it is refused here (hand_pay_too_early) without any gateway proof
-      if (StartRefusal(p, leg, adminId, Now) is { } refused) return refused;
+      if (StartRefusal(p, leg, adminId, Now, isOwner) is { } refused) return refused;
+      if (leg!.Rail == WithdrawalLegRail.PayNow && !isOwner && await CardMoneyOnPayNow(w, leg)) return CardCashOutOwnerOnly();
       // the leg is exactly the attempt the gateway read proved: a re-drive or a callback that moved it meanwhile makes that proof stale
       if (attempted && !SameHandAttempt(leg0, leg!))
         return Problem("leg_changed", 409, "This part changed while it was being checked. Reload and try again.");
@@ -97,7 +102,9 @@ public partial class WithdrawalLegService
       var held = leg!;
       // The gateway proved this Processing part is NOT paid and will not be: write that first (leg and fragment Failed),
       // THEN the hold, so a late settle of the original raises the late-settlement incident like any held Failed part.
-      if (attempted && leg!.Status == WithdrawalLegStatus.Processing)
+      // a PayNow part that was never sent (no dispatch, no transfer) stays Processing: nothing can ever settle it, and a Failed part
+      // with no gateway failure on record could not be proven again after a release
+      if (attempted && leg!.Status == WithdrawalLegStatus.Processing && !(leg.Rail == WithdrawalLegRail.PayNow && leg.DispatchStartedAt == null && leg.Payout?.ConfirmationNumber == null))
       {
         var failed = await FailedForHand(leg!, Now);
         if (failed.IsFailure()) return failed.FailureOrDefault();
@@ -113,8 +120,8 @@ public partial class WithdrawalLegService
 
   // The holder (or an owner) gives the part back: Approve may send it again, a cancel / reject is possible, a failed
   // single-source card part goes back to the wallet by itself. Audited with who released whose hold.
+  // Never behind the switch: a part already held must always be finishable or releasable, or switching off would trap it.
   public Task<Result<WithdrawalPrincipal>> ReleaseHandPay(Guid id, Guid legId, string releasedBy, bool isOwner) =>
-    !config.PayByHandEnabled ? Task.FromResult<Result<WithdrawalPrincipal>>(PayByHandDisabled()) :
     RunWithEffects(id, async () => await Money<WithdrawalPrincipal>(async () =>
     {
       var read = await legsRepo.Lock(id).NullToError(id.ToString());
@@ -133,9 +140,9 @@ public partial class WithdrawalLegService
       });
     }));
 
+  // Never behind the switch either (only Start is): an admin who already paid must be able to record it.
   public async Task<Result<WithdrawalPrincipal>> PayByHand(Guid id, Guid legId, string adminId, HandPayment payment, Stream receipt)
   {
-    if (!config.PayByHandEnabled) return PayByHandDisabled();
     var via = HandPaidVia.Normalise(payment.PaidVia);
     if (via == null)
       return Problem("paid_via_invalid", 400, "paidVia must be paynow, bank or card_manual_refund.");
@@ -150,7 +157,8 @@ public partial class WithdrawalLegService
     if (peek.IsFailure()) return peek.FailureOrDefault();
     var before = peek.Get().Principal;
     var leg0 = before.Legs.SingleOrDefault(l => l.Id == legId);
-    var early = SubmitRefusal(before, leg0, via, note, refundId, payment, adminId);
+    var cardCashEarly = leg0 != null && await CardMoneyOnPayNow(peek.Get(), leg0);
+    var early = SubmitRefusal(before, leg0, via, note, refundId, payment, adminId, cardCashEarly);
     if (early != null) return early;
     var wid = before.Id;
 
@@ -169,8 +177,9 @@ public partial class WithdrawalLegService
       if (read.IsFailure()) return read.FailureOrDefault();
       var w = read.Get(); var p = w.Principal;
       var leg = p.Legs.SingleOrDefault(l => l.Id == legId);
-      // re-decided under the lock where Approve's claim also decides
-      if (SubmitRefusal(p, leg, via, note, refundId, payment, adminId) is { } refused) return refused;
+      // re-decided under the lock where Approve's claim also decides, card money from fresh facts again
+      var cardCash = leg != null && await CardMoneyOnPayNow(w, leg);
+      if (SubmitRefusal(p, leg, via, note, refundId, payment, adminId, cardCash) is { } refused) return refused;
       var attempted = leg.Attempt > 0 && leg.Status != WithdrawalLegStatus.Pending;
       var now = Now;
       // a card attempt's own fragment that is still open (the gateway proved it failed): close it, whatever the way
@@ -255,7 +264,7 @@ public partial class WithdrawalLegService
       details["paidVia"] = via;
       details["heldAt"] = leg.HandHoldAt?.ToString("O");
       // a card leg paid out as cash: who acknowledged it (the note is the entry's Reason)
-      if (IsCardCashOut(leg, via))
+      if (IsCardCashOut(leg, via, cardCash))
       {
         details["cardCashOutAcknowledged"] = "true"; details["actorRole"] = "owner";
       }
@@ -286,6 +295,8 @@ public partial class WithdrawalLegService
       var fragment = found.Get().FirstOrDefault(f => f.WithdrawalId == id && f.RequestId.StartsWith(HandFragmentPrefix, StringComparison.Ordinal));
       if (fragment == null) return StaleEvent<WithdrawalPrincipal>($"failed refund '{refundId}' is not a hand refund of withdrawal '{id}'");
       if (fragment.Status == RefundFragmentStatus.Settled) return p;   // a settled refund is never undone by an old FAILED event
+      // a FAILED already handled (the part was reopened, or paid another way since): a redelivery must not undo what happened after it
+      if (fragment.Status == RefundFragmentStatus.Failed) return p;
       if (leg.PostSettlementFailure) return p;
       var failed = fragment.Status == RefundFragmentStatus.Failed ? fragment : (await refunds.Update(fragment.Id, RefundFragmentStatus.Failed, refundId, null, null)).Get() ?? fragment;
       var now = Now;
@@ -318,6 +329,28 @@ public partial class WithdrawalLegService
         ? await SaveAndRollup(w, legs)
         : await legsRepo.Save(p with { Legs = legs, Status = new WithdrawalStatus { Status = WithdrawStatus.RequireManualIntervention }, ManualReason = "post_settlement_failure" });
     });
+  }
+
+  // A hand refund that FAILED (the part was reopened and paid another way, or by a second refund) SETTLES after all: the card was
+  // refunded AND the customer was paid again. Like a refund Airwallex sent that settles after its leg was paid or returned (#14), it is
+  // a finance incident: the withdrawal parks, every withdrawal of the wallet is frozen until an admin resolves it.
+  public async Task<Result<WithdrawalPrincipal>> LateHandRefund(Guid id, Guid legId, string refundId, string? arn)
+  {
+    var peek = await PeekPieces(id);
+    if (peek.IsFailure()) return peek.FailureOrDefault();
+    return await AfterCommit(await Locked<WithdrawalPrincipal>(id, peek.Get().Wallet.UserId, async w =>
+    {
+      var p = w.Principal;
+      var leg = p.Legs.SingleOrDefault(l => l.Id == legId);
+      if (leg == null) return StaleEvent<WithdrawalPrincipal>($"late hand refund '{refundId}' names no leg of withdrawal '{id}'");
+      var found = await refunds.ListByAirwallexRefundIds([refundId]);
+      if (found.IsFailure()) return found.FailureOrDefault();
+      var fragment = found.Get().FirstOrDefault(f => f.WithdrawalId == id && f.RequestId.StartsWith(HandFragmentPrefix, StringComparison.Ordinal));
+      if (fragment == null) return StaleEvent<WithdrawalPrincipal>($"refund '{refundId}' is not a hand refund of withdrawal '{id}'");
+      if (leg.LateSettledAt != null) return p;   // already recorded
+      var late = await RecordLateSettlement(w, leg, fragment, refundId, arn, Now, keepRefund: true);
+      return late.IsFailure() ? late.FailureOrDefault() : late.Get().Principal;
+    }));
   }
 
   public const int HandRefundReadsPerReconcile = 5;
@@ -373,7 +406,7 @@ public partial class WithdrawalLegService
 
   // null = this part may be taken by hand now. Pure over what the lock just read, so the same rule decides both
   // before and under the lock.
-  private static WithdrawalPiecesException? StartRefusal(WithdrawalPrincipal p, WithdrawalLeg? leg, string adminId, DateTime now)
+  private static WithdrawalPiecesException? StartRefusal(WithdrawalPrincipal p, WithdrawalLeg? leg, string adminId, DateTime now, bool isOwner = false)
   {
     if (leg == null) return Problem("leg_not_found", 404, "This withdrawal has no such leg.");
     if (p.Flow != WithdrawalFlow.Pieces) return Problem("pieces_required", 409, "This operation requires a pieces withdrawal.");
@@ -383,7 +416,7 @@ public partial class WithdrawalLegService
       || p.Status.Status is WithdrawStatus.Completed or WithdrawStatus.Rejected or WithdrawStatus.Cancel)
       return Problem("withdrawal_not_pending", 409, "This withdrawal already ended.");
     if (p.Legs.Any(l => l.LateSettlementOpen)) return WithdrawalsFrozen();
-    if (ClaimHeldByAnother(leg, adminId) is { } held) return held;
+    if (ClaimHeldByAnother(leg, adminId, isOwner) is { } held) return held;
     if (leg.Status != WithdrawalLegStatus.Pending)
     {
       // an attempted leg: failed or stuck. Finance incidents are not for a hand payment.
@@ -404,7 +437,7 @@ public partial class WithdrawalLegService
 
   // null = the holder may submit this part now (step 2). Rail rules never depend on state.
   private static WithdrawalPiecesException? SubmitRefusal(WithdrawalPrincipal p, WithdrawalLeg? leg, string via,
-    string? note, string? refundId, HandPayment payment, string adminId)
+    string? note, string? refundId, HandPayment payment, string adminId, bool payNowCardMoney)
   {
     if (leg == null) return Problem("leg_not_found", 404, "This withdrawal has no such leg.");
     if (p.Flow != WithdrawalFlow.Pieces) return Problem("pieces_required", 409, "This operation requires a pieces withdrawal.");
@@ -412,8 +445,8 @@ public partial class WithdrawalLegService
     {
       if (via is not (HandPaidVia.PayNow or HandPaidVia.Bank))
         return Problem("paid_via_invalid", 400, "A PayNow part is paid by hand with paynow or bank.");
-      // card money Approve refuses to pay as cash (leg_rail_changed) is a cash-out of card money, whatever rail the part is on
-      if (leg.RailChanged && CashOutRefusal(payment.IsOwner, payment.AcknowledgeCardCashOut, note) is { } cashOut) return cashOut;
+      // a PayNow part funded by card money is a cash-out of card money, whatever rail the part is on
+      if (payNowCardMoney && CashOutRefusal(payment.IsOwner, payment.AcknowledgeCardCashOut, note) is { } cashOut) return cashOut;
     }
     else if (via == HandPaidVia.CardManualRefund)
     {
@@ -444,7 +477,7 @@ public partial class WithdrawalLegService
   // The one rule for card money paid out as cash (PayNow / bank / anything but a refund to the same card): OWNER only, the
   // acknowledgement (the red warning) and a typed reason; audited, and the part shows "Paid by hand". Used by this
   // endpoint and by the old mark-paid.
-  private static WithdrawalPiecesException? CashOutRefusal(bool isOwner, bool acknowledged, string? note)
+  internal static WithdrawalPiecesException? CashOutRefusal(bool isOwner, bool acknowledged, string? note)
   {
     if (!isOwner)
       return Problem("card_cash_out_owner_only", 403, "Only the owner can pay card money out by PayNow or bank. Refund the card by hand instead.");
@@ -455,8 +488,24 @@ public partial class WithdrawalLegService
     return null;
   }
 
-  private static bool IsCardCashOut(WithdrawalLeg leg, string via) =>
-    leg.Rail == WithdrawalLegRail.Card ? via != HandPaidVia.CardManualRefund : leg.RailChanged;
+  private static bool IsCardCashOut(WithdrawalLeg leg, string via, bool payNowCardMoney) =>
+    leg.Rail == WithdrawalLegRail.Card ? via != HandPaidVia.CardManualRefund : payNowCardMoney;
+
+  private static WithdrawalPiecesException CardCashOutOwnerOnly() =>
+    Problem("card_cash_out_owner_only", 403, "Only the owner can pay card money out by PayNow or bank. This PayNow part is funded by card money.");
+
+  // Is this PayNow part paid out of CARD money? Any slice from a card lot (as quoted, or as the lot is classified NOW): that
+  // money could have gone back to its card, so paying it as cash is the owner's call (this is the rule of Approve's
+  // PayNowFunding, made strict). Read fresh every time, never from a stored flag.
+  private async Task<bool> CardMoneyOnPayNow(Withdrawal w, WithdrawalLeg leg)
+  {
+    if (leg.Rail != WithdrawalLegRail.PayNow) return false;
+    if (leg.Slices.Any(s => s.Source == LotSource.Card)) return true;
+    var snapshot = await piecesRepo.Load(w.Wallet.UserId);
+    if (snapshot.IsFailure() || snapshot.Get() is not { } pieces) return false;
+    var lots = pieces.Lots.ToDictionary(l => l.Id);
+    return leg.Slices.Any(s => lots.TryGetValue(s.LotId, out var lot) && lot.Source == LotSource.Card);
+  }
 
   // real money leaves the wallet for this part (a card refund made by hand and verified moves no new money)
   private static bool MoneyLeavesWallet(WithdrawalLeg leg, string? via) =>

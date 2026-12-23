@@ -112,8 +112,14 @@ public partial class WithdrawalLegService
     return await AfterCommit(result);
   }
 
-  public async Task<Result<WithdrawalPrincipal>> SwitchToPayNow(Guid id, Guid legId)
+  // Switching a card part to PayNow turns CARD money into a PayNow payout: OWNER only, with a typed reason (audited).
+  public async Task<Result<WithdrawalPrincipal>> SwitchToPayNow(Guid id, Guid legId, bool isOwner, string? note)
   {
+    if (!isOwner)
+      return Problem("card_cash_out_owner_only", 403, "Only the owner can switch card money to PayNow: it pays card money out as cash.");
+    var reason = note?.Trim();
+    if ((reason?.Length ?? 0) < HandPayCardCashOutNoteMin || reason!.Length > HandPayNoteMax)
+      return Problem("card_cash_out_note_required", 409, $"Write why (at least {HandPayCardCashOutNoteMin} characters) before switching card money to PayNow.");
     var peek = await withdrawals.Get(id, null).NullToError(id.ToString());
     if (peek.IsFailure()) return peek.FailureOrDefault();
     // Contract v2.0: no cross-rail failover for single-source withdrawals (a failed card
@@ -149,7 +155,8 @@ public partial class WithdrawalLegService
       // Retain the quoted amounts for audit, with only fee money owned here.
       changed.Add(leg with { Status = WithdrawalLegStatus.SwitchedToPayNow,
         Slices = leg.Slices.Where(s => s.Fee > 0).Select(s => s with { Amount = s.Fee }).ToArray() });
-      var pending = changed.FirstOrDefault(l => l.Rail == WithdrawalLegRail.PayNow
+      // never onto a part an admin holds to pay by hand: its holder was told how much to pay
+      var pending = changed.FirstOrDefault(l => l.Rail == WithdrawalLegRail.PayNow && !l.HandHeld
         && l.Status == WithdrawalLegStatus.Pending && l.Attempt == 0 && l.Payout == null);
       if (pending == null)
         changed.Add(new WithdrawalLeg {
@@ -168,7 +175,7 @@ public partial class WithdrawalLegService
       return await Audited(await SaveAndRollup(w, changed.OrderBy(l => l.LegNo).ToArray()),
         LegEntry(w, leg, AdminAuditTypes.WithdrawalLegSwitchToPayNow, "switched") with
         {
-          Beneficiaries = [new PayNowBeneficiary(p.Record.PayeeName, p.Record.PayNowNumber)],
+          Beneficiaries = [new PayNowBeneficiary(p.Record.PayeeName, p.Record.PayNowNumber)], Reason = reason,
         });
     }));
   }
@@ -183,17 +190,17 @@ public partial class WithdrawalLegService
   private static WithdrawalPiecesException ManualClaimRequired() => Problem("manual_claim_required", 409,
     "This failed card leg goes back to the wallet automatically. Claim it for manual resolution before paying it by hand.");
 
-  // A claimed leg is that admin's to pay: nobody else may mark it paid (no owner override either: the claimer
-  // releases it first, then the next admin claims it). Same code as a second claim / a foreign release.
-  private static WithdrawalPiecesException? ClaimHeldByAnother(WithdrawalLeg leg, string completerId) =>
-    leg.ManualClaimed && leg.ManualClaimedBy != completerId
+  // A claimed leg is that admin's to pay: no other ADMIN may mark it paid (the claimer releases it first). An OWNER may take
+  // it over, finish it or release it: claims only exist to pay card money as cash, which is the owner's call anyway.
+  private static WithdrawalPiecesException? ClaimHeldByAnother(WithdrawalLeg leg, string completerId, bool isOwner = false) =>
+    leg.ManualClaimed && leg.ManualClaimedBy != completerId && !isOwner
       ? Problem("manual_claim_held", 409,
         "This leg is claimed for manual resolution by another admin. Only that admin can mark it paid, or release the claim first.")
-      : leg.HandHeld && leg.HandHoldBy != completerId
+      : leg.HandHeld && leg.HandHoldBy != completerId && !isOwner
         ? Problem("hand_hold_held", 409, "Another admin holds this part to pay it by hand. Only that admin (or an owner) can release it first.")
         : null;
 
-  // A CARD part marked paid is card money paid out as cash: OWNER only + the acknowledgement + a typed reason (cashOut), audited,
+  // A CARD part (or a PayNow part funded by card money) marked paid is card money paid out as cash: OWNER only + the acknowledgement + a typed reason (cashOut), audited,
   // and recorded like a hand cash-out (HandPaidVia set, so the part shows "Paid by hand"). A PayNow part needs none of it.
   // A part held for a hand payment is paid through that flow, never here.
   public async Task<Result<WithdrawalPrincipal>> MarkPaid(Guid id, Guid legId, string completerId, Stream receipt, HandPayment? cashOut = null)
@@ -205,10 +212,12 @@ public partial class WithdrawalLegService
       return Problem("leg_not_failed", 409, "Manual payment requires a definitively failed leg.");
     if (before.HandHeld) return HeldForHandPay();
     if (ClaimRequired(peek.Get().Principal, before) && !before.ManualClaimed) return ManualClaimRequired();
-    if (ClaimHeldByAnother(before, completerId) is { } heldEarly) return heldEarly;
+    if (ClaimHeldByAnother(before, completerId, cashOut?.IsOwner == true) is { } heldEarly) return heldEarly;
     var cashVia = HandPaidVia.Normalise(cashOut?.PaidVia);
     var note = cashOut?.Note?.Trim();
-    if (before.Rail == WithdrawalLegRail.Card)
+    // card money paid out as cash: a CARD part, or a PayNow part funded by card money (also one a card part was switched onto)
+    var cardCash = before.Rail == WithdrawalLegRail.Card || await CardMoneyOnPayNow(peek.Get(), before);
+    if (cardCash)
     {
       if (CashOutRefusal(cashOut?.IsOwner == true, cashOut?.AcknowledgeCardCashOut == true, note) is { } notAllowed) return notAllowed;
       if (cashVia is not (HandPaidVia.PayNow or HandPaidVia.Bank))
@@ -227,13 +236,21 @@ public partial class WithdrawalLegService
       if (leg.HandHeld) return HeldForHandPay();
       // re-decided under the wallet + withdrawal lock, where the automatic return also decides
       if (ClaimRequired(p, leg) && !leg.ManualClaimed) return ManualClaimRequired();
-      if (ClaimHeldByAnother(leg, completerId) is { } held) return held;
+      if (ClaimHeldByAnother(leg, completerId, cashOut?.IsOwner == true) is { } held) return held;
+      // decided again from fresh facts under the lock: a part that turned out to hold card money needs the owner after all
+      var cardCashNow = leg.Rail == WithdrawalLegRail.Card || await CardMoneyOnPayNow(w, leg);
+      if (cardCashNow && !cardCash)
+      {
+        if (CashOutRefusal(cashOut?.IsOwner == true, cashOut?.AcknowledgeCardCashOut == true, note) is { } lateRefusal) return lateRefusal;
+        if (cashVia is not (HandPaidVia.PayNow or HandPaidVia.Bank))
+          return Problem("paid_via_invalid", 400, "A part paid out of card money is paid by paynow or bank.");
+      }
       var saved = await storage.Save(receipt);
       if (saved.IsFailure()) return saved.FailureOrDefault();
       return await Audited(await SaveAndRollup(w, p.Legs.Select(l => l.Id != legId ? l : l with {
         Status = WithdrawalLegStatus.Completed, CompletedAt = Now, Receipt = saved.Get(), CompleterId = completerId, HandHoldBy = null, HandHoldAt = null,
-        HandPaidVia = leg.Rail == WithdrawalLegRail.Card ? cashVia : null,
-      }).ToArray()), CashOutEntry(LegEntry(w, leg, AdminAuditTypes.WithdrawalLegMarkPaid, "paid"), leg, cashVia, note) with
+        HandPaidVia = cardCashNow ? cashVia : null,
+      }).ToArray()), CashOutEntry(LegEntry(w, leg, AdminAuditTypes.WithdrawalLegMarkPaid, "paid"), cardCashNow, cashVia, note) with
       {
         Direction = AdminAuditDirections.Debit, Beneficiaries = LegBeneficiary(p, leg),
       });
@@ -244,9 +261,9 @@ public partial class WithdrawalLegService
     "This part is held for payment by hand: pay it with Pay by hand, or release the hold first.");
 
   // a card part marked paid is a cash-out of card money: say who acknowledged it, how it was paid, and why
-  private static AdminAuditEntry CashOutEntry(AdminAuditEntry entry, WithdrawalLeg leg, string? via, string? note)
+  private static AdminAuditEntry CashOutEntry(AdminAuditEntry entry, bool cardCash, string? via, string? note)
   {
-    if (leg.Rail != WithdrawalLegRail.Card) return entry;
+    if (!cardCash) return entry;
     var details = entry.Details.ToDictionary(x => x.Key, x => x.Value);
     details["paidVia"] = via; details["cardCashOutAcknowledged"] = "true"; details["actorRole"] = "owner";
     return entry with { Reason = note, Details = details };
@@ -264,8 +281,12 @@ public partial class WithdrawalLegService
   // wins. Claim first: the return refuses the leg (the withdrawal parks as manual_resolution_claimed) and
   // MarkPaid becomes possible. Return first: the money is already back in the wallet and the claim is refused,
   // so nobody pays it by hand on top.
-  public async Task<Result<WithdrawalPrincipal>> ClaimManualResolution(Guid id, Guid legId, string claimedBy, string note)
+  // A claim only exists to pay a failed CARD part by hand, as cash: OWNER only (a plain admin could claim a part and then not be
+  // allowed to record the payment, and releasing it would send the money back to the wallet on top of the cash).
+  public async Task<Result<WithdrawalPrincipal>> ClaimManualResolution(Guid id, Guid legId, string claimedBy, string note, bool isOwner)
   {
+    if (!isOwner)
+      return Problem("card_cash_out_owner_only", 403, "Only the owner can claim a failed card part: claiming exists to pay card money out as cash.");
     var reason = note?.Trim();
     if (string.IsNullOrWhiteSpace(claimedBy) || string.IsNullOrEmpty(reason) || reason.Length > 500)
       return Problem("manual_claim_note_required", 400, "A claim needs the admin and a short reason (up to 500 characters).");
@@ -323,7 +344,7 @@ public partial class WithdrawalLegService
   }
 
   // Gives the leg back to the automatic return (the withdrawal goes back to Processing and the return runs now).
-  public Task<Result<WithdrawalPrincipal>> ReleaseManualResolution(Guid id, Guid legId, string releasedBy) =>
+  public Task<Result<WithdrawalPrincipal>> ReleaseManualResolution(Guid id, Guid legId, string releasedBy, bool isOwner = false) =>
     RunWithEffects(id, async () => await Money<WithdrawalPrincipal>(async () =>
     {
       var read = await legsRepo.Lock(id).NullToError(id.ToString());
@@ -336,8 +357,8 @@ public partial class WithdrawalLegService
       if (leg.LateSettlementOpen)
         return Problem("late_settlement_open", 409, "A refund of this leg settled while it was claimed; resolve the late settlement first.");
       // only the admin who claimed it may give it back: the claimer may already have paid it by hand
-      if (leg.ManualClaimedBy != releasedBy)
-        return Problem("manual_claim_held", 409, "Only the admin who claimed this leg can release it (or mark it paid).");
+      if (leg.ManualClaimedBy != releasedBy && !isOwner)
+        return Problem("manual_claim_held", 409, "Only the admin who claimed this leg (or an owner) can release it or mark it paid.");
       logger?.LogWarning("Manual-resolution claim of leg {LegId} on withdrawal {WithdrawalId} (by {ClaimedBy}) released by {ReleasedBy}", legId, id, leg.ManualClaimedBy, releasedBy);
       return await Audited(await SaveAndRollup(w, Replace(p.Legs, leg with { ManualClaimedBy = null, ManualClaimedAt = null, ManualClaimNote = null })),
         LegEntry(w, leg, AdminAuditTypes.WithdrawalLegReleaseManual, "released"));
@@ -363,7 +384,9 @@ public partial class WithdrawalLegService
       // a claimed failed leg whose refund settled anyway really was paid by that refund: it ends Completed
       var legs = Replace(p.Legs, leg with { LateResolvedAt = Now, LateResolvedBy = resolvedBy, LateResolutionNote = reason,
         Status = leg.Status == WithdrawalLegStatus.Failed ? WithdrawalLegStatus.Completed : leg.Status,
-        CompletedAt = leg.Status == WithdrawalLegStatus.Failed ? leg.LateSettledAt : leg.CompletedAt });
+        CompletedAt = leg.Status == WithdrawalLegStatus.Failed ? leg.LateSettledAt : leg.CompletedAt,
+        // a part that really was paid by the late refund is no longer held for a hand payment
+        HandHoldBy = leg.Status == WithdrawalLegStatus.Failed ? null : leg.HandHoldBy, HandHoldAt = leg.Status == WithdrawalLegStatus.Failed ? null : leg.HandHoldAt });
       var entry = LegEntry(w, leg, AdminAuditTypes.WithdrawalLegResolveLateSettlement, "resolved") with { Reason = reason };
       if (p.Complete == null) return await Audited(await SaveAndRollup(w, legs), entry);
       // the withdrawal had already ended (collected, rejected or cancelled): back to its terminal state, unless

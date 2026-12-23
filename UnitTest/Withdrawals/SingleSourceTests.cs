@@ -475,7 +475,7 @@ public class SingleSourceTests
     await w.Ok(w.Approve(p.Id));
     await FailCard(w, p, 1, proven: false);
     var leg = w.Now_(p.Id).Legs.Single();
-    Code(await w.Svc.SwitchToPayNow(p.Id, leg.Id)).Should().Be("not_supported_for_single_source");
+    Code(await w.Svc.SwitchToPayNow(p.Id, leg.Id, true, "owner switches the card money")).Should().Be("not_supported_for_single_source");
     w.Now_(p.Id).Legs.Should().ContainSingle("no PayNow leg is ever added");
     w.Gateway.PayoutCalls.Should().BeEmpty();
   }

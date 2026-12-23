@@ -111,7 +111,7 @@ public class WithdrawalLegLiveExecutionTests(WalletPiecesLivePostgres postgres)
     (await kit.Books(rig.Wallet)).Wallet.WithdrawReserve.Should().Be(30);
 
     rig.Gateway.ConfirmFailedRefund(LegGateway.RefundId($"{p.Id}-L1-1"));
-    var switched = await rig.Do(s => s.SwitchToPayNow(p.Id, failed.Legs.Single().Id));
+    var switched = await rig.Do(s => s.SwitchToPayNow(p.Id, failed.Legs.Single().Id, true, "owner switches the card money"));
     switched.ManualReason.Should().Be("paynow_details_required");
     var payNowLeg = switched.Legs.Single(l => l.Rail == WithdrawalLegRail.PayNow);
     (payNowLeg.LegNo, payNowLeg.Gross, payNowLeg.Fee, payNowLeg.Net).Should().Be((2, 29.25m, 0m, 29.25m));
@@ -164,7 +164,7 @@ public class WithdrawalLegLiveExecutionTests(WalletPiecesLivePostgres postgres)
       seeded.IsSuccess().Should().BeTrue(seeded.FailureOrDefault()?.ToString());
     }
     rig.Gateway.ConfirmFailedRefund("rfd_seed");
-    var merged = await rig.Do(s => s.SwitchToPayNow(p.Id, cardLeg.Id));
+    var merged = await rig.Do(s => s.SwitchToPayNow(p.Id, cardLeg.Id, true, "owner switches the card money"));
     var pn = merged.Legs.Single(l => l.Rail == WithdrawalLegRail.PayNow);
     (pn.LegNo, pn.Gross, pn.Fee, pn.Net).Should().Be((2, 56m, 1.4m, 54.6m));
     merged.Legs.Should().HaveCount(2);
@@ -185,7 +185,7 @@ public class WithdrawalLegLiveExecutionTests(WalletPiecesLivePostgres postgres)
     await rig2.Do(s => s.ObserveRefund(p2.Id, 1, 1, LegGateway.RefundId($"{p2.Id}-L1-1"), PayoutOutcome.Failed, "FAILED"));
     var failedCard = (await rig2.Read(p2.Id)).Legs.Single(l => l.Rail == WithdrawalLegRail.Card);
     rig2.Gateway.ConfirmFailedRefund(LegGateway.RefundId($"{p2.Id}-L1-1"));
-    var switched = await rig2.Do(s => s.SwitchToPayNow(p2.Id, failedCard.Id));
+    var switched = await rig2.Do(s => s.SwitchToPayNow(p2.Id, failedCard.Id, true, "owner switches the card money"));
     var legs = switched.Legs.OrderBy(l => l.LegNo).ToArray();
     legs.Should().HaveCount(3);
     (legs[1].Status, legs[1].Net).Should().Be((WithdrawalLegStatus.Processing, 24.6m));

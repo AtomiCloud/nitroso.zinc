@@ -54,7 +54,7 @@ public partial class LegacyWithdrawalLiveTests
     (await rig.Run(s => s.Reject(id, rig.Admin, "stuck"))).FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>();
     (await rig.Run(s => s.Cancel(id, rig.User, "stuck"))).FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>();
     (await rig.Run(s => s.Approve(id))).FailureOrDefault().Should().BeOfType<InvalidWithdrawalOperationException>();
-    (await rig.Run(s => s.Complete(id, rig.Admin, "paid by hand", new MemoryStream([1])))).FailureOrDefault()
+    (await rig.Run(s => s.Complete(id, rig.Admin, "paid by hand", new MemoryStream([1]), HandPayments.CashOut))).FailureOrDefault()
       .Should().BeOfType<InvalidWithdrawalOperationException>("paying by hand while an earlier transfer may land pays twice");
     (await rig.Books()).Should().Be(books);
     rig.Gateway.PayoutCalls.Should().BeEmpty("nothing is ever sent while an earlier transfer may exist");

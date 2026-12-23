@@ -18,6 +18,10 @@ public class AppOption
   // the durable retry of the withdrawal money emails (WithdrawalEmailRetryWorker); on unless switched off
   public EmailRetryOption EmailRetry { get; set; } = new();
 
+  // who gets the "KTMB wallet is empty" email: ONE account, by user id (no address in git; the address is read from the
+  // user at send time). Empty = nobody is emailed and an ERROR is logged.
+  public KtmbWalletAlertOption KtmbWalletAlert { get; set; } = new();
+
   [Required, MinLength(2)]
   public string Landscape { get; set; } = string.Empty;
 
@@ -109,4 +113,11 @@ public class AutoReconcileOption
   // the longest a 429 Retry-After pauses the worker for
   [Range(1, 86400)]
   public int MaxPauseSeconds { get; set; } = 900;
+}
+
+// App:KtmbWalletAlert — the owner email when KTMB refuses payment for an empty KTM wallet (POST Ops/ktmb-wallet-low).
+public class KtmbWalletAlertOption
+{
+  // the one user (JWT sub / Users.Id) who receives it; empty = nobody
+  public string OwnerUserId { get; set; } = string.Empty;
 }

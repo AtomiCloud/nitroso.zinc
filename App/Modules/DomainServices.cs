@@ -379,6 +379,10 @@ public static class DomainServices
     s.AddScoped<Announcements.IAnnouncementService, Announcements.AnnouncementService>()
       .AutoTrace<Announcements.IAnnouncementService>();
 
+    // Ops alerts (KTMB wallet empty -> owners)
+    s.AddScoped<Ops.IKtmbWalletAlertService, Ops.KtmbWalletAlertService>()
+      .AutoTrace<Ops.IKtmbWalletAlertService>();
+
     return s;
   }
 }

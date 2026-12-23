@@ -69,6 +69,9 @@ App:
     Enabled: true
     IntervalSeconds: 60
     MaxPerRun: 50
+  # The one user (id) emailed when KTMB refuses payment for an empty KTM wallet. Empty = nobody; set per landscape.
+  KtmbWalletAlert:
+    OwnerUserId: ''
 Swagger:
   Title: Lapras Nitroso Zinc API
   Description: 'Nitroso-Zinc: API for BunnyBooker'

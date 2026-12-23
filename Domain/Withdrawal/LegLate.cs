@@ -1,4 +1,5 @@
 using CSharp_Result;
+using Domain.Audit;
 using Domain.Exceptions;
 using Microsoft.Extensions.Logging;
 
@@ -39,6 +40,81 @@ public partial class WithdrawalLegService
       _ => p.Complete?.CompletedAt,
     };
     return since != null && now - since.Value <= LateWatchWindow;
+  }
+
+  // The LIVE refund of a part that was flagged late (its failed hand refund settled while Approve had re-claimed the part): the flag made the part
+  // Failed, but the new refund can still settle or fail. Its final state is stored on the part, and if BOTH refunds settled the
+  // double payment is audited once, so finance always sees whether the customer got both.
+  private async Task<Result<WithdrawalPrincipal>> RecordLiveAfterLate(Withdrawal w, WithdrawalLeg leg, WithdrawalRefundFragment fragment,
+    PayoutOutcome outcome, string refundId, string? arn, DateTime now)
+  {
+    var p = w.Principal;
+    if (fragment.Status != RefundFragmentStatus.Created || outcome is not (PayoutOutcome.Settled or PayoutOutcome.Failed)) return p;
+    var settled = outcome == PayoutOutcome.Settled;
+    var updated = await refunds.Update(fragment.Id, settled ? RefundFragmentStatus.Settled : RefundFragmentStatus.Failed, refundId, settled ? now : null, arn);
+    if (updated.IsFailure()) return updated.FailureOrDefault();
+    var fresh = updated.Get() ?? fragment with { Status = settled ? RefundFragmentStatus.Settled : RefundFragmentStatus.Failed, AirwallexRefundId = refundId };
+    var next = leg with
+    {
+      Refund = fresh,
+      Payout = (leg.Payout ?? NewPayout(leg, leg.Attempt, now)) with { ConfirmationNumber = refundId, GatewayStatus = settled ? "SETTLED" : "FAILED", GatewayCheckedAt = now,
+        LastError = Clip(settled
+          ? $"DOUBLE PAYMENT: the refund made by hand AND the refund zinc sent ('{refundId}') both settled. Funds and ledger require manual finance reconciliation."
+          : $"The refund zinc sent ('{refundId}') FAILED: only the refund made by hand reached the card. Finance confirms.") },
+    };
+    var legs = Replace(p.Legs, next);
+    var saved = p.Complete == null ? await SaveAndRollup(w, legs) : await legsRepo.Save(p with { Legs = legs });
+    if (!settled) return saved;
+    logger?.LogError("Both the hand refund and the live refund {RefundId} of withdrawal {WithdrawalId} leg {LegNo} settled: parked for finance", refundId, p.Id, leg.LegNo);
+    var entry = LegEntry(w, leg, AdminAuditTypes.WithdrawalLegBothRefundsSettled, "both_refunds_settled");
+    var details = entry.Details.ToDictionary(x => x.Key, x => x.Value);
+    details["refundId"] = refundId;
+    return await Audited(saved, entry with { Details = details });
+  }
+
+  // Lead decision: a PayNow part completed BY HAND (hand-pay, or the old mark-paid: both leave a receipt) that had an Airwallex transfer id may
+  // still be PAID by Airwallex. It is watched for LateWatchWindow after the hand completion; a PAID raises the late-settlement incident once.
+  private static bool PayNowLateTarget(WithdrawalLeg l) =>
+    l.Rail == WithdrawalLegRail.PayNow && l.Status == WithdrawalLegStatus.Completed && l.Receipt != null
+    && l.Payout?.ConfirmationNumber != null && !l.PostSettlementFailure && l.LateSettledAt == null;
+
+  private static bool PayNowLateWatched(WithdrawalLeg l, DateTime now) =>
+    PayNowLateTarget(l) && l.CompletedAt != null && now - l.CompletedAt.Value <= LateWatchWindow;
+
+  // ONE fresh read of the exact transfer; only a proven PAID raises the incident (never a gateway failure, never a foreign transfer id)
+  // fromEvent: a PAID event that cannot be checked is NOT consumed: the read failure is returned so the gateway sends it again (the watch
+  // only covers the 14 days after the hand completion)
+  private async Task<Result<WithdrawalPrincipal>> ReconcilePayNowLate(Guid id, WithdrawalLeg leg, bool fromEvent = false)
+  {
+    var read = await payoutGateway.GetPayoutStatus(leg.GetRequestId(), leg.Payout?.ConfirmationNumber);
+    if (read.IsFailure()) return fromEvent ? read.FailureOrDefault()! : await Current(id);
+    var status = read.Get();
+    if (status.Outcome != PayoutOutcome.Settled || !string.Equals(status.ConfirmationNumber, leg.Payout!.ConfirmationNumber, StringComparison.Ordinal))
+      return await Current(id);
+    var peek = await PeekPieces(id);
+    if (peek.IsFailure()) return peek.FailureOrDefault();
+    return await Locked<WithdrawalPrincipal>(id, peek.Get().Wallet.UserId, async w =>
+    {
+      var p = w.Principal;
+      var current = p.Legs.SingleOrDefault(l => l.Id == leg.Id);
+      if (current == null || !PayNowLateTarget(current) || current.Payout!.ConfirmationNumber != leg.Payout!.ConfirmationNumber) return p;   // already recorded / changed: a no-op
+      var now = Now;
+      var flagged = current with
+      {
+        LateSettledAt = now,
+        Payout = current.Payout with { GatewayStatus = "PAID", GatewayCheckedAt = now,
+          LastError = Clip($"LATE PAYMENT: Airwallex PAID transfer '{current.Payout.ConfirmationNumber}' after an admin had already paid this part by hand. The customer was paid twice: funds and ledger require manual finance reconciliation.") },
+      };
+      var legs = Replace(p.Legs, flagged);
+      logger?.LogError("Transfer {TransferId} of withdrawal {WithdrawalId} leg {LegNo} was PAID after the part was paid by hand: parked for finance", current.Payout.ConfirmationNumber, p.Id, current.LegNo);
+      var saved = p.Complete == null
+        ? await SaveAndRollup(w, legs)
+        : await legsRepo.Save(p with { Legs = legs, Status = new WithdrawalStatus { Status = WithdrawStatus.RequireManualIntervention }, ManualReason = "late_settlement_after_return" });
+      var entry = LegEntry(w, current, AdminAuditTypes.WithdrawalLegPaidAfterHandPayment, "paid_after_hand_payment");
+      var details = entry.Details.ToDictionary(x => x.Key, x => x.Value);
+      details["transferId"] = current.Payout.ConfirmationNumber; details["handCompletedAt"] = current.CompletedAt?.ToString("O");
+      return await Audited(saved, entry with { Details = details, Beneficiaries = LegBeneficiary(p, current) });
+    });
   }
 
   private async Task<Result<(WithdrawalPrincipal Principal, Exception? Late)>> RecordLateSettlement(Withdrawal w, WithdrawalLeg leg,

@@ -143,6 +143,9 @@ public partial class WithdrawalLegService
         return Problem("hand_hold_not_held", 409, "This part is not held for payment by hand.");
       if (leg.HandHoldBy != releasedBy && !isOwner)
         return Problem("hand_hold_held", 409, "Another admin holds this part. Only that admin (or an owner) can release it.");
+      // a parked part keeps its hold: the owner's resolve needs it, and nothing else can move the part
+      if (IsParkedHeldPayNow(leg))
+        return Problem("leg_not_payable", 409, "Airwallex paid this part after it had failed: an owner must resolve it, the hold cannot be released.");
       logger?.LogWarning("Hand-pay hold of leg {LegId} on withdrawal {WithdrawalId} (by {HeldBy}) released by {ReleasedBy}", legId, id, leg.HandHoldBy, releasedBy);
       var entry = LegEntry(w, leg, AdminAuditTypes.WithdrawalLegHandPayReleased, "hand_pay_released");
       return await Audited(await SaveAndRollup(w, Replace(p.Legs, leg with { HandHoldBy = null, HandHoldAt = null })), entry with
@@ -173,6 +176,17 @@ public partial class WithdrawalLegService
     var early = SubmitRefusal(before, leg0, via, note, refundId, payment, adminId, cardCashEarlyRead.Get());
     if (early != null) return early;
     var wid = before.Id;
+    if (leg0!.Rail == WithdrawalLegRail.PayNow && leg0.Status == WithdrawalLegStatus.Failed && leg0.Attempt > 0)
+    {
+      var late = await payoutGateway.GetPayoutStatus(leg0.GetRequestId(), leg0.Payout?.ConfirmationNumber);
+      if (late.IsFailure()) return Problem("leg_unverified", 502, "Airwallex could not be read right now. Try again.");
+      if (late.Get() is { Outcome: PayoutOutcome.Settled, ConfirmationNumber: { } paidId } && (leg0.Payout?.ConfirmationNumber ?? paidId) == paidId)
+      {
+        var parkedNow = await Revive(id, peek.Get().Wallet.UserId, leg0, PayoutOutcome.Settled, late.Get().GatewayStatus, null, null, paidId);
+        if (parkedNow.IsFailure()) return parkedNow.FailureOrDefault();
+        return Problem("airwallex_already_paid", 409, "Airwallex already paid this part.");
+      }
+    }
 
     // ONE Airwallex GET, outside every lock, for a card refund made by hand
     RefundStatus? seen = null;
@@ -371,13 +385,124 @@ public partial class WithdrawalLegService
       if (leg.LateSettledAt != null) return p;   // already recorded
       // a reopened part that was not paid again yet is still Pending: the incident needs a Failed part (the database rule
       // CK_WithdrawalLegs_LateSettlement allows only Completed / Failed / Returned / Cancelled). Resolving it completes it.
-      var target = leg.Status == WithdrawalLegStatus.Pending ? leg with { Status = WithdrawalLegStatus.Failed } : leg;
+      // (a part Approve re-claimed meanwhile is Processing: the same rule, the database allows no late settlement on it)
+      var target = leg.Status is WithdrawalLegStatus.Pending or WithdrawalLegStatus.Processing ? leg with { Status = WithdrawalLegStatus.Failed } : leg;
       var late = await RecordLateSettlement(w, target, fragment, refundId, arn, Now, keepRefund: true);
       return late.IsFailure() ? late.FailureOrDefault() : late.Get().Principal;
     }));
   }
 
+  // A FAILED PayNow transfer that Airwallex PAID after all, on a part an admin holds to pay by hand: the customer may be paid twice.
+  // Parked for finance (the submit is refused as leg_not_payable). The marker the owner's resolve endpoint reads: a PayNow part with
+  // PostSettlementFailure whose payout says PAID / SETTLED (a genuine post-settlement failure says FAILED).
+  private static WithdrawalLeg PaidAfterFailure(WithdrawalLeg leg, string transferId, string? word, DateTime now)
+  {
+    var payout = leg.Payout ?? NewPayout(leg, Math.Max(leg.Attempt, 1), now);
+    return leg with
+    {
+      PostSettlementFailure = true,
+      Payout = payout with { ConfirmationNumber = transferId, PostSettlementFailure = true, GatewayStatus = word is "PAID" or "SETTLED" ? word : "PAID", GatewayCheckedAt = now,
+        LastError = Clip("PAID AFTER FAILING: Airwallex paid this transfer after it had failed, while an admin was paying the part by hand. Do not pay it twice: finance reconciles it by hand.") },
+    };
+  }
+
+  // a held PayNow part parked by PaidAfterFailure(): PayNow, post-settlement failure, and the payout says PAID / SETTLED (a genuine
+  // post-settlement failure says FAILED, and stays finance's)
+  public static bool IsPaidAfterFailure(WithdrawalLeg leg) =>
+    leg.Rail == WithdrawalLegRail.PayNow && leg.PostSettlementFailure && leg.Status == WithdrawalLegStatus.Failed
+    && leg.Payout is { PostSettlementFailure: true, GatewayStatus: "PAID" or "SETTLED" };
+
+  // the whole "parked" family of a held PayNow part: a post-settlement failure on a part an admin still holds. The word on the payout says
+  // which: PAID / SETTLED (Airwallex paid it after it had failed) or FAILED (it was paid, then failed AGAIN: F5). A genuine
+  // post-settlement failure of a normal part has no hold and stays finance's.
+  public static bool IsParkedHeldPayNow(WithdrawalLeg leg) =>
+    leg.Rail == WithdrawalLegRail.PayNow && leg.PostSettlementFailure && leg.Status == WithdrawalLegStatus.Failed && leg.HandHeld
+    && leg.Payout is { PostSettlementFailure: true };
+
+  // OWNER only. The parked part is closed by ONE fresh read (outside every lock): PAID -> the part completes as paid by Airwallex (the reserve
+  // is consumed once by the normal rollup); FAILED -> the parking is lifted and the held part is payable by hand again (F5). The locked
+  // commit completes only if no FAILED word arrived after that read (CR1: a FAILED event is stored on the parked leg).
+  public async Task<Result<WithdrawalPrincipal>> ResolvePaidAfterFailure(Guid id, Guid legId, string resolvedBy, string note, bool isOwner)
+  {
+    if (!isOwner)
+      return Problem("owner_only", 403, "Only the owner can resolve a part that Airwallex paid after it had failed.");
+    var reason = note?.Trim();
+    if (string.IsNullOrWhiteSpace(resolvedBy) || (reason?.Length ?? 0) < HandPayCardCashOutNoteMin || reason!.Length > HandPayNoteMax)
+      return Problem("resolve_note_required", 400, $"Resolving needs a reason of {HandPayCardCashOutNoteMin} to {HandPayNoteMax} characters.");
+    var peek = await withdrawals.Get(id, null).NullToError(id.ToString());
+    if (peek.IsFailure()) return peek.FailureOrDefault();
+    var before = peek.Get().Principal.Legs.SingleOrDefault(l => l.Id == legId);
+    if (before == null) return Problem("leg_not_found", 404, "This withdrawal has no such leg.");
+    if (!IsParkedHeldPayNow(before))
+      return Problem("not_paid_after_failure", 409, "This part is not parked as paid after failing: it needs no resolving here.");
+    // never on trust: ONE fresh read must show the exact transfer PAID or FAILED (outside every lock)
+    var proof = await payoutGateway.GetPayoutStatus(before.GetRequestId(), before.Payout?.ConfirmationNumber);
+    if (proof.IsFailure()) return Problem("leg_unverified", 502, "Airwallex could not be read right now. Nothing was changed. Try again.");
+    var sameTransfer = before.Payout?.ConfirmationNumber == null || proof.Get().ConfirmationNumber == before.Payout.ConfirmationNumber;
+    var paid = proof.Get().Outcome == PayoutOutcome.Settled && sameTransfer;
+    var failedAgain = proof.Get().Outcome == PayoutOutcome.Failed && sameTransfer;
+    if (!paid && !failedAgain)
+      return Problem("paid_not_confirmed", 409, "Airwallex shows this transfer neither paid nor failed right now. Nothing was changed.");
+    return await AfterCommit(await Money<WithdrawalPrincipal>(async () =>
+    {
+      var read = await legsRepo.Lock(id).NullToError(id.ToString());
+      if (read.IsFailure()) return read.FailureOrDefault();
+      var w = read.Get(); var p = w.Principal;
+      var leg = p.Legs.SingleOrDefault(l => l.Id == legId);
+      if (leg == null || !IsParkedHeldPayNow(leg) || leg.Payout?.ConfirmationNumber != before.Payout?.ConfirmationNumber)
+        return Problem("not_paid_after_failure", 409, "This part is no longer parked as paid after failing. Reload and check it.");
+      if (p.Complete != null || p.ReserveCollectedAt != null)
+        return Problem("withdrawal_not_pending", 409, "This withdrawal already ended.");
+      var now = Now;
+      WithdrawalLeg next;
+      string outcome;
+      if (paid)
+      {
+        // CR1: a FAILED that landed after the proving read is stored on the parked leg (no gateway call under the lock): never complete over it
+        // compared with what the owner's read started from: an OLD (redelivered) FAILED that was already stored must not block a proven PAID for ever
+        if (leg.Payout!.GatewayStatus != before.Payout!.GatewayStatus || leg.Payout.GatewayCheckedAt != before.Payout.GatewayCheckedAt)
+          return Problem("transfer_failed_after_proof", 409, "Airwallex reported this transfer FAILED after it was checked. Nothing was changed. Check it again.");
+        // Airwallex paid it: the part is a paid part (the reserve is consumed once, by the normal rollup). Anything the admin paid by hand on
+        // top is outside zinc's books: it is the owner's to recover, and the reason says so.
+        next = leg with
+        {
+          Status = WithdrawalLegStatus.Completed, CompletedAt = now, PostSettlementFailure = false, HandHoldBy = null, HandHoldAt = null,
+          Payout = leg.Payout! with { PostSettlementFailure = false, GatewayStatus = "PAID", GatewayCheckedAt = now, LastError = null },
+        };
+        outcome = "resolved";
+      }
+      else
+      {
+        // F5: PAID, then FAILED again. The fresh read says FAILED: the parking is lifted, the part is a held Failed part again (payable by hand)
+        next = leg with
+        {
+          PostSettlementFailure = false,
+          Payout = leg.Payout! with { PostSettlementFailure = false, GatewayStatus = "FAILED", GatewayCheckedAt = now,
+            LastError = Clip("Airwallex reported this transfer paid and then FAILED again; an owner confirmed it failed and returned the part to be paid by hand.") },
+        };
+        outcome = "returned_to_payable";
+      }
+      var entry = LegEntry(w, leg, AdminAuditTypes.WithdrawalLegResolvePaidAfterFailure, outcome);
+      var details = entry.Details.ToDictionary(x => x.Key, x => x.Value);
+      details["transferId"] = leg.Payout!.ConfirmationNumber; details["heldBy"] = leg.HandHoldBy; details["gatewayRead"] = paid ? "PAID" : "FAILED";
+      return await Audited(await SaveAndRollup(w, Replace(p.Legs, next)), entry with { Reason = reason, Details = details, Beneficiaries = LegBeneficiary(p, leg) });
+    }));
+  }
+
   public const int HandRefundReadsPerReconcile = 5;
+  // F3: a hand refund can FAIL weeks after it was made, so the watch counts from when it was made with a long window
+  public static readonly TimeSpan HandRefundWatchWindow = TimeSpan.FromDays(60);
+
+  // an ended withdrawal still has a hand refund worth reading: open, or recently FAILED and not yet flagged
+  private async Task<bool> HasWatchedHandRefund(Guid id, WithdrawalPrincipal principal)
+  {
+    var listed = await refunds.ListByWithdrawal(id);
+    if (listed.IsFailure()) return false;
+    var since = Now - HandRefundWatchWindow;
+    return listed.Get().Any(f => f.RequestId.StartsWith(HandFragmentPrefix, StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(f.AirwallexRefundId)
+      && (f.Status == RefundFragmentStatus.Created || f.Status == RefundFragmentStatus.Failed && f.CreatedAt >= since
+        && principal.Legs.SingleOrDefault(l => HandLegId(f.RequestId) == l.Id) is { LateSettledAt: null }));
+  }
 
   // the leg a hand fragment belongs to: "hand-<legId N>" or "hand-<legId N>-<n>" after an earlier hand refund of it failed
   public static Guid? HandLegId(string requestId) =>
@@ -388,18 +513,41 @@ public partial class WithdrawalLegService
   // other path reads it: look at its still-open fragments here (ONE Airwallex GET each, at most HandRefundReadsPerReconcile).
   // FAILED -> FailHandRefund (the part is payable again, or parked for finance once the withdrawal ended); SETTLED -> the
   // fragment is completed. Never requires SETTLED at submit: card refunds take days.
-  private async Task<Result<WithdrawalPrincipal?>> ReconcileHandRefunds(Guid id)
+  private async Task<Result<WithdrawalPrincipal?>> ReconcileHandRefunds(Guid id, WithdrawalPrincipal principal)
   {
     var listed = await refunds.ListByWithdrawal(id);
     if (listed.IsFailure()) return listed.FailureOrDefault();
     WithdrawalPrincipal? last = null;
-    foreach (var fragment in listed.Get().Where(f => f.RequestId.StartsWith(HandFragmentPrefix, StringComparison.Ordinal)
-      && f.Status == RefundFragmentStatus.Created && !string.IsNullOrWhiteSpace(f.AirwallexRefundId)).Take(HandRefundReadsPerReconcile))
+    var since = Now - HandRefundWatchWindow;
+    // open hand refunds (a missed FAILED), and recently FAILED ones whose SETTLED event was dropped (the part was paid another
+    // way: a settle after that is a double payment, N3). Both bounded: GET only, at most HandRefundReadsPerReconcile per run.
+    // F2: open ones first; the failed ones are taken in a ROTATION (it advances every 5 minutes) so a long list can never starve its tail.
+    var candidates = listed.Get().Where(f => f.RequestId.StartsWith(HandFragmentPrefix, StringComparison.Ordinal)
+      && !string.IsNullOrWhiteSpace(f.AirwallexRefundId)
+      && (f.Status == RefundFragmentStatus.Created
+        || f.Status == RefundFragmentStatus.Failed && f.CreatedAt >= since
+          && principal.Legs.SingleOrDefault(l => HandLegId(f.RequestId) == l.Id) is { LateSettledAt: null })).ToList();
+    var failedOnes = candidates.Where(f => f.Status == RefundFragmentStatus.Failed).OrderBy(f => f.RequestId, StringComparer.Ordinal).ToList();
+    var start = failedOnes.Count == 0 ? 0 : (int)((long)((Now - DateTime.UnixEpoch).TotalMinutes / 5) % failedOnes.Count);
+    var ordered = candidates.Where(f => f.Status == RefundFragmentStatus.Created).OrderBy(f => f.RequestId, StringComparer.Ordinal)
+      .Concat(failedOnes.Skip(start).Concat(failedOnes.Take(start))).Take(HandRefundReadsPerReconcile).ToList();
+    foreach (var fragment in ordered)
     {
       var read = await refundGateway.GetRefundStatus(fragment.AirwallexRefundId!);
       if (read.IsFailure()) continue;
       var status = read.Get();
       if (!string.Equals(status.ConfirmationNumber, fragment.AirwallexRefundId, StringComparison.Ordinal)) continue;
+      if (fragment.Status == RefundFragmentStatus.Failed)
+      {
+        // a FAILED hand refund that SETTLED after all: the incident (LateHandRefund reads once more, outside every lock)
+        if (status.Outcome == PayoutOutcome.Settled && HandLegId(fragment.RequestId) is { } failedLeg)
+        {
+          var late = await LateHandRefund(id, failedLeg, fragment.AirwallexRefundId!, status.AcquirerReferenceNumber);
+          if (late.IsFailure() && late.FailureOrDefault() is not StalePayoutEventException) return late.FailureOrDefault();
+          if (late.IsSuccess()) last = late.Get();
+        }
+        continue;
+      }
       if (status.Outcome == PayoutOutcome.Settled)
       {
         var done = await refunds.Update(fragment.Id, RefundFragmentStatus.Settled, fragment.AirwallexRefundId, Now, status.AcquirerReferenceNumber);

@@ -368,7 +368,7 @@ public class MainDbContext(
       // #13 a manual-resolution claim is all-or-nothing and only ever on a card leg
       t.HasCheckConstraint("CK_WithdrawalLegs_ManualClaim", "(\"ManualClaimedBy\" IS NULL) = (\"ManualClaimedAt\" IS NULL) AND (\"ManualClaimedBy\" IS NULL OR \"Rail\" = 0)");
       // #14 a late settlement only exists on a card leg whose money already reached the customer another way (returned 7 / cancelled 5 / paid by hand 2 / claimed failed 3)
-      t.HasCheckConstraint("CK_WithdrawalLegs_LateSettlement", "(\"LateSettledAt\" IS NULL OR (\"Rail\" = 0 AND \"Status\" IN (2, 3, 5, 7))) AND (\"LateResolvedAt\" IS NULL OR \"LateSettledAt\" IS NOT NULL)");
+      t.HasCheckConstraint("CK_WithdrawalLegs_LateSettlement", "(\"LateSettledAt\" IS NULL OR \"Status\" IN (2, 3, 5, 7)) AND (\"LateResolvedAt\" IS NULL OR \"LateSettledAt\" IS NOT NULL)");
     });
     leg.HasIndex(x => x.LateSettledAt).HasFilter("\"LateSettledAt\" IS NOT NULL AND \"LateResolvedAt\" IS NULL");
     var slice = modelBuilder.Entity<WithdrawalLegSliceData>();

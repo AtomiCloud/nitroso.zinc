@@ -870,7 +870,9 @@ public partial class WithdrawalLegService
     }
     // Reconcile only reads the gateway and only matters once something was submitted.
     var safe = principal.Legs.Any(l => l.Status is WithdrawalLegStatus.Processing or WithdrawalLegStatus.Failed
-      || l.Status == WithdrawalLegStatus.Completed && HasConfirmation(l));
+      || l.Status == WithdrawalLegStatus.Completed && HasConfirmation(l)
+      // a card part reopened after a failed hand refund has no attempt yet but its refund may still settle (N3)
+      || principal.Flow == WithdrawalFlow.Pieces && l.Rail == WithdrawalLegRail.Card && l.Status == WithdrawalLegStatus.Pending);
     return safe ? await ReconcileCore(id) : principal;
   }
 
@@ -885,7 +887,9 @@ public partial class WithdrawalLegService
     // #14: an ended withdrawal is only looked at for recently returned attempts (a late settlement), for a bounded window
     var ended = w0.Principal.Status.Status is WithdrawStatus.Rejected or WithdrawStatus.Cancel;
     var watched = w0.Principal.Legs.Where(l => LateWatched(w0.Principal, l, Now)).OrderBy(l => l.LegNo).ToArray();
-    if (ended && watched.Length == 0) return w0.Principal;
+    // a Failed hand refund that settles after the withdrawal was cancelled / rejected is a double payment too: look at those as well
+    var handWatch = w0.Principal.Flow == WithdrawalFlow.Pieces && w0.Principal.Legs.Any(l => l.Rail == WithdrawalLegRail.Card);
+    if (ended && watched.Length == 0 && !(handWatch && await HasWatchedHandRefund(id, w0.Principal))) return w0.Principal;
     Result<WithdrawalPrincipal> last = w0.Principal;
 
     // Gateway reads happen outside any lock; every state change goes through the guarded observers.
@@ -921,9 +925,9 @@ public partial class WithdrawalLegService
       if (step.IsSuccess()) last = step;
     }
     // a refund an admin made by hand and attached to a part: its FAILED webhook may have been missed (GET only, bounded)
-    if (!ended && w0.Principal.Legs.Any(l => l.HandPaidVia == HandPaidVia.CardManualRefund))
+    if (handWatch)
     {
-      var step = await ReconcileHandRefunds(id);
+      var step = await ReconcileHandRefunds(id, w0.Principal);
       if (step.IsFailure() && !(step.FailureOrDefault() is StalePayoutEventException)) return step;
       if (step.IsSuccess() && step.Get() != null) last = step.Get()!;
     }
@@ -1078,6 +1082,12 @@ public partial class WithdrawalLegService
       if (current.HeldForManual)
       {
         if (outcome != PayoutOutcome.Settled) return w.Principal;   // still moving: stays Failed + claimed, a later settlement parks as a late settlement
+        // a held PayNow part whose failed transfer is PAID after all (found by reconcile when its event was dropped): parked like the event path
+        if (current.Rail == WithdrawalLegRail.PayNow && current.HandHeld)
+        {
+          logger?.LogError("Transfer {TransferId} of withdrawal {WithdrawalId} leg {LegNo} was found PAID after it failed, while an admin holds the part to pay it by hand: parked for finance", gatewayId, id, current.LegNo);
+          return await SaveAndRollup(w, Replace(w.Principal.Legs, PaidAfterFailure(current, gatewayId, gatewayStatus?.ToUpperInvariant(), now)));
+        }
         var claimedFragmentR = await refunds.GetByRequestId(current.RequestId);
         if (claimedFragmentR.IsFailure()) return claimedFragmentR.FailureOrDefault();
         var claimedFragment = claimedFragmentR.Get();
@@ -1294,13 +1304,7 @@ public partial class WithdrawalLegService
           if (leg.Status == WithdrawalLegStatus.Failed && leg.HandHeld && !leg.PostSettlementFailure && !payout.PostSettlementFailure)
           {
             logger?.LogError("Transfer {TransferId} of withdrawal {WithdrawalId} leg {LegNo} was PAID after it failed, while an admin holds the part to pay it by hand: parked for finance", transferId, p.Id, legNo);
-            var paidAfterFail = leg with
-            {
-              PostSettlementFailure = true,
-              Payout = payout with { ConfirmationNumber = transferId, PostSettlementFailure = true, GatewayStatus = word is "PAID" or "SETTLED" ? word : "PAID", GatewayCheckedAt = now,
-                LastError = Clip("PAID AFTER FAILING: Airwallex paid this transfer after it had failed, while an admin was paying the part by hand. Do not pay it twice: finance reconciles it by hand.") },
-            };
-            return await SaveAndRollup(w, Replace(p.Legs, paidAfterFail));
+            return await SaveAndRollup(w, Replace(p.Legs, PaidAfterFailure(leg, transferId, word, now)));
           }
           // A terminal failure dominates an older settlement event.
           if (FailedWord(payout.GatewayStatus) || payout.PostSettlementFailure || leg.PostSettlementFailure || leg.Status == WithdrawalLegStatus.Failed)

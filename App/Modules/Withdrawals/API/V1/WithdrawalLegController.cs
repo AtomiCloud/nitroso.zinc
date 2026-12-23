@@ -142,6 +142,13 @@ public partial class WithdrawalController
     [FromServices] IWithdrawalLegService legs) =>
     this.ReturnResult(await FullLegResponse(await legs.ClaimManualResolution(id, legId, this.Sub() ?? string.Empty, req.Note ?? string.Empty, IsOwner)));
 
+  // OWNER only (body {note}): a held PayNow part that Airwallex PAID after it had failed is parked for finance; this closes it, proving
+  // the transfer PAID with one fresh read, and completes the part as paid
+  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/resolve-paid-after-failure")]
+  public async Task<ActionResult<WithdrawalRes>> ResolvePaidAfterFailure(Guid id, Guid legId, [FromBody] LegNoteReq req,
+    [FromServices] IWithdrawalLegService legs) =>
+    this.ReturnResult(await FullLegResponse(await legs.ResolvePaidAfterFailure(id, legId, this.Sub() ?? string.Empty, req.Note ?? string.Empty, IsOwner)));
+
   // gives the leg back to the automatic return to the wallet
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/legs/{legId:guid}/release-manual")]
   public async Task<ActionResult<WithdrawalRes>> ReleaseLegManual(Guid id, Guid legId,

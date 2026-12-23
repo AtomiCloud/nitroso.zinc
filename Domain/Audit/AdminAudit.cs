@@ -34,6 +34,7 @@ public static class AdminAuditTypes
   public const string WithdrawalLegClaimManual = "withdrawal.leg.claim_manual";
   public const string WithdrawalLegReleaseManual = "withdrawal.leg.release_manual";
   public const string WithdrawalLegResolveLateSettlement = "withdrawal.leg.resolve_late_settlement";
+  public const string WithdrawalLegResolvePaidAfterFailure = "withdrawal.leg.resolve_paid_after_failure";
   public const string WithdrawalRefundAttach = "withdrawal.refund_reconcile_attach";
   // legacy card withdrawal whose refunds the card refused: zinc returned the reserve (actor: system for a
   // webhook, else the admin / tin whose reconcile proved it), and each proven refusal recorded (auto or owner)

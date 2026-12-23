@@ -59,6 +59,9 @@ public interface IWithdrawalLegService
   Task<Result<WithdrawalPrincipal>> ReleaseHandPay(Guid id, Guid legId, string releasedBy, bool isOwner);
   Task<Result<WithdrawalPrincipal>> FailHandRefund(Guid id, Guid legId, string refundId, string? gatewayStatus);
   Task<Result<WithdrawalPrincipal>> LateHandRefund(Guid id, Guid legId, string refundId, string? arn);
+  // OWNER only: closes the "paid after failing" parking of a held PayNow part (Airwallex paid a transfer that had failed): the part
+  // is completed as paid by Airwallex and the withdrawal goes on. Needs a fresh read that proves the transfer PAID.
+  Task<Result<WithdrawalPrincipal>> ResolvePaidAfterFailure(Guid id, Guid legId, string resolvedBy, string note, bool isOwner);
   // #14: closes the finance incident of a refund that settled after its leg went back to the wallet
   Task<Result<WithdrawalPrincipal>> ResolveLateSettlement(Guid id, Guid legId, string resolvedBy, string note);
   Task<Result<WithdrawalPrincipal>> Reconcile(Guid id);

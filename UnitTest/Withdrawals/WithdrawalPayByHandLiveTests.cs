@@ -1751,4 +1751,123 @@ public class WithdrawalPayByHandLiveTests(WalletPiecesLivePostgres postgres)
     // the submit uses the recorded value: an owner needs the acknowledgement and a reason
     Code(await Submit(cardRig, q.Id, leg.Id, Pay("paynow", null, false, owner: true), "owner-1")).Should().Be("card_cash_out_ack_required");
   }
+  // ================================================================ follow-ups: N3 (re-find) and N4 (owner resolve)
+
+  // N3: a settled event dropped because the fresh read said "still moving" is re-found by the reconcile / watch
+  [LocalPostgresFact]
+  public async Task N3_a_dropped_settled_event_of_a_failed_hand_refund_is_found_by_reconcile_open_withdrawal()
+  {
+    var (rig, p, card, _, fund) = await Mixed();
+    await FailFirstHandRefund(rig, p, card, fund, "rfd_n3o");
+    // the event arrives while Airwallex still says in flight: dropped (ignored)
+    rig.Gateway.RefundStatuses["rfd_n3o"] = Refund("rfd_n3o", fund.Intent, card.Net, PayoutOutcome.InFlight, "ACCEPTED", null);
+    (await Webhook(rig, RefundEvent("refund.settled", "rfd_n3o", fund.Intent!, "SETTLED", card.Net))).IsSuccess().Should().BeTrue();
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).LateSettlementOpen.Should().BeFalse();
+
+    // it settles later and no event ever comes again: reconcile finds it
+    rig.Gateway.RefundStatuses["rfd_n3o"] = Refund("rfd_n3o", fund.Intent, card.Net);
+    (await rig.Run(s => s.Reconcile(p.Id))).IsSuccess().Should().BeTrue();
+
+    var after = await rig.Read(p.Id);
+    after.Legs.Single(l => l.Id == card.Id).LateSettlementOpen.Should().BeTrue("the customer was refunded by the card: the incident is raised");
+    after.Status.Status.Should().Be(WithdrawStatus.RequireManualIntervention);
+  }
+
+  [LocalPostgresFact]
+  public async Task N3_a_dropped_settled_event_of_a_failed_hand_refund_is_found_by_reconcile_after_the_withdrawal_was_cancelled()
+  {
+    var (rig, p, card, _, fund) = await Mixed();
+    await FailFirstHandRefund(rig, p, card, fund, "rfd_n3c");
+    (await rig.Run(s => s.Cancel(p.Id, rig.User, "x"))).IsSuccess().Should().BeTrue("nothing is hand-paid: the customer may cancel");
+    (await rig.Read(p.Id)).Status.Status.Should().Be(WithdrawStatus.Cancel);
+
+    rig.Gateway.RefundStatuses["rfd_n3c"] = Refund("rfd_n3c", fund.Intent, card.Net);
+    (await rig.Run(s => s.Reconcile(p.Id))).IsSuccess().Should().BeTrue();
+
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).LateSettlementOpen.Should().BeTrue("a cancelled withdrawal whose card was refunded anyway is a double payment");
+  }
+
+  [LocalPostgresFact]
+  public async Task N3_a_dropped_paid_event_of_a_held_failed_transfer_is_found_by_reconcile()
+  {
+    var rig = await NewRig(); var n = await rig.PayNow(30); var p = await rig.Create((n, 30)); await rig.ApproveOk(p.Id); rig.Later(Day);
+    var leg = (await rig.Read(p.Id)).Legs.Single(); var t = LegGateway.TransferId(leg.GetRequestId());
+    rig.Gateway.PayoutStatuses[leg.GetRequestId()] = new PayoutStatus { Outcome = PayoutOutcome.Failed, ConfirmationNumber = t, GatewayStatus = "FAILED" };
+    (await Start(rig, p.Id, leg.Id)).IsSuccess().Should().BeTrue();
+    // the PAID event arrives while Airwallex says in flight: dropped
+    rig.Gateway.PayoutStatuses[leg.GetRequestId()] = new PayoutStatus { Outcome = PayoutOutcome.InFlight, ConfirmationNumber = t, GatewayStatus = "PROCESSING" };
+    (await rig.Run(s => s.ObservePayout(p.Id, 1, 1, t, PayoutOutcome.Settled, "PAID"))).IsFailure().Should().BeTrue("stale");
+    (await rig.Read(p.Id)).Legs.Single().PostSettlementFailure.Should().BeFalse();
+
+    rig.Gateway.PayoutStatuses[leg.GetRequestId()] = new PayoutStatus { Outcome = PayoutOutcome.Settled, ConfirmationNumber = t, GatewayStatus = "PAID" };
+    (await rig.Run(s => s.Reconcile(p.Id))).IsSuccess().Should().BeTrue();
+
+    var after = (await rig.Read(p.Id)).Legs.Single();
+    after.PostSettlementFailure.Should().BeTrue("found and parked for finance");
+    Code(await Submit(rig, p.Id, leg.Id, Pay("paynow"))).Should().Be("leg_not_payable");
+  }
+
+  // N4: the owner closes the paid-after-failure parking
+  private async Task<(Rig Rig, WithdrawalPrincipal P, WithdrawalLeg Leg, string Transfer)> ParkedPaidAfterFailure()
+  {
+    var rig = await NewRig(); var n = await rig.PayNow(30); var p = await rig.Create((n, 30)); await rig.ApproveOk(p.Id); rig.Later(Day);
+    var leg = (await rig.Read(p.Id)).Legs.Single(); var t = LegGateway.TransferId(leg.GetRequestId());
+    rig.Gateway.PayoutStatuses[leg.GetRequestId()] = new PayoutStatus { Outcome = PayoutOutcome.Failed, ConfirmationNumber = t, GatewayStatus = "FAILED" };
+    (await Start(rig, p.Id, leg.Id)).IsSuccess().Should().BeTrue();
+    rig.Gateway.PayoutStatuses[leg.GetRequestId()] = new PayoutStatus { Outcome = PayoutOutcome.Settled, ConfirmationNumber = t, GatewayStatus = "PAID" };
+    (await rig.Run(s => s.ObservePayout(p.Id, 1, 1, t, PayoutOutcome.Settled, "PAID"))).IsSuccess().Should().BeTrue();
+    return (rig, p, leg, t);
+  }
+
+  [LocalPostgresFact]
+  public async Task N4_only_an_owner_with_a_reason_and_a_fresh_proof_resolves_the_paid_after_failure_parking()
+  {
+    var (rig, p, leg, t) = await ParkedPaidAfterFailure();
+    WithdrawalLeg Parked() => rig.Read(p.Id).GetAwaiter().GetResult().Legs.Single();
+    Parked().PostSettlementFailure.Should().BeTrue();
+
+    Code(await AsRun(rig, "admin-1", s => s.ResolvePaidAfterFailure(p.Id, leg.Id, "admin-1", "Airwallex paid it, confirmed", false))).Should().Be("owner_only");
+    Code(await AsRun(rig, "owner-1", s => s.ResolvePaidAfterFailure(p.Id, leg.Id, "owner-1", "short", true))).Should().Be("resolve_note_required");
+    rig.Gateway.PayoutStatuses[leg.GetRequestId()] = new PayoutStatus { Outcome = PayoutOutcome.InFlight, ConfirmationNumber = t, GatewayStatus = "PROCESSING" };
+    Code(await AsRun(rig, "owner-1", s => s.ResolvePaidAfterFailure(p.Id, leg.Id, "owner-1", "Airwallex paid it, confirmed", true))).Should().Be("paid_not_confirmed");
+    Parked().PostSettlementFailure.Should().BeTrue("nothing changed");
+
+    rig.Gateway.PayoutStatuses[leg.GetRequestId()] = new PayoutStatus { Outcome = PayoutOutcome.Settled, ConfirmationNumber = t, GatewayStatus = "PAID" };
+    var ok = await AsRun(rig, "owner-1", s => s.ResolvePaidAfterFailure(p.Id, leg.Id, "owner-1", "Airwallex paid it, I recovered the extra cash", true));
+
+    ok.IsSuccess().Should().BeTrue(ok.FailureOrDefault()?.ToString());
+    var after = await rig.Read(p.Id);
+    (after.Status.Status, after.Legs.Single().Status, after.Legs.Single().PostSettlementFailure, after.Legs.Single().HandHeld)
+      .Should().Be((WithdrawStatus.Completed, WithdrawalLegStatus.Completed, false, false));
+    var row = (await Audit(p.Id, AdminAuditTypes.WithdrawalLegResolvePaidAfterFailure)).Should().ContainSingle().Subject;
+    (row.ActorId, row.Reason).Should().Be(("owner-1", "Airwallex paid it, I recovered the extra cash"));
+    Details(row)["transferId"].Should().Be(t);
+    // the same books as a part Airwallex paid straight away
+    var twin = await NewRig(); var tn = await twin.PayNow(30); var tp = await twin.Create((tn, 30)); await twin.ApproveOk(tp.Id); await twin.Settle(tp.Id, 1);
+    (await Ledger(rig.Wallet)).Should().Be(await Ledger(twin.Wallet));
+    await kit.AssertInvariant(rig.Wallet);
+    Code(await AsRun(rig, "owner-1", s => s.ResolvePaidAfterFailure(p.Id, leg.Id, "owner-1", "Airwallex paid it, confirmed again", true))).Should().Be("not_paid_after_failure");
+  }
+
+  [LocalPostgresFact]
+  public async Task N4_a_genuine_post_settlement_failure_is_not_resolved_here()
+  {
+    var rig = await NewRig(); var n = await rig.PayNow(30); var p = await rig.Create((n, 30)); await rig.ApproveOk(p.Id);
+    var leg = (await rig.Read(p.Id)).Legs.Single(); var t = LegGateway.TransferId(leg.GetRequestId());
+    await rig.Settle(p.Id, 1);
+    // PAID, then FAILED: a real post-settlement failure, finance's
+    (await rig.Run(s => s.ObservePayout(p.Id, 1, 1, t, PayoutOutcome.Failed, "FAILED", "bank returned it"))).IsSuccess().Should().BeTrue();
+    (await rig.Read(p.Id)).Legs.Single().PostSettlementFailure.Should().BeTrue();
+
+    Code(await AsRun(rig, "owner-1", s => s.ResolvePaidAfterFailure(p.Id, leg.Id, "owner-1", "Airwallex paid it, confirmed", true))).Should().Be("not_paid_after_failure");
+  }
+
+  private async Task FailFirstHandRefund(Rig rig, WithdrawalPrincipal p, WithdrawalLeg card, LegLiveKit.Fund fund, string refundId)
+  {
+    rig.Gateway.RefundStatuses[refundId] = Refund(refundId, fund.Intent, card.Net, PayoutOutcome.InFlight, "ACCEPTED", null);
+    (await Hand(rig, p.Id, card.Id, Pay("card_manual_refund", refund: refundId))).IsSuccess().Should().BeTrue();
+    rig.Gateway.RefundStatuses[refundId] = Refund(refundId, fund.Intent, card.Net, PayoutOutcome.Failed, "FAILED", null);
+    (await Webhook(rig, RefundEvent("refund.failed", refundId, fund.Intent!, "FAILED", card.Net))).IsSuccess().Should().BeTrue();
+    (await rig.Read(p.Id)).Legs.Single(l => l.Id == card.Id).Status.Should().Be(WithdrawalLegStatus.Pending, "reopened");
+  }
 }

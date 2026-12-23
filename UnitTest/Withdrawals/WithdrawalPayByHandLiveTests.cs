@@ -2111,4 +2111,53 @@ public class WithdrawalPayByHandLiveTests(WalletPiecesLivePostgres postgres)
 
     Code(await AsRun(rig, "owner-1", s => s.SwitchToPayNow(p.Id, card.Id, true, "customer card is closed"))).Should().Be("hand_refund_on_record");
   }
+
+  // R1: an OLD (redelivered) FAILED stored on the parked part must not block a Resolve that a fresh read proves PAID
+  [LocalPostgresFact]
+  public async Task R1_an_old_failed_event_does_not_lock_a_parked_part_when_a_fresh_read_says_paid()
+  {
+    var (rig, p, leg, t) = await ParkedPaidAfterFailure();
+    (await rig.Run(s => s.ObservePayout(p.Id, 1, 1, t, PayoutOutcome.Failed, "FAILED", "the first failure, redelivered"))).IsSuccess().Should().BeTrue();
+    (await rig.Read(p.Id)).Legs.Single().Payout!.GatewayStatus.Should().Be("FAILED", "the old FAILED was stored");
+    rig.Gateway.PayoutStatuses[leg.GetRequestId()] = Payout(PayoutOutcome.Settled, t, "PAID");
+
+    var ok = await AsRun(rig, "owner-1", s => s.ResolvePaidAfterFailure(p.Id, leg.Id, "owner-1", "Airwallex paid it, confirmed", true));
+
+    ok.IsSuccess().Should().BeTrue(ok.FailureOrDefault()?.ToString());
+    var after = await rig.Read(p.Id);
+    (after.Status.Status, after.Legs.Single().Status, after.Legs.Single().Payout!.GatewayStatus).Should().Be((WithdrawStatus.Completed, WithdrawalLegStatus.Completed, "PAID"));
+  }
+
+  // R2: a parked part keeps its hold: Release is refused, so Resolve always has its exit
+  [LocalPostgresFact]
+  public async Task R2_releasing_a_parked_part_is_refused_and_resolve_still_works()
+  {
+    var (rig, p, leg, t) = await ParkedPaidAfterFailure();
+
+    Code(await Release(rig, p.Id, leg.Id, "admin-1")).Should().Be("leg_not_payable");
+    Code(await Release(rig, p.Id, leg.Id, "owner-1", owner: true)).Should().Be("leg_not_payable", "not even the owner: resolving is the way");
+    (await rig.Read(p.Id)).Legs.Single().HandHeld.Should().BeTrue();
+
+    rig.Gateway.PayoutStatuses[leg.GetRequestId()] = Payout(PayoutOutcome.Settled, t, "PAID");
+    (await AsRun(rig, "owner-1", s => s.ResolvePaidAfterFailure(p.Id, leg.Id, "owner-1", "Airwallex paid it, confirmed", true))).IsSuccess().Should().BeTrue();
+  }
+
+  // R5: a PAID event that cannot be checked is not consumed: it is retried
+  [LocalPostgresFact]
+  public async Task R5_a_paid_event_for_a_hand_paid_paynow_part_is_retried_when_airwallex_cannot_be_read()
+  {
+    var (rig, p, leg, t) = await HandCompletedPayNow(oldMarkPaid: false);
+    rig.Gateway.PayoutStatusAnswer = (_, _) => Task.FromResult<Result<PayoutStatus>>(new TimeoutException("down"));
+
+    var down = await rig.Run(s => s.ObservePayout(p.Id, 1, 1, t, PayoutOutcome.Settled, "PAID"));
+
+    down.IsFailure().Should().BeTrue("the read failure is returned so the event comes again");
+    (down.FailureOrDefault() is Domain.Exceptions.StalePayoutEventException).Should().BeFalse();
+    (await rig.Read(p.Id)).Legs.Single().LateSettlementOpen.Should().BeFalse();
+
+    rig.Gateway.PayoutStatusAnswer = null;
+    rig.Gateway.PayoutStatuses[leg.GetRequestId()] = Payout(PayoutOutcome.Settled, t, "PAID");
+    (await rig.Run(s => s.ObservePayout(p.Id, 1, 1, t, PayoutOutcome.Settled, "PAID"))).IsSuccess().Should().BeTrue();
+    (await rig.Read(p.Id)).Legs.Single().LateSettlementOpen.Should().BeTrue("the retried event raised it");
+  }
 }

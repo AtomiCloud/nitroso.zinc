@@ -143,6 +143,9 @@ public partial class WithdrawalLegService
         return Problem("hand_hold_not_held", 409, "This part is not held for payment by hand.");
       if (leg.HandHoldBy != releasedBy && !isOwner)
         return Problem("hand_hold_held", 409, "Another admin holds this part. Only that admin (or an owner) can release it.");
+      // a parked part keeps its hold: the owner's resolve needs it, and nothing else can move the part
+      if (IsParkedHeldPayNow(leg))
+        return Problem("leg_not_payable", 409, "Airwallex paid this part after it had failed: an owner must resolve it, the hold cannot be released.");
       logger?.LogWarning("Hand-pay hold of leg {LegId} on withdrawal {WithdrawalId} (by {HeldBy}) released by {ReleasedBy}", legId, id, leg.HandHoldBy, releasedBy);
       var entry = LegEntry(w, leg, AdminAuditTypes.WithdrawalLegHandPayReleased, "hand_pay_released");
       return await Audited(await SaveAndRollup(w, Replace(p.Legs, leg with { HandHoldBy = null, HandHoldAt = null })), entry with
@@ -456,14 +459,15 @@ public partial class WithdrawalLegService
       if (paid)
       {
         // CR1: a FAILED that landed after the proving read is stored on the parked leg (no gateway call under the lock): never complete over it
-        if (!IsPaidAfterFailure(leg))
+        // compared with what the owner's read started from: an OLD (redelivered) FAILED that was already stored must not block a proven PAID for ever
+        if (leg.Payout!.GatewayStatus != before.Payout!.GatewayStatus || leg.Payout.GatewayCheckedAt != before.Payout.GatewayCheckedAt)
           return Problem("transfer_failed_after_proof", 409, "Airwallex reported this transfer FAILED after it was checked. Nothing was changed. Check it again.");
         // Airwallex paid it: the part is a paid part (the reserve is consumed once, by the normal rollup). Anything the admin paid by hand on
         // top is outside zinc's books: it is the owner's to recover, and the reason says so.
         next = leg with
         {
           Status = WithdrawalLegStatus.Completed, CompletedAt = now, PostSettlementFailure = false, HandHoldBy = null, HandHoldAt = null,
-          Payout = leg.Payout! with { PostSettlementFailure = false, GatewayCheckedAt = now, LastError = null },
+          Payout = leg.Payout! with { PostSettlementFailure = false, GatewayStatus = "PAID", GatewayCheckedAt = now, LastError = null },
         };
         outcome = "resolved";
       }

@@ -842,7 +842,7 @@ public partial class WithdrawalLegService
       if (again.IsFailure()) return again.FailureOrDefault()!;
       if (again.Get()?.Principal.Legs.SingleOrDefault(l => l.LegNo == legNo) is { } handDone && PayNowLateTarget(handDone) && handDone.Attempt == attempt
         && handDone.Payout!.ConfirmationNumber == transferId)
-        return await ReconcilePayNowLate(id, handDone);
+        return await ReconcilePayNowLate(id, handDone, fromEvent: true);
     }
     await using var held = payoutLock != null ? await payoutLock.Lock(id) : null;
     return await ObservePayoutPlain(id, legNo, attempt, transferId, outcome, status, reason);

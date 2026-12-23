@@ -52,10 +52,12 @@ public partial class WithdrawalLegService
     PayNowLateTarget(l) && l.CompletedAt != null && now - l.CompletedAt.Value <= LateWatchWindow;
 
   // ONE fresh read of the exact transfer; only a proven PAID raises the incident (never a gateway failure, never a foreign transfer id)
-  private async Task<Result<WithdrawalPrincipal>> ReconcilePayNowLate(Guid id, WithdrawalLeg leg)
+  // fromEvent: a PAID event that cannot be checked is NOT consumed: the read failure is returned so the gateway sends it again (the watch
+  // only covers the 14 days after the hand completion)
+  private async Task<Result<WithdrawalPrincipal>> ReconcilePayNowLate(Guid id, WithdrawalLeg leg, bool fromEvent = false)
   {
     var read = await payoutGateway.GetPayoutStatus(leg.GetRequestId(), leg.Payout?.ConfirmationNumber);
-    if (read.IsFailure()) return await Current(id);
+    if (read.IsFailure()) return fromEvent ? read.FailureOrDefault()! : await Current(id);
     var status = read.Get();
     if (status.Outcome != PayoutOutcome.Settled || !string.Equals(status.ConfirmationNumber, leg.Payout!.ConfirmationNumber, StringComparison.Ordinal))
       return await Current(id);

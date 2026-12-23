@@ -47,9 +47,9 @@ public class LateSettlementWatchRepository(MainDbContext db, ILogger<LateSettlem
       var handPaidPayNow = await db.WithdrawalLegs.AsNoTracking()
         .Where(l => l.Rail == 1 && l.Status == (byte)WithdrawalLegStatus.Completed && l.Receipt != null && l.ConfirmationNumber != null
           && !l.PostSettlementFailure && l.LateSettledAt == null && l.CompletedAt >= since)
-        .OrderByDescending(l => l.CompletedAt).Select(l => l.WithdrawalId).Distinct().Take(Math.Max(1, limit)).ToListAsync();
+        .GroupBy(l => l.WithdrawalId).Select(g => new { Id = g.Key, At = g.Max(x => x.CompletedAt) }).OrderByDescending(x => x.At).Select(x => x.Id).Take(Math.Max(1, limit)).ToListAsync();
       parked = heldPayNow.Concat(parked).Concat(handOpen).Concat(handPaidPayNow).Distinct().ToList();
-      var picked = recent.Take(Math.Max(1, limit - quarter)).Concat(parked.Take(quarter)).Distinct().ToList();
+      var picked = recent.Take(Math.Max(1, limit - quarter)).Concat(parked.Take(Math.Max(quarter, limit - recent.Count))).Distinct().ToList();
       return picked.Concat(recent.Where(r => !picked.Contains(r))).Take(Math.Max(1, limit)).ToList();
     }
     catch (Exception e)

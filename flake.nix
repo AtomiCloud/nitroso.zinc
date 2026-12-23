@@ -11,6 +11,14 @@
     nixpkgs-unstable.url = "nixpkgs/nixos-unstable";
     atomipkgs.url = "github:AtomiCloud/nix-registry/v2";
 
+    # Faster dotnetlint only (registry v6). The rest of the tools stay on v2, so nothing else moves.
+    atomipkgs-lint.url = "github:AtomiCloud/nix-registry/v6";
+    atomipkgs-lint.inputs.nixpkgs-2605.follows = "nixpkgs-2505";
+    atomipkgs-lint.inputs.nixpkgs-unstable.follows = "nixpkgs-unstable";
+    atomipkgs-lint.inputs.flake-utils.follows = "flake-utils";
+    atomipkgs-lint.inputs.treefmt-nix.follows = "treefmt-nix";
+    atomipkgs-lint.inputs.pre-commit-hooks.follows = "pre-commit-hooks";
+
   };
   outputs =
     { self
@@ -22,6 +30,7 @@
 
       # registries
     , atomipkgs
+    , atomipkgs-lint
     , nixpkgs-2505
     , nixpkgs-unstable
 
@@ -33,6 +42,7 @@
           pkgs-2505 = nixpkgs-2505.legacyPackages.${system};
           pkgs-unstable = nixpkgs-unstable.legacyPackages.${system};
           atomi = atomipkgs.packages.${system};
+          atomi-lint = atomipkgs-lint.packages.${system};
           pre-commit-lib = pre-commit-hooks.lib.${system};
         in
         let pkgs = pkgs-2505; in
@@ -45,7 +55,7 @@
           };
           packages = import ./nix/packages.nix
             {
-              inherit pkgs atomi pkgs-2505 pkgs-unstable;
+              inherit pkgs atomi atomi-lint pkgs-2505 pkgs-unstable;
             };
           env = import ./nix/env.nix {
             inherit pkgs packages;

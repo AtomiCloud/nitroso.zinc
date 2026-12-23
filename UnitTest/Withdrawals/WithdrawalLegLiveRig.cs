@@ -9,7 +9,11 @@ using Domain.Wallet;
 using Domain.Wallet.Lots;
 using Domain.Withdrawal;
 using Domain.Withdrawal.Pieces;
+using App.Modules.Common;
+using App.StartUp.Options;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using UnitTest.Wallets;
@@ -43,8 +47,15 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
     // Arm it right before starting a call: Reached completes when the NEXT leg-lock request is made (the call is about to
     // block behind whoever holds the row locks); with pause = true that call also waits, BEFORE asking for the lock,
     // until Release(). Deterministic: no polling of the database.
-    public LegLockProbe ProbeNextLegLock(bool pause = false) { var p = new LegLockProbe(pause); Volatile.Write(ref probe, p); return p; }
+    // beforeTransaction = true: the call stops BEFORE it opens its locking transaction (before the wallet lock), so a change committed while it
+    // waits is inside the snapshot it then reads, like a change made between its outside-the-lock reads and its locked re-check
+    public LegLockProbe ProbeNextLegLock(bool pause = false, bool beforeTransaction = false) { var p = new LegLockProbe(pause, beforeTransaction); Volatile.Write(ref probe, p); return p; }
     private LegLockProbe? probe;
+    private LegLockProbe? Take(bool atWallet)
+    {
+      var p = Volatile.Read(ref probe);
+      return p != null && p.BeforeTransaction == atWallet ? Interlocked.CompareExchange(ref probe, null, p) == p ? p : null : null;
+    }
     public Func<MainDbContext, IWithdrawalLegEffects>? EffectsFactory { get; set; }
     // the fee queue the pieces service reads: null = a fixed 2.5% fake; a real FeeRepository makes the
     // test read the fee exactly as the app does (the newest effective "Fees" row)
@@ -91,8 +102,10 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
     public (FakePiecesSync Sync, IWithdrawalSettingsRepository Settings, App.Modules.Withdrawals.FeeCalculator Fees, App.Modules.Payments.Data.FundingLossRepository Losses) Parts(MainDbContext db)
     {
       var sync = new FakePiecesSync {
+        OnSync = (fresh, exhaustive) => { lock (SyncModes) SyncModes.Add((fresh, exhaustive)); },
         Answer = intents => new PiecesSyncResult {
-          SyncedAt = DateTime.UtcNow, Verified = Verified,
+          // the read is stamped by the SAME clock the service uses (a test that moves time forward must not make a fresh read look a day old)
+          SyncedAt = (Clock ?? TimeProvider.System).GetUtcNow().UtcDateTime, Verified = Verified,
           Facts = intents.Where(i => !Unread.Contains(i)).ToDictionary(i => i, i => new GatewayIntentFact {
             IntentId = i, Status = "SUCCEEDED", Verified = Verified, CapturedAmount = Captured[i],
             Refunds = Gateway.Refunds.Where(r => r.Value.PaymentIntentId == i).Select(r => new GatewayRefundFact {
@@ -120,14 +133,57 @@ public abstract class WithdrawalLegLiveBase(WalletPiecesLivePostgres postgres)
       var manager = new App.Modules.System.TransactionManager(NullLogger<App.Modules.System.TransactionManager>.Instance,
         db, Microsoft.Extensions.Options.Options.Create(new App.StartUp.Options.AppOption { WalletPiecesEnabled = Config.Enabled }));
       IWithdrawalPiecesRepository serviceRepo = PiecesLoadFails ? new FailingPiecesRepo() : piecesRepo;
-      var svc = new WithdrawalLegService(new WatchedLegs(t.kit.Legs(db), () => Interlocked.Exchange(ref probe, null)), pieces, serviceRepo, sync, Config, t.kit.Wallets(db), t.kit.Txs(db),
+      var svc = new WithdrawalLegService(new WatchedLegs(t.kit.Legs(db), () => Take(false), () => Take(true)), pieces, serviceRepo, sync, Config, t.kit.Wallets(db), t.kit.Txs(db),
         LegLiveKit.Generator, manager, new WithdrawalRefundRepository(db, NullLogger<WithdrawalRefundRepository>.Instance),
         Gateway, Gateway, Gateway, new ServiceSettings(this),
         new WithdrawalRepository(db, NullLogger<WithdrawalRepository>.Instance), effects: EffectsFactory?.Invoke(db), payoutLock: new WithdrawalPayoutDeliveryRepository(db),
         lateWatch: new LateSettlementWatchRepository(db, NullLogger<LateSettlementWatchRepository>.Instance), fundingLoss: losses,
-        audit: UnitTest.Admin.AdminAuditKit.Log(db, Actor), piecesSettler: settler, clock: Clock);
+        audit: UnitTest.Admin.AdminAuditKit.Log(db, Actor), piecesSettler: settler, clock: Clock, pacer: Pacer);
       return (svc, pieces, db);
     }
+    public List<(bool Fresh, bool Exhaustive)> SyncModes { get; } = [];
+
+    // the gateway pacer the service AND the watch worker share (null = none, like a test that never rate-limits); set it before the call that should use it
+    public GatewayCallPacer? Pacer { get; set; }
+
+    // round 5 (2)(3): ONE tick of the REAL late-settlement watch worker (its production entry point: list, read at the gateway, stamp) on the real repository
+    // and this rig service. Returns whether the tick ran. A test passes a logger factory to see the warnings.
+    public async Task<bool> WatchTick(Microsoft.Extensions.Logging.ILoggerFactory? logs = null, params Guid[] alsoWallets)
+    {
+      Pacer ??= new GatewayCallPacer(GatewayPacing.None);
+      var (svc, _, db) = Build();
+      await using var _ = db;
+      logs ??= NullLoggerFactory.Instance;
+      var repo = new LateSettlementWatchRepository(db, logs.CreateLogger<LateSettlementWatchRepository>());
+      var wallets = new[] { Wallet }.Concat(alsoWallets).ToArray();
+      var mine = await db.Withdrawals.AsNoTracking().Where(w => wallets.Contains(w.WalletId)).Select(w => w.Id).ToListAsync();
+      var watch = new OnlyThese(repo, mine);
+      var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection()
+        .AddLogging()
+        .AddSingleton<IBackgroundJobLock>(new UnitTest.Payments.BackgroundJobTests.FakeLock())
+        .AddSingleton<IWithdrawalPiecesConfig>(Config)
+        .AddSingleton<ILateSettlementWatch>(watch)
+        .AddSingleton(svc)
+        .AddSingleton(Pacer)
+        .BuildServiceProvider();
+      var worker = new App.Modules.Withdrawals.LateSettlementWatchWorker(services.GetRequiredService<IServiceScopeFactory>(), UnitTest.Payments.BackgroundJobTests.NoDelay(),
+        logs.CreateLogger<App.Modules.Withdrawals.LateSettlementWatchWorker>());
+      return await worker.TickOnce(CancellationToken.None);
+    }
+
+    // the shared test database holds every earlier test of the class: the worker under test sees ONLY these withdrawals, in the repository own fair order
+    private sealed class OnlyThese(LateSettlementWatchRepository inner, List<Guid> mine) : ILateSettlementWatch
+    {
+      public async Task<Result<IReadOnlyList<Guid>>> RecentlyReturnedWithdrawalIds(DateTime since, int limit)
+      {
+        var all = await inner.RecentlyReturnedWithdrawalIds(since, 100000);
+        if (all.IsFailure()) return all;
+        return new Result<IReadOnlyList<Guid>>((IReadOnlyList<Guid>)all.Get().Where(mine.Contains).Take(limit).ToList());
+      }
+      public Task<Result<IReadOnlyList<Guid>>> RecentlyReturnedWithdrawalIdsOfWallet(Guid walletId, DateTime since, int limit) => inner.RecentlyReturnedWithdrawalIdsOfWallet(walletId, since, limit);
+      public Task<Result<Unit>> MarkChecked(IReadOnlyCollection<Guid> ids, DateTime at) => inner.MarkChecked(ids, at);
+    }
+
     // N5: the pieces read of the service itself (the card-money check) cannot be answered
     public bool PiecesLoadFails { get; set; }
     private sealed class FailingPiecesRepo : IWithdrawalPiecesRepository
@@ -252,17 +308,22 @@ internal sealed class ShiftedTime(TimeSpan offset) : TimeProvider
 }
 
 // the real leg repository, with a signal when somebody asks for the withdrawal lock (see Rig.NextLegLock)
-internal sealed class LegLockProbe(bool pause)
+internal sealed class LegLockProbe(bool pause, bool beforeTransaction = false)
 {
   private readonly TaskCompletionSource gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+  public bool BeforeTransaction { get; } = beforeTransaction;
   public TaskCompletionSource Reached { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
   public void Release() => gate.TrySetResult();
   public async Task Pass() { Reached.TrySetResult(); if (pause) await gate.Task; }
 }
 
-internal sealed class WatchedLegs(IWithdrawalLegRepository inner, Func<LegLockProbe?> take) : IWithdrawalLegRepository
+internal sealed class WatchedLegs(IWithdrawalLegRepository inner, Func<LegLockProbe?> take, Func<LegLockProbe?>? takeAtWallet = null) : IWithdrawalLegRepository
 {
-  public Task<Result<WalletPrincipal?>> LockWallet(string userId) => inner.LockWallet(userId);
+  public async Task<Result<WalletPrincipal?>> LockWallet(string userId)
+  {
+    if (takeAtWallet?.Invoke() is { } probe) await probe.Pass();
+    return await inner.LockWallet(userId);
+  }
   public async Task<Result<Withdrawal?>> Lock(Guid id, string? userId = null)
   {
     if (take() is { } probe) await probe.Pass();

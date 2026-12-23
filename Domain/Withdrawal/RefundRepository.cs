@@ -7,6 +7,9 @@ namespace Domain.Withdrawal;
 // against them
 public interface IWithdrawalRefundRepository
 {
+  // round 3 (D): stamp when the watch read these refunds (a default no-op so fakes need no change)
+  Task<Result<Unit>> MarkWatchChecked(IReadOnlyCollection<Guid> ids, DateTime at) => Task.FromResult<Result<Unit>>(new Unit());
+
   // Captured gateway payments of the wallet created at or after `since`, oldest first, ANY method.
   // The service keeps only the card ones (WithdrawalSources.IsCardRefundable, in ComputePool) before it
   // subtracts prior refunds to get the refundable pool

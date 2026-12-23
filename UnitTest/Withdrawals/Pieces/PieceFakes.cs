@@ -38,11 +38,14 @@ internal sealed class FakePiecesRepo(PiecesSnapshot? snapshot, Exception? failur
 internal sealed class FakePiecesSync(PiecesSyncResult? result = null) : IWithdrawalPiecesSync
 {
   public List<string[]> Calls { get; } = [];
+  // round 5 (1b iii): how each read was asked for (fresh, exhaustive), so a test can prove a decision did not use cached facts
+  public Action<bool, bool>? OnSync { get; set; }
   public Func<IReadOnlyCollection<string>, PiecesSyncResult>? Answer { get; set; }
 
   public Task<PiecesSyncResult> Sync(Guid walletId, string userId, IReadOnlyCollection<string> intentIds, bool fresh, CancellationToken ct = default, bool exhaustive = false)
   {
     Calls.Add(intentIds.ToArray());
+    OnSync?.Invoke(fresh, exhaustive);
     var answer = Answer?.Invoke(intentIds) ?? result!;
     if (answer.FetchedAt.Count == 0) answer = answer with { FetchedAt = answer.Facts.Keys.ToDictionary(i => i, _ => answer.SyncedAt) };
     return Task.FromResult(answer);

@@ -41,6 +41,9 @@ public class WithdrawalRefundData
 
   public DateTime? SettledAt { get; set; }
 
+  // round 3 (D): when a reconcile last read this (hand) refund from the watch; the least recently read goes first (NULL = never)
+  public DateTime? LateWatchCheckedAt { get; set; }
+
   // The gateway's answer when it REFUSED to create this fragment's refund
   // (e.g. the intent was already refunded by hand on the dashboard), kept so
   // the admin page can show WHY a withdrawal is stuck instead of a silent

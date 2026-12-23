@@ -191,6 +191,26 @@ Response (`AdminAuditPageRes`):
   ONE line, "Refund processed by our team" (no card, no Airwallex statement note), for whatever the admin paid by hand (the net minus the settled fragments). The lines always add up
   to the net, to the cent; if they cannot, nothing is sent. A card withdrawal completed before this release has no
   marker and is never emailed by any path.
+- **Pay by hand, round 7 (residual gaps inside B1-B3).** B1': an UNBOUND original card refund found SETTLED by the exact request listing is bound and parked like the bound case (late settlement open, wallet frozen, hold kept). B1'': the listing evidence must carry a real id and be on this payment intent for exactly the fragment amount, whatever its outcome (`ReadLegGateway` and `ProveFailure`); a mismatch is `leg_unverified` and never authorises a receipt. B2': hand refunds are watched by REFUND IDENTITY: a Failed one is only final for a flag when it is the very refund that raised it, so a DIFFERENT hand refund settling with no webhook is found by the watch and reconcile (stored, audited once, re-opens). B3': `unknownRefundRequestKey` is also exposed for a Failed retained refund with no gateway id and none listed, so the owner override can reach it.
+- **Pay by hand, round 6 (the 4 blockers of re-review 5).** B1: a Submit on an ATTEMPTED part (a PayNow transfer or a card refund was asked for) needs a FRESH, definitive read of Airwallex that the ORIGINAL attempt is dead (failed, or never sent), and the same attempt under the lock (`leg_changed`). In flight = `airwallex_in_flight`, unknown or unreadable = `leg_unverified` (502), both keep the hold and say "Do not pay again"; an authoritative SETTLED is parked for finance (late settlement) and answers `airwallex_already_paid`, the hold stays. B2: a retained refund's NEW authoritative outcome is recorded by REFUND IDENTITY after the incident was resolved or the part Completed: a later SETTLED re-opens the incident once (audited `both_refunds_settled`, `incidentReopened`), a later FAILED writes one `refund_found_after_override` row; a DIFFERENT hand refund of the part that settles later is a second payment (stored, audited once, re-opens). A Failed retained refund stays watched for 14 days after the flag. B3: a Failed retained refund with no gateway id gets the same exact-request, read-only recovery as a Created one at Resolve and in reconcile / the watch; genuinely unknown still needs the owner override. No migration, no new column, no email.
+- **Pay by hand, round 5: the facts are bound to the decision, and a refusal after the hold says what to do.** (1a) The fresh money read at Start (card backing, the wallet's returned refunds, the part's own attempt) is re-checked UNDER the lock: the refund fragments of the checked card payments are taken again and compared with what the read proved; a cash-out whose facts moved (or that was reclassified under the lock without a read) answers `hand_pay_evidence_changed` (409) and holds nothing, writes nothing. The submit does the same. (1b) A submit refused for an EVIDENCE reason (`card_funding_not_backed`, `card_funding_unverified`, `hand_pay_evidence_changed`, `withdrawals_frozen`, `funding_frozen`, `airwallex_already_paid`, `airwallex_in_flight`, `leg_unverified`, `late_check_unavailable`, `refund_failed`, `refund_outcome_changed`) keeps the code and the hold (never auto-released, nothing else written) and its text ends: "Do not pay again. Keep the receipt. Finance must resolve this first; then record the receipt here." Once the cause is resolved the SAME holder (or an owner) records the receipt with the normal submit, once. A late settlement that opens on a held part says in its evidence (`Payout.LastError`) who holds it, since when and how they declared to pay. (2) The watch worker's tests drive `LateSettlementWatchWorker` itself and assert the wallet freeze predicate directly. (3) The watch stamps `LateWatchCheckedAt` only for withdrawals it actually read at the gateway, right after the read: one deferred by the tick's gateway budget (429) keeps its old stamp and is first next tick. The "falling behind" WARNING (oldest look over 24 h) also counts never-looked-at work from when it became eligible. (4) The admin leg response carries `handHoldPaidVia` (string or null, admin callers only): the method declared when the hold was taken; null = no hold, or a hold made before it was stored.
+- **Pay by hand, round 4: Start decides, from fresh facts, before anything is paid.** `POST .../pay-by-hand/start` takes a JSON body
+  `{ "paidVia": "paynow" | "bank" | "card_manual_refund", "acknowledgeCardCashOut": bool, "note": string }` (the older query `?paidVia=` is read only when the
+  body names none). `paidVia` is REQUIRED (`400 paid_via_required`; `400 paid_via_invalid` for another word or a card refund on a PayNow part). A cash-out of
+  card money (a card part paid as paynow / bank, or a PayNow part funded by card money) needs, IN THE START REQUEST, an owner (`403 card_cash_out_owner_only`), the
+  acknowledgement (`409 card_cash_out_ack_required`) and a reason of 10-500 characters after trimming (`409 card_cash_out_note_required`, `400 hand_pay_note_too_long`).
+  The method is kept in the hold (`handHoldPaidVia`, never shown): the submit must use the same CLASS (a card refund, or cash: paynow and bank are one class),
+  else `409 hand_hold_paid_via_differs`. Asking again for a part you already hold runs the same gates, so no path skips them. `hand_pay_started` records
+  `paidVia`, `cardCashOut` and, for a cash-out, `cardCashOutAcknowledged` and `cardCashOutNote`.
+  Before the hold Start reads the wallet's recently returned card refunds like Approve (a settled one freezes the wallet: `409 withdrawals_frozen`; an
+  unreadable history: `409 late_check_unavailable`). A cash-out of card money then needs FRESH backing: Airwallex is read with a forced sync and the card payment
+  must still back the money (`409 card_funding_not_backed` when reversed or short, `409 card_funding_unverified` when Airwallex cannot be read: it fails closed);
+  the same check runs again at the submit, before the receipt is accepted. A card rail that is open again is not a refusal for an owner. The part's own open
+  refund (the attempt this cash replaces) is left out of the claims: if Airwallex still lists it as live money it counts as money gone (`funding_reversed`).
+  A refund that turns up FAILED after an owner override writes its own audit row `withdrawal.leg.refund_found_after_override` (details `liveRefundId`,
+  `liveRefundOutcome`, `requestKey`, `afterOwnerOverride`, `partId`), once, in the transaction that records it. The watch keeps every retained live refund of
+  a late-flagged part that is not final (asked for with no id, or bound and still in flight), resolved or not, until it is Settled or Failed; its group is ordered
+  by last look in SQL, and a group at its cap or a watch more than a day behind logs a warning.
 - **Pay by hand, in two steps.** An admin pays ONE part of a pieces withdrawal outside Airwallex.
   1. `POST withdrawals/{id}/legs/{legId}/pay-by-hand/start` (BEFORE paying anything; `withdrawal.leg.hand_pay_started`).
      For a Failed or Processing part zinc first reads Airwallex ONCE (paid: `airwallex_already_paid`; still moving:
@@ -252,7 +272,7 @@ Response (`AdminAuditPageRes`):
       paid by hand on top is outside zinc's books: the reason says how it was recovered.
       **Both late events are RE-FOUND automatically** (reconcile and the 6-hourly watch), not only by a person pressing Reconcile:
     - a settled hand refund whose event was dropped because the fresh read said "still moving": hand refunds that FAILED are read
-      for 60 days after they were made (a card refund can fail weeks later), open ones first, the failed ones in a rotation
+      for 60 days after they were made (a card refund can fail weeks later), the least recently read first (a stamp on each fragment)
       (GET only, at most 5 per run), also after the withdrawal was cancelled or rejected; a part Approve re-claimed meanwhile
       (Processing) counts as Failed for the incident (the database allows no late settlement on it). A part with a hand refund
       on record is never switched to PayNow (`409 hand_refund_on_record`);
@@ -262,6 +282,43 @@ Response (`AdminAuditPageRes`):
     - a part Approve re-claimed that is flagged late (its failed hand refund settled first) keeps being observed: the LIVE refund's
       outcome is stored on the part. If it also settled, both refunds settled: the double payment is audited once
       (`withdrawal.leg.both_refunds_settled`); a settled event for it is believed only after a fresh read;
+    - the live refund of a late-flagged part is matched by its OWN fragment, so a reconcile stores its Settled / Failed exactly like the
+      event path (the late hand refund keeps its id on the part; the live refund keeps its own; the text and the audit row name both).
+      A FAILED live refund that Airwallex later reports SETTLED (fresh read) is both-settled too, audited once; a settled event is
+      believed only after the fresh read, re-checked under the lock;
+    - an owner's RESOLVE of a late settlement on a card part waits until EVERY refund tied to the part is final (`refund_outcome_pending`):
+      one fresh Airwallex read of each open one first, recorded if final; its audit row holds the late refund id and the live refund id
+      with its outcome. Legacy Mark paid and manual Claim refuse an open late settlement (`late_settlement_open`), in the pre-check and
+      under the lock;
+    - round 2: the resolve reads EVERY retained refund of the part fresh (the live refund and every hand refund, Created AND locally
+      Failed). A locally FAILED one that Airwallex now says SETTLED is recorded and audited once as both_refunds_settled, the incident stays
+      OPEN and the resolve is refused (`refund_outcome_changed`, no money moves). The resolve audit row lists each read (`refundReads`:
+      id and fresh outcome). A hand refund is written only if its row still holds the status that was read (a stale FAILED never overwrites a
+      SETTLED);
+    - round 3 (lead decisions A-D):
+      - **A. Absence is never a result.** A live refund with NO gateway id on a late-flagged part (asked for, id never recorded) is looked up
+        READ-ONLY by its exact request key in the COMPLETE list of the payment intent, on EVERY reconcile, every watch tick and every
+        resolve, resolved or not. A unique match is bound and its final outcome stored; if it SETTLED while the customer was also paid
+        it is audited once as `both_refunds_settled` (`afterOwnerOverride` when the part was already resolved). A refund that turns up SETTLED after an owner override RE-OPENS the incident (`incidentReopened`, the wallet's withdrawals freeze again until it is resolved); one that turns up failed is only recorded and audited. No money moves. **None
+        listed stays UNKNOWN** (`refund_outcome_unknown`), never Failed, however old. Several matches, a mismatch or an unreadable
+        list stay `refund_outcome_pending` (never overridable). A refund is never created there;
+      - **B. The owner's override.** Only an OWNER can resolve past an unknown refund: the request has `overrideRequestKey` (the exact key,
+        typed), a reason of at least 10 characters, and the lookup must have read the complete list and found no such refund
+        (`owner_only` 403, `override_key_mismatch`, `override_reason_required`; an override for a refund that is no longer unknown is
+        `refund_outcome_changed`). The resolve audit row records `ownerOverride`, `overrideRequestKey`, `overrideLookup`, `overridePartId`,
+        `overrideBy`, `overrideReason`, every read (`refundReads`) and the evidence (`refundEvidence`). No money moves; a refund that turns
+        up later is still found by the watch and audited (A). The wallet is not frozen again by that later audit row: finance reads it;
+      - **C. Locked evidence.** `refundEvidence` lists id, request key, gateway id, status and settle time of EVERY refund tied to the part, as
+        read after the fresh reads. Under the lock the same list is read again; any difference refuses (`refund_outcome_changed`) and
+        nothing is written;
+      - **D. Persistent fairness.** The watch no longer rotates in memory. Every eligible withdrawal of every group (recently returned,
+        parked by an open late settlement, open or recently failed hand refunds, held PayNow parts, PayNow parts paid by hand, unknown
+        retained refunds) is one candidate; a run takes the LEAST RECENTLY LOOKED-AT first (never = first, then the oldest stamp, ties
+        newest-first, then id) and stamps them (`Withdrawals.LateWatchCheckedAt`) before the gateway work. With N eligible and a cap
+        of C, every one is reached within ceil(N / C) runs however the membership changes. The same rule orders a withdrawal's hand
+        refunds (`WithdrawalRefunds.LateWatchCheckedAt`, at most 5 reads per reconcile). Ids are read up to 5000 per group
+        (the oldest wait beyond that); hand-refund fragments are read up to 50000 before they are grouped.
+        Migration `AddLateWatchCheckedAt`: two nullable columns and two indexes, additive, old pods ignore them.
     - reconcile STORES a FAILED on a parked held PayNow part (it was PAID, then FAILED), so the owner's locked resolve sees it even
       when no event reached zinc in the gap (parked parts are listed by the watch);
     - a held failed PayNow part is listed by the watch (14 days from the hold) and a submit reads the transfer first: PAID answers

@@ -55,7 +55,7 @@ public interface IWithdrawalLegService
   // #13: durable admin claim of a failed single-source card leg BEFORE paying it by hand (suppresses the automatic return)
   Task<Result<WithdrawalPrincipal>> ClaimManualResolution(Guid id, Guid legId, string claimedBy, string note, bool isOwner);
   Task<Result<WithdrawalPrincipal>> ReleaseManualResolution(Guid id, Guid legId, string releasedBy, bool isOwner = false);
-  Task<Result<WithdrawalPrincipal>> StartHandPay(Guid id, Guid legId, string adminId, string? paidVia = null, bool isOwner = false);
+  Task<Result<WithdrawalPrincipal>> StartHandPay(Guid id, Guid legId, string adminId, HandStart start);
   Task<Result<WithdrawalPrincipal>> ReleaseHandPay(Guid id, Guid legId, string releasedBy, bool isOwner);
   Task<Result<WithdrawalPrincipal>> FailHandRefund(Guid id, Guid legId, string refundId, string? gatewayStatus);
   Task<Result<WithdrawalPrincipal>> LateHandRefund(Guid id, Guid legId, string refundId, string? arn);
@@ -63,7 +63,7 @@ public interface IWithdrawalLegService
   // is completed as paid by Airwallex and the withdrawal goes on. Needs a fresh read that proves the transfer PAID.
   Task<Result<WithdrawalPrincipal>> ResolvePaidAfterFailure(Guid id, Guid legId, string resolvedBy, string note, bool isOwner);
   // #14: closes the finance incident of a refund that settled after its leg went back to the wallet
-  Task<Result<WithdrawalPrincipal>> ResolveLateSettlement(Guid id, Guid legId, string resolvedBy, string note);
+  Task<Result<WithdrawalPrincipal>> ResolveLateSettlement(Guid id, Guid legId, string resolvedBy, string note, bool isOwner = false, string? overrideRequestKey = null);
   Task<Result<WithdrawalPrincipal>> Reconcile(Guid id);
   Task<Result<WithdrawalPrincipal>> Reconcile(Guid id, bool countInconclusive) => Reconcile(id);
   // allRails (the automatic reconcile worker only): a non-counting reconcile that also re-checks card

@@ -346,6 +346,7 @@ public class MainDbContext(
     // Keep the legacy wallet lookup index: the partial replay index does not
     // include historic withdrawals whose client request key is NULL.
     withdrawal.HasIndex(x => x.WalletId);
+    withdrawal.HasIndex(x => x.LateWatchCheckedAt);
     withdrawal.HasIndex(x => new { x.WalletId, x.ClientRequestId }).IsUnique()
       .HasFilter("\"ClientRequestId\" IS NOT NULL");
     withdrawal.Property(x => x.SyncDiff).HasColumnType("jsonb").HasDefaultValueSql("'[]'::jsonb");
@@ -391,6 +392,7 @@ public class MainDbContext(
     withdrawalRefund.HasIndex(x => x.RequestId).IsUnique();
     // review #3: the funding-loss freeze check correlates hand-made refunds to fragments by refund id
     withdrawalRefund.HasIndex(x => x.AirwallexRefundId);
+    withdrawalRefund.HasIndex(x => x.LateWatchCheckedAt);
 
     var refusal = modelBuilder.Entity<CardRefundRefusalData>();
     refusal.HasIndex(x => new { x.PaymentIntentId, x.GatewayRefundId }).IsUnique();

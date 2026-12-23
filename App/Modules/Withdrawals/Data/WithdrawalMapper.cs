@@ -161,7 +161,7 @@ public static class WithdrawalMapper
       LastError = data.PayoutLastError, Reference = data.PayoutReference, Remarks = data.PayoutRemarks,
       RequestedAt = data.PayoutRequestedAt,
     },
-    CompletedAt = data.CompletedAt, CompleterId = data.CompleterId, Receipt = data.Receipt, HandPaidVia = data.HandPaidVia, HandHoldBy = data.HandHoldBy, HandHoldAt = data.HandHoldAt, HandHoldCardMoney = data.HandHoldCardMoney, PayoutReceipt = data.PayoutReceipt, PayNowFullName = data.PayNowFullName,
+    CompletedAt = data.CompletedAt, CompleterId = data.CompleterId, Receipt = data.Receipt, HandPaidVia = data.HandPaidVia, HandHoldBy = data.HandHoldBy, HandHoldAt = data.HandHoldAt, HandHoldCardMoney = data.HandHoldCardMoney, HandHoldPaidVia = data.HandHoldPaidVia, PayoutReceipt = data.PayoutReceipt, PayNowFullName = data.PayNowFullName,
     PayNowPhone = data.PayNowPhone, PostSettlementFailure = data.PostSettlementFailure, CreateRefused = data.CreateRefused, DispatchStartedAt = data.DispatchStartedAt,
     ReturnedAt = data.ReturnedAt, FeeRetained = data.FeeRetained,
     ManualClaimedBy = data.ManualClaimedBy, ManualClaimedAt = data.ManualClaimedAt, ManualClaimNote = data.ManualClaimNote,
@@ -196,7 +196,7 @@ public static class WithdrawalMapper
     data.PayoutRemarks = leg.Payout?.Remarks; data.PayoutRequestedAt = leg.Payout?.RequestedAt;
     data.CompletedAt = leg.CompletedAt; data.Receipt = leg.Receipt;
     data.HandPaidVia = leg.HandPaidVia;
-    data.HandHoldBy = leg.HandHoldBy; data.HandHoldAt = leg.HandHoldAt; data.HandHoldCardMoney = leg.HandHoldCardMoney;
+    data.HandHoldBy = leg.HandHoldBy; data.HandHoldAt = leg.HandHoldAt; data.HandHoldCardMoney = leg.HandHoldCardMoney; data.HandHoldPaidVia = leg.HandHoldPaidVia;
     data.CompleterId = leg.CompleterId;
     data.PayoutReceipt = leg.PayoutReceipt;
     data.PayNowFullName = leg.PayNowFullName; data.PayNowPhone = leg.PayNowPhone;
@@ -243,6 +243,7 @@ public static class WithdrawalMapper
       Status = (RefundFragmentStatus)data.Status,
       CreatedAt = data.CreatedAt,
       SettledAt = data.SettledAt,
+      LateWatchCheckedAt = data.LateWatchCheckedAt,
       LastError = data.LastError,
       GatewayStatus = data.GatewayStatus,
       GatewayCheckedAt = data.GatewayCheckedAt,

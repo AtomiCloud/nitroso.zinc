@@ -1703,6 +1703,9 @@ namespace App.Migrations
                         .HasMaxLength(64)
                         .HasColumnType("character varying(64)");
 
+                    b.Property<DateTime?>("LateWatchCheckedAt")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<string>("ManualReason")
                         .HasMaxLength(4096)
                         .HasColumnType("character varying(4096)");
@@ -1816,6 +1819,8 @@ namespace App.Migrations
                     b.HasKey("Id");
 
                     b.HasIndex("CompleterId");
+
+                    b.HasIndex("LateWatchCheckedAt");
 
                     b.HasIndex("WalletId");
 
@@ -1953,6 +1958,10 @@ namespace App.Migrations
 
                     b.Property<bool?>("HandHoldCardMoney")
                         .HasColumnType("boolean");
+
+                    b.Property<string>("HandHoldPaidVia")
+                        .HasMaxLength(24)
+                        .HasColumnType("character varying(24)");
 
                     b.Property<string>("HandPaidVia")
                         .HasMaxLength(24)
@@ -2170,6 +2179,9 @@ namespace App.Migrations
                         .HasMaxLength(1024)
                         .HasColumnType("character varying(1024)");
 
+                    b.Property<DateTime?>("LateWatchCheckedAt")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<Guid>("PaymentId")
                         .HasColumnType("uuid");
 
@@ -2195,6 +2207,8 @@ namespace App.Migrations
                     b.HasKey("Id");
 
                     b.HasIndex("AirwallexRefundId");
+
+                    b.HasIndex("LateWatchCheckedAt");
 
                     b.HasIndex("PaymentId");
 

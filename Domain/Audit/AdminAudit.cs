@@ -39,6 +39,9 @@ public static class AdminAuditTypes
   public const string WithdrawalLegPaidAfterHandPayment = "withdrawal.leg.paid_after_hand_payment";
   // a card part's refund made by hand AND the refund zinc sent for it both settled: the customer was paid twice
   public const string WithdrawalLegBothRefundsSettled = "withdrawal.leg.both_refunds_settled";
+  // the refund an owner resolved past ("no refund exists") turned up at Airwallex FAILED: the customer was not paid twice. The saved fragment is not an
+  // audit record, so this row says it (one per refund, written in the same transaction as the fragment update)
+  public const string WithdrawalLegRefundFoundAfterOverride = "withdrawal.leg.refund_found_after_override";
   public const string WithdrawalRefundAttach = "withdrawal.refund_reconcile_attach";
   // legacy card withdrawal whose refunds the card refused: zinc returned the reserve (actor: system for a
   // webhook, else the admin / tin whose reconcile proved it), and each proven refusal recorded (auto or owner)

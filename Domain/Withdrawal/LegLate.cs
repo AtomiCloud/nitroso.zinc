@@ -45,31 +45,277 @@ public partial class WithdrawalLegService
   // The LIVE refund of a part that was flagged late (its failed hand refund settled while Approve had re-claimed the part): the flag made the part
   // Failed, but the new refund can still settle or fail. Its final state is stored on the part, and if BOTH refunds settled the
   // double payment is audited once, so finance always sees whether the customer got both.
+  // Final review: the refund made by hand keeps its id in Payout.ConfirmationNumber, the live refund keeps its own in Refund; BOTH ids and BOTH
+  // outcomes are on the leg's text and in the audit row. A Created live refund settles or fails once; a FAILED one that is later
+  // authoritatively SETTLED (fresh read) becomes both-settled too. A SETTLED live refund is never believed without the fresh read (the `verified` fence is
+  // re-checked here, under the lock: a part flagged between the unlocked pre-check and the row lock still needs the proof).
   private async Task<Result<WithdrawalPrincipal>> RecordLiveAfterLate(Withdrawal w, WithdrawalLeg leg, WithdrawalRefundFragment fragment,
-    PayoutOutcome outcome, string refundId, string? arn, DateTime now)
+    PayoutOutcome outcome, string refundId, string? arn, DateTime now, bool verified)
   {
     var p = w.Principal;
-    if (fragment.Status != RefundFragmentStatus.Created || outcome is not (PayoutOutcome.Settled or PayoutOutcome.Failed)) return p;
+    if (outcome is not (PayoutOutcome.Settled or PayoutOutcome.Failed)) return p;
     var settled = outcome == PayoutOutcome.Settled;
+    // final already (Settled), or already recorded Failed and failing again: nothing to record; Failed -> Settled and Created -> either are recorded
+    if (fragment.Status == RefundFragmentStatus.Settled || fragment.Status == RefundFragmentStatus.Failed && !settled) return p;
+    if (fragment.Status is not (RefundFragmentStatus.Created or RefundFragmentStatus.Failed)) return p;
+    if (settled && !verified)
+      return Problem("late_unverified", 409, "The settled event must be verified against the gateway first. Retry.");
     var updated = await refunds.Update(fragment.Id, settled ? RefundFragmentStatus.Settled : RefundFragmentStatus.Failed, refundId, settled ? now : null, arn);
     if (updated.IsFailure()) return updated.FailureOrDefault();
     var fresh = updated.Get() ?? fragment with { Status = settled ? RefundFragmentStatus.Settled : RefundFragmentStatus.Failed, AirwallexRefundId = refundId };
+    var handRefundId = leg.Payout?.ConfirmationNumber;
+    // round 6 (B2): the incident was RESOLVED already (an owner override, or finance): a later FAILED is audited once on its own row; a later SETTLED re-opens it
+    var resolved = leg.LateResolvedAt != null;
+    if (resolved && !settled)
+    {
+      var failedEntry = LegEntry(w, leg, AdminAuditTypes.WithdrawalLegRefundFoundAfterOverride, "refund_found_after_override");
+      var failedDetails = failedEntry.Details.ToDictionary(x => x.Key, x => x.Value);
+      failedDetails["liveRefundId"] = refundId; failedDetails["liveRefundOutcome"] = "failed"; failedDetails["requestKey"] = fragment.RequestId;
+      failedDetails["afterResolve"] = "true"; failedDetails["partId"] = leg.Id.ToString();
+      return await Audited(p, failedEntry with { Details = failedDetails });
+    }
     var next = leg with
     {
+      LateResolvedAt = resolved && settled ? null : leg.LateResolvedAt, LateResolvedBy = resolved && settled ? null : leg.LateResolvedBy,
+      LateResolutionNote = resolved && settled ? null : leg.LateResolutionNote,
       Refund = fresh,
-      Payout = (leg.Payout ?? NewPayout(leg, leg.Attempt, now)) with { ConfirmationNumber = refundId, GatewayStatus = settled ? "SETTLED" : "FAILED", GatewayCheckedAt = now,
+      Payout = (leg.Payout ?? NewPayout(leg, leg.Attempt, now)) with { ConfirmationNumber = handRefundId ?? refundId, GatewayStatus = settled ? "SETTLED" : "FAILED", GatewayCheckedAt = now,
         LastError = Clip(settled
-          ? $"DOUBLE PAYMENT: the refund made by hand AND the refund zinc sent ('{refundId}') both settled. Funds and ledger require manual finance reconciliation."
-          : $"The refund zinc sent ('{refundId}') FAILED: only the refund made by hand reached the card. Finance confirms.") },
+          ? $"DOUBLE PAYMENT: the refund made by hand ('{handRefundId}') AND the refund zinc sent ('{refundId}') both settled. Funds and ledger require manual finance reconciliation."
+          : $"The refund zinc sent ('{refundId}') FAILED: only the refund made by hand ('{handRefundId}') reached the card. Finance confirms.") },
     };
     var legs = Replace(p.Legs, next);
-    var saved = p.Complete == null ? await SaveAndRollup(w, legs) : await legsRepo.Save(p with { Legs = legs });
+    var saved = p.Complete == null ? await SaveAndRollup(w, legs)
+      : resolved && settled ? await legsRepo.Save(p with { Legs = legs, Status = new WithdrawalStatus { Status = WithdrawStatus.RequireManualIntervention }, ManualReason = "late_settlement_after_return" })
+      : await legsRepo.Save(p with { Legs = legs });
     if (!settled) return saved;
-    logger?.LogError("Both the hand refund and the live refund {RefundId} of withdrawal {WithdrawalId} leg {LegNo} settled: parked for finance", refundId, p.Id, leg.LegNo);
+    logger?.LogError("Both the hand refund {HandRefundId} and the live refund {RefundId} of withdrawal {WithdrawalId} leg {LegNo} settled: parked for finance", handRefundId, refundId, p.Id, leg.LegNo);
     var entry = LegEntry(w, leg, AdminAuditTypes.WithdrawalLegBothRefundsSettled, "both_refunds_settled");
     var details = entry.Details.ToDictionary(x => x.Key, x => x.Value);
-    details["refundId"] = refundId;
+    details["refundId"] = refundId; details["handRefundId"] = handRefundId; details["liveRefundId"] = refundId;
+    details["handRefundOutcome"] = "settled"; details["liveRefundOutcome"] = "settled";
+    if (resolved) details["incidentReopened"] = "true";
     return await Audited(saved, entry with { Details = details });
+  }
+
+  private static WithdrawalPiecesException RefundOutcomePending() => Problem("refund_outcome_pending", 409,
+    "A refund tied to this part has not finished yet. Wait until Airwallex shows it as settled or failed, then resolve again.");
+
+  private static WithdrawalPiecesException RefundOutcomeChanged() => Problem("refund_outcome_changed", 409,
+    "A refund of this part changed state while resolving. Reload, check the audit and Airwallex, then resolve again.");
+
+  private static WithdrawalPiecesException RefundOutcomeUnknown(string requestKey) => Problem("refund_outcome_unknown", 409,
+    $"zinc cannot tell whether the refund with request key '{requestKey}' exists at Airwallex: it was asked for, but none is listed. It stays under watch. Check the Airwallex dashboard; only the owner can resolve this part without an answer.");
+
+  // Round 3 (lead decision A): ABSENCE IS NEVER A RESULT. A refund created without a gateway id is looked up read-only in the COMPLETE fresh list
+  // of its payment intent, matched on the exact request key (like RecoverLostRefundId). A unique match is bound and its final outcome recorded
+  // (a refund that SETTLED after the part was resolved is audited, below). NO match is only "not listed yet": it stays UNKNOWN and is looked up
+  // again by every watch tick, reconcile and resolve; it is never marked Failed. Several matches, a mismatching one or an unreadable list stay
+  // PENDING (not overridable). Never creates a refund. Unknown = the list was read completely and held no such refund.
+  private async Task<(Exception? Refusal, bool Unknown)> RecoverLateLiveRefund(Guid id, string userId, WithdrawalLeg leg, WithdrawalRefundFragment fragment)
+  {
+    var listed = await refundGateway.ListRefundsByPaymentIntent(fragment.PaymentIntentId);
+    if (listed.IsFailure()) return (RefundOutcomePending(), false);
+    var matches = listed.Get().Where(r => string.Equals(r.RequestId, fragment.RequestId, StringComparison.Ordinal)).ToArray();
+    if (matches.Length > 1) return (RefundOutcomePending(), false);
+    if (matches.Length == 0) return (RefundOutcomeUnknown(fragment.RequestId), true);
+    var match = matches[0];
+    if (string.IsNullOrWhiteSpace(match.Id) || match.PaymentIntentId != fragment.PaymentIntentId || match.Amount != fragment.Amount) return (RefundOutcomePending(), false);
+    var bound = await Locked<WithdrawalPrincipal>(id, userId, async w =>
+    {
+      var current = await refunds.GetByRequestId(fragment.RequestId);
+      if (current.IsFailure()) return current.FailureOrDefault();
+      if (current.Get() is not { Status: RefundFragmentStatus.Created or RefundFragmentStatus.Failed } f || f.Id != fragment.Id) return w.Principal;
+      if (!string.IsNullOrWhiteSpace(f.AirwallexRefundId) && f.AirwallexRefundId != match.Id) return RefundOutcomePending();
+      var updated = await refunds.Update(f.Id, null, match.Id, null, null);
+      return updated.IsFailure() ? updated.FailureOrDefault() : w.Principal;
+    });
+    if (bound.IsFailure()) return (bound.FailureOrDefault(), false);
+    return (await RecordLiveOutcome(id, userId, leg, fragment, match), false);
+  }
+
+  // The FINAL outcome of a retained live refund of a late-flagged part, read fresh from Airwallex (found by request key or read by its bound id).
+  // Not final yet = nothing to record. An incident already RESOLVED (an owner override said no refund existed): recorded and audited on its own
+  // (settled re-opens the incident; failed writes its own audit row). An open incident goes through the guarded observer.
+  private async Task<Exception?> RecordLiveOutcome(Guid id, string userId, WithdrawalLeg leg, WithdrawalRefundFragment fragment, GatewayRefund match)
+  {
+    if (match.Outcome is not (PayoutOutcome.Settled or PayoutOutcome.Failed)) return null;
+    if (leg.LateResolvedAt != null) return await RecordFoundAfterResolve(id, userId, leg, fragment, match);
+    var recorded = await ObserveRefundGuarded(id, leg.LegNo, leg.Attempt, match.Id, match.Outcome, null, match.AcquirerReferenceNumber, verified: true);
+    return recorded.IsFailure() && recorded.FailureOrDefault() is not StalePayoutEventException ? recorded.FailureOrDefault() : null;
+  }
+
+  // Round 4 (3): a retained live refund that is BOUND (it has its gateway id) but still in flight on a late-flagged part, resolved or not: one fresh
+  // read by id (the same proof rule as the other reads: the answer must carry that exact id), then the same recording path. Never creates a refund.
+  private async Task<Exception?> ReadBoundLiveRefund(Guid id, string userId, WithdrawalLeg leg, WithdrawalRefundFragment fragment)
+  {
+    var read = await refundGateway.GetRefundStatus(fragment.AirwallexRefundId!);
+    if (read.IsFailure()) return RefundOutcomePending();
+    var seen = read.Get();
+    if (!string.Equals(seen.ConfirmationNumber, fragment.AirwallexRefundId, StringComparison.Ordinal)) return RefundOutcomePending();
+    if (seen.Outcome is not (PayoutOutcome.Settled or PayoutOutcome.Failed)) return null;
+    var match = new GatewayRefund
+    {
+      Id = fragment.AirwallexRefundId!, PaymentIntentId = fragment.PaymentIntentId, Amount = fragment.Amount, Outcome = seen.Outcome,
+      AcquirerReferenceNumber = seen.AcquirerReferenceNumber, CreatedAt = null, UpdatedAt = null, RequestId = fragment.RequestId,
+    };
+    return await RecordLiveOutcome(id, userId, leg, fragment, match);
+  }
+
+  // A refund that turned up at Airwallex AFTER an owner resolved the part on "no refund exists": its authoritative status is stored on the
+  // fragment (conditionally: still Created). FAILED / returned = recorded and audited only. SETTLED = the customer was paid by hand AND by it:
+  // lead decision, the incident is RE-OPENED (the wallet's withdrawals freeze again until it is resolved) and audited ONCE as both_refunds_settled
+  // (afterOwnerOverride, incidentReopened). No money moves.
+  private async Task<Exception?> RecordFoundAfterResolve(Guid id, string userId, WithdrawalLeg leg, WithdrawalRefundFragment fragment, GatewayRefund match)
+  {
+    var settled = match.Outcome == PayoutOutcome.Settled;
+    var result = await Locked<WithdrawalPrincipal>(id, userId, async w =>
+    {
+      var current = await refunds.GetByRequestId(fragment.RequestId);
+      if (current.IsFailure()) return current.FailureOrDefault();
+      if (current.Get() is not { } f || f.Id != fragment.Id || !(f.Status == RefundFragmentStatus.Created || f.Status == RefundFragmentStatus.Failed && settled)) return w.Principal;
+      var updated = await refunds.Update(f.Id, settled ? RefundFragmentStatus.Settled : RefundFragmentStatus.Failed, match.Id, settled ? Now : null, match.AcquirerReferenceNumber);
+      if (updated.IsFailure()) return updated.FailureOrDefault();
+      if (!settled)
+      {
+        // round 4 (1): FAILED = the customer was not paid twice. The fragment update is not an audit record: its own row, in this same transaction
+        if (w.Principal.Legs.SingleOrDefault(l => l.Id == leg.Id) is not { } failedLeg) return w.Principal;
+        var failedEntry = LegEntry(w, failedLeg, AdminAuditTypes.WithdrawalLegRefundFoundAfterOverride, "refund_found_after_override");
+        var failedDetails = failedEntry.Details.ToDictionary(x => x.Key, x => x.Value);
+        failedDetails["liveRefundId"] = match.Id; failedDetails["liveRefundOutcome"] = "failed"; failedDetails["requestKey"] = fragment.RequestId;
+        failedDetails["afterOwnerOverride"] = "true"; failedDetails["partId"] = failedLeg.Id.ToString();
+        return await Audited(w.Principal, failedEntry with { Details = failedDetails });
+      }
+      if (w.Principal.Legs.SingleOrDefault(l => l.Id == leg.Id) is not { } current2) return w.Principal;
+      logger?.LogError("Refund {RefundId} of withdrawal {WithdrawalId} leg {LegNo} turned up and SETTLED after an owner resolved the part on 'no refund exists': incident re-opened", match.Id, w.Principal.Id, current2.LegNo);
+      var p = w.Principal;
+      var details0 = LegEntry(w, current2, AdminAuditTypes.WithdrawalLegBothRefundsSettled, "both_refunds_settled");
+      // re-open: the resolution is cleared (LateSettledAt stays), so LateSettlementOpen is true again and the wallet's withdrawals freeze
+      var reopened = Replace(p.Legs, current2 with { LateResolvedAt = null, LateResolvedBy = null, LateResolutionNote = null });
+      var saved = p.Complete == null
+        ? await SaveAndRollup(w, reopened)
+        : await legsRepo.Save(p with { Legs = reopened, Status = new WithdrawalStatus { Status = WithdrawStatus.RequireManualIntervention }, ManualReason = "late_settlement_after_return" });
+      if (saved.IsFailure()) return saved.FailureOrDefault();
+      var details = details0.Details.ToDictionary(x => x.Key, x => x.Value);
+      details["liveRefundId"] = match.Id; details["liveRefundOutcome"] = "settled"; details["requestKey"] = fragment.RequestId;
+      details["afterOwnerOverride"] = "true"; details["incidentReopened"] = "true"; details["handRefundId"] = current2.Payout?.ConfirmationNumber;
+      return await Audited(saved.Get(), details0 with { Details = details });
+    });
+    return result.IsFailure() ? result.FailureOrDefault() : null;
+  }
+
+  // A hand refund's fresh read, recorded CONDITIONALLY under the lock: only if the row still holds the status that was read (a concurrent
+  // reconcile or webhook may have decided it meanwhile and a stale FAILED never overwrites a SETTLED). A hand refund that settled although the
+  // part is already flagged is a second payment: audited once as both_refunds_settled.
+  private async Task<Exception?> RecordHandRefundRead(Guid id, string userId, Guid legId, WithdrawalRefundFragment fragment, RefundStatus seen)
+  {
+    var settled = seen.Outcome == PayoutOutcome.Settled;
+    var result = await Locked<WithdrawalPrincipal>(id, userId, async w =>
+    {
+      var current = await refunds.GetByRequestId(fragment.RequestId);
+      if (current.IsFailure()) return current.FailureOrDefault();
+      if (current.Get() is not { } f || f.Id != fragment.Id || f.Status != fragment.Status) return w.Principal;
+      var updated = await refunds.Update(f.Id, settled ? RefundFragmentStatus.Settled : RefundFragmentStatus.Failed, fragment.AirwallexRefundId, settled ? Now : null, seen.AcquirerReferenceNumber);
+      if (updated.IsFailure()) return updated.FailureOrDefault();
+      if (!settled || w.Principal.Legs.SingleOrDefault(l => l.Id == legId) is not { } leg) return w.Principal;
+      var entry = LegEntry(w, leg, AdminAuditTypes.WithdrawalLegBothRefundsSettled, "both_refunds_settled");
+      var details = entry.Details.ToDictionary(x => x.Key, x => x.Value);
+      details["handRefundId"] = leg.Payout?.ConfirmationNumber; details["secondHandRefundId"] = fragment.AirwallexRefundId;
+      details["handRefundOutcome"] = "settled"; details["secondHandRefundOutcome"] = "settled";
+      return await Audited(w.Principal, entry with { Details = details });
+    });
+    return result.IsFailure() ? result.FailureOrDefault() : null;
+  }
+
+  // Final review round 2 (lead decision): an incident is resolved only when EVERY refund tied to the part is final, on FRESH evidence. ONE
+  // Airwallex read (outside every lock) of EVERY retained refund of the part: the live refund and every hand refund, Created AND locally
+  // Failed. A Created one that is final is recorded; one that is still moving (or cannot be read) refuses the resolve (refund_outcome_pending);
+  // a locally FAILED one that Airwallex now says SETTLED is recorded and audited once (both settled), the incident STAYS OPEN and the resolve is
+  // refused (refund_outcome_changed): no money moves. A live refund with no gateway id is looked up by its request key first.
+  // Returns the reads as text for the resolve audit row (ids + fresh outcomes).
+  // Round 3: (B) an owner may resolve past a retained refund that is UNKNOWN (asked for, no gateway id, none listed): overrideKey = its request key,
+  // typed by the owner; (C) the returned Evidence is the identity + status of EVERY refund tied to the part as it stands AFTER these reads,
+  // exactly what the audit row holds, and what the locked decision re-checks.
+  private static string EvidenceOf(IEnumerable<WithdrawalRefundFragment> all, WithdrawalLeg leg) => string.Join("; ", all
+    .Where(f => f.Id == leg.RefundFragmentId || leg.Attempt > 0 && f.RequestId == leg.GetRequestId()
+      || f.RequestId.StartsWith(HandFragmentPrefix, StringComparison.Ordinal) && HandLegId(f.RequestId) == leg.Id)
+    .OrderBy(f => f.RequestId, StringComparer.Ordinal)
+    .Select(f => $"{f.Id}|{f.RequestId}|{f.AirwallexRefundId ?? "-"}|{f.Status}|{f.SettledAt?.Ticks.ToString() ?? "-"}"));
+
+  private async Task<(Exception? Refusal, string Reads, string Evidence, bool Overridden)> SettleOpenRefunds(Guid id, string userId, WithdrawalLeg leg, string? overrideKey = null)
+  {
+    var overridden = false;
+    var reads = new List<string>();
+    var candidates = new List<(WithdrawalRefundFragment Fragment, bool Live)>();
+    if (leg.Refund is { Status: RefundFragmentStatus.Created or RefundFragmentStatus.Failed } live) candidates.Add((live, true));
+    var listed = await refunds.ListByWithdrawal(id);
+    if (listed.IsFailure()) return (RefundOutcomePending(), "", "", overridden);
+    foreach (var f in listed.Get().Where(f => f.Status is RefundFragmentStatus.Created or RefundFragmentStatus.Failed
+      && f.RequestId.StartsWith(HandFragmentPrefix, StringComparison.Ordinal) && HandLegId(f.RequestId) == leg.Id)) candidates.Add((f, false));
+    var changed = false;
+    foreach (var (first, isLive) in candidates)
+    {
+      var fragment = first;
+      // round 6 (B3): a retained refund recorded FAILED with no gateway id gets the same exact-request, read-only identity recovery as a Created one
+      if (isLive && fragment.Status is RefundFragmentStatus.Created or RefundFragmentStatus.Failed && string.IsNullOrWhiteSpace(fragment.AirwallexRefundId))
+      {
+        var (recovered, unknown) = await RecoverLateLiveRefund(id, userId, leg, fragment);
+        if (unknown)
+        {
+          // decision B: unknown stays unknown. Only an owner who typed this exact request key resolves past it, and the audit says so
+          if (overrideKey == null) return (recovered, string.Join("; ", reads), "", overridden);
+          if (!string.Equals(overrideKey, fragment.RequestId, StringComparison.Ordinal))
+            return (Problem("override_key_mismatch", 409, "The request key typed does not match the refund that is unknown. Reload and check the key."), string.Join("; ", reads), "", overridden);
+          reads.Add($"live:{fragment.RequestId}:unknown-at-airwallex(complete list of the payment intent read, no refund with this request key):owner-override");
+          overridden = true;
+          continue;
+        }
+        if (recovered != null) return (recovered, string.Join("; ", reads), "", overridden);
+        var fresh = await refunds.GetByRequestId(fragment.RequestId);
+        if (fresh.IsFailure() || fresh.Get() == null) return (RefundOutcomePending(), string.Join("; ", reads), "", overridden);
+        fragment = fresh.Get()!;
+        if (string.IsNullOrWhiteSpace(fragment.AirwallexRefundId))
+        {
+          if (fragment.Status != RefundFragmentStatus.Failed) return (RefundOutcomePending(), string.Join("; ", reads), "", overridden);
+          reads.Add($"live:none-at-airwallex:failed");
+          continue;
+        }
+        if (fragment.Status != RefundFragmentStatus.Created)
+        {
+          reads.Add($"live:{fragment.AirwallexRefundId}:{fragment.Status.ToString().ToLowerInvariant()}");   // the lookup already recorded its final outcome
+          continue;
+        }
+      }
+      if (string.IsNullOrWhiteSpace(fragment.AirwallexRefundId)) return (RefundOutcomePending(), string.Join("; ", reads), "", overridden);
+      var local = fragment.Status;
+      var read = await refundGateway.GetRefundStatus(fragment.AirwallexRefundId);
+      if (read.IsFailure()) return (RefundOutcomePending(), string.Join("; ", reads), "", overridden);
+      var seen = read.Get();
+      if (local == RefundFragmentStatus.Failed && seen.Outcome == PayoutOutcome.NotFound)
+      {
+        reads.Add($"{(isLive ? "live" : "hand")}:{fragment.AirwallexRefundId}:failed(unknown-to-airwallex)");
+        continue;
+      }
+      if (!string.Equals(seen.ConfirmationNumber, fragment.AirwallexRefundId, StringComparison.Ordinal)
+        || seen.Outcome is not (PayoutOutcome.Settled or PayoutOutcome.Failed))
+        return (RefundOutcomePending(), string.Join("; ", reads), "", overridden);
+      reads.Add($"{(isLive ? "live" : "hand")}:{fragment.AirwallexRefundId}:{(seen.Outcome == PayoutOutcome.Settled ? "settled" : "failed")}");
+      if (local == RefundFragmentStatus.Failed && seen.Outcome == PayoutOutcome.Failed) continue;
+      Exception? problem;
+      if (isLive)
+      {
+        var recorded = await ObserveRefundGuarded(id, leg.LegNo, leg.Attempt, fragment.AirwallexRefundId, seen.Outcome, seen.GatewayStatus, seen.AcquirerReferenceNumber, verified: true);
+        problem = recorded.IsFailure() && recorded.FailureOrDefault() is not StalePayoutEventException ? recorded.FailureOrDefault() : null;
+      }
+      else problem = await RecordHandRefundRead(id, userId, leg.Id, fragment, seen);
+      if (problem != null) return (problem, string.Join("; ", reads), "", overridden);
+      if (local == RefundFragmentStatus.Failed && seen.Outcome == PayoutOutcome.Settled) changed = true;
+    }
+    // an override typed for a refund that is no longer unknown (it turned up, or was resolved meanwhile): nothing is resolved on a stale view
+    if (overrideKey != null && !overridden) return (RefundOutcomeChanged(), string.Join("; ", reads), "", false);
+    var after = await refunds.ListByWithdrawal(id);
+    if (after.IsFailure()) return (RefundOutcomePending(), string.Join("; ", reads), "", overridden);
+    return (changed ? RefundOutcomeChanged() : null, string.Join("; ", reads), EvidenceOf(after.Get(), leg), overridden);
   }
 
   // Lead decision: a PayNow part completed BY HAND (hand-pay, or the old mark-paid: both leave a receipt) that had an Airwallex transfer id may
@@ -117,6 +363,11 @@ public partial class WithdrawalLegService
     });
   }
 
+  // round 5 (1b ii): a part an admin holds to pay by hand may ALREADY have been paid in cash: the incident says who holds it and how they declared to pay
+  private static string HoldNote(WithdrawalLeg leg) => leg.HandHeld
+    ? $" A hand payment is in progress: held by {leg.HandHoldBy} since {leg.HandHoldAt:O}, declared method {leg.HandHoldPaidVia ?? "unknown"}. If that admin already paid, the customer was paid twice: do not pay again."
+    : string.Empty;
+
   private async Task<Result<(WithdrawalPrincipal Principal, Exception? Late)>> RecordLateSettlement(Withdrawal w, WithdrawalLeg leg,
     WithdrawalRefundFragment fragment, string refundId, string? arn, DateTime now, bool keepRefund = false)
   {
@@ -133,7 +384,7 @@ public partial class WithdrawalLegService
     {
       LateSettledAt = now, Refund = keepRefund ? leg.Refund : settled,
       Payout = (leg.Payout ?? NewPayout(leg, leg.Attempt, now)) with { ConfirmationNumber = refundId, GatewayStatus = "SETTLED", GatewayCheckedAt = now,
-        LastError = Clip($"LATE SETTLEMENT: refund '{refundId}' settled after this leg's money already reached the customer another way. Funds and ledger require manual finance reconciliation.") },
+        LastError = Clip($"LATE SETTLEMENT: refund '{refundId}' settled after this leg's money already reached the customer another way. Funds and ledger require manual finance reconciliation.{HoldNote(leg)}") },
     };
     var legs = Replace(p.Legs, flagged);
     logger?.LogError("Refund {RefundId} of withdrawal {WithdrawalId} leg {LegNo} settled AFTER the leg went back to the wallet or was paid by hand: parked for finance", refundId, p.Id, leg.LegNo);
@@ -228,4 +479,6 @@ public interface ILateSettlementWatch
   // already parked by a late settlement that still have a card leg moving (tin's sweep no longer lists those)
   Task<Result<IReadOnlyList<Guid>>> RecentlyReturnedWithdrawalIds(DateTime since, int limit);
   Task<Result<IReadOnlyList<Guid>>> RecentlyReturnedWithdrawalIdsOfWallet(Guid walletId, DateTime since, int limit);
+  // round 3 (D) + round 5 (3): stamp the withdrawals the watch actually READ at the gateway (never ones deferred by the tick budget), so the next run takes the least recently looked-at first (a default no-op for fakes)
+  Task<Result<Unit>> MarkChecked(IReadOnlyCollection<Guid> ids, DateTime at) => Task.FromResult<Result<Unit>>(new Unit());
 }

@@ -227,6 +227,9 @@ public record WithdrawalRefundFragment
   public string? LastError { get; init; }
   public required DateTime? SettledAt { get; init; }
 
+  // when the late-settlement watch last read this refund (null = never); the least recently read goes first
+  public DateTime? LateWatchCheckedAt { get; init; }
+
   // The gateway's last-seen in-flight word for this refund (RECEIVED /
   // ACCEPTED) and when zinc saw it, from a reconcile lookup or a webhook.
   // Only written while the fragment is Created, so it freezes once the

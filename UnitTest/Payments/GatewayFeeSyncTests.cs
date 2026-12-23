@@ -325,7 +325,7 @@ public class GatewayFeeSyncTests
 
     r.SuccessOrDefault().Synced.Should().Be(1);
     r.SuccessOrDefault().RateLimited.Should().BeFalse();
-    waits.Should().Equal(new[] { TimeSpan.FromSeconds(3) }, "the gateway's Retry-After wins over the backoff");
+    waits.Should().Equal([TimeSpan.FromSeconds(3)], "the gateway's Retry-After wins over the backoff");
   }
 
   [Fact]

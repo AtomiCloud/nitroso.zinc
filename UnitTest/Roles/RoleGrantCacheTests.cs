@@ -46,7 +46,7 @@ public class RoleGrantCacheTests
     (await cache.Granted("u1", [])).Should().Equal(StaffRoles.Admin);
     repo.Active["u1"] = [];
     clock.Advance(RoleGrantCache.Ttl - TimeSpan.FromSeconds(1));
-    (await cache.Granted("u1", [])).Should().Equal(new[] { StaffRoles.Admin }, "still inside the TTL");
+    (await cache.Granted("u1", [])).Should().Equal([StaffRoles.Admin], "still inside the TTL");
     repo.ActiveCalls.Should().Be(1);
 
     clock.Advance(TimeSpan.FromSeconds(1));
@@ -75,7 +75,7 @@ public class RoleGrantCacheTests
 
     (await cache.Granted("u1", [])).Should().BeEmpty("no extra roles when grants cannot be read");
     repo.Fail = null;
-    (await cache.Granted("u1", [])).Should().Equal(new[] { StaffRoles.Owner }, "the next request retries");
+    (await cache.Granted("u1", [])).Should().Equal([StaffRoles.Owner], "the next request retries");
     repo.ActiveCalls.Should().Be(2);
   }
 
@@ -102,7 +102,7 @@ public class RoleGrantCacheTests
     cache.Invalidate("u1"); // revoke committed while the (pre-revoke) read was in flight
     repo.Active["u1"] = [];
     release.SetResult();
-    (await load).Should().Equal(new[] { StaffRoles.Owner }, "that request read before the revoke");
+    (await load).Should().Equal([StaffRoles.Owner], "that request read before the revoke");
 
     repo.BeforeAnswer = null;
     (await cache.Granted("u1", [])).Should().BeEmpty("the stale answer was not cached");

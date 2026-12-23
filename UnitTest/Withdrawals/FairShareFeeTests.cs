@@ -106,7 +106,7 @@ public class FairShareFeeTests
   [Fact]
   public async Task Every_leg_failing_charges_no_fee_and_holds_nothing_back_in_either_order()
   {
-    foreach (var order in new[] { new[] { 1, 2 }, new[] { 2, 1 } })
+    foreach (var order in new[] { new[] { 1, 2 }, [2, 1] })
     {
       var w = TwoPieces();
       var p = await Started(w);

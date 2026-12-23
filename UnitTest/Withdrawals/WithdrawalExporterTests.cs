@@ -520,7 +520,7 @@ public class WithdrawalExporterTests
       .Should()
       .Be("Content-Disposition");
     controller.Response.Headers.CacheControl.ToString().Should().Be("no-store");
-    responseBody.ToArray().Take(3).Should().Equal(new byte[] { 0xef, 0xbb, 0xbf });
+    responseBody.ToArray().Take(3).Should().Equal([0xef, 0xbb, 0xbf]);
   }
 
   [Theory]

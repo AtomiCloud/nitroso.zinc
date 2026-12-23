@@ -129,7 +129,7 @@ public class WithdrawalReceiptEngineTests
   [Fact]
   public async Task Every_leg_refused_is_a_returned_to_wallet_receipt_in_either_order()
   {
-    foreach (var order in new[] { new[] { 1, 2 }, new[] { 2, 1 } })
+    foreach (var order in new[] { new[] { 1, 2 }, [2, 1] })
     {
       var w = TwoPieces();
       var p = await Started(w);

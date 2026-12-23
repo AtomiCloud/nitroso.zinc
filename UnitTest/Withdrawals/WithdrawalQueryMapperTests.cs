@@ -9,7 +9,7 @@ public class WithdrawalQueryMapperTests
   public static IEnumerable<object?[]> ValidStatuses() =>
     Enum.GetNames<WithdrawStatus>()
       .Select(status => new object?[] { status })
-      .Append(new object?[] { null });
+      .Append([null]);
 
   [Fact]
   public void Export_query_maps_all_filters_and_uses_safe_domain_pagination_defaults()

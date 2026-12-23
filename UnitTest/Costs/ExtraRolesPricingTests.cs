@@ -56,7 +56,7 @@ public class ExtraRolesPricingTests
 
     // token roles [] ∪ ExtraRoles ["vip"] — exactly what the Cost endpoints
     // hand to Materialize for a user with the admin-granted role
-    string[] union = [.. Array.Empty<string>().Union(new[] { "vip" })];
+    string[] union = [.. Array.Empty<string>().Union(["vip"])];
     var result = await service.Materialize("user-1", union, Spec);
 
     result.SuccessOrDefault().Final.Should().Be(15m, "the vip discount applies via ExtraRoles");
@@ -79,7 +79,7 @@ public class ExtraRolesPricingTests
     var service = Make([RoleDiscount("vip", 5m)]);
 
     // the same role on the token AND in ExtraRoles
-    string[] union = [.. new[] { "vip" }.Union(new[] { "vip" })];
+    string[] union = [.. new[] { "vip" }.Union(["vip"])];
     union.Should().HaveCount(1);
     var result = await service.Materialize("user-1", union, Spec);
 

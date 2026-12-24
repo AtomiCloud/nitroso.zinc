@@ -246,9 +246,7 @@ public class LogPathsTests
       new LateSettlementWatchWorker(scopes, options, lines.For<LateSettlementWatchWorker>()),
       new RefundArnBackfillWorker(scopes, options, lines.For<RefundArnBackfillWorker>()),
       new WithdrawalEmailRetryWorker(scopes, options, app, lines.For<WithdrawalEmailRetryWorker>()),
-      // switched off it does nothing, so it could not crash
-      new NotRunningRefundWorker(scopes, options, new AutoReconcileKit.Monitor<AppOption>(
-        new AppOption { NotRunning = new NotRunningOption { AutoCancel = true, Email = true } }), lines.For<NotRunningRefundWorker>()),
+      new NotRunningRefundWorker(scopes, options, app, lines.For<NotRunningRefundWorker>()),
     ];
     // every job there is
     jobs.Select(x => x.GetType()).Should().BeEquivalentTo(typeof(SingleRunnerJob).Assembly.GetTypes().Where(x => !x.IsAbstract && x.IsSubclassOf(typeof(SingleRunnerJob))));

@@ -147,4 +147,13 @@ public interface IBookingService
   // callerSub = the invoking user's sub, persisted as the granter when it is
   // not the booking owner (admin-granted boost attribution)
   Task<Result<BookingPrincipal?>> Prioritize(string? userId, Guid id, string? callerSub = null);
+
+  // an admin boosts someone's booking as a gift: Pending, not yet priority and a
+  // free slot, whatever the customer's own policy says; nothing charged;
+  // adminSub is persisted as the giver and audited
+  Task<Result<BookingPrincipal?>> PrioritizeFree(Guid id, string adminSub);
+
+  // whether PrioritizeFree has a slot left for this booking; null when the
+  // booking does not exist
+  Task<Result<PriorityEligibility?>> FreeBoostEligibility(Guid id);
 }

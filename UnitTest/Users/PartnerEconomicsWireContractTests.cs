@@ -43,6 +43,7 @@ public class PartnerEconomicsWireContractTests
         BoostCount = 2,
         BoostAmount = 9.9m,
         DistinctPassengers = 3,
+        GiftedBoostCount = 1,
       },
     };
 
@@ -53,7 +54,7 @@ public class PartnerEconomicsWireContractTests
         "[{\"month\":\"08-2026\",\"bookings\":3,\"collected\":135.5,"
           + "\"ktmbCost\":61.2,\"deposits\":200,\"withdrawalGross\":90,"
           + "\"withdrawalFeeIncome\":4,\"boostCount\":2,\"boostAmount\":9.9,"
-          + "\"distinctPassengers\":3}]"
+          + "\"distinctPassengers\":3,\"giftedBoostCount\":1}]"
       );
   }
 

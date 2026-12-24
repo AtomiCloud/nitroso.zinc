@@ -91,6 +91,14 @@ public class AnalysisMoneyOwnerOnlyTests
         ],
       });
 
+    public Task<Result<BookingBoost?>> Boost(Guid bookingId) =>
+      Task.FromResult<Result<BookingBoost?>>(bookingId == Guid.Empty ? null : new BookingBoost
+      {
+        BookingId = bookingId, UserId = "u1", UserIdentity = "u1@example.com", Date = new DateOnly(2026, 7, 2),
+        Time = new TimeOnly(9, 0), Direction = TrainDirection.JToW, Fee = 24.24m, Free = false,
+        BoostedAt = DateTime.UtcNow, GrantedBy = "admin-1",
+      });
+
     public Task<Result<TravelAnalysisRow[]>> TravelAnalysis(TravelAnalysisQuery query) =>
       Task.FromResult<Result<TravelAnalysisRow[]>>(new[]
       {
@@ -210,6 +218,25 @@ public class AnalysisMoneyOwnerOnlyTests
     var page = res.Result.Should().BeOfType<OkObjectResult>().Which.Value.Should().BeOfType<BookingBoostPageRes>().Subject;
 
     page.Items.Select(b => b.Fee).Should().Equal(new decimal?[] { 24.24m, null });
+  }
+
+  [Theory]
+  [InlineData(null)]
+  [InlineData(24.24)]
+  public async Task One_bookings_boost_shows_its_fee_to_an_owner_only(double? fee)
+  {
+    var roles = fee == null ? new[] { AuthRoles.Admin } : [AuthRoles.Admin, AuthRoles.Owner];
+    var res = await Controller(roles).Boost(Guid.NewGuid());
+    var boost = res.Result.Should().BeOfType<OkObjectResult>().Which.Value.Should().BeOfType<BookingBoostRes>().Subject;
+
+    (boost.Fee, boost.Free, boost.GrantedBy).Should().Be(((decimal?)fee, false, "admin-1"));
+  }
+
+  [Fact]
+  public async Task A_booking_without_a_boost_is_not_found()
+  {
+    var res = await Controller(AuthRoles.Admin).Boost(Guid.Empty);
+    res.Result.Should().BeAssignableTo<Microsoft.AspNetCore.Mvc.Infrastructure.IStatusCodeActionResult>().Which.StatusCode.Should().Be(404);
   }
 
   // analysis/travel never carried a money figure — pinned so one cannot be added without this suite noticing

@@ -125,6 +125,13 @@ public static class PriorityRules
     return null;
   }
 
+  // The slot cap an admin's gift must respect. A gift is given regardless of
+  // who the rules let pay, or when, but the timeslot still holds only so many
+  // boosts: the cap of the rule that would sell one now, else the smallest cap
+  // any rule sells under (null = no rule caps).
+  public static int? GiftSlotCap(IReadOnlyList<PriorityPolicyRecord> policies, PriorityPolicyRecord? match) =>
+    match is { Allow: true } ? match.SlotCap : policies.Where(p => p.Allow).Min(p => p.SlotCap);
+
   // The fee an Allow rule charges: flat = the value itself; percent = that
   // share of the booking's charged ticket amount (null when no booking is in
   // scope yet), rounded to cents

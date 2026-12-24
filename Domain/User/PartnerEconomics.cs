@@ -39,6 +39,10 @@ public record PartnerPnlDailySum
 
   public required decimal BoostAmount { get; init; }
 
+  // the part of BoostCount an admin gave for free: nobody paid us and the
+  // partner collected nothing for it, so it has no resale value
+  public int GiftedBoostCount { get; init; }
+
   // distinct non-null, non-empty passenger passport numbers across the
   // completed bookings represented by this subtotal
   public required int DistinctPassengers { get; init; }
@@ -78,6 +82,9 @@ public record PartnerPnlRow
 
   public required decimal BoostAmount { get; init; }
 
+  // the part of BoostCount an admin gave for free (no resale value)
+  public int GiftedBoostCount { get; init; }
+
   // many distinct passenger passports on one account is a reselling signal
   public required int DistinctPassengers { get; init; }
 }
@@ -104,6 +111,7 @@ public static class PartnerPnlCalculator
           WithdrawalFeeIncome = g.Sum(d => d.WithdrawalFeeIncome),
           BoostCount = g.Sum(d => d.BoostCount),
           BoostAmount = g.Sum(d => d.BoostAmount),
+          GiftedBoostCount = g.Sum(d => d.GiftedBoostCount),
           DistinctPassengers = g.Sum(d => d.DistinctPassengers),
         })
         .Where(r =>

@@ -71,6 +71,10 @@ public class RolePolicyMatrixTests
     "GET api/v1/Booking/analysis",
     "GET api/v1/Booking/analysis/travel",
     "GET api/v1/Booking/analysis/boosts",
+    // a boost that costs the customer nothing, and who gave one
+    "POST api/v1/Booking/{id:guid}/prioritize/free",
+    "GET api/v1/Booking/{id:guid}/prioritize/free",
+    "GET api/v1/Booking/{id:guid}/boost",
     "POST api/v1/Booking/ktmb-cost",
     "POST api/v1/Withdrawal/{id:guid}/reject",
     "GET api/v1/admin/withdrawals/{id:guid}/card-refund-preview",

@@ -1,13 +1,16 @@
 using App.Modules.Bookings.Data;
+using App.Modules.Discounts.Data;
 using App.Modules.Passengers.Data;
 using App.Modules.Transactions.Data;
 using App.Modules.Users.Data;
+using App.Modules.Wallets.Data;
 using App.Modules.Withdrawals.Data;
 using App.StartUp.Database;
 using App.StartUp.Options;
 using App.StartUp.Smtp;
 using CSharp_Result;
 using Domain.Booking;
+using Domain.Discount;
 using Domain.Passenger;
 using Domain.Timings;
 using Domain.Transaction;
@@ -83,13 +86,21 @@ public class RecordLogLinesTests
     BookingId = Other,
   };
 
+  private static readonly DiscountRecord Discount = new() { Name = "field-name", Description = "field-note", Type = DiscountType.Flat, Amount = 1 };
+
+  private static readonly DiscountTarget Target = new()
+  {
+    MatchMode = DiscountMatchMode.Any,
+    Matches = [new() { Type = DiscountMatchType.UserId, Value = "field-search" }],
+  };
+
   public static TheoryData<string, string[]> Calls => new()
   {
-    { "booking search", [UserId] },
-    { "booking count", [UserId] },
+    { "booking search", [] },
+    { "booking count", [] },
     { "booking create", [UserId, $"{Other}"] },
     { "booking update", [UserId, $"{Id}"] },
-    { "passenger search", [UserId] },
+    { "passenger search", [] },
     { "passenger create", [UserId] },
     { "passenger update", [UserId, $"{Id}"] },
     { "user search", [] },
@@ -97,8 +108,14 @@ public class RecordLogLinesTests
     { "user exists", [] },
     { "user create", [UserId] },
     { "user update", [UserId] },
-    { "transaction search", [UserId] },
+    { "transaction search", [] },
     { "transaction create", [$"{Id}", $"{Other}"] },
+    { "wallet search", [] },
+    { "withdrawal search", [] },
+    { "withdrawal export", [] },
+    { "discount search", [] },
+    { "discount create", [] },
+    { "discount update", [$"{Id}"] },
     { "withdrawal create", [$"{Id}", $"{Other}"] },
     { "withdrawal update", [UserId, $"{Id}"] },
     { "mail", ["message-1"] },
@@ -135,7 +152,8 @@ public class RecordLogLinesTests
     var users = new UserRepository(db, f.CreateLogger<UserRepository>());
     var transactions = new TransactionRepository(db, f.CreateLogger<TransactionRepository>());
     var withdrawals = new WithdrawalRepository(db, f.CreateLogger<WithdrawalRepository>());
-    var search = new BookingSearch { UserId = UserId, PassportNumber = "field-number", PassengerName = "field-name", Limit = 5 };
+    var discounts = new DiscountRepository(db, f.CreateLogger<DiscountRepository>());
+    var search = new BookingSearch { UserId = "field-search", PassportNumber = "field-number", PassengerName = "field-name", Limit = 5 };
     return call switch
     {
       "booking search" => bookings.Search(search),
@@ -143,7 +161,7 @@ public class RecordLogLinesTests
       "booking create" => bookings.Create(UserId, Other, Booking, null),
       "booking update" => bookings.Update(UserId, Id, new() { Status = BookStatus.Completed, CompletedAt = null }, Booking,
         new() { Ticket = "field-title", BookingNumber = "field-number", TicketNumber = "field-number" }),
-      "passenger search" => passengers.Search(new() { UserId = UserId, Name = "field-name", Limit = 5 }),
+      "passenger search" => passengers.Search(new() { UserId = "field-search", Name = "field-name", Limit = 5 }),
       "passenger create" => passengers.Create(UserId, Passenger),
       "passenger update" => passengers.Update(UserId, Id, Passenger),
       "user search" => users.Search(new() { Id = "field-search", Username = "field-login", Email = "field-mail", Limit = 5 }),
@@ -151,8 +169,14 @@ public class RecordLogLinesTests
       "user exists" => users.Exists("field-login"),
       "user create" => users.Create(UserId, User),
       "user update" => users.Update(UserId, User),
-      "transaction search" => transactions.Search(new() { Search = "field-title", userId = UserId, Limit = 5 }),
+      "transaction search" => transactions.Search(new() { Search = "field-title", userId = "field-search", Limit = 5 }),
       "transaction create" => transactions.Create(Other, Transaction),
+      "wallet search" => new WalletRepository(db, f.CreateLogger<WalletRepository>()).Search(new() { UserId = "field-search", Limit = 5 }),
+      "withdrawal search" => withdrawals.Search(new() { UserId = "field-search", CompleterId = "field-search", Limit = 5 }),
+      "withdrawal export" => withdrawals.SearchExport(new() { UserId = "field-search", CompleterId = "field-search" }, 5),
+      "discount search" => discounts.Search(new() { Search = "field-search", MatchTarget = ["field-search"] }),
+      "discount create" => discounts.Create(Discount, Target),
+      "discount update" => discounts.Update(Id, new() { Disabled = true }, Discount, Target),
       "withdrawal create" => withdrawals.Create(Other, Withdrawal, Id),
       "withdrawal update" => withdrawals.Update(UserId, Id, Withdrawal, new() { Status = WithdrawStatus.Completed },
         new() { CompletedAt = DateTime.UnixEpoch, CompleterId = "user-2", Note = "field-note", Receipt = "field-title" },

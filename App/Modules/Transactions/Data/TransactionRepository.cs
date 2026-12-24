@@ -17,8 +17,8 @@ public class TransactionRepository(MainDbContext db, ILogger<TransactionReposito
     try
     {
       var tz = TimeZoneInfo.FindSystemTimeZoneById("Asia/Singapore");
-      logger.LogInformation("Searching for Transaction '{Id}' of User '{UserId}' in Wallet '{WalletId}', Limit {Limit}, Skip {Skip}",
-        search.Id, search.userId, search.WalletId, search.Limit, search.Skip);
+      logger.LogInformation("Searching for Transaction '{Id}' in Wallet '{WalletId}', Limit {Limit}, Skip {Skip}",
+        search.Id, search.WalletId, search.Limit, search.Skip);
 
       var query = db.Transactions.AsNoTracking();
       if (!string.IsNullOrWhiteSpace(search.Search))
@@ -54,7 +54,7 @@ public class TransactionRepository(MainDbContext db, ILogger<TransactionReposito
     }
     catch (Exception e)
     {
-      logger.LogError(e, "Failed search for Transaction '{Id}' of User '{UserId}' in Wallet '{WalletId}'", search.Id, search.userId, search.WalletId);
+      logger.LogError(e, "Failed search for Transaction '{Id}' in Wallet '{WalletId}'", search.Id, search.WalletId);
       throw;
     }
   }

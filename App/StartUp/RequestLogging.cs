@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Microsoft.AspNetCore.Diagnostics;
+using OpenTelemetry.Logs;
 
 namespace App.StartUp;
 
@@ -13,10 +14,19 @@ public static class RequestLogging
   // the whole framework: below Warning its lines hold addresses, headers, bound values and bodies
   public const string Quiet = "Microsoft.AspNetCore";
 
+  private static readonly string[] Methods =
+    [HttpMethods.Get, HttpMethods.Post, HttpMethods.Put, HttpMethods.Patch, HttpMethods.Delete, HttpMethods.Head, HttpMethods.Options];
+
   public static ILoggingBuilder AddRequestLogPolicy(this ILoggingBuilder builder)
   {
     // runs after the rules of the settings files and the environment are read (also on a reload)
     builder.Services.PostConfigure<LoggerFilterOptions>(Apply);
+    // a scope cannot be cut down on the record, and the rendered text holds every value
+    builder.Services.PostConfigure<OpenTelemetryLoggerOptions>(x =>
+    {
+      x.IncludeScopes = false;
+      x.IncludeFormattedMessage = false;
+    });
     // the lines and the scope of the client factory hold full addresses; the spans describe the calls
     builder.Services.ConfigureHttpClientDefaults(x => x.RemoveAllLoggers());
     return builder;
@@ -58,8 +68,8 @@ public static class RequestLogging
         var endpoint = context.Features.Get<IExceptionHandlerFeature>()?.Endpoint ?? context.GetEndpoint();
         context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger(Category).LogInformation(
           "{Method} {Route} {Status} {Ms}ms",
-          context.Request.Method,
-          (endpoint as RouteEndpoint)?.RoutePattern.RawText ?? "(no route)",
+          new Known(Methods.FirstOrDefault(x => HttpMethods.Equals(x, context.Request.Method)) ?? "OTHER"),
+          new Known((endpoint as RouteEndpoint)?.RoutePattern.RawText ?? "(no route)"),
           context.Response.StatusCode,
           (long)Stopwatch.GetElapsedTime(start).TotalMilliseconds
         );

@@ -83,8 +83,8 @@ public class BookingRepository(
     try
     {
       logger.LogInformation(
-        "Searching for Booking of User '{UserId}': {Direction} {Date} {Time}, Status {Status}, Limit {Limit}, Skip {Skip}",
-        search.UserId, search.Direction, search.Date, search.Time, search.Status, search.Limit, search.Skip);
+        "Searching for Booking: {Direction} {Date} {Time}, Status {Status}, Limit {Limit}, Skip {Skip}",
+        search.Direction, search.Date, search.Time, search.Status, search.Limit, search.Skip);
       var query = ApplyFilters(db.Bookings.AsQueryable(), search);
 
       // the reverter's own question leaves out started payments: those are the
@@ -130,7 +130,7 @@ public class BookingRepository(
     }
     catch (Exception e)
     {
-      logger.LogError(e, "Failed search for Booking of User '{UserId}'", search.UserId);
+      logger.LogError(e, "Failed search for Booking");
       return e;
     }
   }
@@ -143,7 +143,7 @@ public class BookingRepository(
     }
     catch (Exception e)
     {
-      logger.LogError(e, "Failed counting Bookings of User '{UserId}'", search.UserId);
+      logger.LogError(e, "Failed counting Bookings");
       return e;
     }
   }

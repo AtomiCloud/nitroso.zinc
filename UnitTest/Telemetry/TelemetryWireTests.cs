@@ -142,6 +142,28 @@ public class TelemetryWireTests
     return root.FullName;
   }
 
+  // free text in every place a line or a span has
+  private static void Free(string id, ILogger logger)
+  {
+    var error = new InvalidOperationException("field-error", new IOException("field-inner"));
+    var message = error.Message;
+    using (logger.BeginScope("scope {Outer}", "field-scope"))
+    using (logger.BeginScope(new Dictionary<string, object> { ["Id"] = "field-scope-id", ["Cause"] = new IOException("field-scope-error") }))
+    {
+      logger.LogInformation("Created {Id} of {UserId}: {Name}, {Reason}", id, "field-user", "field-listed", message);
+      logger.LogInformation("Not listed {Whatever} {@Record}", "field-unlisted", new { Name = "field-record" });
+      logger.LogWarning("Values {Id} {Status} {Count}", new[] { "field-array" }, new StringBuilder("field-object"), 80000000m);
+      logger.LogError($"Failed: {error}");
+      logger.LogError(message + " field-joined");
+      logger.Log(LogLevel.Error, default, "field-bare", null, (x, _) => x + " field-formatted");
+    }
+
+    Activity.Current!.SetTag("free", "field-tag").AddEvent(new ActivityEvent("field-event"));
+    using var work = Activity.Current!.Source.StartActivity("work", ActivityKind.Internal, default(ActivityContext),
+      links: [new ActivityLink(new ActivityContext(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(), ActivityTraceFlags.None), new() { ["free"] = "field-link" })]);
+    work?.SetStatus(ActivityStatusCode.Error, "field-status");
+  }
+
   // the services that catch a failure, write one line about it and go on
   private static async Task Service(string name, ILoggerFactory f)
   {
@@ -204,7 +226,7 @@ public class TelemetryWireTests
   private static Task<Sent> Run(string path = "/ping/7?page=2&size=10", HttpStatusCode expected = HttpStatusCode.OK) =>
     Run([(path, expected)]);
 
-  private static async Task<Sent> Run((string Path, HttpStatusCode Expected)[] calls, bool free = false)
+  private static async Task<Sent> Run((string Path, HttpStatusCode Expected)[] calls, bool policy = true)
   {
     var received = new ConcurrentDictionary<string, string>();
     await using var collector = await Listen(HttpProtocols.Http2, _ => { }, app => app.MapPost("/{service}/Export", async (string service, HttpContext ctx) =>
@@ -256,14 +278,23 @@ public class TelemetryWireTests
     await using (var app = await Listen(HttpProtocols.Http1, b =>
     {
       b.Configuration.AddInMemoryCollection(LogSettings());
-      b.Logging.AddOpenTelemetry(o => o.AddLogsService(new Monitor<LogsOption>(log)));
-      b.Logging.AddRequestLogPolicy();
       b.Services.AddHttpClient("up");
       b.Services.AddHttpClient("down").ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
       {
         ConnectCallback = (_, _) => throw new IOException("field-note"),
       });
       b.Services.AddProblemDetails();
+      if (!policy)
+      {
+        b.Logging.AddOpenTelemetry(o => o.AddOtlpExporter(x => x.Endpoint = new Uri(endpoint)));
+        b.Services.AddOpenTelemetry()
+          .WithMetrics(x => x.AddMeter("none"))
+          .WithTracing(x => x.AddAspNetCoreInstrumentation().AddOtlpExporter(y => y.Endpoint = new Uri(endpoint)));
+        return;
+      }
+
+      b.Logging.AddOpenTelemetry(o => o.AddLogsService(new Monitor<LogsOption>(log)));
+      b.Logging.AddRequestLogPolicy();
       b.Services.AddOpenTelemetry()
         .AddMetricService(new Monitor<MetricOption>(metric), "test.meter")
         .AddTraceService(new Monitor<TraceOption>(trace))
@@ -299,12 +330,7 @@ public class TelemetryWireTests
       {
         await AirwallexErrorTextTests.Refused(call, HttpStatusCode.BadRequest, AirwallexErrorTextTests.Refusal, f);
       });
-      app.MapGet("/shown", (ILogger<TelemetryWireTests> logger) =>
-      {
-        using var scope = logger.BeginScope("scope {Outer}", "field-scope");
-        logger.LogInformation("line {Inner}", "field-argument");
-        Activity.Current!.SetTag("shown", "field-tag").AddEvent(new ActivityEvent("field-event"));
-      });
+      app.MapGet("/free/{id}", (string id, ILogger<TelemetryWireTests> logger) => Free(id, logger));
       app.MapGet("/service/{name}", (string name, ILoggerFactory f) => Service(name, f));
       app.MapGet("/ping/{id}", async (string id, IHttpClientFactory f, ILogger<TelemetryWireTests> logger) =>
     {
@@ -317,7 +343,17 @@ public class TelemetryWireTests
       using (SuppressInstrumentationScope.Begin())
       using (var client = new HttpClient())
         foreach (var (path, expected) in calls)
-          (await client.GetAsync($"{Url(app)}{path}")).StatusCode.Should().Be(expected, path);
+        {
+          using var request = new HttpRequestMessage(HttpMethod.Get, $"{Url(app)}{path}")
+          {
+            Headers =
+            {
+              { "traceparent", "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01" },
+              { "tracestate", "field-state=1" }, { "baggage", "field-baggage=field-baggage" }, { "User-Agent", "field-agent" },
+            },
+          };
+          (await client.SendAsync(request)).StatusCode.Should().Be(expected, path);
+        }
       await app.StopAsync();
       app.Services.GetRequiredService<TracerProvider>().ForceFlush(10000).Should().BeTrue();
       app.Services.GetRequiredService<MeterProvider>().ForceFlush(10000).Should().BeTrue();
@@ -325,7 +361,7 @@ public class TelemetryWireTests
     }
 
     // whatever a test sends: no message, argument, scope, span attribute, event or status holds free text
-    if (!free)
+    if (policy)
       foreach (var (service, text) in received)
         text.Should().NotContain("field-", service);
 
@@ -354,11 +390,8 @@ public class TelemetryWireTests
     var spans = own.OrderBy(x => x.Kind.ToString(), StringComparer.Ordinal).Select(x =>
       $"{x.Kind} {x.DisplayName} [{string.Join(",", x.TagObjects.Select(t => t.Key).Order(StringComparer.Ordinal))}]").ToArray();
     spans.Should().Equal(
-      "Client GET [http.request.method,http.response.status_code,network.protocol.version,server.address,server.port,url.full]",
-      "Server GET /ping/{id} [http.request.method,http.response.status_code,http.route,network.protocol.version,server.address,server.port,url.path,url.query,url.scheme]");
-
-    own.Single(x => x.Kind == ActivityKind.Server).GetTagItem("url.query").Should().Be("?page=Redacted&size=Redacted");
-    own.Single(x => x.Kind == ActivityKind.Client).GetTagItem("url.full")!.ToString().Should().EndWith("/data?page=Redacted&size=Redacted");
+      "Client GET [http.request.method,http.response.status_code,network.protocol.version,server.port]",
+      "Server GET /ping/{id} [http.request.method,http.response.status_code,http.route,network.protocol.version,server.port,url.scheme]");
   }
 
   // the message of an error is free text: its type, status and frames are sent, the message is not
@@ -382,11 +415,11 @@ public class TelemetryWireTests
 
   [Theory]
   [InlineData("balances", "HttpRequestException", "System.IO.IOException", "502")]
-  [InlineData("payments", "HttpRequestException", "intent-1", "502")]
-  [InlineData("fees", "HttpRequestException", "source-1", "502")]
-  [InlineData("storage", "HttpRequestException", "store-1", "502")]
-  [InlineData("database", "IOException", "System.Net.Http.HttpRequestException", MainDbContext.Key)]
-  [InlineData("argument", "HttpRequestException", "Work failed", "Cause")]
+  [InlineData("payments", "HttpRequestException", "Payment sync gateway call", "502")]
+  [InlineData("fees", "HttpRequestException", "Gateway fee lookup failed", "502")]
+  [InlineData("storage", "HttpRequestException", "Bucket check failed", "502")]
+  [InlineData("database", "IOException", "System.Net.Http.HttpRequestException", "Database migration failed")]
+  [InlineData("argument", ExportPolicy.NoText)]
   [InlineData("several", "AggregateException", "System.TimeoutException", "409, 502")]
   public async Task A_caught_error_is_logged_by_its_type_and_status(string service, params string[] expected)
   {
@@ -402,7 +435,7 @@ public class TelemetryWireTests
     var ok = RecordLogLinesTests.Calls.Select(x => $"/record/{x[0]}")
       .Concat(new[] { "transfer", "refund", "intent", "refund lookup", "balances" }.Select(x => $"/gateway/{x}"))
       .Concat(new[] { "balances", "payments", "fees", "storage", "database", "argument", "several" }.Select(x => $"/service/{x}"))
-      .Concat(["/sql", "/ping/7"]).ToArray();
+      .Concat(["/sql", "/ping/field-id"]).ToArray();
     var failed = new[] { "/fail/in", "/fail/unhandled", "/fail/out", "/fail/mail" };
     const string query = "?q=field-query&name=field-name";
 
@@ -410,19 +443,26 @@ public class TelemetryWireTests
     var sent = await Run([.. ok.Select(x => (x + query, HttpStatusCode.OK)), .. failed.Select(x => (x + query, HttpStatusCode.InternalServerError))]);
 
     var logs = sent.Collector.Single(x => x.Key.Contains(".logs.")).Value;
+    logs.Split("/fail/out").Should().HaveCount(2, "the route of the request line");
     logs.Split("{Method} {Route} {Status} {Ms}ms").Should().HaveCount(ok.Length + failed.Length + 1);
-    logs.Should().ContainAll("Creating Booking", "Creating Passenger", "Updating User", "Searching for User", "Creating Withdrawal", "Failed to create transfer", "Failed to send email");
-    sent.Spans.Count(x => x.Kind == ActivityKind.Server && x.GetTagItem("url.query") as string == "?q=Redacted&name=Redacted").Should().Be(ok.Length + failed.Length);
+    logs.Should().ContainAll("Creating Booking", "Creating Passenger", "Updating User", "Searching for User", "Creating Withdrawal", "Failed to create transfer", "Failed to send email",
+      "validation_failed", "22222222-2222-2222-2222-222222222222", "BookingRepository.cs");
+    sent.Spans.Count(x => x.Kind == ActivityKind.Server && x.GetTagItem("http.route") != null).Should().BeGreaterThanOrEqualTo(ok.Length + failed.Length);
   }
 
-  // the check of Run can see each place
+  // The same request with and without the policy: what the first sends shows that the check of Run can see it.
   [Fact]
-  public async Task Free_text_would_be_seen_in_a_message_a_scope_a_span_attribute_and_an_event()
+  public async Task Free_text_is_sent_without_the_policy_and_not_with_it()
   {
-    var sent = await Run([("/shown", HttpStatusCode.OK)], free: true);
+    var call = ("/free/field-id?q=field-query", HttpStatusCode.OK);
 
-    sent.Collector.Single(x => x.Key.Contains(".logs.")).Value.Should().ContainAll("line field-argument", "field-scope", "Inner", "Outer");
-    sent.Collector.Single(x => x.Key.Contains(".trace.")).Value.Should().ContainAll("field-tag", "field-event");
+    var open = await Run([call, ("/nowhere/field-path", HttpStatusCode.NotFound)], policy: false);
+    open.Collector.Single(x => x.Key.Contains(".logs.")).Value.Should().ContainAll("field-id", "field-user", "field-listed", "field-error", "field-inner",
+      "field-scope", "field-scope-id", "field-scope-error", "field-unlisted", "field-record", "field-array", "field-object", "field-joined", "field-formatted", "field-query", "field-path");
+    open.Collector.Single(x => x.Key.Contains(".trace.")).Value.Should().ContainAll("field-tag", "field-event", "field-link", "field-status", "field-state", "field-agent", "field-path", "field-id");
+
+    var sent = await Run([call, ("/nowhere/field-path", HttpStatusCode.NotFound)]);
+    sent.Collector.Single(x => x.Key.Contains(".logs.")).Value.Should().Contain("{Method} {Route} {Status} {Ms}ms").And.Contain("(no route)").And.Contain(ExportPolicy.NoText);
   }
 
   // the events the SQL client writes, without a server
@@ -462,7 +502,7 @@ public class TelemetryWireTests
     span.SetStatus(ActivityStatusCode.Error, "field-note").SetTag("otel.status_description", "field-note");
     span.Stop();
 
-    using var processor = new ErrorSpanProcessor();
+    using var processor = new SpanExportProcessor();
     processor.OnEnd(span);
 
     span.Status.Should().Be(ActivityStatusCode.Error);

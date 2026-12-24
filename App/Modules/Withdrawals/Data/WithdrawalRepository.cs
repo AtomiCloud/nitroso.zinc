@@ -18,7 +18,7 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
   {
     try
     {
-      logger.LogInformation("Searching for Withdrawal with '{@Search}'", search.ToJson());
+      logger.LogInformation("Searching for Withdrawal '{Id}', Status {Status}, Limit {Limit}, Skip {Skip}", search.Id, search.Status, search.Limit, search.Skip);
       var query = db.Withdrawals.AsNoTracking()
         .Include(x => x.Legs).ThenInclude(x => x.Slices)
         .Include(x => x.Legs).ThenInclude(x => x.Refund).AsQueryable();
@@ -36,7 +36,7 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
     }
     catch (Exception e)
     {
-      logger.LogError(e, "Failed search for Withdrawal with {@Search}", search.ToJson());
+      logger.LogError(e, "Failed search for Withdrawal '{Id}', Status {Status}, Limit {Limit}, Skip {Skip}", search.Id, search.Status, search.Limit, search.Skip);
       throw;
     }
   }
@@ -50,7 +50,7 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
   {
     try
     {
-      logger.LogInformation("Exporting Withdrawals with '{@Search}'", search.ToJson());
+      logger.LogInformation("Exporting Withdrawals '{Id}', Status {Status}, Limit {Limit}", search.Id, search.Status, limit);
       var query = Filter(db.Withdrawals.AsNoTracking(), search);
       if (cursor is not null)
         query = query.Where(x =>
@@ -79,7 +79,7 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
     }
     catch (Exception e)
     {
-      logger.LogError(e, "Failed exporting Withdrawals with {@Search}", search.ToJson());
+      logger.LogError(e, "Failed exporting Withdrawals '{Id}', Status {Status}, Limit {Limit}", search.Id, search.Status, limit);
       return e;
     }
   }

@@ -203,8 +203,7 @@ public class AtomiControllerBase(IAuthHelper h) : ControllerBase
     if ((target != null && this.Sub() == target) || h.HasAll(this.HttpContext.User, field, value))
       return new Unit().ToResult();
     h.Logger.LogInformation(
-      "Auth Failed (All): Target: {Target}, Sub: {Sub}, Field: {Field}, Value: {@Value}, Target Pass: {TargetPass}, Field Pass: {FieldPass}",
-      target,
+      "Auth Failed (All): Sub: {Sub}, Field: {Field}, Value: {@Value}, Target Pass: {TargetPass}, Field Pass: {FieldPass}",
       this.Sub(),
       field,
       value,
@@ -229,8 +228,7 @@ public class AtomiControllerBase(IAuthHelper h) : ControllerBase
       return new Unit().ToResult();
 
     h.Logger.LogInformation(
-      "Auth Failed (Any): Target: {Target}, Sub: {Sub}, Field: {Field}, Value: {@Value}, Target Pass: {TargetPass}, Field Pass: {FieldPass}",
-      target,
+      "Auth Failed (Any): Sub: {Sub}, Field: {Field}, Value: {@Value}, Target Pass: {TargetPass}, Field Pass: {FieldPass}",
       this.Sub(),
       field,
       value,

@@ -17,7 +17,7 @@ public class PassengerRepository(MainDbContext db, ILogger<PassengerRepository> 
   {
     try
     {
-      logger.LogInformation("Searching for Passenger of User '{UserId}', Limit {Limit}, Skip {Skip}", search.UserId, search.Limit, search.Skip);
+      logger.LogInformation("Searching for Passenger, Limit {Limit}, Skip {Skip}", search.Limit, search.Skip);
 
       var query = db.Passengers.AsQueryable();
       if (!string.IsNullOrWhiteSpace(search.UserId))
@@ -32,7 +32,7 @@ public class PassengerRepository(MainDbContext db, ILogger<PassengerRepository> 
     }
     catch (Exception e)
     {
-      logger.LogError(e, "Failed search for Passenger of User '{UserId}'", search.UserId);
+      logger.LogError(e, "Failed search for Passenger");
       return e;
     }
   }

@@ -2,8 +2,6 @@ using System.Diagnostics;
 using System.Net.Mail;
 using System.Text;
 using Npgsql;
-using OpenTelemetry;
-using OpenTelemetry.Logs;
 
 namespace App.StartUp;
 
@@ -11,6 +9,7 @@ namespace App.StartUp;
 // server's answer, a parser's input), so it stays in the local console.
 public static class ErrorTelemetry
 {
+  private const string EventName = "exception";
   private const string Type = "exception.type";
   private const string Status = "exception.status";
   private const string Frames = "exception.stacktrace";
@@ -46,7 +45,9 @@ public static class ErrorTelemetry
   }
 
   public static void AddError(this Activity activity, Exception error) =>
-    activity.AddEvent(new ActivityEvent("exception", tags: new ActivityTagsCollection(Attributes(error))));
+    activity.AddEvent(new ActivityEvent(EventName, tags: new ActivityTagsCollection(Attributes(error))));
+
+  public static bool IsShape(ActivityEvent x) => x.Name == EventName && x.Tags.All(t => t.Key is Type or Status or Frames);
 
   private static string? StatusOf(Exception error) => error switch
   {
@@ -55,32 +56,4 @@ public static class ErrorTelemetry
     HttpRequestException { StatusCode: { } code } => ((int)code).ToString(),
     _ => null,
   };
-}
-
-// Runs before the exporters: they send what it leaves on the record.
-public class ErrorLogProcessor : BaseProcessor<LogRecord>
-{
-  public override void OnEnd(LogRecord data)
-  {
-    if (data.Attributes is { } given && given.Any(x => x.Value is Exception))
-    {
-      data.Attributes = [.. given.Select(x => x.Value is Exception e ? new(x.Key, e.GetType().Name) : x)];
-      // the rendered text holds the error too: the template goes out in its place
-      data.FormattedMessage = given.FirstOrDefault(x => x.Key == "{OriginalFormat}").Value as string;
-    }
-
-    if (data.Exception is not { } error) return;
-    data.Exception = null;
-    data.Attributes = [.. data.Attributes ?? [], .. ErrorTelemetry.Attributes(error)];
-  }
-}
-
-// Some instrumentations put the message of an exception in the status of the span.
-public class ErrorSpanProcessor : BaseProcessor<Activity>
-{
-  public override void OnEnd(Activity data)
-  {
-    if (data.StatusDescription != null) data.SetStatus(data.Status);
-    if (data.GetTagItem("otel.status_description") != null) data.SetTag("otel.status_description", null);
-  }
 }

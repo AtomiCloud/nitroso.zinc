@@ -70,7 +70,7 @@ public static class TraceService
         });
       }
 
-      options.AddProcessor(new ErrorSpanProcessor());
+      options.AddProcessor(new SpanExportProcessor());
 
       var exporters = traces.CurrentValue.Exporter;
       if (exporters?.Console?.Enabled == true)

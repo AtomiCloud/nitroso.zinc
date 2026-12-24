@@ -16,8 +16,8 @@ public class AirWallexClient(
 {
   private HttpClient HttpClient => factory.CreateClient(HttpClients.Airwallex);
 
-  // the id Airwallex stamps on a response, for support tickets; bounded and
-  // limited to header-safe characters so it cannot smuggle anything into a log
+  // the id Airwallex stamps on a response, for support tickets; in its
+  // generated form (hexadecimal) only, so it cannot smuggle anything into a log
   internal static string? RequestIdOf(HttpResponseMessage response)
   {
     foreach (var name in new[] { "x-request-id", "request-id", "x-correlation-id" })
@@ -26,9 +26,8 @@ public class AirWallexClient(
         && values.FirstOrDefault() is { Length: > 0 } v
       )
       {
-        var id = new string(v.Take(64).Where(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.').ToArray());
-        if (id.Length > 0)
-          return id;
+        if (v.Length is >= 16 and <= 64 && v.All(c => char.IsAsciiHexDigit(c) || c == '-'))
+          return v;
       }
     return null;
   }

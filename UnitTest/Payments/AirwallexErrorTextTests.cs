@@ -24,7 +24,7 @@ public class AirwallexErrorTextTests
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
       var response = new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
-      response.Headers.Add("x-request-id", "request-1");
+      response.Headers.Add("x-request-id", "0123456789abcdef0123456789abcdef");
       return Task.FromResult(response);
     }
   }
@@ -69,7 +69,7 @@ public class AirwallexErrorTextTests
   {
     var (failure, lines) = await Call(call, HttpStatusCode.BadRequest, Refusal);
 
-    lines.Should().Contain("validation_failed").And.Contain("beneficiary.bank_details.account_routing_value1").And.Contain("request-1");
+    lines.Should().Contain("validation_failed").And.Contain("beneficiary.bank_details.account_routing_value1").And.Contain("0123456789abcdef0123456789abcdef");
     failure.Should().NotBeNull();
     (lines + failure + (failure as RefundCreateFailedException)?.Diagnostic).Should().NotContain("field-");
   }
@@ -79,11 +79,11 @@ public class AirwallexErrorTextTests
   {
     var (refused, _) = await Call("transfer", HttpStatusCode.BadRequest, Refusal);
     refused.Should().BeOfType<PayoutRejectedException>().Which.Message.Should().Be(
-      "Airwallex rejected the transfer (400): code validation_failed, field beneficiary.bank_details.account_routing_value1, request id request-1");
+      "Airwallex rejected the transfer (400): code validation_failed, field beneficiary.bank_details.account_routing_value1, request id 0123456789abcdef0123456789abcdef");
 
     var (unclear, _) = await Call("transfer", HttpStatusCode.InternalServerError, "field-note");
     unclear.Should().BeOfType<HttpRequestException>().Which.Message.Should().Be(
-      "Airwallex transfer creation failed (500): code unknown, field none, request id request-1");
+      "Airwallex transfer creation failed (500): code none, field none, request id 0123456789abcdef0123456789abcdef");
   }
 
   [Fact]
@@ -91,18 +91,20 @@ public class AirwallexErrorTextTests
   {
     var (refused, _) = await Call("refund", HttpStatusCode.BadRequest, Refusal);
     refused.Should().BeOfType<RefundCreateFailedException>().Which.Diagnostic.Should().Be(
-      "Airwallex rejected the refund (HTTP 400): code validation_failed, field beneficiary.bank_details.account_routing_value1, request id request-1");
+      "Airwallex rejected the refund (HTTP 400): code validation_failed, field beneficiary.bank_details.account_routing_value1, request id 0123456789abcdef0123456789abcdef");
   }
 
   [Theory]
-  [InlineData("field-note")]
-  [InlineData("[]")]
-  [InlineData("""{"code":"Field Note","source":"+65 80000000"}""")]
-  [InlineData("""{"code":"80000000","source":"field-mail@example.invalid"}""")]
-  [InlineData("""{"code":11,"source":{"x":1}}""")]
-  public void Anything_that_is_not_a_code_or_a_path_is_left_out(string body)
+  [InlineData("field-note", "code none, field none")]
+  [InlineData("[]", "code none, field none")]
+  [InlineData("""{"code":11,"source":{"x":1}}""", "code none, field none")]
+  [InlineData("""{"code":"field_note","source":"field.note"}""", "code other, field other")]
+  [InlineData("""{"code":"80000000","source":"beneficiary.field"}""", "code other, field other")]
+  [InlineData("""{"code":"validation_failed","source":"transfer_amount"}""", "code validation_failed, field transfer_amount")]
+  public void A_code_or_a_path_that_is_not_known_is_left_out(string body, string expected)
   {
     using var response = new HttpResponseMessage(HttpStatusCode.BadRequest);
-    GatewayError.Describe(response, body).Should().Be("code unknown, field none, request id none");
+    response.Headers.Add("x-request-id", "field-request-1");
+    GatewayError.Describe(response, body).Text.Should().Be($"{expected}, request id none");
   }
 }

@@ -37,7 +37,9 @@ public class InvoiceActualsTests
   };
 
   private static InvoiceActuals Build(DateOnly month, params InvoiceTerminatedTicket[] tickets) =>
-    InvoiceActualsCalculator.Build(month, tickets, Delivered(Input()), Rates);
+    InvoiceActualsCalculator.Build(month, tickets, Delivered(Input()), Rates, Funded);
+
+  private static readonly InvoiceInputTopups Funded = new() { Myr = 1000m, Sgd = 310m };
 
   // the records behind `m`'s delivered tickets, every one at its route's fare
   private static Dictionary<string, InvoiceActualCompleted> Delivered(InvoiceMonthInput m) => m.Routes.ToDictionary(
@@ -118,7 +120,7 @@ public class InvoiceActualsTests
   {
     var noFare = Delivered(Input()).ToDictionary(c => c.Key, c => c.Value with { MonthFareRm = null });
     var act = () => InvoiceActualsCalculator.Build(
-      Dec, [Ticket(Sgt(2026, 12, 3), Sgt(2026, 12, 9)) with { Fare = null }], noFare, Rates);
+      Dec, [Ticket(Sgt(2026, 12, 3), Sgt(2026, 12, 9)) with { Fare = null }], noFare, Rates, Funded);
     act.Should().Throw<InvoiceRecordsException>().WithMessage("*wjb*");
   }
 
@@ -212,7 +214,7 @@ public class InvoiceActualsTests
       [Dec] = new() { FxRate = 0.31m, FeeRatePct = 3m, FareRm = Fares },
     };
     InvoiceActuals For(DateOnly m, InvoiceMonthInput input, params InvoiceTerminatedTicket[] ts) =>
-      InvoiceActualsCalculator.Build(m, ts, Delivered(input), decRates);
+      InvoiceActualsCalculator.Build(m, ts, Delivered(input), decRates, Funded);
 
     var december = Net(withTicket, For(Dec, withTicket, t)) - Net(empty, For(Dec, empty));
     var january = Net(empty, For(Jan, empty, t)) - Net(empty, For(Jan, empty));
@@ -265,7 +267,7 @@ public class InvoiceActualsTests
   {
     var delivered = Delivered(Input());
     delivered["wjb"] = delivered["wjb"] with { FareRm = delivered["wjb"].FareRm + 0.37m, FareSgd = 1.11m, AssumedFares = 2 };
-    var actuals = InvoiceActualsCalculator.Build(Dec, [], delivered, Rates);
+    var actuals = InvoiceActualsCalculator.Build(Dec, [], delivered, Rates, Funded);
     var c = InvoiceCalculator.Compute(InvoiceActualsCalculator.Apply(Input(), actuals));
 
     var rm = delivered.Values.Sum(d => d.FareRm);
@@ -297,13 +299,22 @@ public class InvoiceActualsTests
     m.Routes.Sum(r => r.Terminated.HalfFareSgd).Should().Be(0.31m);
   }
 
+  // 3% of 10.50 is 0.315 on the ticket and on its boost: rounded apart they add up to 0.64
+  [Fact]
+  public void The_card_fee_on_money_kept_is_rounded_once_with_the_boosts()
+  {
+    var t = Ticket(Sgt(2026, 12, 3), Sgt(2026, 12, 9)) with { Paid = 20.50m, Refunded = 10m, Boosted = true, BoostFee = 10.50m };
+    InvoiceCalculator.Compute(InvoiceActualsCalculator.Apply(Input(), Build(Dec, t))).KeptFee
+      .Should().Be(new InvoiceKeptFee { Kept = 21m, Fee = 0.63m });
+  }
+
   // 3% of 10.50 is 0.315 on each route: rounded one by one they add up to 0.64
   [Fact]
   public void The_card_fee_is_rounded_once_on_everything_collected()
   {
     var delivered = Delivered(Input()).ToDictionary(
       d => d.Key, d => d.Value with { Revenue = 10.50m, BoostPaid = 1, BoostFees = 10.50m });
-    var c = InvoiceCalculator.Compute(InvoiceActualsCalculator.Apply(Input(), InvoiceActualsCalculator.Build(Dec, [], delivered, Rates)));
+    var c = InvoiceCalculator.Compute(InvoiceActualsCalculator.Apply(Input(), InvoiceActualsCalculator.Build(Dec, [], delivered, Rates, Funded)));
 
     c.Fee.FeeRatePct.Should().Be(3m);
     c.Totals.ProcessingFee.Should().Be(0.63m);
@@ -320,7 +331,7 @@ public class InvoiceActualsTests
 
     // December had no RM fare at all: only a ticket with none recorded needs one
     var noFare = Rates.ToDictionary(r => r.Key, r => r.Value with { FareRm = new Dictionary<string, decimal>() });
-    InvoiceActuals TakenBackIn(InvoiceTerminatedTicket x) => InvoiceActualsCalculator.Build(Jan, [x], Delivered(Input()), noFare);
+    InvoiceActuals TakenBackIn(InvoiceTerminatedTicket x) => InvoiceActualsCalculator.Build(Jan, [x], Delivered(Input()), noFare, Funded);
     TakenBackIn(t with { Fare = 5m, FareCurrency = "SGD" }).TakeBacks.Single().RecordedFaresSgd.Should().Be(5m);
     var act = () => TakenBackIn(t with { Fare = null });
     act.Should().Throw<InvoiceRecordsException>().WithMessage("*wjb*");

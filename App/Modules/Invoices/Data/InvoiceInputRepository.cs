@@ -187,7 +187,13 @@ public class InvoiceInputRepository(MainDbContext db, ILogger<InvoiceInputReposi
     {
       if (!InvoiceCutOver.UsesActuals(month))
         return (InvoiceActuals?)null;
-      return (await this.WithActuals(InvoiceCutOver.First(month))).Actuals;
+      var actuals = (await this.WithActuals(InvoiceCutOver.First(month))).Actuals;
+      // Refused here and not while gathering: the page shows a month before its first top-up lands.
+      if (actuals.Topups.Myr <= 0 || actuals.Topups.Sgd <= 0)
+        throw new InvoiceRecordsException(
+          $"No KTMB top-up is recorded for {month:MM-yyyy}, so its ringgit amounts have no exchange rate"
+        );
+      return actuals;
     }
     catch (InvoiceRecordsException e)
     {
@@ -230,7 +236,7 @@ public class InvoiceInputRepository(MainDbContext db, ILogger<InvoiceInputReposi
       r => InvoiceActualsCalculator.Completed(r, recorded[r.Direction], stillCounted)
     );
 
-    return (row, InvoiceActualsCalculator.Build(month, tickets, completed, rates));
+    return (row, InvoiceActualsCalculator.Build(month, tickets, completed, rates, row.Topups));
   }
 
   private sealed class RecordedFaresDto
@@ -337,9 +343,8 @@ public class InvoiceInputRepository(MainDbContext db, ILogger<InvoiceInputReposi
   //
   // Completion time: the BookingComplete ledger row, because terminating overwrites CompletedAt.
   // Refund: the booking's own BookingTerminated rows.
-  // Older ledger rows carry no BookingId; those are matched by wallet and moment. A refund is written
-  // together with the termination. A completion follows the moment the ticket was last being bought
-  // (LastBuyingAt, which a termination leaves alone): the first one for the same price in the day after.
+  // Older ledger rows carry no BookingId. A refund is written together with the termination, so it is matched
+  // by wallet and moment; a completion is matched by InvoiceCompletionMatch.
   private async Task<InvoiceTerminatedTicket[]> TerminatedTickets(DateOnly month)
   {
     var startUtc = InvoiceCutOver.StartUtc(month);
@@ -347,6 +352,9 @@ public class InvoiceInputRepository(MainDbContext db, ILogger<InvoiceInputReposi
     var terminated = (byte)BookStatus.Terminated;
     var completeLedger = (short)TransactionType.BookingComplete;
     var refundLedger = (short)TransactionType.BookingTerminated;
+    var matched = await this.MatchedCompletions();
+    var matchedIds = matched.Keys.ToArray();
+    var matchedAts = matchedIds.Select(id => matched[id]).ToArray();
 
     var rows = await db
       .Database.SqlQuery<TerminatedTicketDto>(
@@ -370,20 +378,7 @@ public class InvoiceInputRepository(MainDbContext db, ILogger<InvoiceInputReposi
           FROM "Transactions" x
           WHERE x."BookingId" = b."Id" AND x."TransactionType" = {completeLedger}
         ) done ON TRUE
-        LEFT JOIN LATERAL (
-          SELECT x."CreatedAt" AS "At"
-          FROM "Transactions" x
-          WHERE done."At" IS NULL
-            AND x."BookingId" IS NULL
-            AND x."WalletId" = t."WalletId"
-            AND x."Amount" = t."Amount"
-            AND x."TransactionType" = {completeLedger}
-            AND x."CreatedAt" >= b."LastBuyingAt"
-            AND x."CreatedAt" < b."LastBuyingAt" + INTERVAL '1 day'
-            AND x."CreatedAt" < b."CompletedAt"
-          ORDER BY x."CreatedAt", x."Id"
-          LIMIT 1
-        ) bought ON TRUE
+        LEFT JOIN unnest({matchedIds}, {matchedAts}) AS bought("Id", "At") ON bought."Id" = b."Id"
         LEFT JOIN LATERAL (
           SELECT SUM(x."Amount") AS "Amount"
           FROM "Transactions" x
@@ -429,6 +424,72 @@ public class InvoiceInputRepository(MainDbContext db, ILogger<InvoiceInputReposi
         KtmbRefundCurrency = r.KtmbRefundCurrency,
       })
       .ToArray();
+  }
+
+  private sealed class UnlinkedTicketDto
+  {
+    public Guid Id { get; set; }
+
+    public Guid WalletId { get; set; }
+
+    public decimal Paid { get; set; }
+
+    public bool Held { get; set; }
+
+    public DateTime CompletedAt { get; set; }
+
+    public DateTime? BoughtAt { get; set; }
+  }
+
+  // Not limited to one month: every ticket that could own a row has to be there, or two months would give
+  // the same row to two tickets.
+  private async Task<IReadOnlyDictionary<Guid, DateTime>> MatchedCompletions()
+  {
+    var held = (byte)BookStatus.Completed;
+    var terminated = (byte)BookStatus.Terminated;
+    var completeLedger = (short)TransactionType.BookingComplete;
+    var tickets = await db
+      .Database.SqlQuery<UnlinkedTicketDto>(
+        $"""
+        SELECT
+          b."Id" AS "Id",
+          t."WalletId" AS "WalletId",
+          t."Amount" AS "Paid",
+          b."Status" = {held} AS "Held",
+          b."CompletedAt" AS "CompletedAt",
+          b."LastBuyingAt" AS "BoughtAt"
+        FROM "Bookings" b
+        JOIN "Transactions" t ON t."Id" = b."TransactionId"
+        WHERE b."Status" IN ({held}, {terminated})
+          AND b."CompletedAt" IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM "Transactions" x
+            WHERE x."BookingId" = b."Id" AND x."TransactionType" = {completeLedger}
+          )
+        """
+      )
+      .ToArrayAsync();
+    var wallets = tickets.Where(t => !t.Held).Select(t => t.WalletId).Distinct().ToArray();
+    if (wallets.Length == 0)
+      return new Dictionary<Guid, DateTime>();
+
+    var completions = await db
+      .Transactions.AsNoTracking()
+      .Where(x => x.BookingId == null && x.TransactionType == completeLedger && wallets.Contains(x.WalletId))
+      .Select(x => new InvoiceUnlinkedCompletion { WalletId = x.WalletId, Amount = x.Amount, At = x.CreatedAt })
+      .ToArrayAsync();
+    return InvoiceCompletionMatch.Match(
+      tickets.Select(t => new InvoiceUnlinkedTicket
+      {
+        Id = t.Id,
+        WalletId = t.WalletId,
+        Paid = t.Paid,
+        Held = t.Held,
+        CompletedAt = t.CompletedAt,
+        BoughtAt = t.BoughtAt,
+      }),
+      completions
+    );
   }
 
   // The month's aggregates. `stillCounted`: tickets that are Terminated today but that the month counts as

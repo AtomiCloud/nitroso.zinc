@@ -55,6 +55,7 @@ public class InvoiceFromRecordsLiveTests(WalletPiecesLivePostgres pg) : IClassFi
     public bool RefundLinked { get; init; } = true;
     public bool CompletionRow { get; init; } = true;
     public bool CompletionLinked { get; init; } = true;
+    public DateTime? Bought { get; init; }
     public bool Boosted { get; init; }
     public decimal BoostFee { get; init; }
     public decimal? Fare { get; init; } = Direction == Jbw ? 5m : 16m;
@@ -81,7 +82,7 @@ public class InvoiceFromRecordsLiveTests(WalletPiecesLivePostgres pg) : IClassFi
       {
         Id = id, UserId = this.user, CreatedAt = t.Completed.AddHours(-2), TransactionId = request.Id,
         Status = (byte)(t.Terminated is null ? BookStatus.Completed : BookStatus.Terminated),
-        CompletedAt = t.Terminated ?? t.Completed, LastBuyingAt = t.Completed.AddMinutes(-1), Direction = t.Direction, Date = new DateOnly(2027, 2, 1), Time = new TimeOnly(9, 0),
+        CompletedAt = t.Terminated ?? t.Completed, LastBuyingAt = t.Bought ?? t.Completed.AddMinutes(-1), Direction = t.Direction, Date = new DateOnly(2027, 2, 1), Time = new TimeOnly(9, 0),
         Priority = t.Boosted, PriorityFee = t.Boosted ? t.BoostFee : null,
         KtmbAmount = t.Fare, KtmbCurrency = t.Fare is null ? null : t.FareCurrency,
         KtmbRefundAmount = t.KtmbRefund, KtmbRefundCurrency = t.KtmbRefund is null ? null : t.KtmbRefundCurrency,
@@ -450,6 +451,89 @@ public class InvoiceFromRecordsLiveTests(WalletPiecesLivePostgres pg) : IClassFi
     }
     a = (await this.Actuals(Dec))!;
     (a.UnknownCompletions, a.TakeBacks.Length).Should().Be((0, 0), "it is December's own ticket");
+  }
+
+  // Two tickets of one wallet and price, bought together around midnight: A completed at 23:58 on 30 November,
+  // B at 00:03 on 1 December. No row names either.
+  [LocalPostgresFact]
+  public async Task Two_unlinked_completions_around_the_month_edge_never_take_back_a_ticket_november_did_not_count()
+  {
+    var midnight = Sgt(2026, 12, 1, 0);
+    var a = new T(Wjb, 12m, midnight.AddMinutes(-2)) { Refunds = [7m], KtmbRefund = 11m, CompletionLinked = false };
+    var b = a with { Completed = midnight.AddMinutes(3), Bought = midnight.AddMinutes(-4) };
+    async Task<(int Unknown, int TakenBack)> Taken(DateOnly month, params T[] tickets)
+    {
+      await this.Seed(withTerminations: false);
+      await this.Money(Jan, 500m, 5m, 0m, 100m, 33m, 10m, 1m);
+      await this.Add(new T(Wjb, 10m, Sgt(2027, 1, 5)));
+      await this.Add(tickets.Select(t => t.Terminated is null ? t with { Refunds = [], KtmbRefund = null } : t).ToArray());
+      var x = (await this.Actuals(month))!;
+      return (x.UnknownCompletions, x.TakeBacks.Sum(t => t.Tickets));
+    }
+
+    var ended = Sgt(2026, 12, 10);
+    // nothing says which of the two is November's: both are printed as unknown, none is taken back twice
+    (await Taken(Dec, a with { Terminated = ended }, b with { Terminated = ended })).Should().Be((2, 0));
+    // A is still held, so the November row is A's and B is December's own ticket
+    (await Taken(Dec, a, b with { Terminated = ended })).Should().Be((0, 0));
+    // and with B held, A is November's
+    (await Taken(Dec, a with { Terminated = ended }, b)).Should().Be((0, 1));
+    // B ends in January while A is held: December keeps it, January takes it back
+    (await Taken(Jan, a, b with { Terminated = Sgt(2027, 1, 9) })).Should().Be((0, 1));
+    (await this.Gather(Dec)).Routes.Single(r => r.Key == "wjb").Tickets.Should().Be(11);
+  }
+
+  [LocalPostgresFact]
+  public async Task Two_unlinked_tickets_of_one_day_are_taken_back_once_each()
+  {
+    await this.Seed(withTerminations: false);
+    var sold = new T(Wjb, 12m, Sgt(2026, 11, 25)) { Terminated = Sgt(2026, 12, 10), Refunds = [7m], KtmbRefund = 11m, CompletionLinked = false };
+    await this.Add(sold, sold with { Completed = sold.Completed.AddSeconds(30) }, sold with { CompletionRow = false });
+    var a = (await this.Actuals(Dec))!;
+    (a.UnknownCompletions, a.TakeBacks.Single().Tickets).Should().Be((1, 2), "there are two rows for three tickets");
+  }
+
+  // A typed fare used to replace every ticket's cost. From December it only fills in for one never recorded.
+  [LocalPostgresFact]
+  public async Task From_december_an_override_prices_only_a_ticket_with_no_recorded_fare()
+  {
+    await this.Seed();
+    await this.Add(new T(Wjb, 12m, Sgt(2026, 12, 11)) { Fare = null });
+    await using var db = pg.Context();
+    db.KtmbCosts.Add(new KtmbCostData
+    {
+      Id = Guid.NewGuid(), Direction = Wjb, Cost = 21m, EffectiveAt = Sgt(2026, 11, 1, 0), CreatedAt = Sgt(2026, 11, 1),
+    });
+    await db.SaveChangesAsync();
+
+    var done = (await this.Actuals(Dec))!.Routes.Single(r => r.Key == "wjb").Completed;
+    (done.Tickets, done.FareRm, done.AssumedFares).Should().Be((11, 10 * 16m + 21m, 1));
+    var invoice = await this.December();
+    invoice.Totals.TicketFaresRm.Should().Be(10 * 5m + 10 * 16m + 21m);
+    (await this.SharedLinesAgree()).Invoice.Totals.TicketFaresSgd.Should().Be(invoice.Totals.TicketFaresSgd);
+
+    var nov = (await this.Gather(Nov)).Routes.Single(r => r.Key == "wjb");
+    (nov.KtmbFare, nov.KtmbFareSource).Should().Be((21m, InvoiceFareSource.Override), "November still replaces them all");
+  }
+
+  // Without a rate every ringgit cost would be 0 and the whole fare bill would read as profit.
+  [LocalPostgresFact]
+  public async Task A_december_with_no_top_up_is_shown_but_not_computed_and_a_sent_rate_is_ignored()
+  {
+    await this.Seed();
+    var req = Request(await this.Gather(Dec), "December 2026");
+    var right = Ok(await this.Preview(req));
+    Ok(await this.Preview(req with { Topups = [new PreviewTopupReq("", 1m, 99m)] })).Fx.Should().Be(right.Fx);
+
+    await using (var db = pg.Context())
+      (await db.Database.ExecuteSqlRawAsync("""DELETE FROM "KtmbTopups" WHERE "PostedAt" >= '2026-11-30T16:00:00Z'""")).Should().Be(1);
+    (await this.Preview(req)).Result.Should().BeOfType<StatusCodeResult>().Which.StatusCode.Should().Be(400);
+    await using (var db = pg.Context())
+    {
+      var problem = ((DomainProblemException)(await Inputs(db).Actuals(Dec)).FailureOrDefault()!).Problem;
+      JsonSerializer.Serialize(problem, problem.GetType()).Should().Contain("No KTMB top-up is recorded for 12-2026");
+    }
+    (await this.Gather(Dec)).Topups.Myr.Should().Be(0m, "the page still shows the month so far");
   }
 
   // December's own invoice does not move when a ticket ends in January, and January gives it back.

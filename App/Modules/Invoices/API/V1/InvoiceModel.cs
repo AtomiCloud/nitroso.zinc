@@ -194,8 +194,8 @@ public record PreviewTopupReq(string Date, decimal Rm, decimal Sgd);
 
 public record PreviewFeesReq(decimal Gateway, decimal PaymentMethod);
 
-// From December 2026 these three, the route's Tickets, Revenue and FareRm, and
-// all of Priority are ignored on a request: zinc puts its own records in
+// From December 2026 these three, the route's Tickets, Revenue and FareRm, the
+// Topups and all of Priority are ignored on a request: zinc puts its own records in
 // their place.
 public record PreviewTerminatedReq(int Count, decimal KeptRevenue, decimal HalfFareSgd);
 

@@ -68,8 +68,8 @@ public record InvoiceTerminatedTicket
 
   public required DateTime TerminatedAt { get; init; }
 
-  // when the ticket was completed (its BookingComplete ledger row). Null when no such row can be found: a
-  // ticket an admin completed without collecting never wrote one.
+  // when the ticket was completed (its BookingComplete ledger row). Null when no such row can be found (a
+  // ticket an admin completed without collecting never wrote one) or it cannot be told which one it is.
   public DateTime? CompletedAt { get; init; }
 
   // the booking's request amount
@@ -207,6 +207,9 @@ public record InvoiceTakeBack
 public record InvoiceActuals
 {
   public required DateOnly Month { get; init; }
+
+  // the month's KTMB card top-ups; their ratio is its exchange rate
+  public required InvoiceInputTopups Topups { get; init; }
 
   public required InvoiceActualRoute[] Routes { get; init; }
 
@@ -376,13 +379,15 @@ public static class InvoiceActualsCalculator
     DateOnly month,
     IReadOnlyCollection<InvoiceTerminatedTicket> tickets,
     IReadOnlyDictionary<string, InvoiceActualCompleted> completed,
-    IReadOnlyDictionary<DateOnly, InvoiceMonthRates> rates
+    IReadOnlyDictionary<DateOnly, InvoiceMonthRates> rates,
+    InvoiceInputTopups topups
   )
   {
     var terminated = TerminatedIn(tickets, month).ToArray();
     return new InvoiceActuals
     {
       Month = InvoiceCutOver.First(month),
+      Topups = topups,
       Routes = new[] { InvoiceDirection.JbToWoodlands, InvoiceDirection.WoodlandsToJb }
         .Select(d => Route(d, terminated.Where(t => t.Direction == d).ToArray(), completed))
         .ToArray(),
@@ -511,7 +516,8 @@ public static class InvoiceActualsCalculator
   // counted a minute apart would not belong together.
   public static InvoiceMonthInput Apply(InvoiceMonthInput input, InvoiceActuals actuals)
   {
-    var fx = InvoiceCalculator.FxRate(input.Topups);
+    InvoiceTopup[] topups = [new InvoiceTopup { Date = "", Rm = actuals.Topups.Myr, Sgd = actuals.Topups.Sgd }];
+    var fx = InvoiceCalculator.FxRate(topups);
     var byKey = actuals.Routes.ToDictionary(r => r.Key);
     // every route is there, once: see Mismatch
     var records = input.Routes.Select(rt => byKey[rt.Key]).ToArray();
@@ -520,6 +526,7 @@ public static class InvoiceActualsCalculator
     );
     return input with
     {
+      Topups = topups,
       Routes = input.Routes.Select((rt, i) => rt with
         {
           Tickets = records[i].Completed.Tickets,

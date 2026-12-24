@@ -31,13 +31,19 @@ It is estimated, counted, and marked on the document. Never treated as zero.
 - No KTMB refund: half of the fare.
 - No fare: the month's own fare.
 - No refund row in the ledger: half of the price.
-- No completion row linked to the booking (older rows carry no booking id): the first unlinked row of the same
-  wallet and price in the day after the ticket was bought.
-- Still none (an admin completed it without collecting, which writes no row): counted, but not taken back,
-  because the month it was delivered in is unknown. The document prints how many.
+- No completion row linked to the booking (older rows carry no booking id): an unlinked row of the same
+  wallet and price in the day after the ticket was bought. One row serves one ticket, and a ticket still held
+  keeps its own (`InvoiceCompletionMatch`).
+- Still none (an admin completed it without collecting, which writes no row), or rows in two different months
+  and nothing to say which is right: counted as terminated, but not taken back, because the month it was
+  delivered in is unknown. The document prints how many. If such a ticket ends after December, remaking
+  December's invoice does not count it.
 
 The month's own fare is the owner's override (`KtmbCosts`), else the average recorded one. From December it
 prices only tickets with no recorded fare.
+
+A month with no top-up of its own has no rate, so its invoice is refused with a 400. The gathered figures still
+show. Top-ups sent with a request are ignored.
 
 A take-back reads today's records too. A fare recorded only after the earlier invoice was made is taken back as
 recorded, not as that invoice estimated it.
@@ -62,7 +68,12 @@ in SGD). What is left between the bottom lines, all intended:
   earlier month itself. So once a December ticket ends in January, the P&L's December counts one ticket less
   and the invoice's December does not.
 - Payout fees (what the gateway charges us per transfer or refund): the P&L takes them off, the invoice does not.
-- Infrastructure: the P&L charges a running month by the day. Equal once the month is over.
+- Typed lines: promotional credits and hand-made transfers between the operating account and wallets are on the
+  invoice only.
+- Infrastructure: the P&L charges by the day, so a running month shows a part of it. Equal once the month is
+  over, unless the setting changed inside the month: the invoice takes one amount for the whole month.
+- A fare that was never recorded is priced at the month's average, and that average can move on the P&L once a
+  December ticket ends in January.
 - Cents: the invoice adds up lines already rounded to the cent, the P&L rounds once at the end.
 
 ## Where

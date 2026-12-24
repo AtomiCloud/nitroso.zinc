@@ -38,19 +38,19 @@ public class NativeSmtpClient(
         message.Attachments.Add(new Attachment(new MemoryStream(attachment.Content, writable: false),
           attachment.FileName, attachment.ContentType));
 
-      logger.LogInformation("Sending email via {Mailbox} to {To} with subject '{Subject}'", this.Mailbox, email.To, email.Subject);
+      logger.LogInformation("Sending email '{MessageId}' via {Mailbox} with subject '{Subject}'", email.MessageId, this.Mailbox, email.Subject);
       // SmtpClient.Timeout only bounds the SYNCHRONOUS Send (SendMailAsync ignores it and can hang for ever, or report success
       // when the connection drops after DATA). Send() off-thread raises SmtpException on a timeout and on a drop after the final
       // dot, which SmtpSendFailure.Classify reads as UNCERTAIN (flag, never resend).
       cancellationToken.ThrowIfCancellationRequested();
       await Task.Run(() => client.Send(message), cancellationToken);
-      logger.LogInformation("Email sent successfully via {Mailbox} to {To}", this.Mailbox, email.To);
+      logger.LogInformation("Email '{MessageId}' sent successfully via {Mailbox} with subject '{Subject}'", email.MessageId, this.Mailbox, email.Subject);
 
       return new Unit();
     }
     catch (Exception ex)
     {
-      logger.LogError(ex, "Failed to send email via {Mailbox} to {To} with subject '{Subject}'", this.Mailbox, email.To, email.Subject);
+      logger.LogError(ex, "Failed to send email '{MessageId}' via {Mailbox} with subject '{Subject}'", email.MessageId, this.Mailbox, email.Subject);
       throw;
     }
   }

@@ -24,7 +24,7 @@ public class BookingEmailNotifierAdapter(
 
   public async Task<Result<(string, string)>> Rendering(BookingEmailNotificationRequest request)
   {
-    logger.LogDebug("Rendering email to send {Request}", request);
+    logger.LogDebug("Rendering {NotificationType} email for user {UserId}", request.Type, request.User.Id);
     var o = options.CurrentValue;
     var email = request.Type switch
     {
@@ -134,7 +134,7 @@ public class BookingEmailNotifierAdapter(
 
   public async Task<Result<Unit>> SendNotification(BookingEmailNotificationRequest request)
   {
-    logger.LogDebug("SMTP Sender trigger, sending SMTP email with {Request}", request);
+    logger.LogDebug("SMTP Sender trigger, sending {NotificationType} email for user {UserId}", request.Type, request.User.Id);
     if (string.IsNullOrWhiteSpace(request.User.Record.Email))
     {
       logger.LogWarning("Cannot send {NotificationType} email - user {UserId} has no email address",
@@ -165,8 +165,8 @@ public class BookingEmailNotifierAdapter(
             Body = html, 
             IsHtml = true
           };
-          logger.LogInformation("Sending {NotificationType} email notification to user {UserId} ({Email})",
-            request.Type, request.User.Id, request.User.Record.Email);
+          logger.LogInformation("Sending {NotificationType} email notification to user {UserId}",
+            request.Type, request.User.Id);
           return await smtpClient.SendAsync(smtpMessage);
         }, Errors.MapNone)
         .Then(x => new Unit(), Errors.MapNone);

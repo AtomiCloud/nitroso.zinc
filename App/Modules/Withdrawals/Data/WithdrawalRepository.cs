@@ -160,8 +160,10 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
     try
     {
       logger.LogInformation(
-        "Creating Withdrawal {@Record} from wallet '{walletId}'",
-        record.ToJson(),
+        "Creating Withdrawal '{Id}' ({Method}, {Amount}) from Wallet '{WalletId}'",
+        id,
+        record.Method,
+        record.Amount,
         walletId
       );
       var data = new WithdrawalData
@@ -188,9 +190,11 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
     {
       logger.LogError(
         e,
-        "Failed to create Withdrawal under Wallet '{WalletId}': {@Record} due to conflict with existing record",
-        walletId,
-        record.ToJson()
+        "Failed to create Withdrawal '{Id}' ({Method}, {Amount}) under Wallet '{WalletId}' due to conflict with existing record",
+        id,
+        record.Method,
+        record.Amount,
+        walletId
       );
       return new EntityConflict(
         $"Failed to create Withdrawal under Wallet '{walletId}' due to conflicting with existing record",
@@ -201,9 +205,11 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
     {
       logger.LogError(
         e,
-        "Failed creating withdrawal with wallet '{WalletId}' and record {@Record} ",
-        walletId,
-        record.ToJson()
+        "Failed creating Withdrawal '{Id}' ({Method}, {Amount}) under Wallet '{WalletId}'",
+        id,
+        record.Method,
+        record.Amount,
+        walletId
       );
       throw;
     }
@@ -221,13 +227,17 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
     try
     {
       logger.LogInformation(
-        "Updating Withdrawal '{Id}' under User '{UserId}' with: {@Record}, {@Status}, {@Complete} and {@Payout}",
+        "Updating Withdrawal '{Id}' under User '{UserId}' with Status {@Status} (record: {HasRecord}, completer: '{CompleterId}'), "
+          + "payout {GatewayStatus} transfer '{ConfirmationNumber}', attempt {Attempt}, reconcile attempts {ReconcileAttempts}",
         id,
         userId ?? "null",
-        record?.ToJson() ?? "null",
         status?.ToJson() ?? "null",
-        complete?.ToJson() ?? "null",
-        payout?.ToJson() ?? "null"
+        record is not null,
+        complete?.CompleterId,
+        payout?.GatewayStatus,
+        payout?.ConfirmationNumber,
+        payout?.Attempt,
+        payout?.ReconcileAttempts
       );
       var v1 = await db
         .Withdrawals.Include(x => x.Wallet)
@@ -256,12 +266,10 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
     {
       logger.LogError(
         e,
-        "Failed to updating Withdrawal '{Id}' from User {UserId} '{@Record}, {@Status} and {@Complete}'",
+        "Failed updating Withdrawal '{Id}' from User '{UserId}' with Status {@Status}",
         id,
         userId,
-        record?.ToJson() ?? "null",
-        status?.ToJson() ?? "null",
-        complete?.ToJson() ?? "null"
+        status?.ToJson() ?? "null"
       );
       return e;
     }

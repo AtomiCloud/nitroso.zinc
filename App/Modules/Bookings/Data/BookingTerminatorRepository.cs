@@ -27,7 +27,7 @@ public class BookingTerminatorRepository(
     }
     catch (Exception e)
     {
-      logger.LogError(e, "Error terminating booking {@Termination}", termination.ToJson());
+      logger.LogError(e, "Error terminating Booking '{Id}'", termination.Id);
       throw;
     }
   }

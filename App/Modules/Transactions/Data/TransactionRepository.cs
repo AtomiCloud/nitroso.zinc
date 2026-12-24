@@ -17,7 +17,8 @@ public class TransactionRepository(MainDbContext db, ILogger<TransactionReposito
     try
     {
       var tz = TimeZoneInfo.FindSystemTimeZoneById("Asia/Singapore");
-      logger.LogInformation("Searching for Transaction with '{@Search}'", search.ToJson());
+      logger.LogInformation("Searching for Transaction '{Id}' of User '{UserId}' in Wallet '{WalletId}', Limit {Limit}, Skip {Skip}",
+        search.Id, search.userId, search.WalletId, search.Limit, search.Skip);
 
       var query = db.Transactions.AsNoTracking();
       if (!string.IsNullOrWhiteSpace(search.Search))
@@ -53,7 +54,7 @@ public class TransactionRepository(MainDbContext db, ILogger<TransactionReposito
     }
     catch (Exception e)
     {
-      logger.LogError(e, "Failed search for Wallet with {@Search}", search.ToJson());
+      logger.LogError(e, "Failed search for Transaction '{Id}' of User '{UserId}' in Wallet '{WalletId}'", search.Id, search.userId, search.WalletId);
       throw;
     }
   }
@@ -160,9 +161,13 @@ public class TransactionRepository(MainDbContext db, ILogger<TransactionReposito
     try
     {
       logger.LogInformation(
-        "Creating Transaction: {@Record} in Wallet '{WalletId}",
-        record.ToJson(),
-        walletId
+        "Creating Transaction '{Id}' ({Type}, {Amount}) in Wallet '{WalletId}' for Booking '{BookingId}', Withdrawal '{WithdrawalId}'",
+        record.Id,
+        record.Type,
+        record.Amount,
+        walletId,
+        record.BookingId,
+        record.WithdrawalId
       );
       if (record.ReversesTransactionId == null && record.WithdrawalId != null && record.Type != TransactionType.WithdrawRequest)
       {
@@ -196,9 +201,11 @@ public class TransactionRepository(MainDbContext db, ILogger<TransactionReposito
     {
       logger.LogError(
         e,
-        "Failed creating transaction with wallet '{WalletId}' and record {@Record} ",
-        walletId,
-        record.ToJson()
+        "Failed creating Transaction '{Id}' ({Type}, {Amount}) in Wallet '{WalletId}'",
+        record.Id,
+        record.Type,
+        record.Amount,
+        walletId
       );
       throw;
     }

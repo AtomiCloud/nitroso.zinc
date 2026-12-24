@@ -337,7 +337,8 @@ public class BookingKtmbCheckService(
       return await Store();
     return await transaction.Start(() =>
       Store()
-        .ThenAwait(c => audit.Pass(c, new AdminAuditEntry
+        // another answer can win the write: only audit what is stored
+        .ThenAwait(c => c?.Status != KtmbCheckStatus.Found ? Task.FromResult((Result<BookingKtmbCheck?>)c) : audit.Pass(c, new AdminAuditEntry
         {
           Type = AdminAuditTypes.BookingTicketAfterRefund, Outcome = "found", WalletId = booking.Wallet.Id,
           UserId = booking.Principal.UserId, SubjectId = booking.Principal.Id, SubjectKind = "Booking",

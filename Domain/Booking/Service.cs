@@ -994,7 +994,9 @@ public class BookingService(
       && now - Utc(at) <= KtmbAnswerFresh
       && (
         (b.Principal.Status.PaymentStartedAt ?? b.Principal.Status.LastBuyingAt) is not { } paid
-        || Utc(at) - Utc(paid) >= KtmbListLag
+        // counted from the request: KTMB was read some time after it, while a late
+        // answer (CheckedAt) can come from a scan before the payment
+        || Utc(last.RequestedAt) - Utc(paid) >= KtmbListLag
       )
     )
       return new Unit();

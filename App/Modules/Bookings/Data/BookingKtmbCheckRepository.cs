@@ -167,7 +167,7 @@ public class BookingKtmbCheckRepository(
               || c.Status == (byte)KtmbCheckStatus.Found
               || (
                 c.Status == (byte)KtmbCheckStatus.NotFound
-                && ((b.PaymentStartedAt ?? b.LastBuyingAt) == null || c.CheckedAt >= (b.PaymentStartedAt ?? b.LastBuyingAt) + lag)
+                && ((b.PaymentStartedAt ?? b.LastBuyingAt) == null || c.RequestedAt >= (b.PaymentStartedAt ?? b.LastBuyingAt) + lag)
               )
             )
           )

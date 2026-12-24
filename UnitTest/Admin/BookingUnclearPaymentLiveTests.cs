@@ -260,6 +260,7 @@ public partial class BookingAuditLiveTests
     var (_, _, booking) = await UnderReview();
     await using (var db = pg.Context())
       await db.Bookings.Where(b => b.Id == booking).ExecuteUpdateAsync(s => s.SetProperty(b => b.PaymentStartedAt, (DateTime?)null));
+    await BoughtAgo(booking, TimeSpan.FromHours(6));
     async Task<bool> Asked()
     {
       await using var db = pg.Context();
@@ -310,6 +311,29 @@ public partial class BookingAuditLiveTests
       await db.BookingKtmbChecks.Where(c => c.BookingId == booking).ExecuteUpdateAsync(s => s.SetProperty(c => c.RequestedAt, c => c.RequestedAt.AddMinutes(-61)));
     }
     (await Asked()).Should().BeTrue();
+  }
+
+  [LocalPostgresFact]
+  public async Task A_no_that_was_asked_for_too_early_but_arrived_late_does_not_count()
+  {
+    var (_, user, booking) = await UnderReview();
+    await PaidAgo(booking, TimeSpan.FromMinutes(12));
+    // asked 3 minutes after the payment, answered just now
+    await using (var db = pg.Context())
+    {
+      var c = (await Checks(db).Create(booking, null, DateTime.UtcNow.AddMinutes(-9))).SuccessOrDefault();
+      await Ok(Checks(db).Record(c.Id, new BookingKtmbCheckResult { Status = KtmbCheckStatus.NotFound }, DateTime.UtcNow));
+    }
+    await using (var db = pg.Context())
+      (await Svc(db, null).Cancel(user, booking)).FailureOrDefault().Should().BeOfType<KtmbCheckRequiredException>();
+
+    await using (var db = pg.Context()) await Ok(Svc(db, null).CancelOverride(booking, Reason));
+    await using var after = pg.Context();
+    await after.BookingKtmbChecks.Where(c => c.BookingId == booking)
+      .ExecuteUpdateAsync(s => s.SetProperty(c => c.RequestedAt, c => c.RequestedAt.AddMinutes(-61)));
+    await after.Bookings.Where(b => b.Id == booking)
+      .ExecuteUpdateAsync(s => s.SetProperty(b => b.PaymentStartedAt, b => b.PaymentStartedAt!.Value.AddMinutes(-61)));
+    (await CheckSvc(after, new NoQueue()).RecheckRefunds(null)).SuccessOrDefault().Should().Contain(booking);
   }
 
   [LocalPostgresFact]

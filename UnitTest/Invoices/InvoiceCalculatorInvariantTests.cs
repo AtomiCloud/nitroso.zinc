@@ -197,8 +197,8 @@ public class InvoiceCalculatorInvariantTests
   {
     var c = InvoiceCalculator.Compute(InvoiceFixture.Input("2026-06"));
     using var _ = new AssertionScope();
-    c.Adjustments.WastedFee.Should().Be(58.42m, "the issued document");
-    c.Adjustments.WastedFeeComputed.Should().Be(58.41m, "the formula");
+    c.Adjustments.WastedFee.Should().Be(43m, "the issued document");
+    c.Adjustments.WastedFeeComputed.Should().Be(42.4m, "the formula");
     c.Adjustments.WastedFee.Should().NotBe(c.Adjustments.WastedFeeComputed,
       "the variance must stay reportable, not be absorbed");
   }
@@ -263,7 +263,7 @@ public class InvoiceCalculatorInvariantTests
     using var _ = new AssertionScope();
     c.Result.Shares.Should().BeEmpty();
     // the pool is still computed — it just has nobody to go to
-    c.Result.MarketingSharePool.Should().Be(18735.76m);
+    c.Result.MarketingSharePool.Should().Be(16033.99m);
   }
 
   [Fact]

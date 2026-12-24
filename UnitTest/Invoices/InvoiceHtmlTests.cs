@@ -44,12 +44,12 @@ public class InvoiceHtmlTests
   }
 
   [Theory]
-  [InlineData("2026-06", "CLEON", "cleon")]
-  [InlineData("2026-06", "ZOEY", "zoey")]
-  [InlineData("2026-07", "CLEON", "cleon")]
-  [InlineData("2026-07", "ZOEY", "zoey")]
-  [InlineData("2026-08", "CLEON", "cleon")]
-  [InlineData("2026-08", "ZOEY", "zoey")]
+  [InlineData("2026-06", "ALEX", "alex")]
+  [InlineData("2026-06", "BEA", "bea")]
+  [InlineData("2026-07", "ALEX", "alex")]
+  [InlineData("2026-07", "BEA", "bea")]
+  [InlineData("2026-08", "ALEX", "alex")]
+  [InlineData("2026-08", "BEA", "bea")]
   public void The_document_reproduces_what_the_typescript_renderer_produced(
     string month,
     string partner,
@@ -86,16 +86,16 @@ public class InvoiceHtmlTests
   // between the partner's share and what actually gets transferred. If the
   // section vanished, the document would bill the full share.
   [Theory]
-  [InlineData("2026-07", "7,767.36")]
-  [InlineData("2026-08", "9,159.38")]
+  [InlineData("2026-07", "9,523.24")]
+  [InlineData("2026-08", "7,836.99")]
   public void The_payable_a_partner_reads_is_the_amount_after_the_advance(
     string month,
     string payable
   )
   {
     var computed = InvoiceCalculator.Compute(InvoiceFixture.Input(month));
-    var cleon = computed.Result.Shares.Single(s => s.Name == "CLEON");
-    var html = InvoiceHtml.Render(computed, cleon);
+    var alex = computed.Result.Shares.Single(s => s.Name == "ALEX");
+    var html = InvoiceHtml.Render(computed, alex);
 
     using var _ = new AssertionScope();
     html.Should().Contain("Already collected outside BunnyBooker");
@@ -108,15 +108,15 @@ public class InvoiceHtmlTests
   // can be generated in later years. The year is derived from the period
   // instead; these pin that it still reads 2026 for the issued months.
   [Theory]
-  [InlineData("2026-06", "BB-2026-0601-C")]
-  [InlineData("2026-07", "BB-2026-0701-C")]
-  [InlineData("2026-08", "BB-2026-0801-C")]
+  [InlineData("2026-06", "BB-2026-9601-A")]
+  [InlineData("2026-07", "BB-2026-9701-A")]
+  [InlineData("2026-08", "BB-2026-9801-A")]
   public void The_reference_carries_the_year_the_period_belongs_to(string month, string reference)
   {
     var computed = InvoiceCalculator.Compute(InvoiceFixture.Input(month));
-    var cleon = computed.Result.Shares.Single(s => s.Name == "CLEON");
+    var alex = computed.Result.Shares.Single(s => s.Name == "ALEX");
 
-    InvoiceHtml.Render(computed, cleon).Should().Contain(reference);
+    InvoiceHtml.Render(computed, alex).Should().Contain(reference);
   }
 
   [Fact]
@@ -223,17 +223,17 @@ public class InvoiceHtmlTests
     var all = InvoiceHtml.RenderAll(computed);
 
     using var _ = new AssertionScope();
-    all.Keys.Should().BeEquivalentTo(["C", "Z"]);
-    all["C"].Should().Contain("CLEON").And.NotContain("Billed to</div>\n    <div class=\"who\">ZOEY");
-    all["C"].Should().NotBe(all["Z"]);
+    all.Keys.Should().BeEquivalentTo(["A", "B"]);
+    all["A"].Should().Contain("ALEX").And.NotContain("Billed to</div>\n    <div class=\"who\">BEA");
+    all["A"].Should().NotBe(all["B"]);
   }
 
   [Fact]
   public void The_filename_identifies_the_month_and_the_partner()
   {
     var computed = InvoiceCalculator.Compute(InvoiceFixture.Input("2026-08"));
-    var cleon = computed.Result.Shares.Single(s => s.Name == "CLEON");
+    var alex = computed.Result.Shares.Single(s => s.Name == "ALEX");
 
-    InvoiceHtml.FileName(computed, cleon).Should().Be("BB-2026-0801-C-cleon.html");
+    InvoiceHtml.FileName(computed, alex).Should().Be("BB-2026-9801-A-alex.html");
   }
 }

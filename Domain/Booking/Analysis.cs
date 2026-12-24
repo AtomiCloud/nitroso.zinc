@@ -803,9 +803,9 @@ public record PnlTerminalWithdrawals
 // Completed.Count. KtmbCost sums ACTUAL captured costs and contributes 0 for
 // bookings that have none, so a month that was never backfilled reports a
 // near-zero ticket cost and a wildly inflated margin — it does not report an
-// error. Aug 2026 was charged SGD 4.81 of KTMB cost against 5,265 completed
-// tickets (~0.1 cents each, versus a real fare of ~SGD 1.60–5.60) and showed
-// a +95.5% margin as a result. Surface the coverage shortfall in any UI or
+// error. A month with almost no stored breakdowns is charged a few dollars of KTMB cost
+// against thousands of completed tickets (a tiny fraction of a real fare) and
+// shows an absurd margin as a result. Surface the coverage shortfall in any UI or
 // report built on this row.
 public record PnlTerminalRow
 {

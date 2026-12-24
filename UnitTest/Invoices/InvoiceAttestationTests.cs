@@ -23,28 +23,28 @@ public class InvoiceAttestationTests
   private static InvoiceAttestation June =>
     new()
     {
-      Tickets = 2713,
-      Revenue = 26933m,
-      NetProfit = 16542.34m,
-      Amounts = new Dictionary<string, decimal> { ["C"] = 4135.58m, ["Z"] = 4135.59m },
+      Tickets = 1940,
+      Revenue = 19300m,
+      NetProfit = 11753.06m,
+      Amounts = new Dictionary<string, decimal> { ["A"] = 2938.26m, ["B"] = 2938.27m },
     };
 
   private static InvoiceAttestation July =>
     new()
     {
-      Tickets = 4777,
-      Revenue = 47765m,
-      NetProfit = 32023.46m,
-      Amounts = new Dictionary<string, decimal> { ["C"] = 7767.36m, ["Z"] = 7767.37m },
+      Tickets = 5800,
+      Revenue = 58000m,
+      NetProfit = 39232.98m,
+      Amounts = new Dictionary<string, decimal> { ["A"] = 9523.24m, ["B"] = 9523.25m },
     };
 
   private static InvoiceAttestation August =>
     new()
     {
-      Tickets = 5265,
-      Revenue = 53219m,
-      NetProfit = 37471.51m,
-      Amounts = new Dictionary<string, decimal> { ["C"] = 9159.38m, ["Z"] = 9159.38m },
+      Tickets = 4600,
+      Revenue = 46000m,
+      NetProfit = 32067.98m,
+      Amounts = new Dictionary<string, decimal> { ["A"] = 7836.99m, ["B"] = 7837m },
     };
 
   private static InvoiceComputed Computed(string month) =>
@@ -72,27 +72,27 @@ public class InvoiceAttestationTests
   [Fact]
   public void A_single_cent_of_disagreement_is_reported()
   {
-    var wrong = July with { NetProfit = 32023.47m };
+    var wrong = July with { NetProfit = 39232.99m };
 
     var m = InvoiceAttestationCheck.Compare(wrong, Computed("2026-07"));
 
     using var _ = new AssertionScope();
     m.Should().HaveCount(1);
     m[0].Field.Should().Be("netProfit");
-    m[0].Attested.Should().Be(32023.47m);
-    m[0].Computed.Should().Be(32023.46m);
+    m[0].Attested.Should().Be(39232.99m);
+    m[0].Computed.Should().Be(39232.98m);
   }
 
   [Fact]
   public void A_mistyped_ticket_count_is_reported()
   {
-    // 5,625 for 5,265 — a transposition, and the shape of error that a
+    // 4,600 for 6,400 — a transposition, and the shape of error that a
     // human copying figures actually makes.
-    var wrong = August with { Tickets = 5625 };
+    var wrong = August with { Tickets = 6400 };
 
     var m = InvoiceAttestationCheck.Compare(wrong, Computed("2026-08"));
 
-    m.Should().ContainSingle(x => x.Field == "tickets" && x.Attested == 5625m);
+    m.Should().ContainSingle(x => x.Field == "tickets" && x.Attested == 6400m);
   }
 
   // The one that matters most: what a partner was paid.
@@ -101,16 +101,16 @@ public class InvoiceAttestationTests
   {
     var wrong = July with
     {
-      Amounts = new Dictionary<string, decimal> { ["C"] = 7767.36m, ["Z"] = 7676.37m },
+      Amounts = new Dictionary<string, decimal> { ["A"] = 9523.24m, ["B"] = 9613.25m },
     };
 
     var m = InvoiceAttestationCheck.Compare(wrong, Computed("2026-07"));
 
     using var _ = new AssertionScope();
     m.Should().HaveCount(1);
-    m[0].Field.Should().Be("shares.Z.amount");
-    m[0].Attested.Should().Be(7676.37m);
-    m[0].Computed.Should().Be(7767.37m);
+    m[0].Field.Should().Be("shares.B.amount");
+    m[0].Attested.Should().Be(9613.25m);
+    m[0].Computed.Should().Be(9523.25m);
   }
 
   // A partner who was paid but is missing from the attestation. This is the
@@ -121,16 +121,16 @@ public class InvoiceAttestationTests
   {
     var wrong = August with
     {
-      Amounts = new Dictionary<string, decimal> { ["C"] = 9159.38m },
+      Amounts = new Dictionary<string, decimal> { ["A"] = 7836.99m },
     };
 
     var m = InvoiceAttestationCheck.Compare(wrong, Computed("2026-08"));
 
     using var _ = new AssertionScope();
     m.Should().HaveCount(1);
-    m[0].Field.Should().Be("shares.Z.amount");
+    m[0].Field.Should().Be("shares.B.amount");
     m[0].Attested.Should().Be(0m);
-    m[0].Computed.Should().Be(9159.38m);
+    m[0].Computed.Should().Be(7837m);
   }
 
   // The mirror: a partner the operator says was paid, whom the inputs do not
@@ -142,8 +142,8 @@ public class InvoiceAttestationTests
     {
       Amounts = new Dictionary<string, decimal>
       {
-        ["C"] = 4135.58m,
-        ["Z"] = 4135.59m,
+        ["A"] = 2938.26m,
+        ["B"] = 2938.27m,
         ["X"] = 100m,
       },
     };
@@ -165,8 +165,8 @@ public class InvoiceAttestationTests
     {
       Amounts = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase)
       {
-        ["c"] = 7767.36m,
-        ["z"] = 7767.37m,
+        ["a"] = 9523.24m,
+        ["b"] = 9523.25m,
       },
     };
 
@@ -180,16 +180,16 @@ public class InvoiceAttestationTests
   {
     var wrong = August with
     {
-      Tickets = 5264,
-      Revenue = 53218m,
-      NetProfit = 37471.50m,
-      Amounts = new Dictionary<string, decimal> { ["C"] = 9159.37m, ["Z"] = 9159.38m },
+      Tickets = 4610,
+      Revenue = 46100m,
+      NetProfit = 32068.48m,
+      Amounts = new Dictionary<string, decimal> { ["A"] = 7836.98m, ["B"] = 7837m },
     };
 
     var m = InvoiceAttestationCheck.Compare(wrong, Computed("2026-08"));
 
     m.Select(x => x.Field)
       .Should()
-      .BeEquivalentTo(["tickets", "revenue", "netProfit", "shares.C.amount"]);
+      .BeEquivalentTo(["tickets", "revenue", "netProfit", "shares.A.amount"]);
   }
 }

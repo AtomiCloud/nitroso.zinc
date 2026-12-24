@@ -48,7 +48,7 @@ public class InvoiceDriftCheckTests
     {
       Shares = frozen.Shares.ToDictionary(
         kv => kv.Key,
-        kv => kv.Key == "C" ? kv.Value with { Amount = kv.Value.Amount + 0.01m } : kv.Value,
+        kv => kv.Key == "A" ? kv.Value with { Amount = kv.Value.Amount + 0.01m } : kv.Value,
         StringComparer.OrdinalIgnoreCase
       ),
     };
@@ -57,7 +57,7 @@ public class InvoiceDriftCheckTests
 
     drift.HasDrift.Should().BeTrue();
     var field = drift.Fields.Should().ContainSingle().Subject;
-    field.Path.Should().Be("shares.C.amount");
+    field.Path.Should().Be("shares.A.amount");
     field.Delta.Should().Be(-0.01m);
   }
 
@@ -67,7 +67,7 @@ public class InvoiceDriftCheckTests
     // Sign convention, pinned because a flipped sign turns "we underpaid" into
     // "we overpaid" on a screen someone acts on.
     var inputs = InvoiceFixture.Input("2026-07");
-    var frozen = FiguresFor("2026-07") with { NetProfit = 30_000m };
+    var frozen = FiguresFor("2026-07") with { NetProfit = 20_000m };
 
     var field = InvoiceDriftCheck
       .Compare(Guid.NewGuid(), 1, frozen, inputs)
@@ -75,8 +75,8 @@ public class InvoiceDriftCheckTests
       .ContainSingle(f => f.Path == "result.netProfit")
       .Subject;
 
-    field.Frozen.Should().Be(30_000m);
-    field.Current.Should().Be(32_023.46m);
+    field.Frozen.Should().Be(20_000m);
+    field.Current.Should().Be(39232.98m);
     field.Delta.Should().Be(field.Current - field.Frozen);
   }
 
@@ -155,7 +155,7 @@ public class InvoiceDriftCheckTests
     }
 
     // and the headline figures the operator reads off the list page
-    figures.NetProfit.Should().Be(37_471.51m);
-    figures.Tickets.Should().Be(5_265);
+    figures.NetProfit.Should().Be(32067.98m);
+    figures.Tickets.Should().Be(4600);
   }
 }

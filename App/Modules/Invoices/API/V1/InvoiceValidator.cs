@@ -47,7 +47,7 @@ public class SetInvoicePartnerReqValidator : AbstractValidator<SetInvoicePartner
   public SetInvoicePartnerReqValidator()
   {
     // the suffix is the partner's identity across rows AND the letter on the
-    // invoice reference (BB-2026-0801-C), so it has to be short and present
+    // invoice reference (BB-2026-9601-A), so it has to be short and present
     this.RuleFor(x => x.Suffix).NotEmpty().MaximumLength(8);
     this.RuleFor(x => x.Name).NotEmpty().MaximumLength(128);
 

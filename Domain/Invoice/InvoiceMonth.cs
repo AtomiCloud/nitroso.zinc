@@ -215,13 +215,13 @@ public record InvoiceMonthInput
   public InvoiceRecoveryInput? PartnerRecovery { get; init; }
 
   // Pin the blended fee % to the value an already-issued invoice printed.
-  // June needs this: the true rate is 5.3346485%, which rounds to 5.3346,
-  // but the issued PDF printed AND APPLIED 5.3347.
+  // A month can need this: the true rate rounds to one value,
+  // but the issued PDF printed AND APPLIED another.
   public decimal? FeeRateOverride { get; init; }
 
   // Honour a figure from an issued document that the formula cannot
-  // reproduce. June's printed wasted fee is 58.42 where the formula gives
-  // 58.4150 — no rate derivable from the printed inputs yields it.
+  // reproduce. an issued month's printed wasted fee can differ from what the formula gives
+  // — no rate derivable from the printed inputs yields it.
   public decimal? WastedFeeOverride { get; init; }
 
   // The recorded facts behind the terminated lines, attached by the server

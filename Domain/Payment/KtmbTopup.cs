@@ -152,8 +152,8 @@ public static class KtmbTopupSweepPlanner
   //               has changed before, so this matches loosely on purpose.
   //
   // Verified against production: applying exactly these to the live issuing
-  // API for June 2026 yields RM 28,100.00 / SGD 8,985.64 — the figures on
-  // issued invoice BB-2026-0601, to the cent.
+  // API for an issued month yields exactly the top-up figures on
+  // that month's invoice, to the cent.
   public const string TopupCurrency = "MYR";
   public const string ApprovedStatus = "APPROVED";
   public const string ClearingType = "CLEARING";

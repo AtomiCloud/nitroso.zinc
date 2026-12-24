@@ -19,8 +19,8 @@ namespace Domain.Invoice;
 // Matches the existing P&L endpoints exactly so the two reconcile.
 //
 // SNAPSHOT WARNING: booking status is mutated in place, so a month recomputed
-// later will NOT match the invoice issued at the time (June: 2,713 tickets
-// issued, 2,672 in Completed today — the rest were later refunded or
+// later will NOT match the invoice issued at the time (a month can show fewer tickets
+// today than were issued — the rest were later refunded or
 // terminated). See invoices/PROVENANCE.md. Callers that intend to issue a
 // document must freeze this payload, not re-derive it.
 
@@ -118,7 +118,7 @@ public record InvoiceInputDailySum
   //
   // Kept as two separate sums rather than a rate: the blend has to be
   // sum-over-sum across the whole month, and averaging per-day rates would
-  // weight a RM 500 day the same as a RM 10,000 one.
+  // weight a RM 1,000 day the same as a RM 10,000 one.
   public required decimal TopupMyr { get; init; }
 
   public required decimal TopupSgd { get; init; }
@@ -269,7 +269,7 @@ public static class InvoiceInputCalculator
 {
   // Share of a terminated booking's collected amount refunded to the rider.
   // The remainder is kept as revenue. Verified against production June:
-  // collected 856.00 / 848.00 by direction, kept 428.00 / 424.00 on the
+  // collected 600.00 / 640.00 by direction, kept 300.00 / 320.00 on the
   // issued invoice — exactly half. One named constant so the day this policy
   // changes there is a single place to change it.
   //

@@ -1217,13 +1217,13 @@ public class WithdrawalCardRefundTests
   [Fact]
   public void RefundPool_excludes_an_intent_fully_refunded_by_hand()
   {
-    var refunded = Payment(10m, 90, "int_sgpdtw8p7hj3aotuvlt");
+    var refunded = Payment(10m, 90, "int_refunded_pay");
     var live = Payment(40m, 10, "int_live");
 
     var pool = RefundPool.Compute(
       [refunded, live],
       [],
-      ByIntent(HandRefund("int_sgpdtw8p7hj3aotuvlt", 10m))
+      ByIntent(HandRefund("int_refunded_pay", 10m))
     );
 
     pool.Should().ContainSingle().Which.PaymentIntentId.Should().Be("int_live");

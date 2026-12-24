@@ -26,7 +26,7 @@ public class CardRefundDeclinedEmailTests
       {
         ["baseUrl"] = "https://bunnybooker.example", ["whatsappUrl"] = "https://wa.example", ["telegramUrl"] = "https://t.example",
         ["supportEmail"] = "help@example.invalid", ["userName"] = "jane", ["userEmail"] = "jane@example.invalid",
-        ["withdrawalId"] = "019e0ece-1e86-4e51-8910-21083da4b09a", ["amount"] = "4.00", ["returnedAmount"] = "4.00",
+        ["withdrawalId"] = "00000000-0000-0000-0000-000000000001", ["amount"] = "4.00", ["returnedAmount"] = "4.00",
         ["cardLabel"] = "Visa •••• 4242",
       })).SuccessOrDefault()!;
     var text = System.Text.RegularExpressions.Regex.Replace(
@@ -36,7 +36,7 @@ public class CardRefundDeclinedEmailTests
       .And.Contain("SGD 4.00 is back in your BunnyBooker wallet")
       .And.Contain("Visa •••• 4242")
       .And.Contain("choose PayNow")
-      .And.Contain("019e0ece-1e86-4e51-8910-21083da4b09a");
+      .And.Contain("00000000-0000-0000-0000-000000000001");
     html.Should().Contain("https://bunnybooker.example/withdrawals\"");
     html.Should().NotContain("{{");
   }

@@ -943,7 +943,7 @@ public class WithdrawalRemadeEmailRenderTests
       {
         ["baseUrl"] = "https://bunnybooker.example", ["whatsappUrl"] = "https://wa.example", ["telegramUrl"] = "https://t.example",
         ["supportEmail"] = "help@example.invalid", ["userName"] = "jane", ["userEmail"] = "jane@example.invalid",
-        ["withdrawalId"] = "019e0ece-1e86-4e51-8910-21083da4b09a", ["amount"] = model.Amount,
+        ["withdrawalId"] = "00000000-0000-0000-0000-000000000001", ["amount"] = model.Amount,
         ["hasCardLegs"] = model.HasCardLegs,
         ["cardLegs"] = model.CardLegs.Select(c => new { label = c.Label, net = c.Net, gross = c.Gross, fee = c.Fee, hasFee = c.HasFee }).ToArray(),
         ["hasFee"] = model.HasFee, ["fee"] = model.Fee, ["hasRemainder"] = model.HasRemainder, ["remainder"] = model.Remainder,
@@ -971,7 +971,7 @@ public class WithdrawalRemadeEmailRenderTests
       .And.Contain("Withdrawal fee in total: SGD 1.50")
       .And.Contain("Card refunds can take up to 10 days.")
       .And.Contain("SGD 40.00 is back in your wallet: add your PayNow name and mobile number to withdraw it.")
-      .And.Contain("Cancelled withdrawal ID: 019e0ece-1e86-4e51-8910-21083da4b09a")
+      .And.Contain("Cancelled withdrawal ID: 00000000-0000-0000-0000-000000000001")
       .And.Contain($"New withdrawal ID: {NewId}").And.Contain("We've upgraded your withdrawal, jane");
     html.Should().Contain("<title>Your withdrawal was upgraded</title>").And.Contain("https://bunnybooker.example/withdrawals\"");
     html.Should().NotContain("{{");
@@ -984,7 +984,7 @@ public class WithdrawalRemadeEmailRenderTests
     walletOnly.Should().Contain("We cancelled your withdrawal, jane")
       .And.Contain("We cancelled your withdrawal of SGD 25.00 and put the money back in your wallet. To get it out by PayNow, add your PayNow details and request a withdrawal again.")
       .And.Contain("Add your PayNow name and mobile number, then request a withdrawal again.")
-      .And.Contain("Cancelled withdrawal ID: 019e0ece-1e86-4e51-8910-21083da4b09a")
+      .And.Contain("Cancelled withdrawal ID: 00000000-0000-0000-0000-000000000001")
       .And.NotContain("upgraded").And.NotContain("New withdrawal ID")
       .And.NotContain("goes back to").And.NotContain("Card refunds can take").And.NotContain("do not need to do anything");
     walletHtml.Should().Contain("<title>Your withdrawal was cancelled and the money is back in your wallet</title>")

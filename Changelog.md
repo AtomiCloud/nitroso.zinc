@@ -1,3 +1,10 @@
+## [1.117.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.117.0...v1.117.1) (2026-12-24)
+
+
+### 🐛 Bug Fixes 🐛
+
+* **config:** use the support address as the OpenAPI contact email ([#170](https://github.com/AtomiCloud/nitroso.zinc/issues/170)) ([627103b](https://github.com/AtomiCloud/nitroso.zinc/commit/627103bd602f9b78db89e62daf7afe71d7770044))
+
 ## [1.117.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.116.0...v1.117.0) (2026-12-24)
 
 

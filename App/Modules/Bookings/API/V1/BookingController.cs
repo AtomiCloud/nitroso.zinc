@@ -256,12 +256,14 @@ public class BookingController(
 
   // one booking's boost-ledger row, for the admin's booking page. Not part of
   // the booking itself: customers read that and must not see who gave a boost.
-  // Fee is null for a plain admin, as in analysis/boosts
+  // Fee is null for a plain admin and boosts from before the history floor are
+  // not found, both as in analysis/boosts
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpGet("{id:guid}/boost")]
   public async Task<ActionResult<BookingBoostRes>> Boost(Guid id)
   {
     var owner = this.HasRoleIgnoreCase(AuthRoles.Owner);
-    var x = await analysisRepo.Boost(id).Then(b => b?.ToRes(owner), Errors.MapNone);
+    var (after, _) = RangeClamp.Clamp(null, null, owner);
+    var x = await analysisRepo.Boost(id, after).Then(b => b?.ToRes(owner), Errors.MapNone);
     return this.ReturnNullableResult(
       x,
       new EntityNotFound("Booking is not boosted", typeof(BookingBoost), id.ToString())

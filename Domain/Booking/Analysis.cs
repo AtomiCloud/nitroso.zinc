@@ -963,6 +963,7 @@ public interface IBookingAnalysisRepository
 
   Task<Result<BookingBoostPage>> Boosts(BookingBoostQuery query);
 
-  // the one booking's ledger row; null when it does not exist or is not boosted
-  Task<Result<BookingBoost?>> Boost(Guid bookingId);
+  // the one booking's ledger row; null when it does not exist, is not boosted,
+  // or was boosted before `after` (SGT date; null = no floor)
+  Task<Result<BookingBoost?>> Boost(Guid bookingId, DateOnly? after);
 }

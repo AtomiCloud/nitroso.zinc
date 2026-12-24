@@ -20,6 +20,7 @@ namespace UnitTest.Payments;
 
 // Real Kestrel, MVC routing, authorization and rate limiter. Only the identity source and
 // money/provider dependencies are fakes; calling an action directly cannot test these gates.
+[Collection("deposit diagnosis slots")]
 public class PaymentFailureMiddlewareTests
 {
   private sealed class HeaderAuth(IOptionsMonitor<AuthenticationSchemeOptions> options,

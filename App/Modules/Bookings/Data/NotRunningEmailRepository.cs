@@ -26,7 +26,7 @@ public class NotRunningEmailData
 
   public int Attempts { get; set; }
 
-  // sent / uncertain / not_wanted (no address, or booking emails turned off) / no_booking; null = still owed, or given up (Attempts, RefundedAt)
+  // sent / uncertain / not_wanted (no address, or booking emails turned off) / no_booking / gave_up; null = still owed
   [MaxLength(16)]
   public string? Outcome { get; set; }
 }
@@ -81,6 +81,20 @@ public class NotRunningEmailRepository(MainDbContext db, ILogger<NotRunningEmail
       await db.NotRunningEmails.Where(x => x.BookingId == bookingId)
         .ExecuteUpdateAsync(s => s.SetProperty(x => x.Outcome, outcome));
       return new Unit();
+    });
+
+  public Task<Result<Guid[]>> GiveUp(DateTime now) =>
+    this.Do(async () =>
+    {
+      var since = now - MaxDelay;
+      // refused too often, or too old; a claim that old belongs to a run that died
+      var over = db.NotRunningEmails.Where(x => x.Outcome == null
+        && (x.RefundedAt <= since || (x.ClaimedAt == null && x.Attempts >= MaxAttempts)));
+      var closed = new List<Guid>();
+      foreach (var id in await over.Select(x => x.BookingId).ToArrayAsync())
+        if (await over.Where(x => x.BookingId == id).ExecuteUpdateAsync(s => s.SetProperty(x => x.Outcome, "gave_up")) == 1)
+          closed.Add(id);
+      return closed.ToArray();
     });
 
   private async Task<Result<T>> Do<T>(Func<Task<T>> f)

@@ -56,8 +56,7 @@ public class NotRunningRefundWorker(
     else
       logger.LogDebug("Train-not-running refund skipped: App:NotRunning is off");
     // also with refunds switched off: whoever was refunded before is still told
-    if (o.Email)
-      await this.SendOwed(o.MaxPerRun, ct);
+    await this.SendOwed(o.MaxPerRun, ct);
     return refunded;
   }
 
@@ -132,8 +131,14 @@ public class NotRunningEmailSender(
     foreach (var mail in owed.IsSuccess() ? owed.Get() : [])
     {
       ct.ThrowIfCancellationRequested();
+      // asked before every mail: the switch also stops a run that is under way
+      if (!app.CurrentValue.NotRunning.Email) break;
       await this.Send(mail);
     }
+    // also with mails switched off: that is when they get too old
+    var givenUp = await repo.GiveUp(this.time.GetUtcNow().UtcDateTime);
+    foreach (var id in givenUp.IsSuccess() ? givenUp.Get() : [])
+      logger.LogError("Train-not-running mail for booking '{Id}' is given up: refunded, but nothing shows the user was told; please check by hand", id);
   }
 
   private async Task Send(NotRunningEmail mail)

@@ -76,10 +76,14 @@ public class ExportPolicyTests
   [InlineData("http.response.status_code", Number, null)]
   [InlineData("http.request.method", "field-name", "OTHER")]
   [InlineData("network.protocol.version", "field-name", null)]
-  [InlineData("error.type", "System.TimeoutException", "System.TimeoutException")]
+  [InlineData("error.type", "System.TimeoutException", "TimeoutException")]
+  [InlineData("error.type", "field-name.TimeoutException", "TimeoutException")]
+  [InlineData("error.type", "TimeoutException.field-name", "other")]
+  [InlineData("error.type", "connection_error", "connection_error")]
+  [InlineData("error.type", "81234567", "other")]
   [InlineData("error.type", "500", "500")]
-  [InlineData("error.type", "field-name", null)]
-  [InlineData("error.type", "FieldException", null)]
+  [InlineData("error.type", "field-name", "other")]
+  [InlineData("error.type", "FieldException", "other")]
   [InlineData("db.system", "postgresql", "postgresql")]
   [InlineData("db.system", "field-name", null)]
   [InlineData("server.port", 443, null)]
@@ -95,7 +99,19 @@ public class ExportPolicyTests
   [InlineData("Microsoft.Hosting.field-name", "Microsoft.Hosting")]
   [InlineData("field-name", ExportPolicy.Other)]
   [InlineData("App.Modules.field-name", ExportPolicy.Other)]
+  [InlineData("App.Modules.Bookings.Data.BookingRepository<field-name>", ExportPolicy.Other)]
+  [InlineData("App.Modules.Bookings.Data.BookingRepository`field-name", ExportPolicy.Other)]
+  [InlineData("App.Modules.Bookings.Data.BookingRepository.field-name", ExportPolicy.Other)]
   public void A_category_is_a_class_of_the_app_or_a_library(string name, string sent) => ExportPolicy.Category(name).Should().Be(sent);
+
+  [Fact]
+  public void The_entry_of_the_list_is_sent_and_not_the_name_that_came_in()
+  {
+    var given = new string("App.Modules.Bookings.Data.BookingRepository".ToCharArray());
+    ExportPolicy.Category(given).Should().Be(given).And.NotBeSameAs(given);
+    var error = new string("TimeoutException".ToCharArray());
+    ExportPolicy.SpanValue("error.type", error).Should().Be(error).And.NotBeSameAs(error);
+  }
 
   // ---- spans, one place at a time
 
@@ -131,12 +147,15 @@ public class ExportPolicyTests
     const string type = "App.Modules.Bookings.Data.BookingRepository";
     Span(source: $"AutoTrace.{type}", name: $"{type}.Search").DisplayName.Should().Be($"{type}.Search");
     Span(source: $"AutoTrace.{type}", name: $"{type}.field-name").DisplayName.Should().Be(ExportPolicy.Other);
+    Span(source: $"AutoTrace.{type}", name: $"{type}`field-name.Search").DisplayName.Should().Be(ExportPolicy.Other);
     Span(source: $"AutoTrace.{type}", name: "field-name").DisplayName.Should().Be(ExportPolicy.Other);
     Span(source: $"AutoTrace.{type}").Recorded.Should().BeTrue();
   }
 
   [Theory]
   [InlineData("AutoTrace.field-name")]
+  [InlineData("AutoTrace.App.Modules.Bookings.Data.BookingRepository`field-name")]
+  [InlineData("AutoTrace.App.Modules.Bookings.Data.BookingRepository<field-name>")]
   [InlineData("field-name")]
   public void A_span_from_an_unknown_source_is_not_sent(string source) => Span(source: source).Recorded.Should().BeFalse();
 

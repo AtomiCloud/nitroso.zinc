@@ -117,10 +117,18 @@ public static class ExportPolicy
     "db.system" when value is string x && Stores.Contains(x) => x,
     "rpc.system" when value is "grpc" => value,
     "rpc.grpc.status_code" when value is int and >= 0 and <= 16 => value,
-    "error.type" when value is string x && (NetworkErrors.Contains(x) || IsErrorName(x[(x.LastIndexOf('.') + 1)..])
-      || (x is ['4' or '5', _, _] && x.All(char.IsAsciiDigit))) => x,
+    "error.type" => ErrorType(value as string),
     _ => null,
   };
+
+  // the name in the list, not the text that was compared with it
+  private static string ErrorType(string? value) =>
+    value == null ? "other"
+    : NetworkErrors.TryGetValue(value, out var network) ? network
+    : int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var status) && status is >= 400 and <= 599
+      ? status.ToString(CultureInfo.InvariantCulture)
+    : Errors.Value.TryGetValue(value[(value.LastIndexOf('.') + 1)..], out var error) ? error
+    : "other";
 
   // The libraries choose the values of these from closed sets. An address, a host or a port is not one of them.
   public static readonly string[] MetricNames = Words("""
@@ -133,11 +141,12 @@ public static class ExportPolicy
   private static readonly string[] Libraries =
     ["Microsoft.AspNetCore", "Microsoft.EntityFrameworkCore", "Microsoft.Extensions", "Microsoft.Hosting", "Npgsql", "System.Net.Http"];
 
-  // the class in the app, or the library alone
+  // The class in the app, or the library alone: what is sent is the entry of the list, never the name that came in.
   public static string Category(string? name)
   {
     if (name == null) return Other;
-    if (IsOwnText(name) || Own.Value.Types.ContainsKey(name.Split('<')[0])) return name;
+    if (Own.Value.Texts.TryGetValue(name, out var text)) return text;
+    if (Own.Value.Categories.TryGetValue(name, out var type)) return type;
     return Libraries.FirstOrDefault(x => name == x || name.StartsWith(x + ".", StringComparison.Ordinal)) ?? Other;
   }
 
@@ -155,51 +164,57 @@ public static class ExportPolicy
   };
 
   public static bool IsSource(string name) => Sources.ContainsKey(name) || IsOwnText(name)
-    || (name.StartsWith(AutoTrace, StringComparison.Ordinal) && Own.Value.Types.ContainsKey(Plain(name[AutoTrace.Length..])));
+    || (name.StartsWith(AutoTrace, StringComparison.Ordinal) && Own.Value.Types.ContainsKey(name[AutoTrace.Length..]));
 
   public static string SpanName(Activity span)
   {
     var method = MethodName.Of(span.GetTagItem("http.request.method") as string);
     if (span.GetCustomProperty(nameof(RouteName)) is RouteName route) return $"{method} {route}";
     if (Sources.TryGetValue(span.Source.Name, out var name)) return name == "HTTP" ? $"{name} {method}" : name;
-    return IsOwnText(span.DisplayName) || IsOwnMethod(span.DisplayName) ? span.DisplayName : Other;
+    return Own.Value.Texts.TryGetValue(span.DisplayName, out var text) ? text : OwnMethod(span.DisplayName) ?? Other;
   }
 
-  private static readonly ConcurrentDictionary<string, bool> Methods = new();
+  private static readonly ConcurrentDictionary<string, string> Methods = new();
 
   // Class.Method of the app, as TraceDecorator names its spans
-  private static bool IsOwnMethod(string name)
+  private static string? OwnMethod(string name)
   {
-    if (Methods.ContainsKey(name)) return true;
+    if (Methods.TryGetValue(name, out var seen)) return seen;
     var dot = name.LastIndexOf('.');
-    if (dot < 0 || !Own.Value.Types.TryGetValue(Plain(name[..dot]), out var type)) return false;
+    if (dot < 0 || !Own.Value.Types.TryGetValue(name[..dot], out var type)) return null;
     const BindingFlags any = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
-    return type.GetMethods(any).Any(x => x.Name == name[(dot + 1)..]) && (Methods[name] = true);
+    var method = type.GetMethods(any).FirstOrDefault(x => x.Name == name[(dot + 1)..]);
+    return method == null ? null : Methods[name] = $"{type.FullName}.{method.Name}";
   }
 
   // ---- what is in the app's own code
 
-  private static readonly Lazy<(HashSet<string> Texts, Dictionary<string, Type> Types)> Own = new(() =>
+  // Types by their full name; Categories holds the names that a logger gives them (a dot before a nested class).
+  private static readonly Lazy<(HashSet<string> Texts, Dictionary<string, Type> Types, HashSet<string> Categories)> Own = new(() =>
   {
     var texts = new HashSet<string>(StringComparer.Ordinal);
     var types = new Dictionary<string, Type>(StringComparer.Ordinal);
+    var categories = new HashSet<string>(StringComparer.Ordinal);
     foreach (var assembly in OwnAssemblies)
     {
       foreach (var type in Types(assembly))
       {
-        types[Plain(type.FullName ?? type.Name)] = type;
+        if (type.FullName is { } name && !type.IsGenericTypeDefinition)
+        {
+          types[name] = type;
+          categories.Add(name.Replace('+', '.'));
+        }
+
         if (type.IsEnum) texts.UnionWith(Enum.GetNames(type));
       }
 
       texts.UnionWith(Texts(assembly.Location));
     }
 
-    return (texts, types);
+    return (texts, types, categories);
   });
 
   private static readonly Assembly[] OwnAssemblies = [typeof(ExportPolicy).Assembly, typeof(RefundCreateFailedException).Assembly];
-
-  private static string Plain(string type) => type.Split('`')[0].Replace('+', '.');
 
   private static Type[] Types(Assembly assembly)
   {

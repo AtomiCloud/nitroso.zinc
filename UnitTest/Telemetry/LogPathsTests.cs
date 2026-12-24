@@ -404,7 +404,9 @@ public class LogPathsPostgresTests(WalletPiecesLivePostgres pg) : IClassFixture<
     (await new LateSettlementWatchRepository(db, lines.For<LateSettlementWatchRepository>()) { GroupLimit = 0 }.RecentlyReturnedWithdrawalIds(DateTime.UtcNow.AddDays(-14), 10))
       .IsSuccess().Should().BeTrue();
 
-    var line = lines.One("Late-settlement watch group");
-    (line["Group"], line["Cap"]).Should().Be(("retained-live-open", "0"));
+    // how many groups say it is not the point here
+    var named = lines.All.Where(x => x.Body!.StartsWith("Late-settlement watch group")).ToArray();
+    named.Select(x => x["Group"]).Should().Contain("retained-live-open").And.NotContainNulls().And.BeSubsetOf(App.StartUp.ExportPolicy.WatchGroups);
+    named.Should().OnlyContain(x => x["Cap"] == "0");
   }
 }

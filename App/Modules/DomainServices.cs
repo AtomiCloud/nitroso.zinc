@@ -110,6 +110,17 @@ public static class DomainServices
     s.AddScoped<IWaitingBookingRepository, WaitingBookingRepository>()
       .AutoTrace<IWaitingBookingRepository>();
 
+    s.AddScoped<ITrainReadingService, TrainReadingService>().AutoTrace<ITrainReadingService>();
+
+    s.AddScoped<IMissingTrainRepository, MissingTrainRepository>()
+      .AutoTrace<IMissingTrainRepository>();
+
+    s.AddScoped<INotRunningEmailRepository, NotRunningEmailRepository>()
+      .AutoTrace<INotRunningEmailRepository>();
+
+    s.AddScoped<NotRunningEmailSender>();
+    s.AddHostedService<NotRunningRefundWorker>();
+
     // Sales/revenue analysis (admin Analysis page)
     s.AddScoped<IBookingAnalysisRepository, BookingAnalysisRepository>()
       .AutoTrace<IBookingAnalysisRepository>();

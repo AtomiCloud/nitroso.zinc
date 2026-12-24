@@ -69,11 +69,11 @@ public class NotRunningBookingLiveTests(WalletPiecesLivePostgres pg) : IClassFix
     var second = await List(2, 2);
 
     all.Total.Should().Be(3);
-    all.Items.Select(b => b.Id).Should().BeEquivalentTo(expected);
-    all.Items.Should().OnlyContain(b => b.UserId == user && b.Date == released && b.Time == Late && b.CreatedAt != default);
-    all.Items.Select(b => b.Status).Should().BeEquivalentTo(waiting);
+    all.Items.Select(b => b.Booking.Id).Should().BeEquivalentTo(expected);
+    all.Items.Should().OnlyContain(b => b.Booking.UserId == user && b.Booking.Date == released && b.Booking.Time == Late && b.Booking.CreatedAt != default);
+    all.Items.Select(b => b.Booking.Status).Should().BeEquivalentTo(waiting);
     (second.Total, second.Items.Length).Should().Be((3, 1));
-    second.Items[0].Id.Should().Be(all.Items[2].Id);
+    second.Items[0].Booking.Id.Should().Be(all.Items[2].Booking.Id);
     (await Snapshot()).Should().Equal(before, "the list only reads");
   }
 
@@ -83,7 +83,9 @@ public class NotRunningBookingLiveTests(WalletPiecesLivePostgres pg) : IClassFix
     var r = await new NotRunningBookingService(
       new WaitingBookingRepository(db, NullLogger<WaitingBookingRepository>.Instance),
       new FixedTimings(),
-      new ScheduleRepository(db, NullLogger<ScheduleRepository>.Instance)
+      new ScheduleRepository(db, NullLogger<ScheduleRepository>.Instance),
+      new MissingTrainRepository(db, NullLogger<MissingTrainRepository>.Instance),
+      null!, null!, null!, null!
     ).List(limit, skip);
     r.IsSuccess().Should().BeTrue(r.FailureOrDefault()?.ToString());
     return r.SuccessOrDefault()!;

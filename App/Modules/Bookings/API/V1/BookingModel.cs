@@ -160,7 +160,10 @@ public record BookingPrincipalRes(
   DateTime? FirstRecoveringAt,
   // when tin was about to pay KTMB for the current purchase attempt; null when
   // no payment was started (cleared when the booking is back on sale)
-  DateTime? PaymentStartedAt
+  DateTime? PaymentStartedAt,
+  // why it ended, when Status does not say it: "not_running" = KTMB does not
+  // list the train; null otherwise
+  string? EndReason
 );
 
 public record BookingRes(BookingPrincipalRes Principal, UserPrincipalRes User);
@@ -437,10 +440,19 @@ public record NotRunningBookingRes(
   string Time,
   string Direction,
   string Status,
-  DateTime CreatedAt
+  DateTime CreatedAt,
+  // NotRunningState by name: only "Due" is refunded automatically
+  string State,
+  // when KTMB's list was first read without the train, how often and when last; null = never
+  DateTime? MissingSince,
+  int Reads,
+  DateTime? LastReadAt,
+  // the earliest automatic refund (UTC); null = none is coming as things stand
+  DateTime? RefundFrom
 );
 
-public record NotRunningBookingPageRes(int Total, IEnumerable<NotRunningBookingRes> Items);
+// AutoRefund = the automatic refund is switched on (it needs the mail switch too)
+public record NotRunningBookingPageRes(int Total, IEnumerable<NotRunningBookingRes> Items, bool AutoRefund);
 
 // KTMB ticket cost: the current per-direction cost + queued future changes
 public record KtmbCostChangeRes(

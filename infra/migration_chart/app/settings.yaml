@@ -69,6 +69,17 @@ App:
     Enabled: true
     IntervalSeconds: 60
     MaxPerRun: 50
+  # Refund waiting bookings whose train KTMB does not run, and tell the customer. OFF in every landscape: first turn on
+  # helium's recheck alone and compare the admin list with KTMB by hand, sold-out trains included. A refund needs both
+  # switches (AutoCancel, Email). EmailOptedOut also mails users who turned booking emails off. More than MaxDue at
+  # once = nobody is refunded. To stop refunds turn off AutoCancel only: Email still sends what earlier refunds owe.
+  NotRunning:
+    AutoCancel: false
+    Email: false
+    EmailOptedOut: false
+    IntervalSeconds: 3600
+    MaxPerRun: 20
+    MaxDue: 60
   # The one user (id) emailed when KTMB refuses payment for an empty KTM wallet. Empty = nobody; set per landscape.
   KtmbWalletAlert:
     OwnerUserId: ''

@@ -209,6 +209,16 @@ public record BookingStatus
   // the reverter refuses it. The data layer keeps the first value of an attempt
   // and clears it when the booking enters Pending or Buying.
   public DateTime? PaymentStartedAt { get; init; }
+
+  // why the booking ended, when its status alone does not say it (see
+  // BookingEndReasons); null = nothing to add
+  public string? EndReason { get; init; }
+}
+
+public static class BookingEndReasons
+{
+  // KTMB's timetable does not list the train
+  public const string NotRunning = "not_running";
 }
 
 public record BookingRecord

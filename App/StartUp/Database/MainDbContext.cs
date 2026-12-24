@@ -122,6 +122,12 @@ public class MainDbContext(
 
   public DbSet<ScheduleData> Schedules { get; set; }
 
+  // timetable trains KTMB's list does not show, with since when and how often read
+  public DbSet<MissingTrainData> MissingTrains { get; set; }
+
+  // the one mail each automatic refund of a train that does not run owes
+  public DbSet<NotRunningEmailData> NotRunningEmails { get; set; }
+
   public DbSet<TimingData> Timings { get; set; }
 
   // zinc-managed staff role grants (admin / owner) and the staff roles seen on validated JWTs (!A174)

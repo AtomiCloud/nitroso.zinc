@@ -416,6 +416,7 @@ public class TelemetryWireTests
       "opentelemetry.proto.collector.metrics.v1.MetricsService",
       "opentelemetry.proto.collector.logs.v1.LogsService");
     sent.Collector.Values.Should().OnlyContain(x => x.Length > 5);
+    sent.Collector.Single(x => x.Key.Contains(".logs.")).Value.Should().Contain("Application started. Press Ctrl+C to shut down.");
   }
 
   [Fact]
@@ -448,6 +449,10 @@ public class TelemetryWireTests
       // an error the exception handler answers is on the log only
       if (service == "logs" || onSpan)
         text.Should().Contain(type).And.Contain(detail);
+      if (service == "logs")
+        text.Should().Contain(path == "/fail/unhandled"
+          ? "An unhandled exception was thrown by the application."
+          : "An unhandled exception has occurred while executing the request.");
       if (service == "logs" && path == "/fail/mail")
         text.Should().Contain("   at App.StartUp.Smtp.NativeSmtpClient");
     }

@@ -23,6 +23,21 @@ public static class ExportPolicy
   public const string NoText = "(text is in the console)";
   public const string Other = "Other";
 
+  // The lines of the libraries that say whether the app runs. They are here in full, so they count as text of the app.
+  public static readonly string[] LibraryLines =
+  [
+    "Application started. Press Ctrl+C to shut down.",
+    "Application is shutting down...",
+    "Hosting failed to start",
+    "BackgroundService failed",
+    "An unhandled exception has occurred while executing the request.",
+    "The response has already started, the error handler will not be executed.",
+    "Connection id \"{ConnectionId}\", Request id \"{TraceIdentifier}\": An unhandled exception was thrown by the application.",
+    "As of \"{now}\", the heartbeat has been running for \"{heartbeatDuration}\" which is longer than \"{interval}\". This could be caused by thread pool starvation.",
+    "An error occurred using the connection to database '{database}' on server '{server}'.",
+    "An exception occurred while iterating over the results of a query for context type '{contextType}'.{newline}{error}",
+  ];
+
   // ---- the names of the values in a template, and what each may hold
 
   private static object? Id(object value) => value is Guid ? value.ToString() : null;
@@ -32,8 +47,37 @@ public static class ExportPolicy
     SafeText x => x.Text,
     Enum x when Enum.IsDefined(x.GetType(), x) => x.ToString(),
     string x when IsOwnText(x) || IsErrorName(x) => x,
+    string x => GatewayWord(x),
     _ => null,
   };
+
+  // The event names and the statuses in the documents of the gateway. A new event of a known family is still seen.
+  private static readonly string[] GatewayFamilies =
+    ["payout.transfer.funding", "payout.transfer", "transfer", "payment_intent", "payment_attempt", "payment_dispute", "dispute", "refund"];
+
+  private static readonly HashSet<string> GatewayStates = [.. Words("""
+    ACCEPTED APPROVAL_BLOCKED APPROVAL_RECALLED APPROVAL_REJECTED AUTHENTICATION_FAILED AUTHENTICATION_REDIRECTED
+    AUTHORIZATION_FAILED AUTHORIZED CANCELLATION_REQUESTED CANCELLED CAPTURE_FAILED CAPTURE_REQUESTED CHALLENGED CREATED
+    EXPIRED FAILED FAILED_TO_PROCESS FUNDED IN_APPROVAL LOST OVERDUE PAID PAYMENT_FAILED PENDING PENDING_AUTHORIZATION
+    PENDING_CLOSURE PENDING_DECISION PENDING_REVIEW PROCESSING RECEIVED REQUIRES_CAPTURE REQUIRES_CUSTOMER_ACTION
+    REQUIRES_FUNDING_CONFIRMATION REQUIRES_PAYMENT_METHOD REQUIRES_RESPONSE REVERSED RISK_DECLINED SCHEDULED SENT SETTLED
+    SUCCEEDED UPDATED WON
+    """)];
+
+  private static string? GatewayWord(string value)
+  {
+    if (GatewayStates.TryGetValue(value, out var status)) return status;
+    var family = GatewayFamilies.FirstOrDefault(x => value.StartsWith(x + ".", StringComparison.OrdinalIgnoreCase));
+    return family == null ? null
+      : GatewayStates.TryGetValue(value[(family.Length + 1)..].ToUpperInvariant(), out var state) ? $"{family}.{state.ToLowerInvariant()}"
+      : $"{family}.other";
+  }
+
+  // text for a job that names what it leaves out, a number for one that counts
+  private static object? CodeOrCount(object value) => Code(value) ?? UpTo(99_999)(value);
+
+  // a time for the start of a window, a number for one that counts
+  private static object? WhenOrCount(object value) => When(value) ?? UpTo(99_999)(value);
 
   private static object? Status(object value) => value is int and >= 100 and <= 599 ? value : Code(value);
 
@@ -67,10 +111,11 @@ public static class ExportPolicy
   private static readonly Dictionary<string, Func<object, object?>> Names = List(
     (Id, """
       Id WalletId BookingId PaymentId TransactionId WithdrawalId TransferId RequestId SourceId SubjectId ObjectId
-      FragmentId LegId CheckId
+      FragmentId LegId CheckId RefundId
       """),
     (Code, """
-      State Kind Type Outcome Result Failure ErrorType Error Event Name Reason Why What Hint Action View GatewayStatus
+      State Kind Type Outcome Result Failure ErrorType Error Event Name Reason Why Hint Action View GatewayStatus Incoming
+      IncomingMethod Group Key BucketName
       SourceType NotificationType Job Mailbox Database DatabaseName BlockStorageName Method Route Field Role
       """),
     (Status, "Status"),
@@ -78,12 +123,15 @@ public static class ExportPolicy
       HasMore HasRecord HasComplete HasStatus HasTarget HasEmail EmailVerified RateLimited Frozen Enabled Active Test
       TargetPass FieldPass BucketExist M1 M2
       """),
-    (When, "Timeout MinGap Delay At Since Until Next First FirstMiss ClaimedAt EffectiveAt Before After From To Watermark Horizon Month"),
+    (When, "Timeout MinGap Delay Age At Since Until Next First FirstMiss ClaimedAt EffectiveAt Before After From To Watermark Horizon Month"),
     (Size, "Limit Skip"),
+    (CodeOrCount, "Skipped"),
+    (WhenOrCount, "Requested"),
     (UpTo(1_000), "Attempt Attempts ReconcileAttempts Tries Try Misses LegNo RoleCount"),
     (UpTo(99_999), """
-      Count Total Batch Batches Calls Days Scanned Pending Matched Attached Ambiguous Requested Unowned Unbackfillable
-      Inserted Updated Excluded Synced Missing Skipped Wrote Checked Listed Looked Left Due Done Stale Sent Failed Seconds
+      Count Total Batch Batches Calls Days Scanned Pending Matched Attached Ambiguous Unowned Unbackfillable
+      Inserted Updated Excluded Synced Missing Wrote Checked Listed Looked Left Due Done Stale Sent Failed Seconds
+      Captured Cap Max
       """),
     (UpTo(3_600_000), "Ms")
   );

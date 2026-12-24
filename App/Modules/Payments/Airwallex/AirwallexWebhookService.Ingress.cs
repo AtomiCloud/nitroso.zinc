@@ -43,9 +43,9 @@ public partial class AirwallexWebhookService
       // Never echo the computed digest: it would hand out a valid signature.
       return new Unauthorized("Incorrect Signature", [], []).ToException();
 
-    if (!TimestampIsFresh(stamp, out var staleReason))
+    if (!TimestampIsFresh(stamp, out var staleReason, out var age))
     {
-      logger.LogWarning("Rejecting signed Airwallex webhook: {Reason}", staleReason);
+      logger.LogWarning("Rejecting signed Airwallex webhook: {Reason} (age {Age})", staleReason, age);
       return new Unauthorized("Stale or invalid webhook timestamp", [], []).ToException();
     }
 
@@ -110,8 +110,9 @@ public partial class AirwallexWebhookService
   }
 
   // x-timestamp is Unix milliseconds
-  private bool TimestampIsFresh(string timestamp, out string reason)
+  private bool TimestampIsFresh(string timestamp, out string reason, out TimeSpan? age)
   {
+    age = null;
     reason = "";
     if (!long.TryParse(timestamp, global::System.Globalization.NumberStyles.None, global::System.Globalization.CultureInfo.InvariantCulture, out var ms))
     {
@@ -128,10 +129,10 @@ public partial class AirwallexWebhookService
       reason = "x-timestamp is out of range";
       return false;
     }
-    var age = this.UtcNow() - sent;
+    age = this.UtcNow() - sent;
     if (age > TimestampTolerance)
     {
-      reason = $"x-timestamp is {age.TotalHours:F1}h old (window {TimestampTolerance.TotalHours:F0}h)";
+      reason = "x-timestamp is too old";
       return false;
     }
     if (-age > FutureSkew)

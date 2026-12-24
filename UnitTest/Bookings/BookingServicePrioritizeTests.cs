@@ -218,6 +218,82 @@ public class BookingServicePrioritizeTests
     repo.LastGrantedBy.Should().BeNull();
   }
 
+  [Fact]
+  public async Task A_gift_ignores_the_policys_fee_and_the_customers_balance()
+  {
+    var b = BookingWith(BookStatus.Pending);
+    var (service, repo, wallet, txn) = Make(b, Rules(Allow()), walletInsufficient: true);
+
+    var result = await service.PrioritizeFree(b.Principal.Id, "admin-9");
+
+    result.IsSuccess().Should().BeTrue();
+    result.SuccessOrDefault()!.Priority.Should().BeTrue();
+    wallet.CollectCalls.Should().Be(0);
+    txn.Records.Should().BeEmpty();
+    (repo.LastPrioritizeFee, repo.LastGrantedBy).Should().Be((null, "admin-9"));
+  }
+
+  public static readonly TheoryData<string> NothingForSale = new() { "no rules", "departure too near", "denied" };
+
+  [Theory]
+  [MemberData(nameof(NothingForSale))]
+  public async Task A_gift_is_given_even_when_the_customer_could_not_buy_one(string why)
+  {
+    var b = BookingWith(BookStatus.Pending);
+    var (service, repo, wallet, _) = Make(
+      b,
+      why switch
+      {
+        "no rules" => Rules(),
+        "departure too near" => Rules(Allow(minHours: 1_000_000m)),
+        _ => Rules(Allow() with { Allow = false, Name = "nobody" }),
+      }
+    );
+
+    (await service.Prioritize("user-1", b.Principal.Id)).IsFailure().Should().BeTrue("the paid rules stay in force");
+    var result = await service.PrioritizeFree(b.Principal.Id, "admin-9");
+
+    result.IsSuccess().Should().BeTrue(result.FailureOrDefault()?.ToString());
+    wallet.CollectCalls.Should().Be(0);
+    (repo.PrioritizeCalls, repo.LastPrioritizeFee, repo.LastGrantedBy).Should().Be((1, null, "admin-9"));
+  }
+
+  [Fact]
+  public void A_gift_keeps_the_cap_of_the_rule_that_would_sell_and_else_the_smallest()
+  {
+    var wide = Allow(slotCap: 5, name: "wide");
+    var narrow = Allow(slotCap: 2, name: "narrow");
+    var uncapped = Allow(name: "uncapped");
+    var deny = Allow(slotCap: 1, name: "deny") with { Allow = false };
+    PriorityPolicyRecord[] all = [deny, uncapped, wide, narrow];
+
+    PriorityRules.GiftSlotCap(all, wide).Should().Be(5);
+    PriorityRules.GiftSlotCap(all, uncapped).Should().BeNull();
+    PriorityRules.GiftSlotCap(all, deny).Should().Be(2);
+    PriorityRules.GiftSlotCap(all, null).Should().Be(2);
+    PriorityRules.GiftSlotCap([deny, uncapped], null).Should().BeNull();
+    PriorityRules.GiftSlotCap([], null).Should().BeNull();
+  }
+
+  [Theory]
+  [InlineData(BookStatus.Pending, true)]
+  [InlineData(BookStatus.Buying, false)]
+  [InlineData(BookStatus.Completed, false)]
+  [InlineData(BookStatus.Cancelled, false)]
+  [InlineData(BookStatus.RequireManualIntervention, false)]
+  public async Task A_gift_is_refused_with_the_words_of_the_paid_boost(BookStatus status, bool priority)
+  {
+    var b = BookingWith(status, priority);
+    var (service, repo, _, _) = Make(b, Rules(Allow()));
+
+    var gift = await service.PrioritizeFree(b.Principal.Id, "admin-9");
+    var paid = await service.Prioritize("user-1", b.Principal.Id);
+
+    gift.FailureOrDefault().Should().BeOfType<InvalidBookingOperationException>()
+      .Which.Message.Should().Be(paid.FailureOrDefault()!.Message);
+    repo.PrioritizeCalls.Should().Be(0);
+  }
+
   [Theory]
   [InlineData(BookStatus.Buying)]
   [InlineData(BookStatus.Completed)]

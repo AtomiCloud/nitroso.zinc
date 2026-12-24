@@ -23,7 +23,7 @@ namespace UnitTest.Admin;
 // prioritize. REAL Postgres (opt-in: ZINC_TEST_POSTGRES_BIN) and the REAL BookingService, wallet, ledger and
 // booking repositories: one audit row per action, in the action's own transaction; a refused or failed action
 // writes none and rolls back; the owner acting on their own booking is self-service and writes none.
-public class BookingAuditLiveTests(WalletPiecesLivePostgres postgres) : IClassFixture<WalletPiecesLivePostgres>
+public partial class BookingAuditLiveTests(WalletPiecesLivePostgres postgres) : IClassFixture<WalletPiecesLivePostgres>
 {
   private const decimal Cost = 20m;
   private const decimal Fee = 5m;

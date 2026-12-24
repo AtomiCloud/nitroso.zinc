@@ -24,6 +24,7 @@ public record PartnerUserRes(string Id, string Username, string Email);
 // Bookings is the full ticket count; BoostCount counts every consumed boost,
 // including FREE boosts whose null fee contributes 0 to BoostAmount.
 // DistinctPassengers is appended as an additive reselling-signal wire field.
+// GiftedBoostCount (additive) is the part of BoostCount an admin gave for free.
 public record PartnerPnlRowRes(
   string Month,
   int Bookings,
@@ -34,7 +35,8 @@ public record PartnerPnlRowRes(
   decimal WithdrawalFeeIncome,
   int BoostCount,
   decimal BoostAmount,
-  int DistinctPassengers
+  int DistinctPassengers,
+  int GiftedBoostCount
 );
 
 // ExtraRoles: admin-managed roles for discount/pricing targeting — distinct

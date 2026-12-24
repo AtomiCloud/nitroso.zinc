@@ -31,7 +31,8 @@ public static class UserMapper
       row.WithdrawalFeeIncome,
       row.BoostCount,
       row.BoostAmount,
-      row.DistinctPassengers
+      row.DistinctPassengers,
+      row.GiftedBoostCount
     );
 
   // REQ

@@ -1565,6 +1565,48 @@ public class BookingService(
       );
   }
 
+  // What an admin may give this booking right now: free always, and refused
+  // only by a full timeslot. The customer's own rules (who, when, how long
+  // before departure) do not apply — the admin decides.
+  private Task<Result<PriorityEligibility>> EvaluateGift(PrioritySettingsRecord s, string[] roles, Booking b)
+  {
+    var rec = b.Principal.Record;
+    var match = PriorityRules.Match(s.Policies, this.NowSgt(), this.HoursToDeparture(rec), b.Principal.UserId, roles);
+    var cap = PriorityRules.GiftSlotCap(s.Policies, match);
+    var gift = new PriorityEligibility
+    {
+      Eligible = true,
+      Fee = 0m,
+      Free = true,
+      SlotCap = cap,
+      PolicyName = match is { Allow: true } ? match.Name : null,
+    };
+    if (cap == null)
+      return Task.FromResult((Result<PriorityEligibility>)gift);
+    return repo.CountSlotPriority(rec.Direction, rec.Date, rec.Time)
+      .Then(
+        c =>
+        {
+          var slotsLeft = Math.Max(0, cap.Value - c);
+          return gift with { Eligible = slotsLeft > 0, SlotsLeft = slotsLeft };
+        },
+        Errors.MapNone
+      );
+  }
+
+  public Task<Result<PriorityEligibility?>> FreeBoostEligibility(Guid id)
+  {
+    return repo.Get(null, id)
+      .ThenAwait(b =>
+      {
+        if (b == null)
+          return Task.FromResult((Result<PriorityEligibility?>)(PriorityEligibility?)null);
+        return this.PriorityContext(b.Principal.UserId, null)
+          .ThenAwait(t => this.EvaluateGift(t.s, t.roles, b))
+          .Then(PriorityEligibility? (e) => e, Errors.MapNone);
+      });
+  }
+
   // Moves a booking to the front of its timeslot's purchase queue. Guarded
   // (Pending only, not already priority, owner eligible) and wrapped in ONE
   // RepeatableRead transaction so the guard read, the fee collection from
@@ -1576,8 +1618,27 @@ public class BookingService(
     string? callerSub = null
   )
   {
-    return transaction
-      .Start(
+    return this.Boost(transaction.Start, userId, id, callerSub, gift: false);
+  }
+
+  // An admin's gift: Pending, not yet priority and a free slot, like the paid
+  // boost, but outside the owner's policy, without a fee, always attributed and
+  // always audited. Serializable, so two gifts at once cannot both take the last slot,
+  // and the slower of two clicks on one booking is refused as already priority.
+  public Task<Result<BookingPrincipal?>> PrioritizeFree(Guid id, string adminSub)
+  {
+    return this.Boost(transaction.StartSerializable, null, id, adminSub, gift: true);
+  }
+
+  private Task<Result<BookingPrincipal?>> Boost(
+    Func<Func<Task<Result<BookingPrincipal>>>, Task<Result<BookingPrincipal>>> start,
+    string? userId,
+    Guid id,
+    string? callerSub,
+    bool gift
+  )
+  {
+    return start(
         () =>
           repo.Get(userId, id)
             .NullToError(id.ToString())
@@ -1598,14 +1659,17 @@ public class BookingService(
                 return Task.FromResult((Result<int>)r);
               }
             )
-            // guard: the booking's owner must be eligible right now — the
+            // guard (paid; a gift only needs a free slot, see EvaluateGift):
+            // the booking's owner must be eligible right now — the
             // full booking-scoped evaluation: policy chain (with hours to
             // this timeslot's departure), free/access targeting on the
             // owner's pricing roles (their JWT is absent here, so the
             // persisted Roles mirror is used) and the per-timeslot slot cap
             .ThenAwait(b =>
               this.PriorityContext(b.Principal.UserId, null)
-                .ThenAwait(t => this.EvaluateForBooking(t.s, t.roles, b))
+                .ThenAwait(t =>
+                  gift ? this.EvaluateGift(t.s, t.roles, b) : this.EvaluateForBooking(t.s, t.roles, b)
+                )
                 .ThenAwait(e =>
                 {
                   if (e.Eligible)
@@ -1635,24 +1699,28 @@ public class BookingService(
                 ledgerId = charged.SuccessOrDefault();
               }
               // an admin boosting someone else's booking spends that user's money (or grants a free boost):
-              // audited in this transaction; the owner prioritizing their own booking is self-service
+              // audited in this transaction; the owner prioritizing their own booking is self-service, a gift
+              // never is
               return await audit.Pass(t, BookingAudit(t.b, AdminAuditTypes.BookingPrioritize, t.e.Fee > 0 ? "charged" : "granted_free",
                 t.e.Fee > 0 ? AdminAuditDirections.Debit : AdminAuditDirections.None, ledgerId: ledgerId,
-                amount: t.e.Fee ?? 0m, selfService: true,
-                extra: new Dictionary<string, string?> { ["policy"] = t.e.PolicyName }));
+                amount: t.e.Fee ?? 0m, selfService: !gift,
+                extra: gift
+                  ? new Dictionary<string, string?> { ["policy"] = t.e.PolicyName, ["gift"] = "true" }
+                  : new Dictionary<string, string?> { ["policy"] = t.e.PolicyName }));
             })
             // flag the booking + snapshot the charged fee for the refund
             // path; a FREE boost snapshots null (nothing was charged, so
             // there is nothing to refund — the refund path must stay silent).
             // grantedBy = the caller's sub only when they are NOT the owner
             // (an admin boosting someone else's booking) — boost-ledger
-            // attribution; a self-boost (free or paid) stays unattributed
+            // attribution; a self-boost (free or paid) stays unattributed.
+            // A gift always names its admin
             .ThenAwait(t =>
               repo.Prioritize(
                 userId,
                 id,
                 t.e.Free ? null : t.e.Fee,
-                callerSub != null && callerSub != t.b.Principal.UserId ? callerSub : null
+                gift || (callerSub != null && callerSub != t.b.Principal.UserId) ? callerSub : null
               )
             )
             .NullToError(id.ToString())

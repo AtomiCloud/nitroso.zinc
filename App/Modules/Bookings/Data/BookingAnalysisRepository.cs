@@ -1162,52 +1162,72 @@ public class BookingAnalysisRepository(MainDbContext db, ILogger<BookingAnalysis
       );
 
       var total = await boosts.CountAsync();
-      var items = await boosts
-        .OrderByDescending(b => b.PrioritizedAt ?? b.CreatedAt)
-        .ThenBy(b => b.Id)
-        .Skip(query.Skip)
-        .Take(query.Limit)
-        .Select(b => new
-        {
-          b.Id,
-          b.UserId,
-          // email when known, else username — the same identity precedence
-          // admin-facing user lists expose
-          Identity = b.User.Email ?? b.User.Username,
-          b.Date,
-          b.Time,
-          b.Direction,
-          b.PriorityFee,
-          b.PrioritizedAt,
-          b.CreatedAt,
-          b.PrioritizedBy,
-        })
-        .ToArrayAsync();
+      var items = await LedgerRows(
+        boosts
+          .OrderByDescending(b => b.PrioritizedAt ?? b.CreatedAt)
+          .ThenBy(b => b.Id)
+          .Skip(query.Skip)
+          .Take(query.Limit)
+      );
 
-      return new BookingBoostPage
-      {
-        Total = total,
-        Items = items
-          .Select(x => new BookingBoost
-          {
-            BookingId = x.Id,
-            UserId = x.UserId,
-            UserIdentity = x.Identity,
-            Date = x.Date,
-            Time = x.Time,
-            Direction = x.Direction.ToTrainDirection(),
-            Fee = x.PriorityFee,
-            Free = x.PriorityFee is null or 0m,
-            BoostedAt = x.PrioritizedAt ?? x.CreatedAt,
-            GrantedBy = x.PrioritizedBy,
-          })
-          .ToArray(),
-      };
+      return new BookingBoostPage { Total = total, Items = items };
     }
     catch (Exception e)
     {
       logger.LogError(e, "Failed to list booking boosts with {@Query}", query.ToJson());
       return e;
     }
+  }
+
+  public async Task<Result<BookingBoost?>> Boost(Guid bookingId)
+  {
+    try
+    {
+      logger.LogInformation("Reading the boost of Booking '{Id}'", bookingId);
+      var rows = await LedgerRows(db.Bookings.Where(b => b.Id == bookingId && b.Priority));
+      return rows.SingleOrDefault();
+    }
+    catch (Exception e)
+    {
+      logger.LogError(e, "Failed to read the boost of Booking '{Id}'", bookingId);
+      return e;
+    }
+  }
+
+  private static async Task<BookingBoost[]> LedgerRows(IQueryable<BookingData> boosts)
+  {
+    var rows = await boosts
+      .Select(b => new
+      {
+        b.Id,
+        b.UserId,
+        // email when known, else username — the same identity precedence
+        // admin-facing user lists expose
+        Identity = b.User.Email ?? b.User.Username,
+        b.Date,
+        b.Time,
+        b.Direction,
+        b.PriorityFee,
+        b.PrioritizedAt,
+        b.CreatedAt,
+        b.PrioritizedBy,
+      })
+      .ToArrayAsync();
+
+    return rows
+      .Select(x => new BookingBoost
+      {
+        BookingId = x.Id,
+        UserId = x.UserId,
+        UserIdentity = x.Identity,
+        Date = x.Date,
+        Time = x.Time,
+        Direction = x.Direction.ToTrainDirection(),
+        Fee = x.PriorityFee,
+        Free = x.PriorityFee is null or 0m,
+        BoostedAt = x.PrioritizedAt ?? x.CreatedAt,
+        GrantedBy = x.PrioritizedBy,
+      })
+      .ToArray();
   }
 }

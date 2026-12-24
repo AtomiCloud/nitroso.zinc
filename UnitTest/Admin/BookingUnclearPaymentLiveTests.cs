@@ -244,6 +244,8 @@ public partial class BookingAuditLiveTests
     (await Listed()).Should().BeFalse("a booking for the same passenger and train is in progress");
     await using (var db = pg.Context()) await Ok(Svc(db, null).Complete(again, "K9", "K9", new MemoryStream([1])));
     (await Listed()).Should().BeFalse("the ticket is in use");
+    await using (var db = pg.Context()) await Ok(Svc(db, null).Terminate(user, again, DateTime.UtcNow));
+    (await Listed()).Should().BeFalse("terminating the new booking gives the ticket back");
 
     // bought another ticket instead: the first one is still ours to give back
     await using (var db = pg.Context())
@@ -285,6 +287,29 @@ public partial class BookingAuditLiveTests
     await Answer(booking, KtmbCheckStatus.NotFound, TimeSpan.Zero);
     await Age();
     (await Asked()).Should().BeFalse("KTMB clearly has no ticket");
+  }
+
+  [LocalPostgresFact]
+  public async Task A_check_asked_for_after_a_refund_is_repeated_until_it_is_answered()
+  {
+    // unclear payment, an admin reverted it by force, the customer cancelled: only
+    // tin still knows, and asks once
+    var (_, user, booking) = await Purchased();
+    await using (var db = pg.Context()) await Ok(Svc(db, null).Cancel(user, booking));
+    async Task<bool> Asked()
+    {
+      await using var db = pg.Context();
+      return (await CheckSvc(db, new NoQueue()).RecheckRefunds("tin-1")).SuccessOrDefault().Contains(booking);
+    }
+    (await Asked()).Should().BeFalse("a plain cancel gives no reason to ask");
+
+    await Answer(booking, KtmbCheckStatus.Error, TimeSpan.Zero);
+    await using (var db = pg.Context())
+    {
+      await db.Bookings.Where(b => b.Id == booking).ExecuteUpdateAsync(s => s.SetProperty(b => b.CompletedAt, b => b.CompletedAt!.Value.AddHours(-2)));
+      await db.BookingKtmbChecks.Where(c => c.BookingId == booking).ExecuteUpdateAsync(s => s.SetProperty(c => c.RequestedAt, c => c.RequestedAt.AddMinutes(-61)));
+    }
+    (await Asked()).Should().BeTrue();
   }
 
   [LocalPostgresFact]

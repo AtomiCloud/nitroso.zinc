@@ -157,6 +157,8 @@ public class BookingKtmbCheckRepository(
             || db.AdminAuditEvents.Any(a =>
               a.SubjectId == b.Id && a.Type == AdminAuditTypes.BookingCancelOverride
             )
+            // somebody (tin, with an unclear payment on its hands) asked after the refund
+            || db.BookingKtmbChecks.Any(c => c.BookingId == b.Id && c.RequestedAt >= b.CompletedAt)
           )
           && !db.BookingKtmbChecks.Any(c =>
             c.BookingId == b.Id
@@ -203,10 +205,9 @@ public class BookingKtmbCheckRepository(
           && c.ClaimedByBookingId == null
           && refunded.Contains(c.Booking.Status)
           && (c.Booking.Date > date || (c.Booking.Date == date && c.Booking.Time > time))
-          // the passenger booked again: the ticket is in use now, or about to be
-          && !db.Bookings.Any(b =>
-            b.Status == (byte)BookStatus.Completed && b.BookingNo == c.KtmbBookingNo
-          )
+          // the ticket belongs to another booking by now (which gives it back itself
+          // when it is terminated), or the passenger booked again and may get it
+          && !db.Bookings.Any(b => b.Id != c.BookingId && b.BookingNo == c.KtmbBookingNo)
           && !db.Bookings.Any(b =>
             b.Id != c.BookingId
             && inProgress.Contains(b.Status)

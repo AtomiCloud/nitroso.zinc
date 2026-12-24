@@ -124,12 +124,13 @@ public interface IBookingKtmbCheckRepository
 
   // refunded bookings departing after `after` (Singapore wall clock) whose last
   // Found / NotFound answer is a ticket no booking claims, soonest train first.
-  // Leaves out a ticket that a Completed booking uses by now, and a passenger who
+  // Leaves out a ticket that another booking records by now, and a passenger who
   // has another booking for that train in progress: it may be about to use it
   Task<Result<IEnumerable<BookingTicketAfterRefund>>> TicketsAfterRefund(DateTime after);
 
   // refunded bookings departing after `after` that may have a paid ticket (a
-  // payment was started, or an admin refunded without KTMB's answer), without a
+  // payment was started, an admin refunded without KTMB's answer, or a check was
+  // asked for after the refund), without a
   // clear answer since `lag` after the payment and not asked since `askedSince`
   Task<Result<IEnumerable<Guid>>> RefundsToRecheck(DateTime after, DateTime askedSince, TimeSpan lag, int limit);
 }

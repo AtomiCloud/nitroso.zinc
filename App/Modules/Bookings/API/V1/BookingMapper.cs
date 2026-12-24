@@ -235,7 +235,13 @@ public static class BookingMapper
         r.Infrastructure.Days,
         r.Infrastructure.DaysInMonth,
         r.Infrastructure.Source
-      )
+      ),
+      r.KtmbRate is null
+        ? null
+        : new BookingPnlTerminalKtmbRateRes(
+          r.KtmbRate.Rate,
+          r.KtmbRate.MeasuredIn.ToString("MM-yyyy")
+        )
     );
 
   // boost ledger

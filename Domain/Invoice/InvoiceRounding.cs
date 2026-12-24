@@ -45,6 +45,21 @@ public static class InvoiceRounding
     return decimal.Floor(n * factor + 0.5m) / factor;
   }
 
+  // Rounds parts so that they add up to the rounded whole: each is what the
+  // running total grew by. Rounding them one by one can leave their sum a cent
+  // away from the total the P&L page shows for the same money.
+  public static decimal[] Split(IEnumerable<decimal> parts)
+  {
+    var before = 0m;
+    return parts.Select(p =>
+      {
+        var part = R(before + p) - R(before);
+        before += p;
+        return part;
+      })
+      .ToArray();
+  }
+
   private static decimal Pow10(int dp)
   {
     var f = 1m;

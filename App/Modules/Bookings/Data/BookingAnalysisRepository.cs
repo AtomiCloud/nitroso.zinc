@@ -23,7 +23,9 @@ namespace App.Modules.Bookings.Data;
 // makes it the joinable source of truth.
 //
 // KTMB COST: the ACTUAL amount tin paid KTMB when recorded — SGD as-is, MYR
-// × the newest KtmbFxRates row effective at the booking's CompletedAt (the
+// × the rate in force at the booking's CompletedAt: from December 2026 the
+// month's measured top-up rate, the same one the partner invoice uses
+// (KtmbMonthRates); before that the newest KtmbFxRates row an admin typed (the
 // CASE mirrors KtmbActualCost.Effective). Bookings without a usable actual
 // (none recorded, or MYR with no effective rate) contribute 0 by default —
 // actuals are backfilled and KtmbActualCoverage reports the gap; only when
@@ -196,12 +198,14 @@ public class BookingAnalysisRepository(MainDbContext db, ILogger<BookingAnalysis
 
       var completed = (byte)BookStatus.Completed;
       var estimate = query.Estimate;
+      var rates = await db.KtmbRates();
       // AT TIME ZONE 'UTC' renders the instant as UTC wall-clock regardless
       // of the session TimeZone; +8h then CAST AS date = the SGT calendar
       // date (same arithmetic booking_stats bakes into its view).
       // The LATERALs resolve, per booking at its CompletedAt, the effective
       // KTMB cost estimate (mirror of KtmbCostSchedule.EffectiveCost, 0 when
-      // none) and the effective MYR -> SGD rate (mirror of
+      // none) and the MYR -> SGD rate (the measured one from December 2026,
+      // see KtmbRateTable; before that a mirror of
       // KtmbFxRateSchedule.EffectiveRate, NULL when none); the CASE mirrors
       // KtmbActualCost.Effective — actual amount first (SGD as-is, MYR ×
       // rate); bookings without a usable actual fall back to the estimate
@@ -236,12 +240,23 @@ public class BookingAnalysisRepository(MainDbContext db, ILogger<BookingAnalysis
             LIMIT 1
           ) kc ON TRUE
           LEFT JOIN LATERAL (
-            SELECT f."Rate"
-            FROM "KtmbFxRates" f
-            WHERE f."EffectiveAt" <= b."CompletedAt"
-            ORDER BY f."EffectiveAt" DESC, f."CreatedAt" DESC, f."Id" DESC
-            LIMIT 1
-          ) fx ON TRUE
+            SELECT COALESCE(
+              (
+                SELECT m."Rate"
+                FROM unnest({rates.Since}, {rates.Rates}) AS m("Since", "Rate")
+                WHERE m."Since" <= b."CompletedAt"
+                ORDER BY m."Since" DESC
+                LIMIT 1
+              ),
+              (
+                SELECT f."Rate"
+                FROM "KtmbFxRates" f
+                WHERE f."EffectiveAt" <= b."CompletedAt"
+                ORDER BY f."EffectiveAt" DESC, f."CreatedAt" DESC, f."Id" DESC
+                LIMIT 1
+              )
+            )
+          ) AS fx("Rate") ON TRUE
           WHERE b."Status" = {completed}
             AND b."CompletedAt" IS NOT NULL
             AND b."CompletedAt" >= {afterUtc}
@@ -522,8 +537,8 @@ public class BookingAnalysisRepository(MainDbContext db, ILogger<BookingAnalysis
   // REVENUE reuses the analysis' per-booking attribution: the booking's
   // REQUEST transaction amount (Bookings.TransactionId ->
   // Transactions.Amount — see the AMOUNT SOURCE note above). COST sums only
-  // ACTUAL KTMB amounts in SGD — SGD as-is, MYR × the newest KtmbFxRates row
-  // effective at the booking's CompletedAt (the same LATERAL Analyze uses);
+  // ACTUAL KTMB amounts in SGD — SGD as-is, MYR × the rate in force at the
+  // booking's CompletedAt (the same LATERAL Analyze uses);
   // bookings without an actual (or MYR with no effective rate) contribute 0,
   // and WithActualCost counts the bookings that do carry an actual so the UI
   // can show coverage. No estimate fallback here, ever.
@@ -535,6 +550,7 @@ public class BookingAnalysisRepository(MainDbContext db, ILogger<BookingAnalysis
       var completed = (byte)BookStatus.Completed;
       var after = query.After ?? DateOnly.MinValue;
       var before = query.Before ?? DateOnly.MaxValue;
+      var rates = await db.KtmbRates();
 
       var slots = await db
         .Database.SqlQuery<ProfitRowDto>(
@@ -559,12 +575,23 @@ public class BookingAnalysisRepository(MainDbContext db, ILogger<BookingAnalysis
           FROM "Bookings" b
           JOIN "Transactions" t ON t."Id" = b."TransactionId"
           LEFT JOIN LATERAL (
-            SELECT f."Rate"
-            FROM "KtmbFxRates" f
-            WHERE f."EffectiveAt" <= b."CompletedAt"
-            ORDER BY f."EffectiveAt" DESC, f."CreatedAt" DESC, f."Id" DESC
-            LIMIT 1
-          ) fx ON TRUE
+            SELECT COALESCE(
+              (
+                SELECT m."Rate"
+                FROM unnest({rates.Since}, {rates.Rates}) AS m("Since", "Rate")
+                WHERE m."Since" <= b."CompletedAt"
+                ORDER BY m."Since" DESC
+                LIMIT 1
+              ),
+              (
+                SELECT f."Rate"
+                FROM "KtmbFxRates" f
+                WHERE f."EffectiveAt" <= b."CompletedAt"
+                ORDER BY f."EffectiveAt" DESC, f."CreatedAt" DESC, f."Id" DESC
+                LIMIT 1
+              )
+            )
+          ) AS fx("Rate") ON TRUE
           WHERE b."Status" = {completed}
             AND b."Date" >= {after}
             AND b."Date" <= {before}
@@ -610,6 +637,7 @@ public class BookingAnalysisRepository(MainDbContext db, ILogger<BookingAnalysis
       var beforeUtc = query.Before.ToUtcRangeEndExclusive(sgt);
       var completedBooking = (byte)BookStatus.Completed;
       var completedWithdrawal = (byte)Domain.Withdrawal.WithdrawStatus.Completed;
+      var rates = await db.KtmbRates();
 
       var days = await db
         .Database.SqlQuery<PnlDayDto>(
@@ -686,12 +714,23 @@ public class BookingAnalysisRepository(MainDbContext db, ILogger<BookingAnalysis
           FROM "Bookings" b
           JOIN "Transactions" t ON t."Id" = b."TransactionId"
           LEFT JOIN LATERAL (
-            SELECT f."Rate"
-            FROM "KtmbFxRates" f
-            WHERE f."EffectiveAt" <= b."CompletedAt"
-            ORDER BY f."EffectiveAt" DESC, f."CreatedAt" DESC, f."Id" DESC
-            LIMIT 1
-          ) fx ON TRUE
+            SELECT COALESCE(
+              (
+                SELECT m."Rate"
+                FROM unnest({rates.Since}, {rates.Rates}) AS m("Since", "Rate")
+                WHERE m."Since" <= b."CompletedAt"
+                ORDER BY m."Since" DESC
+                LIMIT 1
+              ),
+              (
+                SELECT f."Rate"
+                FROM "KtmbFxRates" f
+                WHERE f."EffectiveAt" <= b."CompletedAt"
+                ORDER BY f."EffectiveAt" DESC, f."CreatedAt" DESC, f."Id" DESC
+                LIMIT 1
+              )
+            )
+          ) AS fx("Rate") ON TRUE
           WHERE b."Status" = {completedBooking}
             AND b."CompletedAt" IS NOT NULL
             AND b."CompletedAt" >= {afterUtc}
@@ -747,6 +786,11 @@ public class BookingAnalysisRepository(MainDbContext db, ILogger<BookingAnalysis
   // FX rate effective at CompletedAt — an unconvertible side contributes 0,
   // like Analyze); bookings WITHOUT one report their gross separately so the
   // calculator can apply the named fallback estimate.
+  //
+  // NO RECORDED FARE: before December 2026 the ticket adds 0 to the cost. From
+  // December it is priced at the month's own fare, as the partner invoice does
+  // (KtmbFareTable), so the two show the same KTMB cost. WithActual still
+  // counts recorded fares only.
   public async Task<Result<PnlTerminalRow[]>> PnlTerminal(PnlTerminalQuery query)
   {
     try
@@ -765,6 +809,8 @@ public class BookingAnalysisRepository(MainDbContext db, ILogger<BookingAnalysis
       var transfer = (byte)GatewayFeeSourceType.Transfer;
       var refund = (byte)GatewayFeeSourceType.Refund;
       var completedWithdrawal = (byte)Domain.Withdrawal.WithdrawStatus.Completed;
+      var rates = await db.KtmbRates();
+      var fares = await db.KtmbMonthFares();
 
       var days = await db
         .Database.SqlQuery<PnlTerminalDayDto>(
@@ -845,10 +891,11 @@ public class BookingAnalysisRepository(MainDbContext db, ILogger<BookingAnalysis
                 WHEN b."KtmbAmount" IS NOT NULL AND b."KtmbCurrency" = 'MYR'
                   AND fx."Rate" IS NOT NULL
                   THEN b."KtmbAmount" * fx."Rate"
-                ELSE 0
+                ELSE COALESCE(assumed."Fare" * fx."Rate", 0)
               END
             ) AS "CompletedKtmbCost",
-            -- Must mirror the CASE above EXACTLY: a MYR actual with no
+            -- Must mirror the first two arms of the CASE above EXACTLY (the last
+            -- one is an estimate, not an actual): a MYR actual with no
             -- effective FX rate adds 0 to the cost, so counting it as covered
             -- would report full coverage over an understated cost — the very
             -- failure this column exists to expose. Do not simplify to a bare
@@ -875,12 +922,32 @@ public class BookingAnalysisRepository(MainDbContext db, ILogger<BookingAnalysis
           FROM "Bookings" b
           JOIN "Transactions" t ON t."Id" = b."TransactionId"
           LEFT JOIN LATERAL (
-            SELECT f."Rate"
-            FROM "KtmbFxRates" f
-            WHERE f."EffectiveAt" <= b."CompletedAt"
-            ORDER BY f."EffectiveAt" DESC, f."CreatedAt" DESC, f."Id" DESC
+            SELECT COALESCE(
+              (
+                SELECT m."Rate"
+                FROM unnest({rates.Since}, {rates.Rates}) AS m("Since", "Rate")
+                WHERE m."Since" <= b."CompletedAt"
+                ORDER BY m."Since" DESC
+                LIMIT 1
+              ),
+              (
+                SELECT f."Rate"
+                FROM "KtmbFxRates" f
+                WHERE f."EffectiveAt" <= b."CompletedAt"
+                ORDER BY f."EffectiveAt" DESC, f."CreatedAt" DESC, f."Id" DESC
+                LIMIT 1
+              )
+            )
+          ) AS fx("Rate") ON TRUE
+          LEFT JOIN LATERAL (
+            SELECT a."Fare"
+            FROM unnest({fares.Since}, {fares.Until}, {fares.Directions}, {fares.Fares})
+              AS a("Since", "Until", "Direction", "Fare")
+            WHERE a."Direction" = b."Direction"
+              AND b."CompletedAt" >= a."Since"
+              AND b."CompletedAt" < a."Until"
             LIMIT 1
-          ) fx ON TRUE
+          ) assumed ON TRUE
           WHERE b."Status" = {completedBooking}
             AND b."CompletedAt" IS NOT NULL
             AND b."CompletedAt" >= {afterUtc}
@@ -915,7 +982,7 @@ public class BookingAnalysisRepository(MainDbContext db, ILogger<BookingAnalysis
                   WHEN b."KtmbAmount" IS NOT NULL AND b."KtmbCurrency" = 'MYR'
                     AND fx."Rate" IS NOT NULL
                     THEN b."KtmbAmount" * fx."Rate"
-                  ELSE 0
+                  ELSE COALESCE(assumed."Fare" * fx."Rate", 0)
                 END
               ) FILTER (WHERE b."KtmbRefundAmount" IS NOT NULL),
               0
@@ -938,7 +1005,7 @@ public class BookingAnalysisRepository(MainDbContext db, ILogger<BookingAnalysis
                   WHEN b."KtmbAmount" IS NOT NULL AND b."KtmbCurrency" = 'MYR'
                     AND fx."Rate" IS NOT NULL
                     THEN b."KtmbAmount" * fx."Rate"
-                  ELSE 0
+                  ELSE COALESCE(assumed."Fare" * fx."Rate", 0)
                 END
               ) FILTER (WHERE b."KtmbRefundAmount" IS NULL),
               0
@@ -952,12 +1019,32 @@ public class BookingAnalysisRepository(MainDbContext db, ILogger<BookingAnalysis
           FROM "Bookings" b
           JOIN "Transactions" t ON t."Id" = b."TransactionId"
           LEFT JOIN LATERAL (
-            SELECT f."Rate"
-            FROM "KtmbFxRates" f
-            WHERE f."EffectiveAt" <= b."CompletedAt"
-            ORDER BY f."EffectiveAt" DESC, f."CreatedAt" DESC, f."Id" DESC
+            SELECT COALESCE(
+              (
+                SELECT m."Rate"
+                FROM unnest({rates.Since}, {rates.Rates}) AS m("Since", "Rate")
+                WHERE m."Since" <= b."CompletedAt"
+                ORDER BY m."Since" DESC
+                LIMIT 1
+              ),
+              (
+                SELECT f."Rate"
+                FROM "KtmbFxRates" f
+                WHERE f."EffectiveAt" <= b."CompletedAt"
+                ORDER BY f."EffectiveAt" DESC, f."CreatedAt" DESC, f."Id" DESC
+                LIMIT 1
+              )
+            )
+          ) AS fx("Rate") ON TRUE
+          LEFT JOIN LATERAL (
+            SELECT a."Fare"
+            FROM unnest({fares.Since}, {fares.Until}, {fares.Directions}, {fares.Fares})
+              AS a("Since", "Until", "Direction", "Fare")
+            WHERE a."Direction" = b."Direction"
+              AND b."CompletedAt" >= a."Since"
+              AND b."CompletedAt" < a."Until"
             LIMIT 1
-          ) fx ON TRUE
+          ) assumed ON TRUE
           WHERE b."Status" = {terminatedBooking}
             AND b."CompletedAt" IS NOT NULL
             AND b."CompletedAt" >= {afterUtc}
@@ -1053,7 +1140,8 @@ public class BookingAnalysisRepository(MainDbContext db, ILogger<BookingAnalysis
         query.After,
         query.Before,
         infrastructure,
-        DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, sgt))
+        DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, sgt)),
+        rates.Months
       );
     }
     catch (Exception e)

@@ -8,6 +8,10 @@ namespace App.Modules.Bookings.Data;
 // with EffectiveAt <= the booking's CompletedAt is the rate for that
 // booking; no effective row = no conversion (the analysis falls back to the
 // per-direction estimate).
+//
+// Bookings completed from December 2026 on use the measured top-up rate
+// instead (Domain/Booking/KtmbMonthRate.cs). A row here still prices everything
+// before that.
 public class KtmbFxRateData
 {
   public Guid Id { get; set; }

@@ -35,28 +35,45 @@ public static class InvoiceCalculator
   // ancillary revenue gross instead.
   public const bool ChargeProcessingFeeOnPriority = true;
 
+  // SGD paid per RM received, at full precision
+  public static decimal FxRate(IReadOnlyCollection<InvoiceTopup> topups) =>
+    FxRate(R(topups.Sum(t => t.Rm)), R(topups.Sum(t => t.Sgd)));
+
+  public static decimal FxRate(decimal fundedRm, decimal fundedSgd) =>
+    fundedRm == 0 ? 0m : fundedSgd / fundedRm; // guard
+
+  // payment fees as a % of gross deposits, at the printed 4dp
+  public static decimal FeeRatePct(decimal paymentFees, decimal grossDeposits) =>
+    grossDeposits == 0 ? 0m : R(paymentFees / grossDeposits * 100m, 4); // guard
+
   public static InvoiceComputed Compute(InvoiceMonthInput m)
   {
     // ---- FX: blended actual, SGD paid per RM received ---------------------
     var totalFundedRm = R(m.Topups.Sum(t => t.Rm));
     var totalFundedSgd = R(m.Topups.Sum(t => t.Sgd));
     // Applied at full precision; FxRatePrinted is the 5dp value shown on the PDF.
-    var fxRate = totalFundedRm == 0 ? 0m : totalFundedSgd / totalFundedRm; // guard
+    var fxRate = FxRate(totalFundedRm, totalFundedSgd);
     var fxRatePrinted = R(fxRate, 5);
 
     // ---- Processing fee: blended actual, % of gross deposits ---------------
     var totalPaymentFees = R(m.Fees.Gateway + m.Fees.PaymentMethod);
     // Rounded to the printed 4dp and applied at that value — see header note.
     // FeeRateOverride lets an issued invoice pin the rate it actually used.
-    var feeRatePct = m.FeeRateOverride
-                     ?? (m.GrossDeposits == 0 ? 0m : R(totalPaymentFees / m.GrossDeposits * 100m, 4)); // guard
+    var feeRatePct = m.FeeRateOverride ?? FeeRatePct(totalPaymentFees, m.GrossDeposits);
+
+    // ---- Recorded fares and pooled fees (December 2026 on) -------------------
+    // The same per-ticket fares the P&L page adds up, and one fee on everything
+    // collected, each rounded once as a total and then split over the lines.
+    // Null before: those months price tickets at the average fare and round
+    // every line by itself.
+    var recorded = m.Actuals is null ? null : RecordedCosts(m, fxRate, feeRatePct / 100m);
 
     // ---- Per-route economics ----------------------------------------------
-    var routes = m.Routes.Select(rt =>
+    var routes = m.Routes.Select((rt, i) =>
     {
-      var ticketFaresRm = R(rt.Tickets * rt.FareRm);
-      var ticketFaresSgd = R(ticketFaresRm * fxRate);
-      var processingFee = R(rt.Revenue * (feeRatePct / 100m));
+      var ticketFaresRm = recorded?[i].FaresRm ?? R(rt.Tickets * rt.FareRm);
+      var ticketFaresSgd = recorded?[i].FaresSgd ?? R(ticketFaresRm * fxRate);
+      var processingFee = recorded?[i].TicketFee ?? R(rt.Revenue * (feeRatePct / 100m));
       var directCost = R(ticketFaresSgd + processingFee);
       var contribution = R(rt.Revenue - directCost);
       var marginPct = rt.Revenue == 0 ? 0m : R(contribution / rt.Revenue * 100m, 1); // guard
@@ -68,7 +85,9 @@ public static class InvoiceCalculator
       var p = m.Priority.PerRoute.GetValueOrDefault(rt.Key)
               ?? new InvoicePriorityRouteInput { Paid = 0, Fee = 0, Free = 0 };
       var priorityGross = R(p.Fee);
-      var priorityFeeCost = ChargeProcessingFeeOnPriority ? R(priorityGross * (feeRatePct / 100m)) : 0m;
+      var priorityFeeCost =
+        recorded?[i].BoostFee
+        ?? (ChargeProcessingFeeOnPriority ? R(priorityGross * (feeRatePct / 100m)) : 0m);
       var priorityNet = R(priorityGross - priorityFeeCost);
 
       // Surcharges/discounts are already inside Revenue — split out, never added.
@@ -156,7 +175,26 @@ public static class InvoiceCalculator
     // them would double-count money already inside Revenue.
     var ancillaryNet = R(priorityNetTotal + priorityKept + withdrawalFeeIncome - promotional - netTransfers);
 
-    var netProfit = R(contributionTotal + terminatedNetTotal + ancillaryNet - wastedFee - m.Infrastructure);
+    // ---- Card fee on money kept (December 2026 on) ---------------------------
+    // The kept part of a terminated ticket was paid in by card like any other
+    // money, so it carries the same fee. Rounded once on the whole amount, the
+    // way the P&L page takes it, and shown as its own line. Null before.
+    var kept = m.Routes.Sum(r => r.Terminated.KeptRevenue) + m.Priority.KeptOnCancelled;
+    var keptFee = m.Actuals is null
+      ? null
+      : new InvoiceKeptFee { Kept = R(kept), Fee = R(kept * feeRatePct / 100m) };
+
+    // ---- Taken back (December 2026 on) -------------------------------------
+    // Tickets an earlier invoice already counted at full profit and that were
+    // terminated since. That month's profit comes back out here, at that
+    // month's own rates; what the termination itself left us is already in
+    // terminatedNet. Null for every month before December.
+    var takenBack = TakenBack(m.Actuals);
+
+    var netProfit = R(
+      contributionTotal + terminatedNetTotal + ancillaryNet - wastedFee - m.Infrastructure
+        - (keptFee?.Fee ?? 0m) - (takenBack?.Total ?? 0m)
+    );
     var netMarginPct = revenue == 0 ? 0m : R(netProfit / revenue * 100m, 1); // guard
 
     // ---- Partner out-of-system recovery ------------------------------------
@@ -271,6 +309,8 @@ public static class InvoiceCalculator
         WastedFeeComputed = wastedFeeComputed,
         Infrastructure = m.Infrastructure,
       },
+      KeptFee = keptFee,
+      TakenBack = takenBack,
       Ancillary = new InvoiceAncillary
       {
         Priority = new InvoicePriorityResult
@@ -315,6 +355,65 @@ public static class InvoiceCalculator
         MarketingSharePool = marketingSharePool,
         Shares = shares,
       },
+    };
+  }
+
+  private sealed record RecordedCost(decimal FaresRm, decimal FaresSgd, decimal TicketFee, decimal BoostFee);
+
+  private static RecordedCost[] RecordedCosts(InvoiceMonthInput m, decimal fxRate, decimal feeRate)
+  {
+    var byKey = m.Actuals!.Routes.ToDictionary(r => r.Key, r => r.Completed);
+    var completed = m.Routes.Select(r => byKey[r.Key]).ToArray();
+    var fares = InvoiceRounding.Split(completed.Select(c => c.FareRm * fxRate + c.FareSgd));
+    var fees = InvoiceRounding.Split(
+      m.Routes.Select(r => r.Revenue * feeRate)
+        .Concat(
+          m.Routes.Select(r =>
+            ChargeProcessingFeeOnPriority
+              ? (m.Priority.PerRoute.GetValueOrDefault(r.Key)?.Fee ?? 0m) * feeRate
+              : 0m
+          )
+        )
+    );
+    return completed
+      .Select((c, i) => new RecordedCost(R(c.FareRm), fares[i], fees[i], fees[completed.Length + i]))
+      .ToArray();
+  }
+
+  // Priced the way the month that booked them was: ticket by ticket from
+  // December 2026, at the average fare (in RM, then SGD) before.
+  private static InvoiceTakenBack? TakenBack(InvoiceActuals? actuals)
+  {
+    if (actuals is null)
+      return null;
+
+    var lines = actuals.TakeBacks.Select(t =>
+      {
+        var income = R(t.Revenue + t.BoostFees);
+        var fares = t.RecordedFaresRm is { } rm
+          ? R(rm * t.FxRate + (t.RecordedFaresSgd ?? 0m))
+          : R(R(t.Tickets * t.FareRm) * t.FxRate);
+        var rate = t.FeeRatePct / 100m;
+        var boostFee = ChargeProcessingFeeOnPriority ? R(t.BoostFees * rate) : 0m;
+        var fee = R(R(t.Revenue * rate) + boostFee);
+        return new InvoiceTakenBackLine
+        {
+          Month = t.Month,
+          Key = t.Key,
+          Tickets = t.Tickets,
+          Income = income,
+          TicketFaresSgd = fares,
+          ProcessingFee = fee,
+          Profit = R(income - fares - fee),
+        };
+      })
+      .ToArray();
+
+    return new InvoiceTakenBack
+    {
+      Tickets = lines.Sum(l => l.Tickets),
+      Total = R(lines.Sum(l => l.Profit)),
+      Lines = lines,
     };
   }
 }

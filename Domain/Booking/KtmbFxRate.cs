@@ -8,6 +8,9 @@ namespace Domain.Booking;
 // newest row whose EffectiveAt has passed is the live rate, future rows are
 // the queue, and with no effective row there is NO rate (analysis then falls
 // back to the per-direction estimate rather than guessing a conversion).
+//
+// Until November 2026 only: from December the rate is measured, see
+// KtmbMonthRate.cs.
 public record KtmbFxRateChange
 {
   public required Guid Id { get; init; }

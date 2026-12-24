@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Domain.Invoice;
 
 // The complete input to the invoice engine — the C# shape of `MonthInput` in
@@ -22,6 +24,8 @@ public record InvoiceTerminatedInput
 
   public required decimal KeptRevenue { get; init; }
 
+  // what KTMB did not give back. Half the fare until November 2026 (hence the
+  // name, which stored invoices carry); fare minus the recorded refund after.
   public required decimal HalfFareSgd { get; init; }
 }
 
@@ -219,6 +223,12 @@ public record InvoiceMonthInput
   // reproduce. June's printed wasted fee is 58.42 where the formula gives
   // 58.4150 — no rate derivable from the printed inputs yields it.
   public decimal? WastedFeeOverride { get; init; }
+
+  // The recorded facts behind the terminated lines, attached by the server
+  // for December 2026 and later (see InvoiceActuals.cs). Its presence IS the
+  // new rules. Null, and absent from the stored JSON, for every month before.
+  [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  public InvoiceActuals? Actuals { get; init; }
 }
 
 // Credits handed to users — a real giveaway cost, not a fee.

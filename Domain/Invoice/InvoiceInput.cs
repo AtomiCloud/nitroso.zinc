@@ -259,6 +259,10 @@ public record InvoiceInputRow
   // caller has to notice that and either back-enter the top-ups or say so —
   // it must not be read as an FX rate of zero.
   public required InvoiceInputTopups Topups { get; init; }
+
+  // December 2026 on: the recorded figures behind Terminated, plus the
+  // tickets taken back. Null before.
+  public InvoiceActuals? Actuals { get; init; }
 }
 
 public static class InvoiceInputCalculator
@@ -268,6 +272,10 @@ public static class InvoiceInputCalculator
   // collected 856.00 / 848.00 by direction, kept 428.00 / 424.00 on the
   // issued invoice — exactly half. One named constant so the day this policy
   // changes there is a single place to change it.
+  //
+  // UNTIL NOVEMBER 2026 ONLY. The fee has had a S$ maximum since July 2026, so
+  // half is not what was kept; settled months keep the old figure on purpose.
+  // From December 2026 the real refund is read per ticket: InvoiceActuals.cs.
   public const decimal TerminationRefundRate = 0.50m;
 
   // Route keys as the invoice data files spell them.
@@ -324,6 +332,18 @@ public static class InvoiceInputCalculator
 
   public static decimal? Coverage(int pricedCount, int tickets) =>
     tickets <= 0 ? null : Math.Min(1m, (decimal)pricedCount / tickets);
+
+  // A month's fare for a ticket that has none recorded: the owner's override
+  // in force at the month's end, else the average recorded one.
+  public static decimal? MonthFare(
+    IEnumerable<KtmbCostChange> costs,
+    InvoiceDirection direction,
+    DateOnly month,
+    int pricedCount,
+    decimal pricedMyr
+  ) =>
+    KtmbCostSchedule.EffectiveChange(costs, TrainDirectionOf(direction), MonthEndUtc(month))?.Cost
+    ?? MeasuredFare(pricedCount, pricedMyr);
 
   // The month is over in SGT: its last instant is in the past.
   public static bool IsClosed(DateOnly month, DateTime now) => MonthEndUtc(month) < now;
@@ -433,4 +453,8 @@ public static class InvoiceInputCalculator
 public interface IInvoiceInputRepository
 {
   Task<CSharp_Result.Result<InvoiceInputRow>> Gather(InvoiceInputQuery query);
+
+  // the recorded terminated-ticket figures for a month; null for a month
+  // before the December 2026 rules
+  Task<CSharp_Result.Result<InvoiceActuals?>> Actuals(DateOnly month);
 }

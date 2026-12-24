@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Domain.Invoice;
 
 // The computed invoice — the C# shape of `compute()`'s return value in
@@ -231,6 +233,13 @@ public record InvoiceComputed
   public required InvoiceTotals Totals { get; init; }
 
   public required InvoiceAdjustments Adjustments { get; init; }
+
+  // Both December 2026 on; null (and absent from the stored JSON) before.
+  [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  public InvoiceKeptFee? KeptFee { get; init; }
+
+  [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  public InvoiceTakenBack? TakenBack { get; init; }
 
   public required InvoiceAncillary Ancillary { get; init; }
 

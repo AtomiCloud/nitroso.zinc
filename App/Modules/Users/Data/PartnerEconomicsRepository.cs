@@ -1,3 +1,4 @@
+using App.Modules.Bookings.Data;
 using App.StartUp.Database;
 using App.Utility;
 using CSharp_Result;
@@ -101,6 +102,7 @@ public class PartnerEconomicsRepository(
       var beforeUtc = query.Before.ToUtcRangeEndExclusive(sgt);
       var completedBooking = (byte)BookStatus.Completed;
       var completedWithdrawal = (byte)WithdrawStatus.Completed;
+      var rates = await db.KtmbRates();
 
       // Resolve the user's wallet once, then scope every money source to it.
       // Bookings carry UserId rather than WalletId, so their arm follows the
@@ -151,12 +153,23 @@ public class PartnerEconomicsRepository(
           JOIN wallet w ON w."UserId" = b."UserId"
           JOIN "Transactions" t ON t."Id" = b."TransactionId"
           LEFT JOIN LATERAL (
-            SELECT f."Rate"
-            FROM "KtmbFxRates" f
-            WHERE f."EffectiveAt" <= b."CompletedAt"
-            ORDER BY f."EffectiveAt" DESC, f."CreatedAt" DESC, f."Id" DESC
-            LIMIT 1
-          ) fx ON TRUE
+            SELECT COALESCE(
+              (
+                SELECT m."Rate"
+                FROM unnest({rates.Since}, {rates.Rates}) AS m("Since", "Rate")
+                WHERE m."Since" <= b."CompletedAt"
+                ORDER BY m."Since" DESC
+                LIMIT 1
+              ),
+              (
+                SELECT f."Rate"
+                FROM "KtmbFxRates" f
+                WHERE f."EffectiveAt" <= b."CompletedAt"
+                ORDER BY f."EffectiveAt" DESC, f."CreatedAt" DESC, f."Id" DESC
+                LIMIT 1
+              )
+            )
+          ) AS fx("Rate") ON TRUE
           WHERE b."Status" = {completedBooking}
             AND b."CompletedAt" IS NOT NULL
             AND b."CompletedAt" >= {afterUtc}

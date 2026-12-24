@@ -125,13 +125,18 @@ public class InvoiceController(
   //
   // The arithmetic here is pinned against the issued June, July and August
   // invoices to the cent — see UnitTest/Invoices. Nothing about this endpoint
-  // reads or writes the database.
+  // writes the database.
+  //
+  // From December 2026 the terminated lines and the boost fees kept are NOT
+  // the caller's: whatever was sent for them is replaced by what zinc has on
+  // record (WithActuals below).
   [Authorize(Policy = AuthPolicies.OnlyOwner), HttpPost("preview")]
   public async Task<ActionResult<InvoiceComputedRes>> Preview([FromBody] PreviewInvoiceReq req)
   {
     var x = await this.GuardRoleIgnoreCaseAsync(AuthRoles.Owner)
       .ThenAwait(_ => previewValidator.ValidateAsyncResult(req, "Invalid PreviewInvoiceReq"))
-      .Then(r => InvoiceCalculator.Compute(r.ToDomain()).ToRes(), Errors.MapAll);
+      .ThenAwait(r => this.WithActuals(InvoiceMapper.ToMonth(r.Period.MonthName), r.ToDomain()))
+      .Then(m => InvoiceCalculator.Compute(m).ToRes(), Errors.MapAll);
     return this.ReturnResult(x);
   }
 
@@ -180,7 +185,8 @@ public class InvoiceController(
   {
     var x = await this.GuardRoleIgnoreCaseAsync(AuthRoles.Owner)
       .ThenAwait(_ => draftValidator.ValidateAsyncResult(req, "Invalid SaveInvoiceDraftReq"))
-      .ThenAwait(r => docRepo.SaveDraft(r.ToDomain(), this.Sub()))
+      .ThenAwait(r => this.WithActuals(r.ToDomain()))
+      .ThenAwait(draft => docRepo.SaveDraft(draft, this.Sub()))
       .Then(doc => doc.ToRes()!, Errors.MapAll);
     return this.ReturnResult(x);
   }
@@ -264,7 +270,11 @@ public class InvoiceController(
     if (valid.IsFailure())
       return this.ReturnUnitResult((Result<Unit>)valid.FailureOrDefault());
 
-    var draft = req.ToDomain();
+    var resolved = await this.WithActuals(req.ToDomain());
+    if (resolved.IsFailure())
+      return this.ReturnUnitResult((Result<Unit>)resolved.FailureOrDefault());
+
+    var draft = resolved.SuccessOrDefault();
     var computed = InvoiceCalculator.Compute(draft.Inputs);
 
     var mismatches = InvoiceAttestationCheck.Compare(req.Attest.ToDomain(), computed);
@@ -361,11 +371,12 @@ public class InvoiceController(
   )
   {
     var validated = await this.GuardRoleIgnoreCaseAsync(AuthRoles.Owner)
-      .ThenAwait(_ => previewValidator.ValidateAsyncResult(req, "Invalid PreviewInvoiceReq"));
+      .ThenAwait(_ => previewValidator.ValidateAsyncResult(req, "Invalid PreviewInvoiceReq"))
+      .ThenAwait(r => this.WithActuals(InvoiceMapper.ToMonth(r.Period.MonthName), r.ToDomain()));
     if (validated.IsFailure())
       return this.ReturnUnitResult((Result<Unit>)validated.FailureOrDefault());
 
-    var computed = InvoiceCalculator.Compute(validated.SuccessOrDefault().ToDomain());
+    var computed = InvoiceCalculator.Compute(validated.SuccessOrDefault());
 
     // Suffix is optional here and defaults to the first share. A preview is
     // usually opened to check the shape of the month, not one partner's copy,
@@ -388,6 +399,33 @@ public class InvoiceController(
 
     return this.Document(computed, partner);
   }
+
+  // From December 2026: the month's input with zinc's own record of its
+  // terminated tickets put in place of the caller's figures. A month before
+  // that is returned untouched. Every path that computes an invoice goes
+  // through here, so none of them can skip it.
+  private Task<Result<InvoiceMonthInput>> WithActuals(DateOnly month, InvoiceMonthInput input) =>
+    inputRepo
+      .Actuals(month)
+      .ThenAwait(actuals =>
+      {
+        if (actuals is null)
+          return Task.FromResult<Result<InvoiceMonthInput>>(input);
+
+        var problem = InvoiceActualsCalculator.Mismatch(input, actuals);
+        return Task.FromResult<Result<InvoiceMonthInput>>(
+          problem is null
+            ? InvoiceActualsCalculator.Apply(input, actuals)
+            : new ValidationError(
+              "The routes sent do not match the records",
+              new Dictionary<string, string[]> { ["Routes"] = [problem] }
+            ).ToException()
+        );
+      });
+
+  private Task<Result<InvoiceDocumentDraft>> WithActuals(InvoiceDocumentDraft draft) =>
+    this.WithActuals(draft.PeriodMonth, draft.Inputs)
+      .Then(inputs => draft with { Inputs = inputs }, Errors.MapNone);
 
   // Renders and writes the document. Kept in one place so the stored and
   // preview endpoints cannot drift apart in headers or encoding.

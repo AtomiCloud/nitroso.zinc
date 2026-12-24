@@ -46,6 +46,9 @@ onExit() {
 }
 trap onExit EXIT
 
+echo "🔍 Checking the annotations of the pods..."
+./scripts/ci/check-chart-logs.sh
+
 cd ./infra/root_chart || exit
 
 # login to registry

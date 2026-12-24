@@ -1,3 +1,10 @@
+## [1.118.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.117.1...v1.118.0) (2026-12-24)
+
+
+### ✨ Features ✨
+
+* **bookings:** let an admin boost a booking for free ([#172](https://github.com/AtomiCloud/nitroso.zinc/issues/172)) ([4c239cb](https://github.com/AtomiCloud/nitroso.zinc/commit/4c239cb731dd3fe2aead9cd4faad9ee47b10e544))
+
 ## [1.117.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.117.0...v1.117.1) (2026-12-24)
 
 

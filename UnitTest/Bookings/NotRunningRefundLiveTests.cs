@@ -20,6 +20,7 @@ using Domain.Wallet.Lots;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using UnitTest.Admin;
@@ -46,6 +47,9 @@ public class NotRunningRefundLiveTests(WalletPiecesLivePostgres pg) : IClassFixt
     public required FixedClock Clock { get; init; }
     public required Mail Mail { get; init; }
     public required Queue Queue { get; init; }
+    public required Lines Lines { get; init; }
+
+    public int GivenUp(Guid booking) => this.Lines.All.Count(x => x.Contains(booking.ToString()) && x.Contains("given up"));
 
     public NotRunningOption Settings => this.App.CurrentValue.NotRunning;
 
@@ -92,7 +96,9 @@ public class NotRunningRefundLiveTests(WalletPiecesLivePostgres pg) : IClassFixt
     var mail = new Mail();
     var queue = new Queue();
     var s = new ServiceCollection();
+    var lines = new Lines();
     s.AddLogging();
+    s.AddSingleton<ILogger<NotRunningEmailSender>>(lines);
     s.AddSingleton<TimeProvider>(clock);
     s.AddSingleton<IOptionsMonitor<AppOption>>(app);
     s.AddSingleton<IOptionsMonitor<DomainOptions>>(new AutoReconcileKit.Monitor<DomainOptions>(new DomainOptions { BaseUrl = "https://example.test" }));
@@ -122,7 +128,7 @@ public class NotRunningRefundLiveTests(WalletPiecesLivePostgres pg) : IClassFixt
         new PriorityAccessRepository(db, NullLogger<PriorityAccessRepository>.Instance),
         null!, NullLogger<BookingService>.Instance, audit: p.GetRequiredService<IAdminAuditLog>());
     });
-    return new World { Services = s.BuildServiceProvider(), App = app, Clock = clock, Mail = mail, Queue = queue };
+    return new World { Services = s.BuildServiceProvider(), App = app, Clock = clock, Mail = mail, Queue = queue, Lines = lines };
   }
 
   private async Task<(Guid Wallet, Guid Booking)> Buy(World w, TimeOnly? time = null, bool boost = false, Guid? wallet = null, bool emails = true)
@@ -378,8 +384,11 @@ public class NotRunningRefundLiveTests(WalletPiecesLivePostgres pg) : IClassFixt
     var (_, always) = await this.Buy(w);
     w.Mail.Fails = new SmtpException(SmtpStatusCode.MailboxBusy);
     w.Mail.Tries = 0;
-    for (var i = 0; i < 8; i++) await w.Run();
+    for (var i = 0; i < 4; i++) await w.Run();
+    w.GivenUp(always).Should().Be(0);
+    for (var i = 0; i < 4; i++) await w.Run();
     w.Mail.Tries.Should().Be(5);
+    w.GivenUp(always).Should().Be(1);
 
     var (_, unclear) = await this.Buy(w);
     (w.Mail.Fails, w.Mail.Tries) = (new TimeoutException(), 0);
@@ -388,7 +397,8 @@ public class NotRunningRefundLiveTests(WalletPiecesLivePostgres pg) : IClassFixt
     await w.Run();
     w.Mail.Tries.Should().Be(1);
     (await this.MailOutcome(unclear)).Should().Be("uncertain");
-    (await this.MailOutcome(always)).Should().BeNull();
+    (await this.MailOutcome(always)).Should().Be("gave_up");
+    w.GivenUp(unclear).Should().Be(0);
   }
 
   [LocalPostgresFact]
@@ -415,6 +425,53 @@ public class NotRunningRefundLiveTests(WalletPiecesLivePostgres pg) : IClassFixt
   }
 
   [LocalPostgresFact]
+  public async Task Switching_mails_off_stops_a_run_that_is_sending()
+  {
+    var w = await this.NewWorld();
+    var bookings = new List<Guid>();
+    for (var i = 0; i < 3; i++) bookings.Add((await this.Buy(w)).Booking);
+    await Proven(w);
+    w.Mail.OnSent = () => w.Settings.Email = false;
+    (await w.Run()).Should().Be(3);
+    w.Mail.Sent.Should().ContainSingle();
+    (await w.Run()).Should().Be(0);
+    w.Mail.Sent.Should().ContainSingle();
+
+    (w.Mail.OnSent, w.Settings.Email) = (null, true);
+    await w.Run();
+    w.Mail.Sent.Should().HaveCount(3);
+    foreach (var b in bookings) (await this.MailOutcome(b)).Should().Be("sent");
+  }
+
+  // refunded but never told: somebody has to see it, also while everything is switched off
+  [LocalPostgresFact]
+  public async Task A_mail_that_got_too_old_is_given_up_with_one_line()
+  {
+    var w = await this.NewWorld();
+    var (_, refused) = await this.Buy(w);
+    var (_, died) = await this.Buy(w);
+    await Proven(w);
+    w.Mail.Fails = new SmtpException(SmtpStatusCode.MailboxBusy);
+    (await w.Run()).Should().Be(2);
+    (await w.Do<INotRunningEmailRepository, bool>(r => r.Claim(died, w.Clock.Now.UtcDateTime))).SuccessOrDefault().Should().BeTrue();
+    (w.Settings.AutoCancel, w.Settings.Email) = (false, false);
+    var refunded = w.Clock.Now;
+
+    w.Clock.Now = refunded.AddHours(71);
+    await w.Run();
+    (w.GivenUp(refused), w.GivenUp(died)).Should().Be((0, 0));
+    (await this.MailOutcome(refused)).Should().BeNull();
+
+    w.Clock.Now = refunded.AddHours(73);
+    await w.Run();
+    await w.Run();
+    (w.GivenUp(refused), w.GivenUp(died)).Should().Be((1, 1));
+    (await this.MailOutcome(refused)).Should().Be("gave_up");
+    (await this.MailOutcome(died)).Should().Be("gave_up");
+    w.Mail.Sent.Should().BeEmpty();
+  }
+
+  [LocalPostgresFact]
   public async Task Only_one_sender_gets_a_mail()
   {
     var w = await this.NewWorld();
@@ -436,10 +493,20 @@ public class NotRunningRefundLiveTests(WalletPiecesLivePostgres pg) : IClassFixt
     }
   }
 
+  internal sealed class Lines : ILogger<NotRunningEmailSender>
+  {
+    public List<string> All { get; } = [];
+    public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+    public bool IsEnabled(LogLevel logLevel) => true;
+    public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+      this.All.Add(formatter(state, exception));
+  }
+
   internal sealed class Mail : ISmtpClientFactory, ISmtpClient, IEmailRenderer
   {
     public Exception? Fails { get; set; }
     public int Tries { get; set; }
+    public Action? OnSent { get; set; }
     public string Template { get; private set; } = "";
     public string Variables { get; private set; } = "";
     public List<SmtpEmailMessage> Sent { get; } = [];
@@ -459,6 +526,7 @@ public class NotRunningRefundLiveTests(WalletPiecesLivePostgres pg) : IClassFixt
       if (this.Fails != null && this.Tries % 2 == 0) throw this.Fails;
       if (this.Fails != null) return Task.FromResult<Result<Unit>>(this.Fails);
       this.Sent.Add(email);
+      this.OnSent?.Invoke();
       return Task.FromResult<Result<Unit>>(new Unit());
     }
   }

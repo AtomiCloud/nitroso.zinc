@@ -157,6 +157,9 @@ public interface INotRunningEmailRepository
   Task<Result<Unit>> Release(Guid bookingId);
 
   Task<Result<Unit>> Close(Guid bookingId, string outcome);
+
+  // closes the mails that will never be sent any more; gives back each booking once
+  Task<Result<Guid[]>> GiveUp(DateTime now);
 }
 
 // Waiting bookings whose train does not run, by the same rule a new purchase

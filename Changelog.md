@@ -1,3 +1,10 @@
+## [1.120.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.119.0...v1.120.0) (2026-12-24)
+
+
+### ✨ Features ✨
+
+* **bookings:** refuse the same purchase twice ([#176](https://github.com/AtomiCloud/nitroso.zinc/issues/176)) ([3a95d91](https://github.com/AtomiCloud/nitroso.zinc/commit/3a95d916a81f326de74cc7e0ac52f6f321f3ff86))
+
 ## [1.119.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.118.1...v1.119.0) (2026-12-24)
 
 

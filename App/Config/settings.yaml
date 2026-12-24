@@ -77,7 +77,7 @@ Swagger:
   Description: 'Nitroso-Zinc: API for BunnyBooker'
   OpenApiContact:
     Name: kirinnee
-    Email: kirinnee97@gmail.com
+    Email: support@bunnybooker.com
 ErrorPortal:
   Enabled: true
   Scheme: http

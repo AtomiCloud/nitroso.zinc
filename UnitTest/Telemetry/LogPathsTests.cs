@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Text;
+using App.Modules.Bookings.API.V1;
 using App.Modules.Common;
 using App.Modules.Payments;
 using App.Modules.Payments.Airwallex;
@@ -15,6 +16,7 @@ using App.StartUp.Services;
 using App.StartUp.Smtp;
 using CSharp_Result;
 using Domain;
+using Domain.Booking;
 using Domain.Payment;
 using Domain.Withdrawal;
 using Microsoft.EntityFrameworkCore;
@@ -39,8 +41,10 @@ public class LogPathsTests
     Airwallex = new AirwallexOption { WebhookKey = "synthetic-key", ApiKey = "", BaseAddress = "", ClientId = "" },
   }));
 
-  private static AirwallexWebhookService Webhook(ExportedLines lines, IWithdrawalService? service = null, LegWorld? world = null) =>
-    new(null!, service!, new AirwallexEventAdapter(), Hmac, lines.For<AirwallexWebhookService>(), legService: world?.Svc, fundingLoss: world?.Losses)
+  private static AirwallexWebhookService Webhook(ExportedLines lines, IWithdrawalService? service = null, LegWorld? world = null,
+    IPaymentService? payments = null, IWithdrawalRefundRepository? refunds = null, IRefundGateway? gateway = null) =>
+    new(payments!, service!, new AirwallexEventAdapter(), Hmac, lines.For<AirwallexWebhookService>(), legService: world?.Svc, refundRepo: refunds,
+      refundGateway: gateway, fundingLoss: world?.Losses)
     {
       UtcNow = () => Now,
     };
@@ -50,6 +54,21 @@ public class LogPathsTests
     stamp ??= Now.ToUnixTimeMilliseconds().ToString();
     var raw = Encoding.UTF8.GetBytes(json);
     return await service.ProcessRawWebhook(stamp, raw, Hmac.Compute(stamp, raw).SuccessOrDefault());
+  }
+
+  // a service that has one answer
+  public class One : DispatchProxy
+  {
+    private object? answer;
+
+    public static T That<T>(object answer) where T : class
+    {
+      var one = Create<T, One>();
+      ((One)(object)one).answer = answer;
+      return one;
+    }
+
+    protected override object? Invoke(MethodInfo? method, object?[]? args) => this.answer;
   }
 
   // ---- webhooks
@@ -142,6 +161,71 @@ public class LogPathsTests
     var line = lines.One("Airwallex {Kind} event");
     line["Name"].Should().Be(name);
     line["Kind"].Should().Be(name.StartsWith("refund") ? "Refund" : "Dispute");
+  }
+
+  [Theory]
+  [InlineData("request id", "{0}-1", "transfer-0")]
+  [InlineData("transfer id", "field-request", "transfer-9")]
+  [InlineData("open payout sweep", "", "")]
+  public async Task A_payout_that_is_checked_says_how_it_was_found(string hint, string request, string transfer)
+  {
+    using var lines = new ExportedLines();
+    var withdrawal = WithdrawalWith(WithdrawStatus.Processing, new WithdrawalPayout { ConfirmationNumber = "transfer-9", Fee = 4m, Attempt = 1 });
+    var (service, _, _, _, gateway) = Make(withdrawal);
+    gateway.LookupResult = new() { Outcome = PayoutOutcome.InFlight, ConfirmationNumber = "transfer-9", GatewayStatus = "PROCESSING" };
+    var id = withdrawal.Principal.Id;
+    (await Deliver(Webhook(lines, service), $$"""{"id":"evt-1","name":"payout.transfer.paid","data":{"id":"{{transfer}}","request_id":"{{string.Format(request, id)}}","status":"PAID"} }""")).IsSuccess().Should().BeTrue();
+
+    var line = lines.One("Airwallex payout event '{Name}' (event '{EventId}', matched by {Hint}) re-checked");
+    (line["Hint"], line["Name"], line["WithdrawalId"], line["Status"]).Should().Be((hint, "payout.transfer.paid", $"{id}", "Processing"));
+  }
+
+  [Theory]
+  // the event has all of it, and it is not what was sent
+  [InlineData("refund.settled", "int_other", "SGD", "request, intent, amount or currency differ from the fragment")]
+  [InlineData("refund.failed", "int_other", "SGD", "request, intent, amount or currency differ from the fragment")]
+  // the event lacks a value, so the gateway is asked
+  [InlineData("refund.settled", "int_other", "", "event and gateway disagree")]
+  public async Task A_refund_that_fails_its_check_says_which_event_and_why(string name, string intent, string currency, string why)
+  {
+    using var lines = new ExportedLines();
+    var (id, request) = (Guid.NewGuid(), $"{Guid.NewGuid()}-1-0");
+    var fragment = new WithdrawalRefundFragment
+    {
+      Id = Guid.NewGuid(), WithdrawalId = id, PaymentId = Guid.NewGuid(), PaymentIntentId = "int_1", AirwallexRefundId = null, RequestId = request, Amount = 10m,
+      Status = RefundFragmentStatus.Created, CreatedAt = Now.UtcDateTime, SettledAt = null,
+    };
+    var status = new RefundStatus
+    {
+      Outcome = PayoutOutcome.Settled, ConfirmationNumber = "rfd_1", AcquirerReferenceNumber = null, GatewayStatus = "SETTLED", RequestId = request, PaymentIntentId = "int_1",
+      Amount = 10m, Currency = "SGD",
+    };
+    var service = Webhook(lines, world: new LegWorld(x => x.Card(1, 100m)), payments: One.That<IPaymentService>(Task.FromResult((Result<Payment?>)(Payment?)null)),
+      refunds: One.That<IWithdrawalRefundRepository>(Task.FromResult((Result<WithdrawalRefundFragment?>)fragment)), gateway: One.That<IRefundGateway>(Task.FromResult((Result<RefundStatus>)status)));
+    (await Deliver(service, $$"""{"id":"evt-1","name":"{{name}}","data":{"object":{"id":"rfd_1","request_id":"{{request}}","payment_intent_id":"{{intent}}","status":"SETTLED","amount":10,"currency":"{{currency}}"} } }"""))
+      .IsSuccess().Should().BeTrue();
+
+    var line = lines.One("Ignoring Airwallex refund event '{Event}' ('{EventId}') for request");
+    (line.Level, line["Event"], line["Why"]).Should().Be((LogLevel.Error, name, why));
+  }
+
+  // ---- bookings
+
+  [Theory]
+  [InlineData("MAIN")]
+  [InlineData("field-key")]
+  public async Task The_key_of_a_ticket_stays_in_the_console(string key)
+  {
+    using var lines = new ExportedLines();
+    // only the link is read
+    var booking = (BookingPrincipalRes)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(BookingPrincipalRes)) with { TicketLink = key };
+    var enricher = new BookingImageEnricher(One.That<IBookingStorage>(Task.FromResult((Result<string>)new TimeoutException("field-note"))), lines.For<BookingImageEnricher>());
+    (await enricher.Enrich(booking)).IsSuccess().Should().BeTrue();
+
+    var line = lines.One("Failed to resolve ticket link for key {Key}");
+    line.Values.Should().NotContainKey("Key");
+    line["exception.type"].Should().Be("TimeoutException");
+    line.Values.Values.Should().NotContain(x => $"{x}".Contains(key));
   }
 
   // ---- jobs
@@ -269,7 +353,7 @@ public class LogPathsTests
       .AddLogging().AddDbContext<MainDbContext>().BuildServiceProvider();
     (await new DatabaseMigrator(services, options, lines.For<DatabaseMigrator>()).Migrate()).IsFailure().Should().BeTrue();
 
-    lines.One("Failed to contact DB")["Key"].Should().Be("MAIN");
+    lines.One("Failed to contact DB")["Database"].Should().Be("MAIN");
     lines.All.First(x => x.Body!.StartsWith("Preparing Database migration"))["DatabaseName"].Should().Be("MAIN");
     lines.All.First(x => x.Body!.StartsWith("Cannot Connect"))["Database"].Should().Be("MAIN");
   }

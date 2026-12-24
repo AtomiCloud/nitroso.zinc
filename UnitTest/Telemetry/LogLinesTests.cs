@@ -23,7 +23,7 @@ public class LogLinesTests
       """,
     ["an id or a text of another system"] = """
       IntentId EventId RefundId HandRefundId Bound Other ConfirmationNumber ObjectId SourceId TransferId RequestId
-      Reference What MessageId Subject KtmbBookingNo KtmbTicketNo KeyPaths
+      Reference What MessageId Subject Key KtmbBookingNo KtmbTicketNo KeyPaths
       """,
     ["a whole record or a query"] = "Query Record Records Search",
     ["built from other values"] = "Tally Message",
@@ -90,74 +90,10 @@ public class LogLinesTests
     ["System.DateOnly"] = "Month",
   }.SelectMany(x => x.Value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Select(y => $"{y} : {x.Key}"))];
 
-  // ---- texts: a rule of ExportPolicy says which of them go out. Each place that gives one is here, so a new place, or
-  // another source at the same place, fails. LogPathsTests runs the code of these places.
+  // ---- texts: log-texts.txt has each place that gives one: the name, the expression and the variable it names, the class,
+  // and the template. A new place, another source at a place, or a second line like it fails. LogPathsTests runs their code.
 
-  private static readonly HashSet<string> Texts =
-  [
-    "Action = auditType @ RoleGrantRepository",
-    "BlockStorageName = key @ BlockStorageMigrator",
-    "BucketName = key @ BlockStorageMigrator",
-    "Database = key @ DatabaseMigrator",
-    "DatabaseName = key @ DatabaseMigrator",
-    "Error = failure @ WithdrawalEmailClaimRepository",
-    "ErrorType = e.GetType().Name @ AirwallexMethodExtractor",
-    "ErrorType = e.GetType().Name @ AirwallexPaymentSyncSource",
-    "ErrorType = e.GetType().Name @ AirwallexWebhookService",
-    "ErrorType = e.GetType().Name @ WithdrawalPiecesSync",
-    "ErrorType = intent.FailureOrDefault()?.GetType().Name @ AirwallexMethodExtractor",
-    "Event = evt.Name @ AirwallexWebhookService.Ingress",
-    "Failure = deposits.FailureOrDefault().GetType().Name @ ReconcileWorker",
-    "Failure = done.FailureOrDefault().GetType().Name @ ReconcileWorker",
-    "Failure = due.FailureOrDefault().GetType().Name @ ReconcileWorker",
-    "Failure = e.GetType().Name @ ReconcileWorker",
-    "Failure = e.GetType().Name @ WithdrawalEmailRetryWorker",
-    "Failure = e.GetType().Name @ WithdrawalEmailSend",
-    "Failure = e.GetType().Name @ WithdrawalEmailService",
-    "Failure = failure.GetType().Name @ AirwallexWebhookService",
-    "Failure = found.FailureOrDefault().GetType().Name @ AirwallexWebhookService",
-    "Failure = got.FailureOrDefault()!.GetType().Name @ WithdrawalEmailService",
-    "Failure = open.FailureOrDefault().GetType().Name @ AirwallexWebhookService",
-    "Failure = pruned.FailureOrDefault().GetType().Name @ ReconcileWorker",
-    "Failure = result.FailureOrDefault().GetType().Name @ ReconcileWorker",
-    "Failure = saved.FailureOrDefault().GetType().Name @ ReconcileWorker",
-    "Field = field @ BaseController",
-    "GatewayStatus = payout?.GatewayStatus @ WithdrawalRepository",
-    "Group = group @ LateSettlementWatchRepository",
-    "Hint = hint @ AirwallexWebhookService",
-    "Incoming = v2.Status @ PaymentRepository",
-    "IncomingMethod = v2.Method @ PaymentRepository",
-    "Job = jobKey @ BackgroundJobLock",
-    "Job = this.JobKey @ SingleRunnerJob",
-    "Key = key @ BookingImageEnricher",
-    "Key = key @ DatabaseMigrator",
-    "Kind = backoff.Kind @ AutoReconcileRepository",
-    "Kind = kind @ AutoReconcileRepository",
-    "Kind = subjectKind @ ReconcileWorker",
-    "Mailbox = this.Mailbox @ SmtpClient",
-    "Method = v1.Method @ PaymentRepository",
-    "Name = change.Name @ InvoiceSettingsRepository",
-    "Name = evt.Name @ AirwallexWebhookService",
-    "Name = evt.Name @ AirwallexWebhookService.Ingress",
-    "Reason = failure.GetType().Name @ AirwallexWebhookService",
-    "Reason = gone @ WithdrawalEmailRetrier",
-    "Reason = reason @ InvoiceDocumentRepository",
-    "Reason = reason @ WalletPiecesWriter",
-    "Reason = reason @ WithdrawalEmailClaimRepository",
-    "Reason = staleReason @ AirwallexWebhookService.Ingress",
-    "Reason = why @ WithdrawalEmailRetrier",
-    "Role = role @ BaseController",
-    "Role = role @ UserRepository",
-    "Skipped = skipped @ GatewayFeeSyncWorker",
-    "Status = fresh.Status @ PaymentRepository",
-    "Status = loss.Status @ AirwallexWebhookService",
-    "Status = r.GatewayStatus @ ReconcileWorker",
-    "Status = status @ AirwallexWebhookService",
-    "Type = entry.Type @ AdminAuditLog",
-    "Type = transactionType @ Client",
-    """Why = meter.RateLimited ? "Airwallex answered 429 (worker paused)" : "the per-minute Airwallex call budget is spent" @ ReconcileWorker""",
-    "Why = why @ AirwallexWebhookService.Ingress",
-  ];
+  private static readonly string[] Texts = File.ReadAllLines(Path.Combine(LogCalls.Root(), "UnitTest", "Telemetry", "log-texts.txt"));
 
   private static readonly HashSet<string> TextNames = [.. Texts.Select(x => x.Split(' ')[0])];
 
@@ -193,7 +129,10 @@ public class LogLinesTests
 
   private static bool IsText(LogCalls.Arg arg) => arg.TypeName == "string" && arg.Constant == null && TextNames.Contains(arg.Name.TrimStart('@'));
 
-  private static string Place(LogCalls.Call call, LogCalls.Arg arg) => $"{arg.Name.TrimStart('@')} = {arg.Text.ReplaceLineEndings(" ")} @ {call.Class}";
+  private static string Place(LogCalls.Call call, LogCalls.Arg arg) => $"{arg.Name.TrimStart('@')} = {arg.Text.ReplaceLineEndings(" ")} @ {call.Class}: {call.Template}";
+
+  // the second line that is the same is not the first one
+  private static string[] Numbered(IEnumerable<string> places) => [.. places.GroupBy(x => x).SelectMany(x => x.Select((y, i) => i == 0 ? y : $"{y} (#{i + 1})"))];
 
   [Fact]
   public void Every_value_in_a_line_is_sent_or_stays_in_the_console_on_purpose()
@@ -208,11 +147,12 @@ public class LogLinesTests
     var typed = values.Where(x => !IsText(x.Arg)).ToLookup(x => ExportPolicy.Value(x.Arg.Name, Sample(x.Arg)) != null);
     typed[true].Where(x => !Sent.Contains(Entry(x.Arg))).Select(x => $"{Entry(x.Arg)} at {x.Call}").Should().BeEmpty();
     typed[false].Where(x => !Hidden.Contains(Entry(x.Arg))).Select(x => $"{Entry(x.Arg)} at {x.Call}").Should().BeEmpty();
-    values.Where(x => IsText(x.Arg) && !Texts.Contains(Place(x.Call, x.Arg))).Select(x => $"{Place(x.Call, x.Arg)}:{x.Call.Line}").Should().BeEmpty();
+    var places = Numbered(values.Where(x => IsText(x.Arg)).Select(x => Place(x.Call, x.Arg)));
+    places.Except(Numbered(Texts)).Should().BeEmpty("a place in the code is not in log-texts.txt");
+    Numbered(Texts).Except(places).Should().BeEmpty("a place in log-texts.txt is not in the code");
     // and the lists have nothing that is gone from the code
     Sent.Except(typed[true].Select(x => Entry(x.Arg))).Should().BeEmpty();
     Hidden.Except(typed[false].Select(x => Entry(x.Arg))).Should().BeEmpty();
-    Texts.Except(values.Where(x => IsText(x.Arg)).Select(x => Place(x.Call, x.Arg))).Should().BeEmpty();
   }
 
   [Fact]
@@ -221,26 +161,42 @@ public class LogLinesTests
     foreach (var name in TextNames) ExportPolicy.Value(name, Marker).Should().BeNull(name);
 
     // each name has a list of its own: a text of the code, or of another name, is not enough
-    foreach (var name in new[] { "Key", "Database", "Group", "Job", "Kind", "Mailbox", "Method", "Hint", "Why", "Skipped", "Name", "Event", "GatewayStatus", "Failure", "Error" })
+    foreach (var name in new[] { "Database", "BucketName", "Group", "Job", "Kind", "Mailbox", "Method", "Hint", "Why", "Skipped", "Name", "Event", "GatewayStatus", "Failure", "Error" })
       foreach (var text in new[] { "Completed", "Transaction failed", "roles" })
         ExportPolicy.Value(name, text).Should().BeNull(name);
-    ExportPolicy.Value("Key", "PAID").Should().BeNull();
+    ExportPolicy.Value("Database", "PAID").Should().BeNull();
+    // the key of a file, also when it reads like the name of a database
+    ExportPolicy.Value("Key", MainDbContext.Key).Should().BeNull();
     ExportPolicy.Value("GatewayStatus", "MAIN").Should().BeNull();
     ExportPolicy.Value("Cap", 100_000).Should().BeNull();
     ExportPolicy.Value("Cap", "5000").Should().BeNull();
   }
 
+  // A label is a constant where it is given. One that is made at run time shows here as "= ...".
   [Fact]
   public void The_lists_of_texts_are_the_texts_in_the_code()
   {
-    ExportPolicy.WatchGroups.Should().BeEquivalentTo(LogCalls.Texts("LateSettlementWatchRepository.cs", "Add", 0));
-    ExportPolicy.SkippedSweeps.Should().BeEquivalentTo(LogCalls.Texts("GatewayFeeSyncWorker.cs", "StopForRateLimit", 1));
-    foreach (var x in ExportPolicy.LookedAtBy.Concat(ExportPolicy.StoppedBy)) ExportPolicy.IsOwnText(x).Should().BeTrue(x);
-    ExportPolicy.StoppedBy.Should().Contain(LogCalls.Texts("AirwallexWebhookService.Ingress.cs", "RefundEvidenceMismatch", 1));
-    foreach (var x in ExportPolicy.WatchGroups) ExportPolicy.Value("Group", x).Should().Be(x);
-    foreach (var x in ExportPolicy.SkippedSweeps) ExportPolicy.Value("Skipped", x).Should().Be(x);
-    foreach (var x in ExportPolicy.LookedAtBy) ExportPolicy.Value("Hint", x).Should().Be(x);
-    foreach (var x in ExportPolicy.StoppedBy) ExportPolicy.Value("Why", x).Should().Be(x);
+    LogCalls.Given("LateSettlementWatchRepository", "group").Should().BeEquivalentTo(ExportPolicy.WatchGroups);
+    LogCalls.Given("GatewayFeeSyncWorker", "skipped").Should().BeEquivalentTo(ExportPolicy.SkippedSweeps);
+    // two of the three are first kept in a list
+    LogCalls.Given("AirwallexWebhookService", "hint").Should().BeEquivalentTo("open payout sweep", "= hint");
+    LogCalls.Given("AirwallexWebhookService", "item").Should().BeEquivalentTo("= byRequest!.Value", "request id", "= withdrawalId.Value", "transfer id");
+    ExportPolicy.LookedAtBy.Should().BeEquivalentTo("open payout sweep", "request id", "transfer id");
+    LogCalls.Given("AirwallexWebhookService.Ingress", "why")
+      .Concat(LogCalls.All.Where(x => x.Class == "ReconcileWorker").SelectMany(x => x.Args).Where(x => x.Name == "Why").SelectMany(x => x.Values))
+      .Should().BeEquivalentTo(ExportPolicy.StoppedBy);
+  }
+
+  // The rule of a name takes the texts and the types that its lines have, and no others.
+  [Fact]
+  public void A_value_of_another_name_stays_in_the_console()
+  {
+    object[] others = [Domain.Booking.BookStatus.Completed, Domain.Withdrawal.WithdrawalEmailKind.Completed, Domain.Withdrawal.WithdrawalMethod.PayNow,
+      Domain.Transaction.TransactionType.Deposit, RouteName.None, MethodName.Of("GET"), GatewayError.Describe(new HttpResponseMessage(HttpStatusCode.Conflict), "{}")];
+    var sent = LogCalls.All.SelectMany(x => x.Args).Where(x => x.Type != null).Select(x => (Name: x.Name.TrimStart('@'), Type: x.TypeName)).ToHashSet();
+    foreach (var name in sent.Select(x => x.Name).Distinct())
+      foreach (var value in others.Where(x => !sent.Contains((name, x.GetType().FullName!))))
+        ExportPolicy.Value(name, value).Should().BeNull($"{name} has no {value.GetType().Name}");
   }
 
   // ---- the lines themselves

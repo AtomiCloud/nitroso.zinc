@@ -6,11 +6,16 @@ using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
 using App.Modules.Payments;
+using App.Modules.Payments.Airwallex;
 using App.Modules.Withdrawals;
 using App.StartUp.Database;
 using App.StartUp.Registry;
+using Domain;
+using Domain.Booking;
+using Domain.Discount;
 using Domain.Exceptions;
 using Domain.Payment;
+using Domain.Transaction;
 using Domain.Withdrawal;
 using OpenTelemetry;
 using OpenTelemetry.Logs;
@@ -48,27 +53,26 @@ public static class ExportPolicy
 
   private static object? Id(object value) => value is Guid ? value.ToString() : null;
 
-  private static string? EnumName(object value) => value is Enum x && Enum.IsDefined(x.GetType(), x) ? x.ToString() : null;
+  // a member of this enum, and of no other
+  private static object? Member<T>(object value) where T : struct, Enum => value is T x && Enum.IsDefined(x) ? x.ToString() : null;
 
-  // a constant of the app's code: a state, a reason
-  private static object? Code(object value) => value switch
-  {
-    SafeText x => x.Text,
-    string x => Own.Value.Texts.TryGetValue(x, out var text) ? text : ErrorName(x),
-    _ => EnumName(value),
-  };
+  // a text of this kind, and of no other
+  private static object? Text<T>(object value) where T : SafeText => value is T x ? x.Text : null;
+
+  // a constant of the app's code: a reason, a role
+  private static object? Code(object value) => value is not string x ? null : Own.Value.Texts.TryGetValue(x, out var text) ? text : ErrorName(x);
 
   // the type of an error
-  private static object? Error(object value) => value is SafeText x ? x.Text : ErrorName(value as string);
+  private static object? Error(object value) => ErrorName(value as string);
 
-  // the member of an enum, or one of these
-  private static Func<object, object?> OneOf(params string[] words) => value =>
-    value is string x ? words.FirstOrDefault(y => y == x) : value is SafeText y ? y.Text : EnumName(value);
+  // one of these texts
+  private static Func<object, object?> OneOf(params string[] words) => value => value is string x ? words.FirstOrDefault(y => y == x) : null;
 
-  private static object? Status(object value) => value is int and >= 100 and <= 599 ? value : GatewayStatus(value);
+  private static Func<object, object?> Any(params Func<object, object?>[] rules) => value => rules.Select(x => x(value)).FirstOrDefault(x => x != null);
 
-  private static object? GatewayStatus(object value) =>
-    value is string x ? GatewayStates.TryGetValue(x, out var status) ? status : null : EnumName(value);
+  private static object? HttpStatus(object value) => value is int and >= 100 and <= 599 ? value : null;
+
+  private static object? GatewayStatus(object value) => value is string x && GatewayStates.TryGetValue(x, out var status) ? status : null;
 
   // The events and the statuses in the documents of the gateway. A new event of a known family is still seen.
   private static readonly string[] GatewayFamilies =
@@ -124,6 +128,8 @@ public static class ExportPolicy
       _ => "1000+",
     };
 
+  private static readonly string[] PaidWith = [PaymentMethods.Card, PaymentMethods.PayNow, PaymentMethods.GooglePay];
+
   // The texts that a line gives as they are in the code. LogLinesTests compares them with it.
   public static readonly string[] WatchGroups =
     ["recent-returned", "parked-open-late", "hand-refunds", "held-paynow-failed", "hand-paid-paynow", "retained-live-open"];
@@ -143,23 +149,31 @@ public static class ExportPolicy
       Id WalletId BookingId PaymentId TransactionId WithdrawalId TransferId RequestId SourceId SubjectId ObjectId
       FragmentId LegId CheckId RefundId
       """),
-    (Code, """
-      State Type Outcome Result Reason Action View SourceType NotificationType Route Field Role
-      """),
-    (Error, "Failure ErrorType Error"),
-    (Status, "Status"),
+    (Code, "Reason Action View Field Role"),
+    (Any(Member<DiscountType>, Member<DiscountMatchMode>, Member<FeeType>, Member<TransactionType>, Code), "Type"),
+    (Member<WithdrawalEmailDeliveryState>, "State"),
+    (Any(Member<TransferOutcome>, Member<PaymentSyncOutcome>, Member<EmailSendOutcome>), "Outcome"),
+    (Member<EmailAttemptResult>, "Result"),
+    (Member<GatewayFeeSourceType>, "SourceType"),
+    (Member<BookingEmailNotificationType>, "NotificationType"),
+    (Text<RouteName>, "Route"),
+    (Error, "Failure ErrorType"),
+    (Any(Text<GatewayError>, Error), "Error"),
+    (Any(HttpStatus, Member<BookStatus>, Member<WithdrawStatus>, Member<RefundFragmentStatus>, GatewayStatus), "Status"),
     (GatewayStatus, "GatewayStatus Incoming"),
     (GatewayEvent, "Event Name"),
-    (OneOf(PaymentMethods.Card, PaymentMethods.PayNow, PaymentMethods.GooglePay), "Method IncomingMethod"),
-    (OneOf(MainDbContext.Key, BlockStorages.Main), "Database DatabaseName BlockStorageName BucketName Key"),
+    (Any(Text<MethodName>, Member<WithdrawalMethod>, OneOf(PaidWith)), "Method"),
+    (OneOf(PaidWith), "IncomingMethod"),
+    (OneOf(MainDbContext.Key), "Database DatabaseName"),
+    (OneOf(BlockStorages.Main), "BlockStorageName BucketName"),
     (OneOf(SmtpProviders.Transactional), "Mailbox"),
-    (OneOf(AutoReconcileKinds.Payment, AutoReconcileKinds.Withdrawal), "Kind"),
+    (Any(Member<FundingLossKind>, Member<WithdrawalEmailKind>, OneOf(AutoReconcileKinds.Payment, AutoReconcileKinds.Withdrawal)), "Kind"),
     (OneOf(ReconcileWorker.LockKey, GatewayFeeSyncWorker.LockKey, LateSettlementWatchWorker.LockKey, RefundArnBackfillWorker.LockKey,
       WithdrawalEmailRetryWorker.LockKey), "Job"),
     (OneOf(WatchGroups), "Group"),
     (OneOf(LookedAtBy), "Hint"),
     (OneOf(StoppedBy), "Why"),
-    (value => OneOf(SkippedSweeps)(value) ?? UpTo(99_999)(value), "Skipped"),
+    (Any(OneOf(SkippedSweeps), UpTo(99_999)), "Skipped"),
     (Age, "Age"),
     (Flag, """
       HasMore HasRecord HasComplete HasStatus HasTarget HasEmail EmailVerified RateLimited Frozen Enabled Active Test
@@ -167,7 +181,7 @@ public static class ExportPolicy
       """),
     (When, "Timeout MinGap Delay At Since Until Next First FirstMiss ClaimedAt EffectiveAt Before After From To Watermark Horizon Month"),
     (Size, "Limit Skip"),
-    (value => When(value) ?? UpTo(99_999)(value), "Requested"),
+    (Any(When, UpTo(99_999)), "Requested"),
     (UpTo(1_000), "Attempt Attempts ReconcileAttempts Tries Try Misses LegNo RoleCount"),
     (UpTo(99_999), """
       Count Total Batch Batches Calls Days Scanned Pending Matched Attached Ambiguous Unowned Unbackfillable

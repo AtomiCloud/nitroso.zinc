@@ -74,7 +74,7 @@ public class DatabaseMigrator(
           () =>
           {
             var ex = new ApplicationException("Failed to contact DB");
-            logger.LogCritical(ex, "Failed to contact DB '{Key}'", key);
+            logger.LogCritical(ex, "Failed to contact DB '{Database}'", key);
             return ex;
           }
         )
@@ -89,7 +89,7 @@ public class DatabaseMigrator(
           }
           catch (Exception e)
           {
-            logger.LogCritical(e, "Failed to migrate DB '{Key}'", key);
+            logger.LogCritical(e, "Failed to migrate DB '{Database}'", key);
             return (Result<Unit>)e;
           }
         });

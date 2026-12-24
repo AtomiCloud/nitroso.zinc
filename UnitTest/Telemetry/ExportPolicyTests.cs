@@ -26,7 +26,7 @@ public class ExportPolicyTests
     { "id", Id, $"{Id}" },
     { "HasMore", true, true },
     { "@Status", BookStatus.Completed, "Completed" },
-    { "State", "Completed", "Completed" },
+    { "Reason", "Completed", "Completed" },
     { "Status", "SUCCEEDED", "SUCCEEDED" },
     // the text of another list
     { "Status", "Completed", null },

@@ -1,0 +1,95 @@
+using System.ComponentModel.DataAnnotations;
+using App.StartUp.Database;
+using CSharp_Result;
+using Domain.Booking;
+using Microsoft.EntityFrameworkCore;
+
+namespace App.Modules.Bookings.Data;
+
+// The one mail an automatic refund owes. No address, name or text: ids, amounts and an outcome word. No foreign key
+// (a wiped user's booking leaves an inert row).
+public class NotRunningEmailData
+{
+  [Key]
+  public Guid BookingId { get; set; }
+
+  public DateTime RefundedAt { get; set; }
+
+  [Precision(16, 8)]
+  public decimal Refunded { get; set; }
+
+  [Precision(16, 8)]
+  public decimal? BoostFee { get; set; }
+
+  // taken just before the send; only a mail that certainly did not go out gives it back
+  public DateTime? ClaimedAt { get; set; }
+
+  public int Attempts { get; set; }
+
+  // sent / uncertain / not_wanted (no address, or booking emails turned off) / no_booking; null = still owed, or given up (Attempts, RefundedAt)
+  [MaxLength(16)]
+  public string? Outcome { get; set; }
+}
+
+public class NotRunningEmailRepository(MainDbContext db, ILogger<NotRunningEmailRepository> logger)
+  : INotRunningEmailRepository
+{
+  public const int MaxAttempts = 5;
+
+  // later than this the mail would confuse more than it helps
+  public static readonly TimeSpan MaxDelay = TimeSpan.FromDays(3);
+
+  public Task<Result<Unit>> Add(Guid bookingId, decimal refunded, decimal? boostFee, DateTime now) =>
+    this.Do(async () =>
+    {
+      db.NotRunningEmails.Add(new NotRunningEmailData { BookingId = bookingId, RefundedAt = now, Refunded = refunded, BoostFee = boostFee });
+      await db.SaveChangesAsync();
+      return new Unit();
+    });
+
+  public Task<Result<NotRunningEmail[]>> Owed(DateTime now, int limit) =>
+    this.Do(async () =>
+    {
+      var since = now - MaxDelay;
+      var rows = await db.NotRunningEmails.AsNoTracking()
+        .Where(x => x.Outcome == null && x.ClaimedAt == null && x.Attempts < MaxAttempts && x.RefundedAt > since)
+        .OrderBy(x => x.RefundedAt).ThenBy(x => x.BookingId)
+        .Take(limit)
+        .ToArrayAsync();
+      return rows
+        .Select(x => new NotRunningEmail { BookingId = x.BookingId, Refunded = x.Refunded, BoostFee = x.BoostFee, Attempts = x.Attempts })
+        .ToArray();
+    });
+
+  public Task<Result<bool>> Claim(Guid bookingId, DateTime now) =>
+    this.Do(async () =>
+      await db.NotRunningEmails
+        .Where(x => x.BookingId == bookingId && x.ClaimedAt == null && x.Outcome == null)
+        .ExecuteUpdateAsync(s => s.SetProperty(x => x.ClaimedAt, now).SetProperty(x => x.Attempts, x => x.Attempts + 1)) == 1);
+
+  public Task<Result<Unit>> Release(Guid bookingId) =>
+    this.Do(async () =>
+    {
+      await db.NotRunningEmails.Where(x => x.BookingId == bookingId && x.Outcome == null)
+        .ExecuteUpdateAsync(s => s.SetProperty(x => x.ClaimedAt, (DateTime?)null));
+      return new Unit();
+    });
+
+  public Task<Result<Unit>> Close(Guid bookingId, string outcome) =>
+    this.Do(async () =>
+    {
+      await db.NotRunningEmails.Where(x => x.BookingId == bookingId)
+        .ExecuteUpdateAsync(s => s.SetProperty(x => x.Outcome, outcome));
+      return new Unit();
+    });
+
+  private async Task<Result<T>> Do<T>(Func<Task<T>> f)
+  {
+    try { return await f(); }
+    catch (Exception e)
+    {
+      logger.LogError(e, "Train-not-running mail bookkeeping failed");
+      return e;
+    }
+  }
+}

@@ -48,7 +48,8 @@ public static class BookingMapper
       p.Status.Status.ToRes(),
       p.Priority,
       p.RecoveryRetries,
-      p.Status.FirstRecoveringAt
+      p.Status.FirstRecoveringAt,
+      p.Status.EndReason
     );
   }
 
@@ -263,6 +264,29 @@ public static class BookingMapper
 
   public static BookingBoostPageRes ToRes(this BookingBoostPage p, bool owner) =>
     new(p.Total, p.Items.Select(b => b.ToRes(owner)));
+
+  // waiting bookings whose train does not run
+  public static NotRunningBookingRes ToRes(this NotRunningBooking n)
+  {
+    var b = n.Booking;
+    return new NotRunningBookingRes(
+      b.Id,
+      b.UserId,
+      b.Date.ToStandardDateFormat(),
+      b.Time.ToStandardTimeFormat(),
+      b.Direction.ToRes(),
+      b.Status.ToRes(),
+      b.CreatedAt,
+      n.State.ToString(),
+      n.Evidence?.Since,
+      n.Evidence?.Reads ?? 0,
+      n.Evidence?.LastReadAt,
+      n.RefundFrom
+    );
+  }
+
+  public static NotRunningBookingPageRes ToRes(this NotRunningPage p, bool autoRefund) =>
+    new(p.Total, p.Items.Select(b => b.ToRes()), autoRefund);
 
   // KTMB ticket cost
   public static KtmbCostChangeRes ToRes(this KtmbCostChange c) =>

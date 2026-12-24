@@ -82,6 +82,20 @@ public class ScheduleController(
     return this.ReturnUnitResult(result);
   }
 
+  // what KTMB lists for dates it has opened; the evidence for a train that does not run
+  [Authorize(Policy = AuthPolicies.AdminOrTin), HttpPut("readings")]
+  public async Task<ActionResult> Readings(
+    [FromBody] TrainReadingsReq readings,
+    [FromServices] TrainReadingsReqValidator readingsValidator,
+    [FromServices] ITrainReadingService readingService
+  )
+  {
+    var result = await readingsValidator
+      .ValidateAsyncResult(readings, "Invalid TrainReadingsReq")
+      .ThenAwait(x => readingService.Record(x.ToDomain()));
+    return this.ReturnUnitResult(result);
+  }
+
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpDelete("{Date}")]
   public async Task<ActionResult> Delete([FromRoute] ScheduleDateReq req)
   {

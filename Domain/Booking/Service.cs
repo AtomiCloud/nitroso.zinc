@@ -96,6 +96,23 @@ public class BookingService(
                 .Validate(record, this.Clock.GetUtcNow())
                 .Then(_ => w, Errors.MapNone)
             )
+            // Refuse the same purchase twice, before any money is reserved. Two at
+            // once cannot both pass: each must write the buyer's one wallet row, and
+            // under this isolation level the later writer fails.
+            .ThenAwait(w =>
+              repo.Search(
+                  new BookingSearch
+                  {
+                    UserId = userId,
+                    Date = record.Date,
+                    Time = record.Time,
+                    Direction = record.Direction,
+                    Limit = int.MaxValue,
+                  }
+                )
+                .Then(b => BookingRepeat.Validate(record, b))
+                .Then(_ => w, Errors.MapNone)
+            )
             .ThenAwait(x =>
             {
               var ledger = transactionGenerator.CreateBooking(cost, record);

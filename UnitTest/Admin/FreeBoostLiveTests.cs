@@ -333,8 +333,8 @@ public partial class BookingAuditLiveTests
     Guid free, gifted;
     await using (var db = pg.Context())
     {
-      free = (await Svc(db, null).Create(user, Cost, record)).SuccessOrDefault().Id;
-      gifted = (await Svc(db, null).Create(user, Cost, record)).SuccessOrDefault().Id;
+      free = (await Svc(db, null).Create(user, Cost, OtherPassenger(record))).SuccessOrDefault().Id;
+      gifted = (await Svc(db, null).Create(user, Cost, OtherPassenger(record))).SuccessOrDefault().Id;
     }
     await using (var db = pg.Context()) await Ok(Svc(db, null).Prioritize(user, paid, user));
     await Ok(Gift(gifted));

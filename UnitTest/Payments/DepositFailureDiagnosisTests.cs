@@ -29,11 +29,18 @@ public class DepositFailureDiagnosisTests
     var rig = new DepositDiagnosisTestRig(coldToken: true);
     rig.Gateway.Before = path => path.Contains("authentication/login") ? stalled.Task : Task.CompletedTask;
 
-    (await rig.Diagnosis.Read(rig.Id, "int_own", rig.Caller)).Should().Be(DepositFailureCache.Unknown);
-    AirwallexDepositFailureDiagnosis.FreeSlots.Should().Be(1, "the call is still open");
+    try
+    {
+      (await rig.Diagnosis.Read(rig.Id, "int_own", rig.Caller)).Should().Be(DepositFailureCache.Unknown);
+      AirwallexDepositFailureDiagnosis.FreeSlots.Should().Be(1, "the call is still open");
+    }
+    finally
+    {
+      // also when a check above fails: the next tests need the slot
+      stalled.SetResult();
+      for (var i = 0; i < 200 && AirwallexDepositFailureDiagnosis.FreeSlots < 2; i++) await Task.Delay(10);
+    }
 
-    stalled.SetResult();
-    for (var i = 0; i < 200 && AirwallexDepositFailureDiagnosis.FreeSlots < 2; i++) await Task.Delay(10);
     AirwallexDepositFailureDiagnosis.FreeSlots.Should().Be(2);
   }
 

@@ -392,6 +392,29 @@ public class NotRunningRefundLiveTests(WalletPiecesLivePostgres pg) : IClassFixt
   }
 
   [LocalPostgresFact]
+  public async Task Switching_refunds_off_still_sends_the_mails_that_are_owed()
+  {
+    var w = await this.NewWorld();
+    var (_, refunded) = await this.Buy(w);
+    await Proven(w);
+    w.Mail.Fails = new SmtpException(SmtpStatusCode.MailboxBusy);
+    (await w.Run()).Should().Be(1);
+    w.Mail.Fails = null;
+    var (wallet, waiting) = await this.Buy(w);
+
+    (w.Settings.AutoCancel, w.Settings.Email) = (false, false);
+    (await w.Run()).Should().Be(0);
+    w.Mail.Sent.Should().BeEmpty();
+
+    w.Settings.Email = true;
+    (await w.Run()).Should().Be(0);
+    (await w.Run()).Should().Be(0);
+    w.Mail.Sent.Should().ContainSingle();
+    (await this.MailOutcome(refunded)).Should().Be("sent");
+    (await this.Books(wallet, waiting)).Should().Be(Untouched);
+  }
+
+  [LocalPostgresFact]
   public async Task Only_one_sender_gets_a_mail()
   {
     var w = await this.NewWorld();

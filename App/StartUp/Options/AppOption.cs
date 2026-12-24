@@ -60,7 +60,8 @@ public class PayByHandOption
   public bool Enabled { get; set; } = false;
 }
 
-// App:NotRunning: the NotRunningRefundWorker. BOTH AutoCancel and Email must be on for a refund. EmailOptedOut (default
+// App:NotRunning: the NotRunningRefundWorker. BOTH AutoCancel and Email must be on for a refund. To stop refunds turn off
+// AutoCancel ONLY: with Email still on, mails owed for earlier refunds go out (3 days at most). EmailOptedOut (default
 // FALSE) also mails users who turned booking emails off; while false they are refunded and see it on their booking only.
 // One pod runs a pass every IntervalSeconds (fleet-wide) and refunds at most MaxPerRun bookings; when more than
 // MaxDue are due at once it refunds nobody (that looks like a fault; a person should look). Out-of-range values are clamped.

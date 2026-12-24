@@ -72,7 +72,7 @@ App:
   # Refund waiting bookings whose train KTMB does not run, and tell the customer. OFF in every landscape: first turn on
   # helium's recheck alone and compare the admin list with KTMB by hand, sold-out trains included. A refund needs both
   # switches (AutoCancel, Email). EmailOptedOut also mails users who turned booking emails off. More than MaxDue at
-  # once = nobody is refunded.
+  # once = nobody is refunded. To stop refunds turn off AutoCancel only: Email still sends what earlier refunds owe.
   NotRunning:
     AutoCancel: false
     Email: false

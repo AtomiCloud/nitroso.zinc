@@ -4,6 +4,7 @@ using App.Modules.Bookings.API.V1;
 using App.StartUp.Registry;
 using App.StartUp.Services.Auth;
 using CSharp_Result;
+using Domain;
 using Domain.Booking;
 using Domain.Timings;
 using Microsoft.AspNetCore.Http;
@@ -91,13 +92,18 @@ public class AnalysisMoneyOwnerOnlyTests
         ],
       });
 
-    public Task<Result<BookingBoost?>> Boost(Guid bookingId) =>
-      Task.FromResult<Result<BookingBoost?>>(bookingId == Guid.Empty ? null : new BookingBoost
+    public DateOnly? BoostFloor { get; private set; }
+
+    public Task<Result<BookingBoost?>> Boost(Guid bookingId, DateOnly? after)
+    {
+      BoostFloor = after;
+      return Task.FromResult<Result<BookingBoost?>>(bookingId == Guid.Empty ? null : new BookingBoost
       {
         BookingId = bookingId, UserId = "u1", UserIdentity = "u1@example.com", Date = new DateOnly(2026, 7, 2),
         Time = new TimeOnly(9, 0), Direction = TrainDirection.JToW, Fee = 24.24m, Free = false,
         BoostedAt = DateTime.UtcNow, GrantedBy = "admin-1",
       });
+    }
 
     public Task<Result<TravelAnalysisRow[]>> TravelAnalysis(TravelAnalysisQuery query) =>
       Task.FromResult<Result<TravelAnalysisRow[]>>(new[]
@@ -110,10 +116,12 @@ public class AnalysisMoneyOwnerOnlyTests
     public Task<Result<PnlTerminalRow[]>> PnlTerminal(PnlTerminalQuery query) => throw new NotSupportedException();
   }
 
-  private static BookingController Controller(params string[] roles) =>
+  private static BookingController Controller(params string[] roles) => Controller(new FakeRepo(), roles);
+
+  private static BookingController Controller(FakeRepo repo, params string[] roles) =>
     new(
       null!, null!, null!, null!, null!, null!, null!, null!, null!, null!, null!,
-      new FakeRepo(), null!, null!, null!, null!, null!, null!, null!, null!, null!, null!, null!, null!,
+      repo, null!, null!, null!, null!, null!, null!, null!, null!, null!, null!, null!, null!,
       new FakeAuthHelper(roles)
     )
     {
@@ -230,6 +238,17 @@ public class AnalysisMoneyOwnerOnlyTests
     var boost = res.Result.Should().BeOfType<OkObjectResult>().Which.Value.Should().BeOfType<BookingBoostRes>().Subject;
 
     (boost.Fee, boost.Free, boost.GrantedBy).Should().Be(((decimal?)fee, false, "admin-1"));
+  }
+
+  [Fact]
+  public async Task One_bookings_boost_has_the_history_floor_for_everyone_but_an_owner()
+  {
+    var repo = new FakeRepo();
+
+    await Controller(repo, AuthRoles.Admin).Boost(Guid.NewGuid());
+    repo.BoostFloor.Should().Be(RangeClamp.NonOwnerFloor);
+    await Controller(repo, AuthRoles.Admin, AuthRoles.Owner).Boost(Guid.NewGuid());
+    repo.BoostFloor.Should().BeNull();
   }
 
   [Fact]

@@ -1267,12 +1267,20 @@ public class BookingAnalysisRepository(MainDbContext db, ILogger<BookingAnalysis
     }
   }
 
-  public async Task<Result<BookingBoost?>> Boost(Guid bookingId)
+  public async Task<Result<BookingBoost?>> Boost(Guid bookingId, DateOnly? after)
   {
     try
     {
       logger.LogInformation("Reading the boost of Booking '{Id}'", bookingId);
-      var rows = await LedgerRows(db.Bookings.Where(b => b.Id == bookingId && b.Priority));
+      var sgt = TimeZoneInfo.FindSystemTimeZoneById("Asia/Singapore");
+      var afterUtc =
+        after?.ToZonedDateTime(TimeOnly.MinValue, sgt)
+        ?? DateTime.SpecifyKind(DateTime.MinValue, DateTimeKind.Utc);
+      var rows = await LedgerRows(
+        db.Bookings.Where(b =>
+          b.Id == bookingId && b.Priority && (b.PrioritizedAt ?? b.CreatedAt) >= afterUtc
+        )
+      );
       return rows.SingleOrDefault();
     }
     catch (Exception e)

@@ -4,6 +4,7 @@ using App.Modules.Invoices.Data;
 using App.Modules.Users.Data;
 using App.StartUp.Database;
 using CSharp_Result;
+using Domain;
 using Domain.Audit;
 using Domain.Booking;
 using Domain.Exceptions;
@@ -370,13 +371,34 @@ public partial class BookingAuditLiveTests
     await using var db = pg.Context();
     var repo = new BookingAnalysisRepository(db, NullLogger<BookingAnalysisRepository>.Instance);
 
-    var one = (await repo.Boost(gifted)).Get();
+    var one = (await repo.Boost(gifted, null)).Get();
     (one!.UserId, one.Fee, one.Free, one.GrantedBy).Should().Be((user, null, true, "admin-ops-1"));
     var ledger = (await repo.Boosts(new BookingBoostQuery { Limit = 500, Skip = 0 })).Get();
     ledger.Items.Should().ContainSingle(b => b.BookingId == gifted).Which.Should().Be(one);
 
     var (_, _, plain) = await Purchased();
-    (await repo.Boost(plain)).Get().Should().BeNull();
+    (await repo.Boost(plain, null)).Get().Should().BeNull();
+  }
+
+  // the same edge the list uses: midnight in Singapore on the floor date
+  [LocalPostgresFact]
+  public async Task One_bookings_boost_and_the_ledger_share_the_history_floor()
+  {
+    var (_, _, gifted) = await PartnerMonth(new DateOnly(2025, 6, 1));
+    var floor = RangeClamp.NonOwnerFloor;
+    var midnight = floor.ToZonedDateTime(TimeOnly.MinValue, TimeZoneInfo.FindSystemTimeZoneById("Asia/Singapore"));
+    await using var db = pg.Context();
+    var repo = new BookingAnalysisRepository(db, NullLogger<BookingAnalysisRepository>.Instance);
+
+    foreach (var (at, visible) in new[] { (midnight.AddSeconds(-1), false), (midnight, true) })
+    {
+      await db.Bookings.Where(b => b.Id == gifted).ExecuteUpdateAsync(s => s.SetProperty(b => b.PrioritizedAt, at));
+
+      ((await repo.Boost(gifted, floor)).Get() != null).Should().Be(visible);
+      (await repo.Boosts(new BookingBoostQuery { After = floor, Limit = 500, Skip = 0 })).Get()
+        .Items.Any(b => b.BookingId == gifted).Should().Be(visible);
+      (await repo.Boost(gifted, null)).Get().Should().NotBeNull();
+    }
   }
 
   [LocalPostgresFact]

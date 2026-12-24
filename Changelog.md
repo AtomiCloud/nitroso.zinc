@@ -1,3 +1,11 @@
+## [1.118.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.118.0...v1.118.1) (2026-12-24)
+
+
+### 🐛 Bug Fixes 🐛
+
+* **bookings:** apply the history floor to one booking's boost ([#173](https://github.com/AtomiCloud/nitroso.zinc/issues/173)) ([15ededc](https://github.com/AtomiCloud/nitroso.zinc/commit/15ededcd026ee189c45904ddf4680a6850c5d633))
+* **payments:** free a diagnosis slot before answering ([#174](https://github.com/AtomiCloud/nitroso.zinc/issues/174)) ([64140d8](https://github.com/AtomiCloud/nitroso.zinc/commit/64140d80705279f071233f83254231e270c2e2ee))
+
 ## [1.118.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.117.1...v1.118.0) (2026-12-24)
 
 

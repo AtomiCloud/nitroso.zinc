@@ -9,8 +9,8 @@ namespace Domain.Invoice;
 // recomputed on demand, for two independent reasons:
 //
 //   1. The inputs move. Booking status is mutated in place, so re-gathering
-//      June today reports 2,672 completed tickets where the issued invoice
-//      says 2,713 — the difference is bookings refunded after issue. Nothing
+//      A month re-read today can report fewer completed tickets than the issued invoice
+//      says — the difference is bookings refunded after issue. Nothing
 //      is wrong with either number; they answer different questions.
 //   2. The engine moves. This project has already corrected the recovery
 //      treatment and waived a free-boost deduction mid-flight. A future fix
@@ -47,7 +47,7 @@ public enum InvoiceTicketBasis : byte
   StatusToday = 0,
 
   // the append-only booking ledger, which counts every booking that ever
-  // completed regardless of what happened afterwards. Reads 2,881 for June.
+  // completed regardless of what happened afterwards.
   Ledger = 1,
 
   // transcribed from a document issued before this system existed. The

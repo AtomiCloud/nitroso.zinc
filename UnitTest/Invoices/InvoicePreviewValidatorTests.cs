@@ -32,8 +32,8 @@ public class InvoicePreviewValidatorTests
       500m,
       50m,
       [
-        new PreviewPartnerReq("C", "CLEON", "down"),
-        new PreviewPartnerReq("Z", "ZOEY", "up"),
+        new PreviewPartnerReq("A", "ALEX", "down"),
+        new PreviewPartnerReq("B", "BEA", "up"),
       ],
       new PreviewPriorityReq(new Dictionary<string, PreviewPriorityRouteReq>(), 0m, 0),
       new PreviewSurchargeReq(
@@ -88,8 +88,8 @@ public class InvoicePreviewValidatorTests
     {
       Partners =
       [
-        new PreviewPartnerReq("C", "CLEON", "down"),
-        new PreviewPartnerReq("c", "CLONE", "up"),
+        new PreviewPartnerReq("A", "ALEX", "down"),
+        new PreviewPartnerReq("a", "ARLO", "up"),
       ],
     };
     Validator.Validate(broken).IsValid.Should().BeFalse();
@@ -98,7 +98,7 @@ public class InvoicePreviewValidatorTests
   [Fact]
   public void An_unknown_rounding_preference_is_refused()
   {
-    var broken = Valid() with { Partners = [new PreviewPartnerReq("C", "CLEON", "sideways")] };
+    var broken = Valid() with { Partners = [new PreviewPartnerReq("A", "ALEX", "sideways")] };
     Validator.Validate(broken).IsValid.Should().BeFalse();
   }
 
@@ -252,10 +252,10 @@ public class InvoicePreviewValidatorTests
       new DateTime(2026, 9, 2, 0, 0, 0, DateTimeKind.Utc),
       Valid(),
       new TranscribeAttestReq(
-        5265,
-        53219m,
-        37471.51m,
-        new Dictionary<string, decimal> { ["C"] = 9159.38m, ["Z"] = 9159.38m }
+        4600,
+        46000m,
+        32067.98m,
+        new Dictionary<string, decimal> { ["A"] = 7836.99m, ["B"] = 7837m }
       )
     );
 

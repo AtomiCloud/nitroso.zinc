@@ -394,7 +394,7 @@ ol.basis li { margin-bottom: 4.5px; }
   //
   // Four of the next page's lines use a blended rate rather than a raw figure.
   // This page is the working behind those four rates and adds nothing to the
-  // total — a partner asking "where does 0.30263 come from" is answered here
+  // total — a partner asking "where does a rate come from" is answered here
   // rather than by us re-deriving it in a message six weeks later.
 
   private static void PageAppendix(StringBuilder sb, InvoiceComputed c)

@@ -59,8 +59,8 @@ public class InvoiceSettingsScheduleTests
 
   private static InvoicePartnerChange[] TwoPartners(DateTime at) =>
     [
-      Partner("C", at, "CLEON", InvoiceRoundingPreference.Down, position: 0),
-      Partner("Z", at, "ZOEY", InvoiceRoundingPreference.Up, position: 1),
+      Partner("A", at, "ALEX", InvoiceRoundingPreference.Down, position: 0),
+      Partner("B", at, "BEA", InvoiceRoundingPreference.Up, position: 1),
     ];
 
   // ---- EffectiveSettings ----
@@ -117,33 +117,33 @@ public class InvoiceSettingsScheduleTests
   {
     var partners = new[]
     {
-      Partner("Z", Jan, "ZOEY", position: 1),
-      Partner("C", Jan, "CLEON", position: 0),
+      Partner("B", Jan, "BEA", position: 1),
+      Partner("A", Jan, "ALEX", position: 0),
     };
 
     InvoiceSettingsSchedule.EffectivePartners(partners, Jun)
       .Select(x => x.Suffix)
       .Should()
-      .Equal("C", "Z");
+      .Equal("A", "B");
   }
 
   [Fact]
   public void Each_partner_resolves_independently()
   {
-    // Cleon's rounding changes in June; Zoey's January row is untouched and
+    // Alex's rounding changes in June; Bea's January row is untouched and
     // must not need re-entering
     var partners = new[]
     {
-      Partner("C", Jan, "CLEON", InvoiceRoundingPreference.Down, position: 0),
-      Partner("Z", Jan, "ZOEY", InvoiceRoundingPreference.Up, position: 1),
-      Partner("C", Jun, "CLEON", InvoiceRoundingPreference.Up, position: 0),
+      Partner("A", Jan, "ALEX", InvoiceRoundingPreference.Down, position: 0),
+      Partner("B", Jan, "BEA", InvoiceRoundingPreference.Up, position: 1),
+      Partner("A", Jun, "ALEX", InvoiceRoundingPreference.Up, position: 0),
     };
 
     var effective = InvoiceSettingsSchedule.EffectivePartners(partners, Sep);
 
     effective.Should().HaveCount(2);
     effective[0].RoundingPreference.Should().Be(InvoiceRoundingPreference.Up);
-    effective[1].RoundingPreference.Should().Be(InvoiceRoundingPreference.Up, "Zoey unchanged");
+    effective[1].RoundingPreference.Should().Be(InvoiceRoundingPreference.Up, "Bea unchanged");
   }
 
   [Fact]
@@ -151,21 +151,21 @@ public class InvoiceSettingsScheduleTests
   {
     var partners = new[]
     {
-      Partner("C", Jan, "CLEON", position: 0),
-      Partner("Z", Jan, "ZOEY", position: 1),
-      Partner("Z", Jun, "ZOEY", active: false, position: 1),
+      Partner("A", Jan, "ALEX", position: 0),
+      Partner("B", Jan, "BEA", position: 1),
+      Partner("B", Jun, "BEA", active: false, position: 1),
     };
 
     InvoiceSettingsSchedule.EffectivePartners(partners, Sep)
       .Select(x => x.Suffix)
       .Should()
-      .Equal("C");
+      .Equal("A");
 
     // and the earlier period still has them
     InvoiceSettingsSchedule.EffectivePartners(partners, Jan)
       .Select(x => x.Suffix)
       .Should()
-      .Equal("C", "Z");
+      .Equal("A", "B");
   }
 
   [Fact]
@@ -173,9 +173,9 @@ public class InvoiceSettingsScheduleTests
   {
     var partners = new[]
     {
-      Partner("C", Jan, "CLEON", position: 0),
-      Partner("C", Jun, "CLEON", active: false, position: 0),
-      Partner("C", Sep, "CLEON", position: 0),
+      Partner("A", Jan, "ALEX", position: 0),
+      Partner("A", Jun, "ALEX", active: false, position: 0),
+      Partner("A", Sep, "ALEX", position: 0),
     };
 
     InvoiceSettingsSchedule.EffectivePartners(partners, Sep).Should().ContainSingle();
@@ -207,7 +207,7 @@ public class InvoiceSettingsScheduleTests
     terms.Infrastructure.Should().Be(500m);
     terms.RecoveryPerBoost.Should().Be(10m);
     terms.RecoveryPerTicket.Should().Be(3m);
-    terms.Partners.Select(x => x.Name).Should().Equal("CLEON", "ZOEY");
+    terms.Partners.Select(x => x.Name).Should().Equal("ALEX", "BEA");
   }
 
   // ---- View ----

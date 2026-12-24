@@ -49,8 +49,8 @@ public class InvoicePreviewContractTests
     // different money than the document that was paid.
     var round = InvoiceFixture.Input("2026-06").ToReq().ToDomain();
     using var _ = new AssertionScope();
-    round.FeeRateOverride.Should().Be(5.3347m);
-    round.WastedFeeOverride.Should().Be(58.42m);
+    round.FeeRateOverride.Should().Be(5.3m);
+    round.WastedFeeOverride.Should().Be(43m);
   }
 
   // ---- response mapping ---------------------------------------------------
@@ -137,9 +137,9 @@ public class InvoicePreviewContractTests
     var res = InvoiceCalculator.Compute(input).ToRes();
 
     using var _ = new AssertionScope();
-    res.Result.NetProfit.Should().Be(32023.46m);
-    res.Result.Shares.Single(x => x.Suffix == "C").Amount.Should().Be(7767.36m);
-    res.Result.Shares.Single(x => x.Suffix == "Z").Amount.Should().Be(7767.37m);
+    res.Result.NetProfit.Should().Be(39232.98m);
+    res.Result.Shares.Single(x => x.Suffix == "A").Amount.Should().Be(9523.24m);
+    res.Result.Shares.Single(x => x.Suffix == "B").Amount.Should().Be(9523.25m);
   }
 
   // ---- enums cross the wire as the strings the UI expects -----------------
@@ -149,8 +149,8 @@ public class InvoicePreviewContractTests
   {
     var res = InvoiceCalculator.Compute(InvoiceFixture.Input("2026-08")).ToRes();
     using var _ = new AssertionScope();
-    res.Result.Shares.Single(x => x.Suffix == "C").RoundingPreference.Should().Be("down");
-    res.Result.Shares.Single(x => x.Suffix == "Z").RoundingPreference.Should().Be("up");
+    res.Result.Shares.Single(x => x.Suffix == "A").RoundingPreference.Should().Be("down");
+    res.Result.Shares.Single(x => x.Suffix == "B").RoundingPreference.Should().Be("up");
   }
 
   [Fact]

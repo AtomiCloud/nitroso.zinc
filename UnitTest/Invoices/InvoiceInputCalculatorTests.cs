@@ -6,10 +6,9 @@ namespace UnitTest.Invoices;
 // into one month, booking-sourced measures split per direction, and the
 // termination refund policy is applied in exactly one place.
 //
-// The June 2026 expectations here are taken from PRODUCTION, cross-checked
-// against the two issued June invoices (BB-2026-0601-C / -Z). Where the two
-// disagree it is the documented snapshot drift, not a bug — see the
-// TerminatedKept test and invoices/PROVENANCE.md.
+// The June 2026 expectations here are made-up figures. Where the
+// issued and computed figures disagree it is the documented snapshot drift,
+// not a bug — see the TerminatedKept test.
 public class InvoiceInputCalculatorTests
 {
   private static readonly DateOnly June = new(2026, 6, 1);
@@ -78,39 +77,39 @@ public class InvoiceInputCalculatorTests
   {
     var row = InvoiceInputCalculator.Gather(
       [
-        Row(direction: 1, completedCount: 1544, completedRevenue: 15327m),
-        Row(direction: 2, completedCount: 1128, completedRevenue: 11196m),
+        Row(direction: 1, completedCount: 926, completedRevenue: 9196m),
+        Row(direction: 2, completedCount: 677, completedRevenue: 6718m),
       ],
       June
     );
 
     var jbw = row.Routes.Single(r => r.Key == "jbw");
     var wjb = row.Routes.Single(r => r.Key == "wjb");
-    jbw.Tickets.Should().Be(1544);
-    jbw.Revenue.Should().Be(15327m);
-    wjb.Tickets.Should().Be(1128);
-    wjb.Revenue.Should().Be(11196m);
+    jbw.Tickets.Should().Be(926);
+    jbw.Revenue.Should().Be(9196m);
+    wjb.Tickets.Should().Be(677);
+    wjb.Revenue.Should().Be(6718m);
   }
 
   [Fact]
   public void Gather_KeepsHalfOfTerminatedCollected()
   {
-    // production June collected 856.00 / 848.00 by direction; the issued
-    // invoices printed keptRevenue 428.00 / 424.00 — exactly half
+    // June collected 600.00 / 640.00 by direction; the invoices keep
+    // keptRevenue 300.00 / 320.00 — exactly half
     var row = InvoiceInputCalculator.Gather(
       [
-        Row(direction: 1, terminatedCount: 89, terminatedCollected: 856m),
-        Row(direction: 2, terminatedCount: 85, terminatedCollected: 848m),
+        Row(direction: 1, terminatedCount: 60, terminatedCollected: 600m),
+        Row(direction: 2, terminatedCount: 64, terminatedCollected: 640m),
       ],
       June
     );
 
     var jbw = row.Routes.Single(r => r.Key == "jbw");
     var wjb = row.Routes.Single(r => r.Key == "wjb");
-    jbw.Terminated.Count.Should().Be(89);
-    jbw.Terminated.KeptRevenue.Should().Be(428m);
-    wjb.Terminated.Count.Should().Be(85);
-    wjb.Terminated.KeptRevenue.Should().Be(424m);
+    jbw.Terminated.Count.Should().Be(60);
+    jbw.Terminated.KeptRevenue.Should().Be(300m);
+    wjb.Terminated.Count.Should().Be(64);
+    wjb.Terminated.KeptRevenue.Should().Be(320m);
   }
 
   [Fact]
@@ -136,13 +135,13 @@ public class InvoiceInputCalculatorTests
     // billings vs per-payment acceptance fees. Refund fees are excluded from
     // the processing-fee base and reported on their own.
     var row = InvoiceInputCalculator.Gather(
-      [Row(paymentMethodFees: 1729.85m, gatewayFees: 739m, refundFees: 18.5m)],
+      [Row(paymentMethodFees: 1037.91m, gatewayFees: 443m, refundFees: 11.1m)],
       June
     );
 
-    row.Fees.PaymentMethod.Should().Be(1729.85m);
-    row.Fees.Gateway.Should().Be(739m);
-    row.RefundFeesExcluded.Should().Be(18.5m);
+    row.Fees.PaymentMethod.Should().Be(1037.91m);
+    row.Fees.Gateway.Should().Be(443m);
+    row.RefundFeesExcluded.Should().Be(11.1m);
   }
 
   [Fact]
@@ -150,15 +149,15 @@ public class InvoiceInputCalculatorTests
   {
     var row = InvoiceInputCalculator.Gather(
       [
-        Row(date: new DateOnly(2026, 6, 1), deposits: 100m, withdrawalCount: 1,
+        Row(date: new DateOnly(2026, 6, 1), deposits: 60m, withdrawalCount: 1,
           withdrawalTotal: 50m, withdrawalFeeIncome: 0.5m, withdrawalWithFeeCount: 1),
-        Row(date: new DateOnly(2026, 6, 2), deposits: 250m, withdrawalCount: 2,
+        Row(date: new DateOnly(2026, 6, 2), deposits: 150m, withdrawalCount: 2,
           withdrawalTotal: 75m, withdrawalFeeIncome: 1m, withdrawalWithFeeCount: 2),
       ],
       June
     );
 
-    row.GrossDeposits.Should().Be(350m);
+    row.GrossDeposits.Should().Be(210m);
     row.Withdrawals.Count.Should().Be(3);
     row.Withdrawals.Total.Should().Be(125m);
     row.Withdrawals.Income.Should().Be(1.5m);
@@ -173,14 +172,14 @@ public class InvoiceInputCalculatorTests
     // into an invoice
     var row = InvoiceInputCalculator.Gather(
       [
-        Row(date: new DateOnly(2026, 5, 31), deposits: 999m, direction: 1, completedCount: 99),
-        Row(date: new DateOnly(2026, 6, 15), deposits: 100m, direction: 1, completedCount: 10),
-        Row(date: new DateOnly(2026, 7, 1), deposits: 999m, direction: 1, completedCount: 99),
+        Row(date: new DateOnly(2026, 5, 31), deposits: 599m, direction: 1, completedCount: 99),
+        Row(date: new DateOnly(2026, 6, 15), deposits: 60m, direction: 1, completedCount: 10),
+        Row(date: new DateOnly(2026, 7, 1), deposits: 599m, direction: 1, completedCount: 99),
       ],
       June
     );
 
-    row.GrossDeposits.Should().Be(100m);
+    row.GrossDeposits.Should().Be(60m);
     row.Routes.Single(r => r.Key == "jbw").Tickets.Should().Be(10);
   }
 
@@ -216,37 +215,37 @@ public class InvoiceInputCalculatorTests
   {
     var row = InvoiceInputCalculator.Gather(
       [
-        Row(date: new DateOnly(2026, 6, 3), topupMyr: 10_000m, topupSgd: 3200m),
-        Row(date: new DateOnly(2026, 6, 17), topupMyr: 18_100m, topupSgd: 5785.64m),
+        Row(date: new DateOnly(2026, 6, 3), topupMyr: 30_000m, topupSgd: 9000m),
+        Row(date: new DateOnly(2026, 6, 17), topupMyr: 10_000m, topupSgd: 3400m),
       ],
       June
     );
 
-    row.Topups.Myr.Should().Be(28_100m);
-    row.Topups.Sgd.Should().Be(8985.64m);
+    row.Topups.Myr.Should().Be(40_000m);
+    row.Topups.Sgd.Should().Be(12400m);
   }
 
   // The reason the pair is reported rather than a rate. These two days have
-  // very different rates (0.32 and 0.3196), and the blend has to be
+  // very different rates (0.30 and 0.34), and the blend has to be
   // sum-over-sum: averaging the two day rates would weight a RM 10,000 day the
-  // same as a RM 18,100 one and move the rate the invoice actually prints.
+  // same as a RM 30,000 one and move the rate the invoice actually prints.
   [Fact]
   public void The_reported_pair_blends_sum_over_sum_not_by_averaging_daily_rates()
   {
     var row = InvoiceInputCalculator.Gather(
       [
-        Row(date: new DateOnly(2026, 6, 3), topupMyr: 10_000m, topupSgd: 3200m),
-        Row(date: new DateOnly(2026, 6, 17), topupMyr: 18_100m, topupSgd: 5785.64m),
+        Row(date: new DateOnly(2026, 6, 3), topupMyr: 30_000m, topupSgd: 9000m),
+        Row(date: new DateOnly(2026, 6, 17), topupMyr: 10_000m, topupSgd: 3400m),
       ],
       June
     );
 
     var blended = row.Topups.Sgd / row.Topups.Myr;
-    var averagedDaily = (3200m / 10_000m + 5785.64m / 18_100m) / 2m;
+    var averagedDaily = (9000m / 30_000m + 3400m / 10_000m) / 2m;
 
     blended.Should().NotBe(averagedDaily);
-    // the rate the June invoice printed
-    Math.Round(blended, 5).Should().Be(0.31977m);
+    // the blended rate: total SGD over total MYR
+    Math.Round(blended, 5).Should().Be(0.31m);
   }
 
   [Fact]

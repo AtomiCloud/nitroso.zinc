@@ -1,139 +1,187 @@
 {
   "fx": {
-    "totalFundedRm": 55000,
-    "totalFundedSgd": 17614.3,
-    "fxRate": 0.32026,
-    "fxRatePrinted": 0.32026
+    "totalFundedRm": 67100,
+    "totalFundedSgd": 20900,
+    "fxRate": 0.3114754098360655737704918033,
+    "fxRatePrinted": 0.31148
   },
   "fee": {
-    "totalPaymentFees": 4245.04,
-    "feeRatePct": 5.0246
+    "totalPaymentFees": 5100,
+    "feeRatePct": 5.1
   },
   "routes": [
     {
       "key": "jbw",
-      "ticketFaresRm": 13240,
-      "ticketFaresSgd": 4240.24,
-      "processingFee": 1330.11,
-      "directCost": 5570.35,
-      "contribution": 20901.65,
-      "marginPct": 79,
-      "terminatedNet": 678.6,
-      "priority": {
-        "paid": 62,
-        "fee": 620,
-        "free": 20,
-        "gross": 620,
-        "feeCost": 31.15,
-        "net": 588.85
+      "label": "JB → WOODLANDS",
+      "short": "JB→W",
+      "tickets": 3200,
+      "revenue": 32000,
+      "fareRm": 5,
+      "terminated": {
+        "count": 190,
+        "keptRevenue": 980,
+        "halfFareSgd": 160
       },
-      "surchargeGross": 283,
-      "discountGross": -291
+      "ticketFaresRm": 16000,
+      "ticketFaresSgd": 4983.61,
+      "processingFee": 1632,
+      "directCost": 6615.61,
+      "contribution": 25384.39,
+      "marginPct": 79.3,
+      "terminatedNet": 820,
+      "priority": {
+        "paid": 75,
+        "fee": 750,
+        "free": 24,
+        "gross": 750,
+        "feeCost": 38.25,
+        "net": 711.75
+      },
+      "priceLines": [
+        {
+          "kind": 0,
+          "name": "Late-booking surcharges",
+          "count": 230,
+          "delta": 340
+        },
+        {
+          "kind": 1,
+          "name": "Discounts given",
+          "count": 130,
+          "delta": -350
+        }
+      ],
+      "surchargeGross": 340,
+      "discountGross": -350
     },
     {
       "key": "wjb",
-      "ticketFaresRm": 34064,
-      "ticketFaresSgd": 10909.34,
-      "processingFee": 1069.89,
-      "directCost": 11979.23,
-      "contribution": 9313.77,
-      "marginPct": 43.7,
-      "terminatedNet": 462.39,
-      "priority": {
-        "paid": 73,
-        "fee": 730,
-        "free": 29,
-        "gross": 730,
-        "feeCost": 36.68,
-        "net": 693.32
+      "label": "WOODLANDS → JB",
+      "short": "W→JB",
+      "tickets": 2600,
+      "revenue": 26000,
+      "fareRm": 16,
+      "terminated": {
+        "count": 230,
+        "keptRevenue": 1100,
+        "halfFareSgd": 580
       },
-      "surchargeGross": 302,
-      "discountGross": -299
+      "ticketFaresRm": 41600,
+      "ticketFaresSgd": 12957.38,
+      "processingFee": 1326,
+      "directCost": 14283.38,
+      "contribution": 11716.62,
+      "marginPct": 45.1,
+      "terminatedNet": 520,
+      "priority": {
+        "paid": 88,
+        "fee": 880,
+        "free": 35,
+        "gross": 880,
+        "feeCost": 44.88,
+        "net": 835.12
+      },
+      "priceLines": [
+        {
+          "kind": 0,
+          "name": "Late-booking surcharges",
+          "count": 250,
+          "delta": 370
+        },
+        {
+          "kind": 1,
+          "name": "Discounts given",
+          "count": 130,
+          "delta": -360
+        }
+      ],
+      "surchargeGross": 370,
+      "discountGross": -360
     }
   ],
   "totals": {
-    "tickets": 4777,
-    "revenue": 47765,
+    "tickets": 5800,
+    "revenue": 58000,
     "pricePerTicket": 10,
-    "ticketFaresRm": 47304,
-    "ticketFaresSgd": 15149.58,
-    "processingFee": 2400,
-    "directCost": 17549.58,
-    "contribution": 30215.42,
-    "totalMarginPct": 63.3
+    "ticketFaresRm": 57600,
+    "ticketFaresSgd": 17940.99,
+    "processingFee": 2958,
+    "directCost": 20898.99,
+    "contribution": 37101.01,
+    "totalMarginPct": 64
   },
   "adjustments": {
-    "terminatedNet": 1140.99,
-    "terminatedCount": 348,
-    "wastedFee": 159.88,
-    "wastedFeeComputed": 159.88,
-    "infrastructure": 500
+    "terminatedNet": 1340,
+    "terminatedCount": 420,
+    "wastedFee": 198.9,
+    "wastedFeeComputed": 198.9,
+    "infrastructure": 610
   },
   "ancillary": {
     "priority": {
-      "gross": 1350,
-      "feeCost": 67.83,
-      "net": 1282.17,
-      "paid": 135,
-      "free": 49,
+      "gross": 1630,
+      "feeCost": 83.13,
+      "net": 1546.87,
+      "paid": 163,
+      "free": 59,
       "kept": 0,
       "keptCount": 0
     },
     "surcharge": {
-      "gross": 585,
-      "discounts": -590,
+      "gross": 710,
+      "discounts": -710,
       "coverage": {
-        "withBreakdown": 4777,
-        "total": 4777
+        "withBreakdown": 5800,
+        "total": 5800
       },
       "coveragePct": 100
     },
     "withdrawalFee": {
-      "income": 77.76,
-      "withFee": 47,
-      "count": 75
+      "income": 94,
+      "withFee": 57,
+      "count": 91
     },
-    "promotional": 28,
-    "netTransfers": 5,
+    "promotional": 34,
+    "netTransfers": 6,
     "duplicates": {
-      "count": 37,
-      "refunded": 371
+      "count": 45,
+      "refunded": 450
     },
-    "total": 1326.93
+    "total": 1600.87
   },
   "recovery": {
     "freeBoosts": 0,
-    "tickets": 159,
+    "tickets": 190,
     "perBoost": 10,
     "perTicket": 3,
     "boosts": 0,
-    "ticketsAmount": 477,
-    "total": 477,
+    "ticketsAmount": 570,
+    "total": 570,
     "applies": true
   },
   "result": {
-    "netProfit": 32023.46,
-    "netMarginPct": 67,
-    "shareBase": 32023.46,
-    "marketingSharePool": 16011.73,
+    "netProfit": 39232.98,
+    "netMarginPct": 67.6,
+    "shareBase": 39232.98,
+    "marketingSharePool": 19616.49,
     "shares": [
       {
-        "name": "CLEON",
-        "suffix": "C",
-        "roundingPreference": "down",
+        "name": "ALEX",
+        "suffix": "A",
+        "roundingPreference": 0,
         "pct": 25,
-        "earned": 8005.86,
-        "advance": 238.5,
-        "amount": 7767.36
+        "earned": 9808.24,
+        "advance": 285,
+        "amount": 9523.24
       },
       {
-        "name": "ZOEY",
-        "suffix": "Z",
-        "roundingPreference": "up",
+        "name": "BEA",
+        "suffix": "B",
+        "roundingPreference": 1,
         "pct": 25,
-        "earned": 8005.87,
-        "advance": 238.5,
-        "amount": 7767.37
+        "earned": 9808.25,
+        "advance": 285,
+        "amount": 9523.25
       }
     ]
   }

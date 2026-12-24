@@ -59,7 +59,7 @@ public record InvoicePartnerChange
   public required Guid Id { get; init; }
 
   // stable identity across rows — the single letter on the invoice's
-  // reference number (BB-2026-0801-C)
+  // reference number (BB-2026-9601-A)
   public required string Suffix { get; init; }
 
   public required string Name { get; init; }

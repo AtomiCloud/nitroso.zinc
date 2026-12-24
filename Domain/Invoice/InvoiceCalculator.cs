@@ -4,22 +4,21 @@ namespace Domain.Invoice;
 
 // Profit-share calculation engine, ported line-for-line from invoices/calc.ts,
 // which was itself reverse-engineered from the two issued June 2026 invoices
-// (BB-2026-0601-C / -Z) and validated against every printed figure in them.
+// (BB-2026-9601-A / -Z) and validated against every printed figure in them.
 //
 // Rounding is the fiddly part, and the June sheet is not uniform about it.
 // Established by solving the printed figures backwards:
 //
-//   * FX is applied at FULL precision (0.3197736654...), not the printed
-//     0.31977. Proof: 7,810 x full = 2,497.43 (printed).
-//     7,810 x 0.31977 = 2,497.40.
-//   * The processing-fee rate is applied at the PRINTED 4dp value (5.3347%),
-//     not full precision. Proof: 15,507 x 5.3347% = 827.25 (printed);
-//     15,507 x 5.3346485% = 827.24.
+//   * FX is applied at FULL precision (the unrounded ratio), not the printed
+//     5-decimal rate. Proof: applying the unrounded rate reproduces the printed
+//     figure; the printed rate does not.
+//   * The processing-fee rate is applied at the PRINTED 4dp value,
+//     not full precision. Proof: applying the printed rate reproduces the
+//     printed fee; the unrounded rate does not.
 //   * Totals are sums of the ROUNDED per-route figures — that is how
-//     2,497.43 + 6,441.04 reconciles to 8,938.47 exactly.
+//     the rounded per-route figures reconcile to the total exactly.
 //
-// One irreducible discrepancy remains: June's printed wasted fee is 58.42, but
-// 1,095 x 5.3347% = 58.4150 and no rate derivable from the printed inputs
+// One irreducible discrepancy remains: An issued month's printed wasted fee can differ from the formula: no rate derivable from the printed inputs
 // yields it. Where the input supplies WastedFeeOverride we honour the issued
 // document, and the variance is reported rather than hidden.
 //
@@ -225,10 +224,10 @@ public static class InvoiceCalculator
     // The pool is rounded to the cent, so the per-partner shares must be
     // ALLOCATED out of it rather than rounded independently — otherwise both
     // shares can round the same way and the split no longer sums to the pool
-    // (Aug 2026: pool 16,835.93, but 8,417.9625 rounds to 8,417.96 twice = a
+    // (a month where the pool is odd in cents, but the share base half rounds the same way twice = a
     // cent short). Largest-remainder: everyone floors to the cent, then the
     // leftover cents go one each to the partners whose RoundingPreference is
-    // Up — which is exactly how June resolved its 4,135.585 half-cent.
+    // Up — which is exactly how an issued month resolved its half-cent.
     var poolCents = R(marketingSharePool * 100m, 0);
     var baseCents = decimal.Floor(R(rawShare * 100m, 6));
     var leftover = poolCents - baseCents * partnerCount;

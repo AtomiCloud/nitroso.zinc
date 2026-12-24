@@ -45,8 +45,8 @@ public class UnitTest1(ITestOutputHelper output)
 
     var sig = calculator
       .Compute(
-        "1709275233230",
-        "{\"id\":\"evt_sgpdcmjs7gtvy79memm_79m0qk\",\"name\":\"payment_intent.requires_payment_method\",\"account_id\":\"acct_FHZJtJt5P3W7EUhJntm2fg\",\"accountId\":\"acct_FHZJtJt5P3W7EUhJntm2fg\",\"data\":{\"object\":{\"amount\":5.05,\"base_amount\":5.05,\"base_currency\":\"SGD\",\"captured_amount\":0,\"created_at\":\"2024-03-01T06:40:33+0000\",\"currency\":\"SGD\",\"descriptor\":\"BunnyBooker\",\"id\":\"int_sgpdcmjs7gtvy79m0qk\",\"merchant_order_id\":\"ca6007db-d5d2-4f6b-89ab-494d48b44b78\",\"request_id\":\"ca6007db-d5d2-4f6b-89ab-494d48b44b78\",\"status\":\"REQUIRES_PAYMENT_METHOD\",\"updated_at\":\"2024-03-01T06:40:33+0000\"}},\"created_at\":\"2024-03-01T06:40:33+0000\",\"createdAt\":\"2024-03-01T06:40:33+0000\",\"version\":\"2023-10-01\",\"sourceId\":\"int_sgpdcmjs7gtvy79m0qk\"}"
+        "1704067200000",
+        "{\"id\":\"evt_00000000000000000000000000\",\"name\":\"payment_intent.requires_payment_method\",\"account_id\":\"acct_0000000000000000000000\",\"accountId\":\"acct_0000000000000000000000\",\"data\":{\"object\":{\"amount\":5,\"base_amount\":5,\"base_currency\":\"SGD\",\"captured_amount\":0,\"created_at\":\"2024-01-01T00:00:00+0000\",\"currency\":\"SGD\",\"descriptor\":\"BunnyBooker\",\"id\":\"int_0000000000000000000\",\"merchant_order_id\":\"00000000-0000-0000-0000-000000000000\",\"request_id\":\"00000000-0000-0000-0000-000000000000\",\"status\":\"REQUIRES_PAYMENT_METHOD\",\"updated_at\":\"2024-01-01T00:00:00+0000\"}},\"created_at\":\"2024-01-01T00:00:00+0000\",\"createdAt\":\"2024-01-01T00:00:00+0000\",\"version\":\"2023-10-01\",\"sourceId\":\"int_0000000000000000000\"}"
       )
       .SuccessOrDefault();
 
@@ -54,6 +54,6 @@ public class UnitTest1(ITestOutputHelper output)
     // above (verified independently). The previous constant (b1955bb1…) could
     // only have been produced with a real webhook key that was later redacted
     // from this file, so the assertion could never pass as committed.
-    sig.Should().Be("964a48adf7d7ebdab04296449a1804d552b7d4025e366f53415956ce0a0a0911");
+    sig.Should().Be("f64eb68d8d011517e5c3e37c5fe98162a625a067a0430dca5a5fd3cb974b821b");
   }
 }

@@ -42,8 +42,8 @@ public class InvoiceController(
   // priority fees; month-level for deposits, gateway fees and withdrawals.
   //
   // SNAPSHOT: booking status is mutated in place, so re-gathering a past month
-  // will not reproduce the invoice issued at the time (June: 2,713 tickets
-  // issued, 2,672 Completed today). Callers issuing a document must freeze
+  // will not reproduce the invoice issued at the time (a month can show fewer tickets
+  // today than were issued). Callers issuing a document must freeze
   // this payload rather than re-deriving it later.
   //
   // TWO gates on purpose, matching Withdrawal/export: the OnlyAdmin policy

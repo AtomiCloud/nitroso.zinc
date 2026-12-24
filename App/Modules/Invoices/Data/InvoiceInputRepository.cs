@@ -54,18 +54,18 @@ namespace App.Modules.Invoices.Data;
 // totals. With that arm here, nothing about a month is hand-assembled. They
 // are reported as an MYR/SGD pair rather than a rate because the blend has to
 // be sum-over-sum across the month — averaging per-day rates would weight a
-// RM 500 day the same as a RM 10,000 one.
+// RM 1,000 day the same as a RM 10,000 one.
 //
 // FEES vs THE ISSUED INVOICES: this reports the FULL month. The Jun/Jul/Aug
 // invoices were built from hand-downloaded Airwallex exports that turned out
-// to be short — June's covers only 1,375 of 1,948 payments (it stops mid-day
-// on 24 Jun), and July/August match no calendar window at all. Reproducing
+// to be short — June's covers only part of the payments (it stops mid-day
+// partway through the month), and July/August match no calendar window at all. Reproducing
 // those exports was tried and abandoned; the gap is in the export, not here.
 //
 // GatewayFees themselves reconcile to the cent once the invoice's
 // "refundFeesExcluded" line is added back to its "gateway" line:
-// Jun 720.50+18.50, Jul 1682.35+35.50, Aug 1565.00+57.50 equal this query's
-// AccountFee totals of 739.00 / 1717.85 / 1622.50. Those two figures are one
+// each month's two printed lines add up to this query's AccountFee total.
+// Those two figures are one
 // number split for presentation, which is why RefundFees is reported
 // separately here rather than being netted off.
 public class InvoiceInputRepository(MainDbContext db, ILogger<InvoiceInputRepository> logger)

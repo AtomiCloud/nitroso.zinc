@@ -50,14 +50,14 @@ public class NotRunningRefundWorker(
   public async Task<int> RunOnce(CancellationToken ct)
   {
     var o = Settings(app.CurrentValue.NotRunning);
-    if (!On(o))
-    {
+    var refunded = 0;
+    if (On(o))
+      refunded = await this.RefundDue(o, ct);
+    else
       logger.LogDebug("Train-not-running refund skipped: App:NotRunning is off");
-      return 0;
-    }
-
-    var refunded = await this.RefundDue(o, ct);
-    await this.SendOwed(o.MaxPerRun, ct);
+    // also with refunds switched off: whoever was refunded before is still told
+    if (o.Email)
+      await this.SendOwed(o.MaxPerRun, ct);
     return refunded;
   }
 

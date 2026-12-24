@@ -43,7 +43,7 @@ public class RecordLogLinesTests
   private static readonly Guid Other = new("22222222-2222-2222-2222-222222222222");
 
   private static readonly string[] Fields =
-    ["field-name", "field-number", "2031-07-19", "field-login", "field-mail", "field-payee", "field-note", "field-title"];
+    ["field-name", "field-number", "2031-07-19", "field-login", "field-mail", "field-payee", "field-note", "field-title", "field-search"];
 
   private static readonly PassengerRecord Passenger = new()
   {
@@ -92,7 +92,7 @@ public class RecordLogLinesTests
     { "passenger search", [UserId] },
     { "passenger create", [UserId] },
     { "passenger update", [UserId, $"{Id}"] },
-    { "user search", [UserId] },
+    { "user search", [] },
     { "user by name", [] },
     { "user exists", [] },
     { "user create", [UserId] },
@@ -146,7 +146,7 @@ public class RecordLogLinesTests
       "passenger search" => passengers.Search(new() { UserId = UserId, Name = "field-name", Limit = 5 }),
       "passenger create" => passengers.Create(UserId, Passenger),
       "passenger update" => passengers.Update(UserId, Id, Passenger),
-      "user search" => users.Search(new() { Id = UserId, Username = "field-login", Email = "field-mail", Limit = 5 }),
+      "user search" => users.Search(new() { Id = "field-search", Username = "field-login", Email = "field-mail", Limit = 5 }),
       "user by name" => users.GetByUsername("field-login"),
       "user exists" => users.Exists("field-login"),
       "user create" => users.Create(UserId, User),

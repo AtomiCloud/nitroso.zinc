@@ -16,17 +16,9 @@ public class AirWallexClient(
 {
   private HttpClient HttpClient => factory.CreateClient(HttpClients.Airwallex);
 
-  private const int LoggedBodyMax = 200;
-
-  // a provider body in a log line is cut to this many characters
-  private static string Truncate(string? body) =>
-    body is null ? string.Empty
-    : body.Length <= LoggedBodyMax ? body
-    : body[..LoggedBodyMax] + "...";
-
   // the id Airwallex stamps on a response, for support tickets; bounded and
   // limited to header-safe characters so it cannot smuggle anything into a log
-  private static string? RequestIdOf(HttpResponseMessage response)
+  internal static string? RequestIdOf(HttpResponseMessage response)
   {
     foreach (var name in new[] { "x-request-id", "request-id", "x-correlation-id" })
       if (
@@ -103,8 +95,8 @@ public class AirWallexClient(
         {
           logger.LogError(
             e,
-            "Failed to authenticate with Airwallex (HTTP Error), Response: {Body}",
-            body
+            "Failed to authenticate with Airwallex (HTTP Error), Error: {Error}",
+            GatewayError.Describe(response, body)
           );
           return e;
         }
@@ -187,9 +179,9 @@ public class AirWallexClient(
             return body.ToObj<AirwallexTransferRes>().ToResult();
 
           logger.LogError(
-            "Failed to create transfer with Airwallex, Status: {Status}, Response: {Body}",
+            "Failed to create transfer with Airwallex, Status: {Status}, Error: {Error}",
             (int)response.StatusCode,
-            body
+            GatewayError.Describe(response, body)
           );
           // A duplicate proves the original transfer exists; recover its id.
           // https://www.airwallex.com/docs/payouts/errors/transfer-error-codes
@@ -203,9 +195,9 @@ public class AirWallexClient(
           var status = (int)response.StatusCode;
           if (IsDefinitiveTransferRejection(response.StatusCode, body))
             return (Result<AirwallexTransferRes>)
-              new PayoutRejectedException($"Airwallex rejected the transfer ({status}): {body}");
+              new PayoutRejectedException($"Airwallex rejected the transfer ({status}): {GatewayError.Describe(response, body)}");
           return (Result<AirwallexTransferRes>)
-            new HttpRequestException($"Airwallex transfer creation failed ({status}): {body}");
+            new HttpRequestException($"Airwallex transfer creation failed ({status}): {GatewayError.Describe(response, body)}");
         }
         catch (Exception e)
         {
@@ -243,13 +235,13 @@ public class AirWallexClient(
             return body.ToObj<AirwallexRefundRes>().ToResult();
 
           logger.LogError(
-            "Failed to create refund with Airwallex, Status: {Status}, Response: {Body}",
+            "Failed to create refund with Airwallex, Status: {Status}, Error: {Error}",
             (int)response.StatusCode,
-            body
+            GatewayError.Describe(response, body)
           );
           return (Result<AirwallexRefundRes>)
             new RefundCreateFailedException(
-              $"Airwallex refund creation failed ({(int)response.StatusCode}): {body}",
+              $"Airwallex refund creation failed ({(int)response.StatusCode}): {GatewayError.Describe(response, body)}",
               RefundCreateDiagnostic((int)response.StatusCode, body)
             );
         }
@@ -259,7 +251,7 @@ public class AirWallexClient(
           // the exception text is not ours to persist; a fixed summary is
           return (Result<AirwallexRefundRes>)
             new RefundCreateFailedException(
-              $"Airwallex refund creation failed (transport error): {e.Message}",
+              "Airwallex refund creation failed (transport error)",
               "Airwallex could not be reached (network error or timeout)",
               e
             );
@@ -269,8 +261,7 @@ public class AirWallexClient(
 
   // A controlled one-line summary of a refund-create rejection: the HTTP
   // status plus the gateway's documented error envelope fields (code,
-  // message), each length-capped. Never the raw body — that may carry
-  // anything and is kept in the logs instead.
+  // message), each length-capped. Never the raw body.
   private static string RefundCreateDiagnostic(int status, string body)
   {
     AirwallexErrorRes? error = null;
@@ -320,13 +311,13 @@ public class AirWallexClient(
           if (!response.IsSuccessStatusCode)
           {
             logger.LogError(
-              "Failed to look up Airwallex refund, Status: {Status}, Response: {Body}",
+              "Failed to look up Airwallex refund, Status: {Status}, Error: {Error}",
               (int)response.StatusCode,
-              body
+              GatewayError.Describe(response, body)
             );
             return (Result<AirwallexRefundRes?>)
               GetFailure(response,
-                $"Airwallex refund lookup failed ({(int)response.StatusCode}): {body}"
+                $"Airwallex refund lookup failed ({(int)response.StatusCode}): {GatewayError.Describe(response, body)}"
               );
           }
           return body.ToObj<AirwallexRefundRes>()
@@ -384,15 +375,15 @@ public class AirWallexClient(
             {
               logger.LogError(
                 "Failed to list Airwallex refunds in [{From}, {To}), "
-                  + "Status: {Status}, Response: {Body}",
+                  + "Status: {Status}, Error: {Error}",
                 fromUtc,
                 toUtc,
                 (int)response.StatusCode,
-                body
+                GatewayError.Describe(response, body)
               );
               return (Result<AirwallexRefundRes[]>)
                 new HttpRequestException(
-                  $"Airwallex refund listing failed ({(int)response.StatusCode}): {body}"
+                  $"Airwallex refund listing failed ({(int)response.StatusCode}): {GatewayError.Describe(response, body)}"
                 );
             }
 
@@ -456,10 +447,10 @@ public class AirWallexClient(
             {
               logger.LogError(
                 "Failed to list Airwallex refunds of intent '{IntentId}', "
-                  + "Status: {Status}, Response: {Body}",
+                  + "Status: {Status}, Error: {Error}",
                 paymentIntentId,
                 (int)response.StatusCode,
-                Truncate(body)
+                GatewayError.Describe(response, body)
               );
               return (Result<AirwallexRefundRes[]>)
                 GatewayFailure($"Airwallex refund listing for intent '{paymentIntentId}'", response);
@@ -524,9 +515,9 @@ public class AirWallexClient(
           if (!response.IsSuccessStatusCode)
           {
             logger.LogError(
-              "Failed to look up Airwallex payment intent, Status: {Status}, Response: {Body}",
+              "Failed to look up Airwallex payment intent, Status: {Status}, Error: {Error}",
               (int)response.StatusCode,
-              Truncate(body)
+              GatewayError.Describe(response, body)
             );
             return (Result<AirwallexPaymentIntentRes?>)
               GatewayFailure("Airwallex payment intent lookup", response);
@@ -652,14 +643,14 @@ public class AirWallexClient(
             {
               logger.LogError(
                 "Failed to list Airwallex financial transactions for '{SourceId}', "
-                  + "Status: {Status}, Response: {Body}",
+                  + "Status: {Status}, Error: {Error}",
                 sourceId,
                 (int)response.StatusCode,
-                body
+                GatewayError.Describe(response, body)
               );
               return (Result<AirwallexFinancialTransactionRes[]>)
                 GetFailure(response,
-                  $"Airwallex financial transaction listing failed ({(int)response.StatusCode}): {body}"
+                  $"Airwallex financial transaction listing failed ({(int)response.StatusCode}): {GatewayError.Describe(response, body)}"
                 );
             }
 
@@ -726,14 +717,14 @@ public class AirWallexClient(
             {
               logger.LogError(
                 "Failed to list Airwallex financial transactions of type '{Type}', "
-                  + "Status: {Status}, Response: {Body}",
+                  + "Status: {Status}, Error: {Error}",
                 transactionType,
                 (int)response.StatusCode,
-                body
+                GatewayError.Describe(response, body)
               );
               return (Result<AirwallexFinancialTransactionRes[]>)
                 GetFailure(response,
-                  $"Airwallex financial transaction listing failed ({(int)response.StatusCode}): {body}"
+                  $"Airwallex financial transaction listing failed ({(int)response.StatusCode}): {GatewayError.Describe(response, body)}"
                 );
             }
 
@@ -976,13 +967,13 @@ public class AirWallexClient(
             {
               logger.LogError(
                 "Failed to list Airwallex issuing transactions, Status: {Status}, "
-                  + "Response: {Body}",
+                  + "Error: {Error}",
                 (int)response.StatusCode,
-                body
+                GatewayError.Describe(response, body)
               );
               return (Result<AirwallexIssuingTransactionRes[]>)
                 GetFailure(response,
-                  $"Airwallex issuing transaction listing failed ({(int)response.StatusCode}): {body}"
+                  $"Airwallex issuing transaction listing failed ({(int)response.StatusCode}): {GatewayError.Describe(response, body)}"
                 );
             }
 
@@ -1022,9 +1013,9 @@ public class AirWallexClient(
           if (!response.IsSuccessStatusCode)
           {
             logger.LogError(
-              "Failed to read Airwallex balances, Status: {Status}, Response: {Body}",
+              "Failed to read Airwallex balances, Status: {Status}, Error: {Error}",
               (int)response.StatusCode,
-              Truncate(body)
+              GatewayError.Describe(response, body)
             );
             return (Result<AirwallexBalanceRes[]>)GatewayFailure("Airwallex balances read", response);
           }

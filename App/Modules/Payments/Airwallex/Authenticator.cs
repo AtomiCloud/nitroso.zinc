@@ -53,8 +53,8 @@ public class AirwallexAuthenticator(
       {
         logger.LogError(
           e,
-          "Failed to authenticate with Airwallex (HTTP Error), Response: {Body}",
-          body
+          "Failed to authenticate with Airwallex (HTTP Error), Error: {Error}",
+          GatewayError.Describe(response, body)
         );
         return e;
       }

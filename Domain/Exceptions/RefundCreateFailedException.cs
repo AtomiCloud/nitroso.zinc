@@ -5,8 +5,8 @@ namespace Domain.Exceptions;
 // it changes nothing about the retry semantics. What it adds is Diagnostic: a
 // short, controlled summary (HTTP status plus the gateway's own error code and
 // message, or a fixed text for transport faults) that is safe to persist on
-// the fragment and show on the withdrawal. The raw gateway body stays in the
-// logs and in Message only.
+// the fragment and show on the withdrawal. Message names the status, the error
+// code and the request id.
 public class RefundCreateFailedException(string? message, string diagnostic, Exception? inner = null)
   : Exception(message, inner)
 {

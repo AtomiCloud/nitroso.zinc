@@ -16,7 +16,7 @@ public class UserRepository(MainDbContext db, ILogger<UserRepository> logger) : 
   {
     try
     {
-      logger.LogInformation("Searching for User '{Id}', Limit {Limit}, Skip {Skip}", search.Id, search.Limit, search.Skip);
+      logger.LogInformation("Searching for User, Limit {Limit}, Skip {Skip}", search.Limit, search.Skip);
 
       var query = db.Users.AsQueryable();
       if (!string.IsNullOrWhiteSpace(search.Username))
@@ -32,7 +32,7 @@ public class UserRepository(MainDbContext db, ILogger<UserRepository> logger) : 
     }
     catch (Exception e)
     {
-      logger.LogError(e, "Failed search for User '{Id}'", search.Id);
+      logger.LogError(e, "Failed search for User, Limit {Limit}, Skip {Skip}", search.Limit, search.Skip);
       return e;
     }
   }

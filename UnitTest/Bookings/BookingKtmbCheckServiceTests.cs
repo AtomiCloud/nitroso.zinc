@@ -1,6 +1,7 @@
 using CSharp_Result;
 using Domain;
 using Domain.Booking;
+using Domain.Exceptions;
 using Domain.Passenger;
 using Domain.Timings;
 using Domain.Transaction;
@@ -141,6 +142,73 @@ public class BookingKtmbCheckServiceTests
   }
 
   [Fact]
+  public async Task Fresh_never_reuses_a_check_that_started_before_a_refund()
+  {
+    var booking = BookingFixture();
+    var (service, checks, queue) = Make(booking);
+    var running = checks.Seed(booking.Principal.Id, KtmbCheckStatus.Pending, Now.UtcDateTime.AddSeconds(-5));
+
+    var r = await service.Request(booking.Principal.Id, "admin-sub", fresh: true);
+
+    r.SuccessOrDefault()!.Id.Should().NotBe(running.Id);
+    queue.Sent.Should().ContainSingle().Which.Attach.Should().BeFalse();
+  }
+
+  [Fact]
+  public async Task A_refund_refused_for_want_of_an_answer_starts_an_attaching_check()
+  {
+    var booking = BookingFixture();
+    var id = booking.Principal.Id;
+    var (service, _, queue) = Make(booking);
+
+    var r = await service.OrCheck(id, "admin-sub",
+      () => Task.FromResult((Result<BookingPrincipal?>)new KtmbCheckRequiredException(id, null)));
+
+    r.FailureOrDefault().Should().BeOfType<KtmbCheckRequiredException>("nothing was refunded");
+    queue.Sent.Should().ContainSingle().Which.Attach.Should().BeTrue();
+  }
+
+  [Fact]
+  public async Task A_refund_that_went_through_or_failed_otherwise_starts_no_check()
+  {
+    var booking = BookingFixture();
+    var id = booking.Principal.Id;
+    var (service, _, queue) = Make(booking);
+
+    var ok = await service.OrCheck(id, null, () => Task.FromResult((Result<BookingPrincipal?>)booking.Principal));
+    var bad = await service.OrCheck(id, null, () => Task.FromResult(
+      (Result<BookingPrincipal?>)new InvalidBookingOperationException(BookStatus.Completed, "Cancel")));
+
+    ok.SuccessOrDefault().Should().Be(booking.Principal);
+    bad.FailureOrDefault().Should().BeOfType<InvalidBookingOperationException>();
+    queue.Sent.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task A_check_that_cannot_be_queued_still_returns_the_refusal()
+  {
+    var booking = BookingFixture();
+    var id = booking.Principal.Id;
+    var (service, checks, _) = Make(booking, queueFails: true);
+
+    var r = await service.OrCheck(id, null,
+      () => Task.FromResult((Result<BookingPrincipal?>)new KtmbCheckRequiredException(id, null)));
+
+    r.FailureOrDefault().Should().BeOfType<KtmbCheckRequiredException>();
+    checks.Rows.Should().ContainSingle().Which.Status.Should().Be(KtmbCheckStatus.Error);
+  }
+
+  [Fact]
+  public async Task Tickets_to_give_back_are_asked_for_from_now_in_Singapore_time()
+  {
+    var (service, checks, _) = Make(BookingFixture());
+
+    (await service.TicketsAfterRefund()).IsSuccess().Should().BeTrue();
+
+    checks.AskedAfter.Should().Be(new DateTime(2026, 10, 31, 11, 0, 0));
+  }
+
+  [Fact]
   public async Task Record_for_unknown_check_returns_null()
   {
     var (service, _, _) = Make(BookingFixture());
@@ -267,6 +335,21 @@ public class BookingKtmbCheckServiceTests
         (Result<BookingKtmbCheck?>)
           Rows.Where(x => x.BookingId == bookingId).MaxBy(x => x.RequestedAt)
       );
+
+    public DateTime? AskedAfter { get; private set; }
+
+    public Task<Result<IEnumerable<BookingTicketAfterRefund>>> TicketsAfterRefund(DateTime after)
+    {
+      AskedAfter = after;
+      return Task.FromResult((Result<IEnumerable<BookingTicketAfterRefund>>)Array.Empty<BookingTicketAfterRefund>());
+    }
+
+    public Task<Result<IEnumerable<Guid>>> RefundsToRecheck(
+      DateTime after,
+      DateTime askedSince,
+      TimeSpan lag,
+      int limit
+    ) => Task.FromResult((Result<IEnumerable<Guid>>)Rows.Select(r => r.BookingId).Distinct().ToArray());
 
     public Task<Result<BookingKtmbCheck?>> Get(Guid checkId) =>
       Task.FromResult((Result<BookingKtmbCheck?>)Rows.FirstOrDefault(x => x.Id == checkId));

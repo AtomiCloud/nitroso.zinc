@@ -41,7 +41,8 @@ public class BookingServiceRevertGuardTests
   private static Booking BookingWith(
     BookStatus status,
     string? bookingNumber,
-    DateTime? lastBuyingAt = null
+    DateTime? lastBuyingAt = null,
+    DateTime? paymentStartedAt = null
   )
   {
     var id = Guid.NewGuid();
@@ -70,6 +71,7 @@ public class BookingServiceRevertGuardTests
           Status = status,
           CompletedAt = null,
           LastBuyingAt = lastBuyingAt,
+          PaymentStartedAt = paymentStartedAt,
         },
         Complete = new BookingComplete
         {
@@ -282,6 +284,69 @@ public class BookingServiceRevertGuardTests
     var result = await MakeService(repo).Revert(booking.Principal.Id, force: false);
 
     result.IsSuccess().Should().BeFalse();
+    result.FailureOrDefault().Should().BeOfType<InvalidBookingOperationException>();
+    repo.UpdateCalls.Should().Be(0);
+  }
+
+  [Theory]
+  [InlineData(6)]
+  [InlineData(60 * 24 * 30)]
+  public async Task The_reverter_never_puts_a_booking_with_a_started_payment_back_on_sale(int minutes)
+  {
+    // KTMB may hold a paid ticket: no age makes it safe to buy again
+    var at = DateTime.UtcNow.AddMinutes(-minutes);
+    var booking = BookingWith(BookStatus.Buying, null, lastBuyingAt: at, paymentStartedAt: at.AddSeconds(5));
+    var repo = new FakeBookingRepository(booking);
+
+    var result = await MakeService(repo).Revert(booking.Principal.Id, force: false);
+
+    result.FailureOrDefault().Should().BeOfType<InvalidBookingOperationException>();
+    repo.UpdateCalls.Should().Be(0);
+  }
+
+  [Fact]
+  public async Task Force_revert_still_works_with_a_started_payment()
+  {
+    // tin uses it after KTMB's clear "not enough balance"; an admin may decide it
+    var at = DateTime.UtcNow.AddMinutes(-1);
+    var booking = BookingWith(BookStatus.Buying, null, lastBuyingAt: at, paymentStartedAt: at);
+    var repo = new FakeBookingRepository(booking);
+
+    (await MakeService(repo).Revert(booking.Principal.Id, force: true)).IsSuccess().Should().BeTrue();
+
+    repo.LastStatusWritten!.Status.Should().Be(BookStatus.Pending);
+  }
+
+  [Fact]
+  public async Task PaymentStarted_stamps_an_uncaptured_buying_booking()
+  {
+    var booking = BookingWith(BookStatus.Buying, null, lastBuyingAt: DateTime.UtcNow);
+    var repo = new FakeBookingRepository(booking);
+
+    (await MakeService(repo).PaymentStarted(booking.Principal.Id)).IsSuccess().Should().BeTrue();
+
+    repo.LastStatusWritten!.Status.Should().Be(BookStatus.Buying);
+    repo.LastStatusWritten!.PaymentStartedAt.Should().BeCloseTo(DateTime.UtcNow, TimeSpan.FromMinutes(1));
+  }
+
+  [Theory]
+  [InlineData(BookStatus.Pending, null)]
+  [InlineData(BookStatus.Completed, "BN-1")]
+  [InlineData(BookStatus.Cancelled, null)]
+  [InlineData(BookStatus.Refunded, null)]
+  [InlineData(BookStatus.Terminated, null)]
+  [InlineData(BookStatus.Recovering, null)]
+  [InlineData(BookStatus.Duplicate, null)]
+  [InlineData(BookStatus.RequireManualIntervention, null)]
+  [InlineData(BookStatus.Buying, "BN-1")]
+  public async Task PaymentStarted_refuses_every_other_booking(BookStatus status, string? bookingNumber)
+  {
+    // a refusal tells tin not to pay: someone else moved the booking on
+    var booking = BookingWith(status, bookingNumber);
+    var repo = new FakeBookingRepository(booking);
+
+    var result = await MakeService(repo).PaymentStarted(booking.Principal.Id);
+
     result.FailureOrDefault().Should().BeOfType<InvalidBookingOperationException>();
     repo.UpdateCalls.Should().Be(0);
   }

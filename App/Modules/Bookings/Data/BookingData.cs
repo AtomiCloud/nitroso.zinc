@@ -62,6 +62,10 @@ public class BookingData
   // rejection); stamped once, never moved — the recovery window's start
   public DateTime? FirstRecoveringAt { get; set; }
 
+  // when tin was about to pay KTMB for the current attempt; cleared on entering
+  // Pending or Buying (BookingMapper)
+  public DateTime? PaymentStartedAt { get; set; }
+
   // priority bookings jump to the front of their timeslot's purchase queue
   public bool Priority { get; set; }
 

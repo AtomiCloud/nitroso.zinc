@@ -384,6 +384,16 @@ public class PriorityPolicyReqValidator : AbstractValidator<PriorityPolicyReq>
   }
 }
 
+public class CancelOverrideReqValidator : AbstractValidator<CancelOverrideReq>
+{
+  public CancelOverrideReqValidator()
+  {
+    this.RuleFor(x => x.Reason)
+      .Must(r => r != null && r.Trim().Length is >= 5 and <= 500)
+      .WithMessage("A reason of 5 to 500 characters is required");
+  }
+}
+
 public class BookingKtmbCheckResultReqValidator : AbstractValidator<BookingKtmbCheckResultReq>
 {
   public BookingKtmbCheckResultReqValidator()

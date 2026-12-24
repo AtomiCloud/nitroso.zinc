@@ -8,7 +8,7 @@ namespace Domain.Booking;
 // Callers supply `now` so the conversion and cutoff stay pure and testable.
 public static class BookingPurchaseTiming
 {
-  private static readonly TimeSpan SingaporeUtcOffset = TimeSpan.FromHours(8);
+  public static readonly TimeSpan SingaporeUtcOffset = TimeSpan.FromHours(8);
 
   public static readonly TimeSpan MinimumLeadTime = TimeSpan.FromHours(3);
 

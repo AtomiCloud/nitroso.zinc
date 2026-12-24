@@ -170,6 +170,10 @@ namespace App.Migrations
                     b.Property<DateTime?>("LastBuyingAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<DateTime?>("PaymentStartedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasComment("When tin was about to pay KTMB for the current purchase attempt; while set KTMB may hold a paid ticket, so the reverter must not put the booking back on sale");
+
                     b.Property<DateTime?>("PrioritizedAt")
                         .HasColumnType("timestamp with time zone");
 

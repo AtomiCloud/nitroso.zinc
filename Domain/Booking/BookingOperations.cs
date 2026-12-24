@@ -14,6 +14,8 @@ public static class BookingOperations
 
   public const string Buy = "Buy";
 
+  public const string StartPayment = "StartPayment";
+
   public const string Recover = "Recover";
 
   public const string Duplicate = "Duplicate";

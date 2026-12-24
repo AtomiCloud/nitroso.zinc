@@ -69,7 +69,8 @@ public record BookingSearch
   public string? PassengerName { get; init; }
 
   // only bookings whose last entry into Buying is older than this; lets the
-  // reverter cron list stuck-Buying bookings without racing live purchases
+  // reverter cron list stuck-Buying bookings without racing live purchases.
+  // Leaves out bookings with a started payment: the recoverer settles those
   public DateTime? BuyingBefore { get; init; }
 
   // true = only Completed bookings with no ticket file reference (Ticket is
@@ -202,6 +203,12 @@ public record BookingStatus
   // moved, so the recovery retry window is measured from it (read-only for
   // callers; null for rows parked before the column existed)
   public DateTime? FirstRecoveringAt { get; init; }
+
+  // when tin was about to pay KTMB for the CURRENT purchase attempt. While set,
+  // KTMB may hold a paid ticket, so only a real answer may move the booking on:
+  // the reverter refuses it. The data layer keeps the first value of an attempt
+  // and clears it when the booking enters Pending or Buying.
+  public DateTime? PaymentStartedAt { get; init; }
 }
 
 public record BookingRecord

@@ -156,7 +156,10 @@ public record BookingPrincipalRes(
   int RecoveryRetries,
   // when the booking was first parked in Recovering (its first
   // duplicate-passport rejection) — the recovery window's start; null if never
-  DateTime? FirstRecoveringAt
+  DateTime? FirstRecoveringAt,
+  // when tin was about to pay KTMB for the current purchase attempt; null when
+  // no payment was started (cleared when the booking is back on sale)
+  DateTime? PaymentStartedAt
 );
 
 public record BookingRes(BookingPrincipalRes Principal, UserPrincipalRes User);
@@ -525,6 +528,22 @@ public record BookingKtmbCheckRes(
   bool ClaimedBySelf,
   string? Error
 );
+
+// a refunded booking (Status Cancelled | Refunded | Duplicate) that KTMB still
+// holds a ticket for, with the train not gone yet: staff must give it back at KTMB
+public record BookingTicketAfterRefundRes(
+  Guid BookingId,
+  string Date,
+  string Time,
+  string Direction,
+  string Status,
+  string? KtmbBookingNo,
+  string? KtmbTicketNo,
+  DateTime CheckedAt
+);
+
+// an admin's refund of a booking in manual intervention without KTMB's "no ticket" answer
+public record CancelOverrideReq(string Reason);
 
 // tin's answer to a KTMB check (Status any of the non-Pending values)
 public record BookingKtmbCheckResultReq(

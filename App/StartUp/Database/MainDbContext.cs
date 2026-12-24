@@ -261,6 +261,12 @@ public class MainDbContext(
         "When the booking first entered Recovering (first duplicate-passport rejection); start of the Recovery:MaxWindowMinutes retry window"
       );
 
+    booking
+      .Property(x => x.PaymentStartedAt)
+      .HasComment(
+        "When tin was about to pay KTMB for the current purchase attempt; while set KTMB may hold a paid ticket, so the reverter must not put the booking back on sale"
+      );
+
     // materialized view (created via raw SQL in a migration, refreshed on
     // read by BookingRepository) — ToView keeps it out of EF migrations
     var bookingStats = modelBuilder.Entity<BookingStatData>();

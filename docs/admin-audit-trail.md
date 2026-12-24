@@ -72,6 +72,8 @@ immutable row in `AdminAuditEvents`. Read access is owner-only (!A174).
 | `POST Booking/duplicate/{id}` (admin or tin: full refund)                                                      | `booking.duplicate` (credit, ledger id)                                                    |
 | `POST Booking/recovery-expire` (each booking it ends)                                                          | `booking.recovery_expire` (credit, ledger id)                                              |
 | `POST Booking/cancel/{id}` (admin for another user)                                                            | `booking.cancel` (credit, ledger id)                                                       |
+| `POST Booking/cancel-override/{id}` (admin refund without a KTMB answer)                                       | `booking.cancel_override` (credit, ledger id, reason required)                             |
+| `POST Booking/ktmb-check/{checkId}/result` (KTMB has a ticket for a refunded booking)                          | `booking.ticket_after_refund` (no money: give the ticket back)                             |
 | `POST Booking/terminate/{id}` (admin for another user)                                                         | `booking.terminate` (credit refund + fee, ledger id)                                       |
 | `POST Booking/{userId}/purchase` (admin for another user)                                                      | `booking.purchase` (debit: reserve, ledger id)                                             |
 | `POST Booking/{id}/prioritize` (admin for another user)                                                        | `booking.prioritize` (debit fee, or `granted_free`)                                        |

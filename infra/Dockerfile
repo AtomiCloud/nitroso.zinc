@@ -9,7 +9,7 @@ WORKDIR /src
 COPY ["App/Templates/Email/package.json", "App/Templates/Email/package.json"]
 COPY ["App/Templates/Email/bun.lock", "App/Templates/Email/bun.lock"]
 WORKDIR "/src/App/Templates/Email"
-RUN bun i
+RUN bun install --frozen-lockfile
 WORKDIR /src
 COPY . .
 WORKDIR "/src/App/Templates/Email"

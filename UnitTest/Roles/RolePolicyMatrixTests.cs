@@ -71,6 +71,8 @@ public class RolePolicyMatrixTests
     "GET api/v1/Booking/analysis",
     "GET api/v1/Booking/analysis/travel",
     "GET api/v1/Booking/analysis/boosts",
+    // waiting bookings whose train does not run
+    "GET api/v1/Booking/not-running",
     // a boost that costs the customer nothing, and who gave one
     "POST api/v1/Booking/{id:guid}/prioritize/free",
     "GET api/v1/Booking/{id:guid}/prioritize/free",

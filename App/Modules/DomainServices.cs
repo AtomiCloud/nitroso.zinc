@@ -103,6 +103,13 @@ public static class DomainServices
     s.AddScoped<IBookingKtmbCheckQueue, BookingKtmbCheckQueue>()
       .AutoTrace<IBookingKtmbCheckQueue>();
 
+    // waiting bookings whose train does not run (admin list)
+    s.AddScoped<INotRunningBookingService, NotRunningBookingService>()
+      .AutoTrace<INotRunningBookingService>();
+
+    s.AddScoped<IWaitingBookingRepository, WaitingBookingRepository>()
+      .AutoTrace<IWaitingBookingRepository>();
+
     // Sales/revenue analysis (admin Analysis page)
     s.AddScoped<IBookingAnalysisRepository, BookingAnalysisRepository>()
       .AutoTrace<IBookingAnalysisRepository>();

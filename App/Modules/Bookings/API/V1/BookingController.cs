@@ -108,6 +108,22 @@ public class BookingController(
     );
   }
 
+  // waiting bookings (Pending / Buying / Recovering) whose train does not run
+  // on that date, soonest departure first. Read-only, and no passenger fields.
+  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpGet("not-running")]
+  public async Task<ActionResult<NotRunningBookingPageRes>> NotRunning(
+    [FromQuery] NotRunningBookingQueryReq query,
+    [FromServices] NotRunningBookingQueryReqValidator notRunningValidator,
+    [FromServices] INotRunningBookingService notRunning
+  )
+  {
+    var x = await notRunningValidator
+      .ValidateAsyncResult(query, "Invalid NotRunningBookingQueryReq")
+      .ThenAwait(q => notRunning.List(q.Limit ?? 50, q.Skip ?? 0))
+      .Then(p => p.ToRes(), Errors.MapAll);
+    return this.ReturnResult(x);
+  }
+
   // booking outcomes grouped by travel day-of-week, departure time, direction
   // and purchase-to-departure lead time — the success-rate dashboard source
   [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpGet("stats")]

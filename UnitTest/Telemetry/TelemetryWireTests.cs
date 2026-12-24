@@ -1,9 +1,14 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using App.StartUp;
 using App.StartUp.Options.Logging;
 using App.StartUp.Options.Metrics;
 using App.StartUp.Options.Traces;
 using App.StartUp.Services;
+using App.StartUp.Smtp;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -59,7 +64,33 @@ public class TelemetryWireTests
     }
   }
 
-  private sealed record Sent(Activity[] Spans, string[] Metrics, IReadOnlyDictionary<string, long> Collector);
+  // answers every recipient with a refusal that repeats the address
+  private sealed class RefusingMailServer : IDisposable
+  {
+    private readonly TcpListener listener = new(IPAddress.Loopback, 0);
+
+    public RefusingMailServer()
+    {
+      this.listener.Start();
+      _ = this.Serve();
+    }
+
+    public int Port => ((IPEndPoint)this.listener.LocalEndpoint).Port;
+
+    public void Dispose() => this.listener.Dispose();
+
+    private async Task Serve()
+    {
+      using var client = await this.listener.AcceptTcpClientAsync();
+      using var reader = new StreamReader(client.GetStream());
+      await using var writer = new StreamWriter(client.GetStream()) { NewLine = "\r\n", AutoFlush = true };
+      await writer.WriteLineAsync("220 ready");
+      while (await reader.ReadLineAsync() is { } line)
+        await writer.WriteLineAsync(line.StartsWith("RCPT", StringComparison.Ordinal) ? "550 5.1.1 <field-mail@example.invalid> refused" : "250 ok");
+    }
+  }
+
+  private sealed record Sent(Activity[] Spans, string[] Metrics, IReadOnlyDictionary<string, string> Collector);
 
   private static async Task<WebApplication> Listen(HttpProtocols protocols, Action<WebApplicationBuilder> setup, Action<WebApplication> map)
   {
@@ -76,14 +107,15 @@ public class TelemetryWireTests
   private static string Url(WebApplication app) =>
     app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
 
-  private static async Task<Sent> Run()
+  private static async Task<Sent> Run(string path = "/ping/7?page=2&size=10", HttpStatusCode expected = HttpStatusCode.OK)
   {
-    var received = new ConcurrentDictionary<string, long>();
+    var received = new ConcurrentDictionary<string, string>();
     await using var collector = await Listen(HttpProtocols.Http2, _ => { }, app => app.MapPost("/{service}/Export", async (string service, HttpContext ctx) =>
     {
       using var body = new MemoryStream();
       await ctx.Request.Body.CopyToAsync(body);
-      received.AddOrUpdate(service, body.Length, (_, x) => x + body.Length);
+      var text = Encoding.UTF8.GetString(body.ToArray());
+      received.AddOrUpdate(service, text, (_, x) => x + text);
       ctx.Response.ContentType = "application/grpc";
       await ctx.Response.Body.WriteAsync(new byte[5]);
       ctx.Response.AppendTrailer("grpc-status", "0");
@@ -128,21 +160,39 @@ public class TelemetryWireTests
     {
       b.Logging.AddOpenTelemetry(o => o.AddLogsService(new Monitor<LogsOption>(log)));
       b.Services.AddHttpClient("up");
+      b.Services.AddHttpClient("down").ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+      {
+        ConnectCallback = (_, _) => throw new IOException("field-note"),
+      });
+      b.Services.AddProblemDetails();
       b.Services.AddOpenTelemetry()
         .AddMetricService(new Monitor<MetricOption>(metric), "test.meter")
         .AddTraceService(new Monitor<TraceOption>(trace))
         .WithTracing(x => x.AddProcessor(new SimpleActivityExportProcessor(spans)))
         .WithMetrics(x => x.AddReader(new BaseExportingMetricReader(metrics)));
-    }, app => app.MapGet("/ping/{id}", async (string id, IHttpClientFactory f, ILogger<TelemetryWireTests> logger) =>
+    }, app =>
+    {
+      app.UseWhen(x => x.Request.Path != "/fail/unhandled", x => x.UseExceptionHandler());
+      app.MapGet("/fail/in", string () => throw new InvalidOperationException("field-title", new FormatException("field-note")));
+      app.MapGet("/fail/unhandled", string () => throw new InvalidOperationException("field-title", new FormatException("field-note")));
+      app.MapGet("/fail/out", (IHttpClientFactory f) => f.CreateClient("down").GetStringAsync("http://127.0.0.1:1/data"));
+      app.MapGet("/fail/mail", async (ILogger<NativeSmtpClient> logger) =>
+      {
+        using var server = new RefusingMailServer();
+        await new NativeSmtpClient(new() { Host = "127.0.0.1", Port = server.Port, Username = "none", Password = "none", FromEmail = "none@example.invalid", FromName = "none", EnableSsl = false, Timeout = 10000 }, "BOX", logger)
+          .SendAsync(new() { To = "field-mail@example.invalid", Subject = "A subject", Body = "field-note", MessageId = "message-1" });
+      });
+      app.MapGet("/ping/{id}", async (string id, IHttpClientFactory f, ILogger<TelemetryWireTests> logger) =>
     {
       logger.LogInformation("ping");
       return await f.CreateClient("up").GetStringAsync($"{Url(upstream)}/data?page=2&size=10");
-    })))
+    });
+    }))
     {
       // suppressed, so the call of the test itself is not a span
       using (SuppressInstrumentationScope.Begin())
       using (var client = new HttpClient())
-        (await client.GetStringAsync($"{Url(app)}/ping/7?page=2&size=10")).Should().Be("ok");
+        (await client.GetAsync($"{Url(app)}{path}")).StatusCode.Should().Be(expected);
       await app.StopAsync();
       app.Services.GetRequiredService<TracerProvider>().ForceFlush(10000).Should().BeTrue();
       app.Services.GetRequiredService<MeterProvider>().ForceFlush(10000).Should().BeTrue();
@@ -161,7 +211,7 @@ public class TelemetryWireTests
       "opentelemetry.proto.collector.trace.v1.TraceService",
       "opentelemetry.proto.collector.metrics.v1.MetricsService",
       "opentelemetry.proto.collector.logs.v1.LogsService");
-    sent.Collector.Values.Should().OnlyContain(x => x > 5);
+    sent.Collector.Values.Should().OnlyContain(x => x.Length > 5);
   }
 
   [Fact]
@@ -179,6 +229,42 @@ public class TelemetryWireTests
 
     own.Single(x => x.Kind == ActivityKind.Server).GetTagItem("url.query").Should().Be("?page=Redacted&size=Redacted");
     own.Single(x => x.Kind == ActivityKind.Client).GetTagItem("url.full").As<string>().Should().EndWith("/data?page=Redacted&size=Redacted");
+  }
+
+  // the message of an error is free text: its type, status and frames are sent, the message is not
+  [Theory]
+  [InlineData("/fail/in", "InvalidOperationException", "System.FormatException", false)]
+  [InlineData("/fail/unhandled", "InvalidOperationException", "System.FormatException", true)]
+  [InlineData("/fail/out", "HttpRequestException", "System.IO.IOException", true)]
+  [InlineData("/fail/mail", "SmtpFailedRecipientException", "MailboxUnavailable", false)]
+  public async Task An_error_is_sent_without_its_message(string path, string type, string detail, bool onSpan)
+  {
+    var sent = await Run(path, HttpStatusCode.InternalServerError);
+
+    foreach (var service in new[] { "trace", "logs" })
+    {
+      var text = sent.Collector.Single(x => x.Key.Contains($".{service}.")).Value;
+      // an error the exception handler answers is on the log only
+      if (service == "logs" || onSpan)
+        text.Should().Contain(type).And.Contain(detail).And.Contain("   at ");
+      foreach (var field in new[] { "field-title", "field-note", "field-mail" })
+        text.Should().NotContain(field);
+    }
+  }
+
+  [Fact]
+  public void A_span_status_is_sent_without_its_description()
+  {
+    using var span = new Activity("work").Start();
+    span.SetStatus(ActivityStatusCode.Error, "field-note").SetTag("otel.status_description", "field-note");
+    span.Stop();
+
+    using var processor = new ErrorSpanProcessor();
+    processor.OnEnd(span);
+
+    span.Status.Should().Be(ActivityStatusCode.Error);
+    span.StatusDescription.Should().BeNull();
+    span.TagObjects.Should().BeEmpty();
   }
 
   [Fact]

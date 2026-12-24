@@ -33,7 +33,8 @@ public static class TraceService
         var asp = instrument.AspNetCore;
         options.AddAspNetCoreInstrumentation(o =>
         {
-          o.RecordException = asp.RecordException;
+          if (asp.RecordException)
+            o.EnrichWithException = (activity, error) => activity.AddError(error);
         });
       }
 
@@ -41,7 +42,8 @@ public static class TraceService
       {
         options.AddHttpClientInstrumentation(o =>
         {
-          o.RecordException = instrument.HttpClient.RecordException;
+          if (instrument.HttpClient.RecordException)
+            o.EnrichWithException = (activity, error) => activity.AddError(error);
         });
       }
 
@@ -66,6 +68,8 @@ public static class TraceService
           o.SetDbStatementForText = sql.SetDbStatementForText;
         });
       }
+
+      options.AddProcessor(new ErrorSpanProcessor());
 
       var exporters = traces.CurrentValue.Exporter;
       if (exporters?.Console?.Enabled == true)

@@ -13,6 +13,8 @@ public static class LogsService
     IOptionsMonitor<LogsOption> options
   )
   {
+    builder.AddProcessor(new ErrorLogProcessor());
+
     if (options.CurrentValue.Exporter?.Console?.Enabled == true)
       builder.AddConsoleExporter();
 

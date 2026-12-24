@@ -32,6 +32,9 @@ api:
   enabled: true
   annotations:
     argocd.argoproj.io/sync-wave: '4'
+    # Keep this: the console of the pod holds the full text of every line, and only this annotation keeps the console
+    # out of the log store. The app sends its logs itself, cut down to listed values (App/StartUp/ExportPolicy.cs).
+    # scripts/ci/check-chart-logs.sh fails without it.
     drop_log: 'true'
   nameOverride: 'zinc-api'
 
@@ -131,6 +134,7 @@ migration:
   annotations:
     argocd.argoproj.io/sync-wave: '3'
     argocd.argoproj.io/hook: Sync
+    # Keep this, for the same reason as on the api above.
     drop_log: 'true'
   enabled: false
 

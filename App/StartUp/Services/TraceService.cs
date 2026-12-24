@@ -33,7 +33,8 @@ public static class TraceService
         var asp = instrument.AspNetCore;
         options.AddAspNetCoreInstrumentation(o =>
         {
-          o.RecordException = asp.RecordException;
+          if (asp.RecordException)
+            o.EnrichWithException = (activity, error) => activity.AddError(error);
         });
       }
 
@@ -41,7 +42,8 @@ public static class TraceService
       {
         options.AddHttpClientInstrumentation(o =>
         {
-          o.RecordException = instrument.HttpClient.RecordException;
+          if (instrument.HttpClient.RecordException)
+            o.EnrichWithException = (activity, error) => activity.AddError(error);
         });
       }
 
@@ -60,12 +62,15 @@ public static class TraceService
         options.AddSqlClientInstrumentation(o =>
         {
           var sql = instrument.SqlClient;
-          o.RecordException = sql.RecordException;
+          // no hook here to shape an error event, so the span carries the error status alone
+          o.RecordException = false;
           o.SetDbStatementForStoredProcedure = sql.SetDbStatementForStoredProcedure;
           o.EnableConnectionLevelAttributes = sql.EnableConnectionLevelAttributes;
           o.SetDbStatementForText = sql.SetDbStatementForText;
         });
       }
+
+      options.AddProcessor(new SpanExportProcessor());
 
       var exporters = traces.CurrentValue.Exporter;
       if (exporters?.Console?.Enabled == true)

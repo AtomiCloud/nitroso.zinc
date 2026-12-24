@@ -38,7 +38,7 @@ public class DatabaseMigrator(
       if (d is not DbContext dbContext)
       {
         var ex = new ApplicationException("DbContext is not a DbContext");
-        logger.LogCritical(ex, "Database migration failed: {Message}", ex.Message);
+        logger.LogCritical(ex, "Database migration failed: '{Database}' is not a DbContext", key);
         throw ex;
       }
 
@@ -66,7 +66,7 @@ public class DatabaseMigrator(
             }
             catch (Exception e)
             {
-              logger.LogError(e, "Cannot Connect '{Database}': {Message}", key, e.Message);
+              logger.LogError(e, "Cannot Connect '{Database}'", key);
               logger.LogInformation("Waiting for new attempt for '{Database}'...", key);
               return false;
             }
@@ -74,7 +74,7 @@ public class DatabaseMigrator(
           () =>
           {
             var ex = new ApplicationException("Failed to contact DB");
-            logger.LogCritical(ex, "Failed to contact DB '{Key}'", key);
+            logger.LogCritical(ex, "Failed to contact DB '{Database}'", key);
             return ex;
           }
         )
@@ -89,14 +89,14 @@ public class DatabaseMigrator(
           }
           catch (Exception e)
           {
-            logger.LogCritical(e, "Failed to migrate DB '{Key}'", key);
+            logger.LogCritical(e, "Failed to migrate DB '{Database}'", key);
             return (Result<Unit>)e;
           }
         });
     }
     catch (Exception e)
     {
-      logger.LogCritical(e, "Database migration failed: {Message}", e.Message);
+      logger.LogCritical(e, "Database migration failed: '{Database}'", key);
       return e;
     }
   }

@@ -30,7 +30,7 @@ public class PassengerController(
     [FromQuery] SearchPassengerQuery query
   )
   {
-    logger.LogInformation("Searching for passengers, query: {@Query}", query);
+    logger.LogInformation("Searching for passengers, Limit {Limit}, Skip {Skip}", query.Limit, query.Skip);
     var x = await this.GuardOrAnyAsync(query.UserId, AuthRoles.Field, AuthRoles.Admin)
       .ThenAwait(_ =>
         passengerSearchQueryValidator.ValidateAsyncResult(query, "Invalid SearchPassengerQuery")

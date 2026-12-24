@@ -13,7 +13,7 @@ public class DiscountRepository(MainDbContext db, ILogger<DiscountRepository> lo
   {
     try
     {
-      logger.LogInformation("Searching for discounts with {@Search}", search);
+      logger.LogInformation("Searching for discounts of Type {Type}", search.DiscountType);
 
       var query = db.Discounts.AsQueryable();
 
@@ -72,11 +72,7 @@ public class DiscountRepository(MainDbContext db, ILogger<DiscountRepository> lo
   {
     try
     {
-      logger.LogInformation(
-        "Creating Discount: {@Record} {@Target}",
-        record.ToJson(),
-        target.ToJson()
-      );
+      logger.LogInformation("Creating Discount of Type {Type}", record.Type);
 
       var data = new DiscountData { Disabled = false };
       data.UpdateData(record);
@@ -89,12 +85,7 @@ public class DiscountRepository(MainDbContext db, ILogger<DiscountRepository> lo
     }
     catch (Exception e)
     {
-      logger.LogError(
-        e,
-        "Failed to create Discount '{@Record}' with target {@Target}",
-        record.ToJson(),
-        target.ToJson()
-      );
+      logger.LogError(e, "Failed to create Discount of Type {Type}", record.Type);
       throw;
     }
   }
@@ -109,11 +100,11 @@ public class DiscountRepository(MainDbContext db, ILogger<DiscountRepository> lo
     try
     {
       logger.LogInformation(
-        "Updating Discount '{Id}', with Status: {@DiscountStatus}, Record: {@DiscountRecord}, Target: {@Target}",
+        "Updating Discount '{Id}' (status: {HasStatus}, record: {HasRecord}, target: {HasTarget})",
         id,
-        status?.ToJson() ?? "null",
-        record?.ToJson() ?? "null",
-        target?.ToJson() ?? "null"
+        status != null,
+        record != null,
+        target != null
       );
 
       var data = await db.Discounts.Where(x => x.Id == id).FirstOrDefaultAsync();
@@ -134,12 +125,7 @@ public class DiscountRepository(MainDbContext db, ILogger<DiscountRepository> lo
     }
     catch (Exception e)
     {
-      logger.LogError(
-        e,
-        "Failed to create Discount '{@Record}' with target {@Target}",
-        record.ToJson(),
-        target.ToJson()
-      );
+      logger.LogError(e, "Failed to update Discount '{Id}'", id);
       throw;
     }
   }

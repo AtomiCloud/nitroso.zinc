@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Reflection;
-using OpenTelemetry.Trace;
 
 namespace App.StartUp;
 
@@ -39,7 +38,7 @@ public class TraceDecorator<TDecorated> : DispatchProxy
     }
     catch (Exception e)
     {
-      activity?.RecordException(e);
+      activity?.AddError(e);
       throw;
     }
   }

@@ -73,7 +73,7 @@ public class WalletRepository(MainDbContext db, ILogger<WalletRepository> logger
   {
     try
     {
-      logger.LogInformation("Searching for Wallet with '{@Search}'", search.ToJson());
+      logger.LogInformation("Searching for Wallet '{Id}', Limit {Limit}, Skip {Skip}", search.Id, search.Limit, search.Skip);
 
       var query = db.Wallets.AsQueryable();
       if (!string.IsNullOrWhiteSpace(search.UserId))
@@ -86,7 +86,7 @@ public class WalletRepository(MainDbContext db, ILogger<WalletRepository> logger
     }
     catch (Exception e)
     {
-      logger.LogError(e, "Failed search for Wallet with {@Search}", search.ToJson());
+      logger.LogError(e, "Failed search for Wallet '{Id}', Limit {Limit}, Skip {Skip}", search.Id, search.Limit, search.Skip);
       throw;
     }
   }

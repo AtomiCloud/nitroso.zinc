@@ -51,7 +51,7 @@ public class AirwallexPaymentSyncSourceTests
           "application/json"
         ),
       };
-      response.Headers.Add("x-request-id", "req-abc-123");
+      response.Headers.Add("x-request-id", "abc123abc123abc123abc123abc123ab");
       if (this.RetryAfter is { } ra)
         response.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(ra);
       return response;
@@ -365,7 +365,7 @@ public class AirwallexPaymentSyncSourceTests
     await Source(handler, logger: logger).Fetch(Wallet, ["int_1"], fresh: true);
 
     var logged = string.Join("\n", logger.Lines);
-    logged.Should().Contain("500").And.Contain("req-abc-123");
+    logged.Should().Contain("500").And.Contain("abc123abc123abc123abc123abc123ab");
     logged.Should().NotContain("SECRET-PROVIDER-TEXT").And.NotContain("4242");
   }
 
@@ -402,7 +402,7 @@ public class AirwallexPaymentSyncSourceTests
     await source.Fetch(Wallet, ["int_1"], fresh: true);
 
     var logged = string.Join("\n", clientLogger.Lines);
-    logged.Should().Contain("400").And.Contain("req-abc-123");
+    logged.Should().Contain("400").And.Contain("abc123abc123abc123abc123abc123ab");
     logged.Should().NotContain("SECRET-ATTEMPT-BODY");
   }
 

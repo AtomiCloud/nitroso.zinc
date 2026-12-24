@@ -82,7 +82,9 @@ public class BookingRepository(
   {
     try
     {
-      logger.LogInformation("Searching for Booking with '{@Search}'", search.ToJson());
+      logger.LogInformation(
+        "Searching for Booking: {Direction} {Date} {Time}, Status {Status}, Limit {Limit}, Skip {Skip}",
+        search.Direction, search.Date, search.Time, search.Status, search.Limit, search.Skip);
       var query = ApplyFilters(db.Bookings.AsQueryable(), search);
 
       // the reverter's own question leaves out started payments: those are the
@@ -128,7 +130,7 @@ public class BookingRepository(
     }
     catch (Exception e)
     {
-      logger.LogError(e, "Failed search for Book with {@Search}", search.ToJson());
+      logger.LogError(e, "Failed search for Booking");
       return e;
     }
   }
@@ -141,7 +143,7 @@ public class BookingRepository(
     }
     catch (Exception e)
     {
-      logger.LogError(e, "Failed counting Bookings with {@Search}", search.ToJson());
+      logger.LogError(e, "Failed counting Bookings");
       return e;
     }
   }
@@ -418,7 +420,9 @@ public class BookingRepository(
   {
     try
     {
-      logger.LogInformation("Creating Booking: {@Record}", record.ToJson());
+      logger.LogInformation(
+        "Creating Booking under User '{UserId}' with Transaction '{TransactionId}': {Direction} {Date} {Time}",
+        userId, transactionId, record.Direction, record.Date, record.Time);
 
       var data = new BookingData { UserId = userId, TransactionId = transactionId };
       data = data.UpdateData(record);
@@ -441,9 +445,9 @@ public class BookingRepository(
     {
       logger.LogError(
         e,
-        "Failed to create Booking under User '{UserId}': {@Record} due to conflict with existing record",
+        "Failed to create Booking under User '{UserId}' with Transaction '{TransactionId}' due to conflict with existing record",
         userId,
-        record.ToJson()
+        transactionId
       );
 
       return new EntityConflict(
@@ -455,9 +459,9 @@ public class BookingRepository(
     {
       logger.LogError(
         e,
-        "Failed to create Booking under User '{UserId}': {@Record}",
+        "Failed to create Booking under User '{UserId}' with Transaction '{TransactionId}'",
         userId,
-        record.ToJson()
+        transactionId
       );
       return e;
     }
@@ -474,12 +478,12 @@ public class BookingRepository(
     try
     {
       logger.LogInformation(
-        "Updating Booking '{Id}' under User '{UserId}' with: {@Record}, {@Status} and {@Complete}",
+        "Updating Booking '{Id}' under User '{UserId}' with Status {Status} (record: {HasRecord}, completion: {HasComplete})",
         id,
         userId,
-        record?.ToJson() ?? "null",
-        status?.ToJson() ?? "null",
-        complete?.ToJson() ?? "null"
+        status?.Status,
+        record is not null,
+        complete is not null
       );
       var v1 = await db
         .Bookings.Where(x => x.Id == id && (userId == null || x.UserId == userId))
@@ -503,12 +507,10 @@ public class BookingRepository(
     {
       logger.LogError(
         e,
-        "Failed to create Booking '{Id}' under User '{UserId}': {@Record}, {@Status} and {@Complete} due to conflict with existing record",
+        "Failed to update Booking '{Id}' under User '{UserId}' with Status {Status} due to conflict with existing record",
         id,
         userId,
-        record?.ToJson() ?? "null",
-        status?.ToJson() ?? "null",
-        complete?.ToJson() ?? "null"
+        status?.Status
       );
       return new EntityConflict(
         $"Failed to create Booking '{id}' under User '{userId}' due to conflicting with existing record",
@@ -519,12 +521,10 @@ public class BookingRepository(
     {
       logger.LogError(
         e,
-        "Failed to create Passenger '{Id}' under User {UserId} '{@Record}, {@Status} and {@Complete}'",
+        "Failed to update Booking '{Id}' under User '{UserId}' with Status {Status}",
         id,
         userId,
-        record?.ToJson() ?? "null",
-        status?.ToJson() ?? "null",
-        complete?.ToJson() ?? "null"
+        status?.Status
       );
       return e;
     }

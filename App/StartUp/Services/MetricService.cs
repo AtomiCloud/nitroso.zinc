@@ -18,6 +18,9 @@ public static class MetricService
     builder.WithMetrics(options =>
     {
       options.AddMeter(meter);
+      // every instrument, before any exporter: the listed attributes alone, and no samples that hold the others
+      options.AddView(_ => new MetricStreamConfiguration { TagKeys = ExportPolicy.MetricNames });
+      options.SetExemplarFilter(ExemplarFilterType.AlwaysOff);
       var instrument = metrics.CurrentValue.Instrument;
 
       if (instrument?.Runtime == true)

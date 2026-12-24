@@ -459,10 +459,11 @@ public partial class AirwallexWebhookService(
     if (result.IsFailure() && result.FailureOrDefault() is StalePayoutEventException stale)
     {
       logger.LogWarning(
-        "Ignoring stale Airwallex refund event '{Name}' for Withdrawal '{WithdrawalId}': {Reason}",
+        stale,
+        "Ignoring stale Airwallex refund event '{Name}' ('{EventId}') for Withdrawal '{WithdrawalId}'",
         evt.Name,
-        withdrawalId,
-        stale.Message
+        evt.Id,
+        withdrawalId
       );
       return new Unit();
     }

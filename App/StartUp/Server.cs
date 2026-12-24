@@ -72,6 +72,7 @@ public class Server(
       o.SetResourceBuilder(b);
       o.AddLogsService(logs);
     });
+    builder.Logging.AddRequestLogPolicy();
 
     var services = builder.Services;
 
@@ -222,6 +223,7 @@ public class Server(
       webapp.Logger.LogInformation("Configurations");
     }
 
+    webapp.UseRequestLine();
     webapp.UseExceptionHandler();
 
     if (errorPortal.CurrentValue.EnableExceptionResponse)

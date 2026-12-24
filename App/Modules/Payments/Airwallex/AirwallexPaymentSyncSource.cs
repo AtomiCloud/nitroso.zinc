@@ -287,13 +287,7 @@ public class AirwallexPaymentSyncSource(
       var r = await work.WaitAsync(this.Timeout, this.Time, ct);
       if (!r.IsSuccess())
       {
-        // GatewayFailure messages carry only the HTTP status and request id
-        var failure = r.FailureOrDefault();
-        logger.LogWarning(
-          "Payment sync gateway call for intent '{IntentId}' failed: {Error}",
-          intentId,
-          failure is HttpRequestException h ? h.Message : failure?.GetType().Name
-        );
+        logger.LogWarning(r.FailureOrDefault(), "Payment sync gateway call for intent '{IntentId}' failed", intentId);
         return (false, null);
       }
       return (true, r.Get());

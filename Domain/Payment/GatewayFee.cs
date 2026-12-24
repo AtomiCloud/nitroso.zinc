@@ -268,10 +268,10 @@ public class GatewayFeeSyncService(
       {
         // transient gateway trouble: leave the source for the next sync
         logger.LogWarning(
-          "Gateway fee lookup failed for {SourceType} '{SourceId}': {Error}",
+          lines.FailureOrDefault(),
+          "Gateway fee lookup failed for {SourceType} '{SourceId}'",
           source.SourceType,
-          source.SourceId,
-          lines.FailureOrDefault().Message
+          source.SourceId
         );
         missing.Add(source.SourceId);
         continue;

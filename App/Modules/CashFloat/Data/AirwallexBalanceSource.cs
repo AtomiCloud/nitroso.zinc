@@ -61,7 +61,7 @@ public class AirwallexBalanceSource(
       var r = await call.WaitAsync(this.timeout, clock).ConfigureAwait(false);
       if (r.IsFailure())
       {
-        logger.LogWarning("Airwallex balances unavailable: {Reason}", r.FailureOrDefault()?.Message);
+        logger.LogWarning(r.FailureOrDefault(), "Airwallex balances unavailable");
         return Unavailable();
       }
       return new AirwallexFloat

@@ -18,23 +18,31 @@ public static class ErrorTelemetry
   public static KeyValuePair<string, object?>[] Attributes(Exception error)
   {
     var frames = new StringBuilder();
-    string? status = null;
-    for (var e = error; e != null; e = e.InnerException)
-    {
-      if (frames.Length > 0) frames.Append("\n ---> ");
-      frames.Append(e.GetType().FullName);
-      if (StatusOf(e) is { } s)
-      {
-        frames.Append(" (").Append(s).Append(')');
-        status ??= s;
-      }
-
-      if (e.StackTrace is { } trace) frames.Append('\n').Append(trace);
-    }
+    var statuses = new List<string>();
+    Describe(error, frames, statuses);
 
     var all = new List<KeyValuePair<string, object?>> { new(Type, error.GetType().Name), new(Frames, frames.ToString()) };
-    if (status != null) all.Add(new(Status, status));
+    if (statuses.Count > 0) all.Add(new(Status, string.Join(", ", statuses.Distinct())));
     return [.. all];
+  }
+
+  private static void Describe(Exception error, StringBuilder frames, List<string> statuses)
+  {
+    if (frames.Length > 0) frames.Append("\n ---> ");
+    frames.Append(error.GetType().FullName);
+    if (StatusOf(error) is { } status)
+    {
+      frames.Append(" (").Append(status).Append(')');
+      statuses.Add(status);
+    }
+
+    if (error.StackTrace is { } trace) frames.Append('\n').Append(trace);
+
+    // an aggregate has several causes, every other error at most one
+    if (error is AggregateException several)
+      foreach (var cause in several.InnerExceptions) Describe(cause, frames, statuses);
+    else if (error.InnerException is { } inner)
+      Describe(inner, frames, statuses);
   }
 
   public static void AddError(this Activity activity, Exception error) =>
@@ -54,6 +62,13 @@ public class ErrorLogProcessor : BaseProcessor<LogRecord>
 {
   public override void OnEnd(LogRecord data)
   {
+    if (data.Attributes is { } given && given.Any(x => x.Value is Exception))
+    {
+      data.Attributes = [.. given.Select(x => x.Value is Exception e ? new(x.Key, e.GetType().Name) : x)];
+      // the rendered text holds the error too: the template goes out in its place
+      data.FormattedMessage = given.FirstOrDefault(x => x.Key == "{OriginalFormat}").Value as string;
+    }
+
     if (data.Exception is not { } error) return;
     data.Exception = null;
     data.Attributes = [.. data.Attributes ?? [], .. ErrorTelemetry.Attributes(error)];

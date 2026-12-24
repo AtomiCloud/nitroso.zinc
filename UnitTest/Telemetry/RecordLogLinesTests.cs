@@ -22,7 +22,7 @@ namespace UnitTest.Telemetry;
 // fields of the record stay out. Nothing listens on the port, so each call also writes its failure line.
 public class RecordLogLinesTests
 {
-  private sealed class Closed : IOptionsMonitor<Dictionary<string, DatabaseOption>>
+  internal sealed class Closed : IOptionsMonitor<Dictionary<string, DatabaseOption>>
   {
     public Dictionary<string, DatabaseOption> CurrentValue { get; } = new()
     {
@@ -128,7 +128,7 @@ public class RecordLogLinesTests
       capture.Lines.Should().NotContain(x => x.Text.Contains(field), field);
   }
 
-  private static Task Call(string call, MainDbContext db, ILoggerFactory f)
+  internal static Task Call(string call, MainDbContext db, ILoggerFactory f)
   {
     var bookings = new BookingRepository(db, f.CreateLogger<BookingRepository>(), new NoCdc());
     var passengers = new PassengerRepository(db, f.CreateLogger<PassengerRepository>());

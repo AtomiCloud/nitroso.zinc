@@ -242,7 +242,7 @@ public class AirWallexClient(
           return (Result<AirwallexRefundRes>)
             new RefundCreateFailedException(
               $"Airwallex refund creation failed ({(int)response.StatusCode}): {GatewayError.Describe(response, body)}",
-              RefundCreateDiagnostic((int)response.StatusCode, body)
+              $"Airwallex rejected the refund (HTTP {(int)response.StatusCode}): {GatewayError.Describe(response, body)}"
             );
         }
         catch (Exception e)
@@ -257,35 +257,6 @@ public class AirWallexClient(
             );
         }
       });
-  }
-
-  // A controlled one-line summary of a refund-create rejection: the HTTP
-  // status plus the gateway's documented error envelope fields (code,
-  // message), each length-capped. Never the raw body.
-  private static string RefundCreateDiagnostic(int status, string body)
-  {
-    AirwallexErrorRes? error = null;
-    try
-    {
-      error = body.ToObj<AirwallexErrorRes>();
-    }
-    catch (Exception)
-    {
-      // not the documented envelope: the status alone is still useful
-    }
-    static string? Cap(string? v, int max) =>
-      string.IsNullOrWhiteSpace(v) ? null
-      : v.Length > max ? v[..max]
-      : v;
-    var code = Cap(error?.Code, 64);
-    var message = Cap(error?.Message, 300);
-    return (code, message) switch
-    {
-      (null, null) => $"Airwallex rejected the refund (HTTP {status})",
-      (_, null) => $"Airwallex rejected the refund (HTTP {status}, {code})",
-      (null, _) => $"Airwallex rejected the refund (HTTP {status}): {message}",
-      _ => $"Airwallex rejected the refund (HTTP {status}, {code}): {message}",
-    };
   }
 
   // Point-in-time refund lookup for reconciliation. Returns null (not an

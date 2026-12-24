@@ -76,7 +76,7 @@ public class BlockStorageMigrator(
     }
     catch (Exception e)
     {
-      logger.LogCritical(e, "Bucket check failed: {Message}", e.Message);
+      logger.LogCritical(e, "Bucket check failed: {BlockStorageName}", key);
       return e;
     }
   }

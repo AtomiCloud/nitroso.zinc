@@ -12,7 +12,7 @@ namespace UnitTest.Payments;
 // of the lines and of the returned error.
 public class AirwallexErrorTextTests
 {
-  private const string Refusal =
+  internal const string Refusal =
     """{"code":"validation_failed","message":"field-name at field-number","source":"beneficiary.bank_details.account_routing_value1","details":{"x":"field-note"}}""";
 
   private sealed class Answer(HttpStatusCode status, string body) : HttpMessageHandler, IHttpClientFactory, IGatewayAuthenticator
@@ -33,12 +33,17 @@ public class AirwallexErrorTextTests
   {
     using var capture = new LogCapture();
     using var factory = LoggerFactory.Create(x => x.AddProvider(capture));
+    var failure = await Refused(call, status, body, factory);
+    return (failure, string.Join('\n', capture.Lines.Select(x => x.Text)));
+  }
+
+  internal static async Task<Exception?> Refused(string call, HttpStatusCode status, string body, ILoggerFactory factory)
+  {
     using var answer = new Answer(status, body);
     var client = new AirWallexClient(answer, answer, factory.CreateLogger<AirWallexClient>());
-    Exception? failure;
     try
     {
-      failure = call switch
+      return call switch
       {
         "transfer" => (await client.CreateTransfer(new() { RequestId = "r-1" })).FailureOrDefault(),
         "refund" => (await client.CreateRefund(new() { RequestId = "r-1", PaymentIntentId = "i-1", Amount = 1, Reason = "r" })).FailureOrDefault(),
@@ -50,10 +55,8 @@ public class AirwallexErrorTextTests
     }
     catch (HttpRequestException e)
     {
-      failure = e;
+      return e;
     }
-
-    return (failure, string.Join('\n', capture.Lines.Select(x => x.Text)));
   }
 
   [Theory]
@@ -68,7 +71,7 @@ public class AirwallexErrorTextTests
 
     lines.Should().Contain("validation_failed").And.Contain("beneficiary.bank_details.account_routing_value1").And.Contain("request-1");
     failure.Should().NotBeNull();
-    (lines + failure).Should().NotContain("field-");
+    (lines + failure + (failure as RefundCreateFailedException)?.Diagnostic).Should().NotContain("field-");
   }
 
   [Fact]
@@ -81,6 +84,14 @@ public class AirwallexErrorTextTests
     var (unclear, _) = await Call("transfer", HttpStatusCode.InternalServerError, "field-note");
     unclear.Should().BeOfType<HttpRequestException>().Which.Message.Should().Be(
       "Airwallex transfer creation failed (500): code unknown, field none, request id request-1");
+  }
+
+  [Fact]
+  public async Task A_refused_refund_says_the_same_in_its_diagnostic()
+  {
+    var (refused, _) = await Call("refund", HttpStatusCode.BadRequest, Refusal);
+    refused.Should().BeOfType<RefundCreateFailedException>().Which.Diagnostic.Should().Be(
+      "Airwallex rejected the refund (HTTP 400): code validation_failed, field beneficiary.bank_details.account_routing_value1, request id request-1");
   }
 
   [Theory]

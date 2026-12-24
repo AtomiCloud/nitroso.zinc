@@ -62,7 +62,8 @@ public static class TraceService
         options.AddSqlClientInstrumentation(o =>
         {
           var sql = instrument.SqlClient;
-          o.RecordException = sql.RecordException;
+          // no hook here to shape an error event, so the span carries the error status alone
+          o.RecordException = false;
           o.SetDbStatementForStoredProcedure = sql.SetDbStatementForStoredProcedure;
           o.EnableConnectionLevelAttributes = sql.EnableConnectionLevelAttributes;
           o.SetDbStatementForText = sql.SetDbStatementForText;

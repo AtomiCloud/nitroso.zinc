@@ -154,7 +154,14 @@ public class BookingPurchaseTimingTests
       new DateTimeOffset(departureUtc - TimeSpan.FromHours(3) + TimeSpan.FromTicks(1))
     );
     var wallet = new CutoffWalletRepository();
-    var bookingRepo = RecordCalls<IBookingRepository>(out var bookingCalls);
+    // the search for a repeat takes time too, so it comes before the last look at the clock
+    var searches = 0;
+    var bookingRepo = BookingRepeatTests.Only<IBookingRepository>(nameof(IBookingRepository.Search), _ =>
+    {
+      searches++;
+      clock.Reads.Should().Be(1);
+      return Task.FromResult((Result<IEnumerable<BookingPrincipal>>)Array.Empty<BookingPrincipal>());
+    });
     var storage = RecordCalls<IBookingStorage>(out var storageCalls);
     var transactionRepo = RecordCalls<ITransactionRepository>(out var transactionRepoCalls);
     var transactionGenerator = RecordCalls<ITransactionGenerator>(out var generatorCalls);
@@ -189,7 +196,7 @@ public class BookingPurchaseTimingTests
     clock.Reads.Should().Be(2);
     wallet.GetByUserIdCalls.Should().Be(1);
     wallet.BookStartCalls.Should().Be(0, "the final clock check must happen before reservation");
-    bookingCalls.Should().BeEmpty();
+    searches.Should().Be(1);
     storageCalls.Should().BeEmpty();
     transactionRepoCalls.Should().BeEmpty();
     generatorCalls.Should().BeEmpty();

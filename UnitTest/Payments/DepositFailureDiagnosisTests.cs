@@ -1,13 +1,42 @@
 using System.Net;
 using App.Modules.Payments;
+using App.Modules.Payments.Airwallex;
 using App.Modules.Payments.API.V1;
 using App.Modules.Withdrawals.Data;
 using Microsoft.Extensions.Caching.Memory;
 
 namespace UnitTest.Payments;
 
+// lookups share two slots per process: the classes that make them take turns
+[Collection("deposit diagnosis slots")]
 public class DepositFailureDiagnosisTests
 {
+  [Fact]
+  public async Task A_finished_lookup_has_given_its_slot_back_before_it_answers()
+  {
+    for (var i = 0; i < 2000; i++)
+    {
+      var rig = new DepositDiagnosisTestRig();
+      await rig.Diagnosis.Read(rig.Id, "int_own", rig.Caller);
+      AirwallexDepositFailureDiagnosis.FreeSlots.Should().Be(2, "lookup {0} is over", i);
+    }
+  }
+
+  [Fact]
+  public async Task A_stalled_token_fetch_keeps_its_slot_after_the_deadline_until_it_ends()
+  {
+    var stalled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var rig = new DepositDiagnosisTestRig(coldToken: true);
+    rig.Gateway.Before = path => path.Contains("authentication/login") ? stalled.Task : Task.CompletedTask;
+
+    (await rig.Diagnosis.Read(rig.Id, "int_own", rig.Caller)).Should().Be(DepositFailureCache.Unknown);
+    AirwallexDepositFailureDiagnosis.FreeSlots.Should().Be(1, "the call is still open");
+
+    stalled.SetResult();
+    for (var i = 0; i < 200 && AirwallexDepositFailureDiagnosis.FreeSlots < 2; i++) await Task.Delay(10);
+    AirwallexDepositFailureDiagnosis.FreeSlots.Should().Be(2);
+  }
+
   [Fact]
   public async Task Earlier_paid_attempt_in_a_cancelled_intent_is_found_even_when_latest_attempt_failed()
   {

@@ -10,39 +10,38 @@ public static class RequestLogging
 {
   public const string Category = "App.Request";
 
-  public static readonly string[] Quiet =
-  [
-    "Microsoft.AspNetCore.Hosting.Diagnostics",
-    "System.Net.Http.HttpClient",
-    "Microsoft.AspNetCore.Routing",
-    "Microsoft.AspNetCore.Mvc.ModelBinding",
-    "Microsoft.AspNetCore.Http.Result",
-    "Microsoft.AspNetCore.Server.Kestrel",
-  ];
+  // the whole framework: below Warning its lines hold addresses, headers, bound values and bodies
+  public const string Quiet = "Microsoft.AspNetCore";
 
   public static ILoggingBuilder AddRequestLogPolicy(this ILoggingBuilder builder)
   {
     // runs after the rules of the settings files and the environment are read (also on a reload)
     builder.Services.PostConfigure<LoggerFilterOptions>(Apply);
+    // the lines and the scope of the client factory hold full addresses; the spans describe the calls
+    builder.Services.ConfigureHttpClientDefaults(x => x.RemoveAllLoggers());
     return builder;
   }
 
   public static void Apply(LoggerFilterOptions options)
   {
-    // the longest matching category wins, so a rule for a quiet category or one below it goes
-    foreach (var rule in options.Rules.Where(IsQuiet).ToList())
+    // the longest matching category wins, so a rule that could win over the one added below goes
+    foreach (var rule in options.Rules.Where(CouldWin).ToList())
       options.Rules.Remove(rule);
 
     // a rule that names a provider wins over one that does not, so each named provider gets its own
     var providers = options.Rules.Select(x => x.ProviderName).Append(null).Distinct().ToList();
     foreach (var provider in providers)
-      foreach (var category in Quiet)
-        options.Rules.Add(new LoggerFilterRule(provider, category, LogLevel.Warning, null));
+      options.Rules.Add(new LoggerFilterRule(provider, Quiet, LogLevel.Warning, null));
   }
 
-  private static bool IsQuiet(LoggerFilterRule rule) =>
-    rule.CategoryName is { } name
-    && Quiet.Any(x => name.Trim('*').StartsWith(x, StringComparison.OrdinalIgnoreCase));
+  private static bool CouldWin(LoggerFilterRule rule)
+  {
+    if (rule.CategoryName is not { } name) return false;
+    if (name.StartsWith(Quiet, StringComparison.OrdinalIgnoreCase)) return true;
+    // a wildcard stands for anything, so a long enough one can match a quiet category
+    var star = name.IndexOf('*');
+    return star >= 0 && name.Length > Quiet.Length && Quiet.StartsWith(name[..star], StringComparison.OrdinalIgnoreCase);
+  }
 
   // before UseExceptionHandler, so the status is the one the client got
   public static IApplicationBuilder UseRequestLine(this IApplicationBuilder app) =>

@@ -3,6 +3,8 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.HttpLogging;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -27,7 +29,8 @@ public class RequestLoggingTests
       {
         "Default", "Microsoft", "Microsoft.AspNetCore", "Microsoft.AspNetCore.Hosting.Diagnostics",
         "Microsoft.AspNetCore.Hosting.Diagnostics*", "*Microsoft.AspNetCore.Hosting.Diagnostics",
-        "Microsoft.AspNetCore.Routing.EndpointMiddleware", "System.Net.Http.HttpClient.up.LogicalHandler",
+        "Microsoft.AspNetCore.Routing.EndpointMiddleware", "Microsoft*Hosting.Diagnostics", "*AspNetCore.Hosting.Diagnostics",
+        "Microsoft.AspNetCore.HttpLogging.HttpLoggingMiddleware", "System.Net.Http.HttpClient", "System.Net.Http.HttpClient.up.LogicalHandler",
       })
       {
         data.Add("Logging:LogLevel:", category);
@@ -48,9 +51,11 @@ public class RequestLoggingTests
     foreach (var sink in new LogCapture[] { named, unnamed })
     {
       sink.Lines.Where(x => x.Category == RequestLogging.Category).Select(x => System.Text.RegularExpressions.Regex.Replace(x.Text.Split(" | ")[0], "\\d+ms", "Nms"))
-        .Should().Equal("GET /things/{id} 200 Nms", "GET /broken/{id} 500 Nms", "GET (no route) 404 Nms");
-      sink.Lines.Where(x => x.Level < LogLevel.Warning && RequestLogging.Quiet.Any(x.Category.StartsWith)).Should().BeEmpty();
-      sink.Lines.Where(x => x.Text.Contains("word-1") || x.Text.Contains("word-3")).Should().BeEmpty();
+        .Should().Equal("GET /things/{id} 200 Nms", "GET /broken/{id} 500 Nms", "GET (no route) 404 Nms", "POST /things/{id} 200 Nms");
+      sink.Lines.Where(x => x.Level < LogLevel.Warning && x.Category.StartsWith(RequestLogging.Quiet)).Should().BeEmpty();
+      // not one line of the client factory, at any level
+      sink.Lines.Where(x => x.Category.StartsWith("System.Net.Http.HttpClient")).Should().BeEmpty();
+      sink.Lines.Where(x => x.Text.Contains("field-")).Should().BeEmpty();
     }
     // the rest of the app still logs
     named.Lines.Should().Contain(x => x.Category == "App.Thing" && x.Level == LogLevel.Information);
@@ -63,8 +68,9 @@ public class RequestLoggingTests
     using var unnamed = new Unnamed();
     await Serve(named, unnamed, false, new() { ["Logging:LogLevel:Default"] = "Information" });
 
-    named.Lines.Should().Contain(x => x.Category == "Microsoft.AspNetCore.Hosting.Diagnostics" && x.Text.Contains("word-1"));
-    named.Lines.Should().Contain(x => x.Category.StartsWith("System.Net.Http.HttpClient") && x.Text.Contains("word-3"));
+    named.Lines.Should().Contain(x => x.Category == "Microsoft.AspNetCore.Hosting.Diagnostics" && x.Text.Contains("field-1"));
+    named.Lines.Should().Contain(x => x.Category.StartsWith("System.Net.Http.HttpClient") && x.Text.Contains("field-3"));
+    named.Lines.Should().Contain(x => x.Category.StartsWith("Microsoft.AspNetCore.HttpLogging") && x.Text.Contains("field-5"));
   }
 
   private static async Task Serve(LogCapture named, LogCapture unnamed, bool policy, Dictionary<string, string?> settings)
@@ -77,14 +83,17 @@ public class RequestLoggingTests
     builder.Configuration.AddInMemoryCollection(settings);
     builder.Services.AddHttpClient("up");
     builder.Services.AddProblemDetails();
+    builder.Services.AddHttpLogging(x => x.LoggingFields = HttpLoggingFields.All);
     await using var app = builder.Build();
     if (policy) app.UseRequestLine();
+    // at Information it writes the bodies
+    app.UseHttpLogging();
     app.UseExceptionHandler();
-    app.MapGet("/data", () => "ok");
+    app.MapPost("/things/{id}", async (HttpRequest request) => (await new StreamReader(request.Body).ReadToEndAsync()).Length);
     app.MapGet("/things/{id}", async (string id, IHttpClientFactory f, ILoggerFactory l) =>
     {
       l.CreateLogger("App.Thing").LogInformation("thing");
-      try { await f.CreateClient("up").GetAsync("http://127.0.0.1:1/data?q=word-3"); }
+      try { await f.CreateClient("up").GetAsync("http://127.0.0.1:1/data?q=field-3"); }
       catch (HttpRequestException) { }
       return "ok";
     });
@@ -93,7 +102,8 @@ public class RequestLoggingTests
     var url = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
     using var client = new HttpClient();
     foreach (var path in new[] { "things", "broken", "nothing" })
-      using (await client.GetAsync($"{url}/{path}/7?q=word-1")) { }
+      using (await client.GetAsync($"{url}/{path}/7?q=field-1")) { }
+    using (await client.PostAsync($"{url}/things/7", new StringContent("field-5"))) { }
     await app.StopAsync();
   }
 }

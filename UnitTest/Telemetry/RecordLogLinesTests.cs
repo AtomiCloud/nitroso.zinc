@@ -139,9 +139,10 @@ public class RecordLogLinesTests
     }
 
     var own = capture.Lines.Where(x => x.Category.StartsWith("App.", StringComparison.Ordinal)).ToArray();
-    own.Should().Contain(x => x.Level == LogLevel.Error, "nothing listens on the port");
+    var failures = own.Where(x => x.Level == LogLevel.Error).ToArray();
+    failures.Should().NotBeEmpty("nothing listens on the port");
     foreach (var id in ids)
-      own.Should().Contain(x => x.Text.Contains(id));
+      failures.Should().Contain(x => x.Text.Contains(id), $"the failure line of {call} names {id}");
     foreach (var field in Fields)
       capture.Lines.Should().NotContain(x => x.Text.Contains(field), field);
   }

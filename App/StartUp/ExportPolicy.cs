@@ -5,7 +5,13 @@ using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
+using App.Modules.Payments;
+using App.Modules.Withdrawals;
+using App.StartUp.Database;
+using App.StartUp.Registry;
 using Domain.Exceptions;
+using Domain.Payment;
+using Domain.Withdrawal;
 using OpenTelemetry;
 using OpenTelemetry.Logs;
 
@@ -42,18 +48,34 @@ public static class ExportPolicy
 
   private static object? Id(object value) => value is Guid ? value.ToString() : null;
 
+  private static string? EnumName(object value) => value is Enum x && Enum.IsDefined(x.GetType(), x) ? x.ToString() : null;
+
+  // a constant of the app's code: a state, a reason
   private static object? Code(object value) => value switch
   {
     SafeText x => x.Text,
-    Enum x when Enum.IsDefined(x.GetType(), x) => x.ToString(),
-    string x when IsOwnText(x) || IsErrorName(x) => x,
-    string x => GatewayWord(x),
-    _ => null,
+    string x => Own.Value.Texts.TryGetValue(x, out var text) ? text : ErrorName(x),
+    _ => EnumName(value),
   };
 
-  // The event names and the statuses in the documents of the gateway. A new event of a known family is still seen.
+  // the type of an error
+  private static object? Error(object value) => value is SafeText x ? x.Text : ErrorName(value as string);
+
+  // the member of an enum, or one of these
+  private static Func<object, object?> OneOf(params string[] words) => value =>
+    value is string x ? words.FirstOrDefault(y => y == x) : value is SafeText y ? y.Text : EnumName(value);
+
+  private static object? Status(object value) => value is int and >= 100 and <= 599 ? value : GatewayStatus(value);
+
+  private static object? GatewayStatus(object value) =>
+    value is string x ? GatewayStates.TryGetValue(x, out var status) ? status : null : EnumName(value);
+
+  // The events and the statuses in the documents of the gateway. A new event of a known family is still seen.
   private static readonly string[] GatewayFamilies =
-    ["payout.transfer.funding", "payout.transfer", "transfer", "payment_intent", "payment_attempt", "payment_dispute", "dispute", "refund"];
+  [
+    "payout.transfer.funding", "payout.transfer", "transfer.funding", "transfer", "payment_intent", "payment_attempt", "payment_dispute",
+    "dispute", "refund",
+  ];
 
   private static readonly HashSet<string> GatewayStates = [.. Words("""
     ACCEPTED APPROVAL_BLOCKED APPROVAL_RECALLED APPROVAL_REJECTED AUTHENTICATION_FAILED AUTHENTICATION_REDIRECTED
@@ -64,22 +86,16 @@ public static class ExportPolicy
     SUCCEEDED UPDATED WON
     """)];
 
-  private static string? GatewayWord(string value)
+  private static object? GatewayEvent(object value)
   {
-    if (GatewayStates.TryGetValue(value, out var status)) return status;
-    var family = GatewayFamilies.FirstOrDefault(x => value.StartsWith(x + ".", StringComparison.OrdinalIgnoreCase));
-    return family == null ? null
-      : GatewayStates.TryGetValue(value[(family.Length + 1)..].ToUpperInvariant(), out var state) ? $"{family}.{state.ToLowerInvariant()}"
-      : $"{family}.other";
+    if (value is not string x || GatewayFamilies.FirstOrDefault(y => x.StartsWith(y + ".", StringComparison.OrdinalIgnoreCase)) is not { } family) return null;
+    return GatewayStates.TryGetValue(x[(family.Length + 1)..].ToUpperInvariant(), out var state) ? $"{family}.{state.ToLowerInvariant()}" : $"{family}.other";
   }
 
-  // text for a job that names what it leaves out, a number for one that counts
-  private static object? CodeOrCount(object value) => Code(value) ?? UpTo(99_999)(value);
+  // how long ago, also for a time in the future; a caller gives the time, so it has a bound
+  private static object? Age(object value) => value is TimeSpan x ? TimeSpan.FromTicks(Math.Clamp(x.Ticks, -MostAge.Ticks, MostAge.Ticks)).ToString() : null;
 
-  // a time for the start of a window, a number for one that counts
-  private static object? WhenOrCount(object value) => When(value) ?? UpTo(99_999)(value);
-
-  private static object? Status(object value) => value is int and >= 100 and <= 599 ? value : Code(value);
+  private static readonly TimeSpan MostAge = TimeSpan.FromDays(3650);
 
   private static object? Flag(object value) => value is bool ? value : null;
 
@@ -108,25 +124,50 @@ public static class ExportPolicy
       _ => "1000+",
     };
 
+  // The texts that a line gives as they are in the code. LogLinesTests compares them with it.
+  public static readonly string[] WatchGroups =
+    ["recent-returned", "parked-open-late", "hand-refunds", "held-paynow-failed", "hand-paid-paynow", "retained-live-open"];
+
+  public static readonly string[] LookedAtBy = ["request id", "transfer id", "open payout sweep"];
+
+  public static readonly string[] StoppedBy =
+  [
+    "Airwallex answered 429 (worker paused)", "the per-minute Airwallex call budget is spent", "event and gateway disagree",
+    "gateway request id differs", "request, intent, amount or currency differ from the fragment",
+  ];
+
+  public static readonly string[] SkippedSweeps = ["account-level fee sweep and KTMB top-up sweep", "KTMB top-up sweep"];
+
   private static readonly Dictionary<string, Func<object, object?>> Names = List(
     (Id, """
       Id WalletId BookingId PaymentId TransactionId WithdrawalId TransferId RequestId SourceId SubjectId ObjectId
       FragmentId LegId CheckId RefundId
       """),
     (Code, """
-      State Kind Type Outcome Result Failure ErrorType Error Event Name Reason Why Hint Action View GatewayStatus Incoming
-      IncomingMethod Group Key BucketName
-      SourceType NotificationType Job Mailbox Database DatabaseName BlockStorageName Method Route Field Role
+      State Type Outcome Result Reason Action View SourceType NotificationType Route Field Role
       """),
+    (Error, "Failure ErrorType Error"),
     (Status, "Status"),
+    (GatewayStatus, "GatewayStatus Incoming"),
+    (GatewayEvent, "Event Name"),
+    (OneOf(PaymentMethods.Card, PaymentMethods.PayNow, PaymentMethods.GooglePay), "Method IncomingMethod"),
+    (OneOf(MainDbContext.Key, BlockStorages.Main), "Database DatabaseName BlockStorageName BucketName Key"),
+    (OneOf(SmtpProviders.Transactional), "Mailbox"),
+    (OneOf(AutoReconcileKinds.Payment, AutoReconcileKinds.Withdrawal), "Kind"),
+    (OneOf(ReconcileWorker.LockKey, GatewayFeeSyncWorker.LockKey, LateSettlementWatchWorker.LockKey, RefundArnBackfillWorker.LockKey,
+      WithdrawalEmailRetryWorker.LockKey), "Job"),
+    (OneOf(WatchGroups), "Group"),
+    (OneOf(LookedAtBy), "Hint"),
+    (OneOf(StoppedBy), "Why"),
+    (value => OneOf(SkippedSweeps)(value) ?? UpTo(99_999)(value), "Skipped"),
+    (Age, "Age"),
     (Flag, """
       HasMore HasRecord HasComplete HasStatus HasTarget HasEmail EmailVerified RateLimited Frozen Enabled Active Test
       TargetPass FieldPass BucketExist M1 M2
       """),
-    (When, "Timeout MinGap Delay Age At Since Until Next First FirstMiss ClaimedAt EffectiveAt Before After From To Watermark Horizon Month"),
+    (When, "Timeout MinGap Delay At Since Until Next First FirstMiss ClaimedAt EffectiveAt Before After From To Watermark Horizon Month"),
     (Size, "Limit Skip"),
-    (CodeOrCount, "Skipped"),
-    (WhenOrCount, "Requested"),
+    (value => When(value) ?? UpTo(99_999)(value), "Requested"),
     (UpTo(1_000), "Attempt Attempts ReconcileAttempts Tries Try Misses LegNo RoleCount"),
     (UpTo(99_999), """
       Count Total Batch Batches Calls Days Scanned Pending Matched Attached Ambiguous Unowned Unbackfillable
@@ -175,8 +216,7 @@ public static class ExportPolicy
     : NetworkErrors.TryGetValue(value, out var network) ? network
     : int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var status) && status is >= 400 and <= 599
       ? status.ToString(CultureInfo.InvariantCulture)
-    : Errors.Value.TryGetValue(value[(value.LastIndexOf('.') + 1)..], out var error) ? error
-    : "other";
+    : ErrorName(value[(value.LastIndexOf('.') + 1)..]) ?? "other";
 
   // The libraries choose the values of these from closed sets. An address, a host or a port is not one of them.
   public static readonly string[] MetricNames = Words("""
@@ -311,7 +351,7 @@ public static class ExportPolicy
       """),
   ]);
 
-  private static bool IsErrorName(string name) => Errors.Value.Contains(name);
+  private static string? ErrorName(string? name) => name != null && Errors.Value.TryGetValue(name, out var error) ? error : null;
 }
 
 // Runs before the exporters: they send what it leaves on the record.

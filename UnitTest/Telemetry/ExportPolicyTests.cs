@@ -26,7 +26,10 @@ public class ExportPolicyTests
     { "id", Id, $"{Id}" },
     { "HasMore", true, true },
     { "@Status", BookStatus.Completed, "Completed" },
-    { "Status", "Completed", "Completed" },
+    { "State", "Completed", "Completed" },
+    { "Status", "SUCCEEDED", "SUCCEEDED" },
+    // the text of another list
+    { "Status", "Completed", null },
     { "Status", 409, 409 },
     { "Failure", "TimeoutException", "TimeoutException" },
     { "Until", new DateTime(2030, 1, 2, 3, 4, 5, DateTimeKind.Utc), "2030-01-02T03:04:05.0000000Z" },

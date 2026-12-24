@@ -24,6 +24,17 @@ public static class LogCalls
 
   private static readonly string[] Levels = ["LogTrace", "LogDebug", "LogInformation", "LogWarning", "LogError", "LogCritical", "Log", "BeginScope"];
 
+  // the constant texts that a file gives to a method of its own, by the position of the argument
+  public static string[] Texts(string file, string method, int position)
+  {
+    var path = Directory.EnumerateFiles(Path.Combine(Root(), "App"), file, SearchOption.AllDirectories).Single(x => !x.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}"));
+    var calls = CSharpSyntaxTree.ParseText(File.ReadAllText(path)).GetRoot().DescendantNodes().OfType<InvocationExpressionSyntax>()
+      .Where(x => x.Expression is IdentifierNameSyntax { Identifier.Text: var a } && a == method
+        || x.Expression is MemberAccessExpressionSyntax { Name.Identifier.Text: var b } && b == method);
+    return [.. calls.Where(x => x.ArgumentList.Arguments.Count > position).SelectMany(x => x.ArgumentList.Arguments[position].DescendantNodesAndSelf())
+      .OfType<LiteralExpressionSyntax>().Where(x => x.IsKind(SyntaxKind.StringLiteralExpression)).Select(x => x.Token.ValueText).Distinct()];
+  }
+
   private static readonly Lazy<Call[]> Found = new(() => [.. new[] { "Domain", "App" }.SelectMany(Read)]);
 
   public static Call[] All => Found.Value;

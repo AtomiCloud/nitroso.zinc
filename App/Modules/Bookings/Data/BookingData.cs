@@ -62,6 +62,10 @@ public class BookingData
   // rejection); stamped once, never moved — the recovery window's start
   public DateTime? FirstRecoveringAt { get; set; }
 
+  // why the booking ended (BookingEndReasons), when its status does not say it
+  [MaxLength(32)]
+  public string? EndReason { get; set; }
+
   // priority bookings jump to the front of their timeslot's purchase queue
   public bool Priority { get; set; }
 

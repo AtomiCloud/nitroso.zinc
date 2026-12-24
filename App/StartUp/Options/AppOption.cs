@@ -18,6 +18,9 @@ public class AppOption
   // the durable retry of the withdrawal money emails (WithdrawalEmailRetryWorker); on unless switched off
   public EmailRetryOption EmailRetry { get; set; } = new();
 
+  // the automatic refund of bookings whose train KTMB does not run (NotRunningRefundWorker); OFF unless switched on
+  public NotRunningOption NotRunning { get; set; } = new();
+
   // who gets the "KTMB wallet is empty" email: ONE account, by user id (no address in git; the address is read from the
   // user at send time). Empty = nobody is emailed and an ERROR is logged.
   public KtmbWalletAlertOption KtmbWalletAlert { get; set; } = new();
@@ -55,6 +58,28 @@ public class AppOption
 public class PayByHandOption
 {
   public bool Enabled { get; set; } = false;
+}
+
+// App:NotRunning: the NotRunningRefundWorker. BOTH AutoCancel and Email must be on for a refund. EmailOptedOut (default
+// FALSE) also mails users who turned booking emails off; while false they are refunded and see it on their booking only.
+// One pod runs a pass every IntervalSeconds (fleet-wide) and refunds at most MaxPerRun bookings; when more than
+// MaxDue are due at once it refunds nobody (that looks like a fault; a person should look). Out-of-range values are clamped.
+public class NotRunningOption
+{
+  public bool AutoCancel { get; set; } = false;
+
+  public bool Email { get; set; } = false;
+
+  public bool EmailOptedOut { get; set; } = false;
+
+  [Range(600, 86400)]
+  public int IntervalSeconds { get; set; } = 3600;
+
+  [Range(1, 100)]
+  public int MaxPerRun { get; set; } = 20;
+
+  [Range(1, 1000)]
+  public int MaxDue { get; set; } = 60;
 }
 
 // App:EmailRetry: the WithdrawalEmailRetryWorker. One pod runs a pass every IntervalSeconds (fleet-wide) and sends at

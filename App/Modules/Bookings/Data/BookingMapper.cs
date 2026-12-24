@@ -35,6 +35,7 @@ public static class BookingMapper
       CompletedAt = data.CompletedAt,
       LastBuyingAt = data.LastBuyingAt,
       FirstRecoveringAt = data.FirstRecoveringAt,
+      EndReason = data.EndReason,
     };
 
   public static BookingComplete ToComplete(this BookingData data) =>
@@ -146,6 +147,7 @@ public static class BookingMapper
       data.FirstRecoveringAt = DateTime.UtcNow;
     data.Status = (byte)status.Status;
     data.CompletedAt = status.CompletedAt;
+    data.EndReason = status.EndReason;
     return data;
   }
 }

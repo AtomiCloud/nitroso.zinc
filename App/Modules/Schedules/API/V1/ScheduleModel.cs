@@ -14,6 +14,11 @@ public record SchedulePrincipalReq(string Date, ScheduleRecordReq Record);
 
 public record ScheduleBulkUpdateReq(IEnumerable<SchedulePrincipalReq> Schedules);
 
+// what KTMB listed, per date and direction, exactly as read
+public record TrainReadingReq(string Date, string Direction, string[] Times);
+
+public record TrainReadingsReq(IEnumerable<TrainReadingReq> Readings);
+
 // RESP
 public record LatestScheduleRes(string Date);
 

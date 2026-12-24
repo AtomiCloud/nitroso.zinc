@@ -113,13 +113,14 @@ public class BookingController(
   public async Task<ActionResult<NotRunningBookingPageRes>> NotRunning(
     [FromQuery] NotRunningBookingQueryReq query,
     [FromServices] NotRunningBookingQueryReqValidator notRunningValidator,
-    [FromServices] INotRunningBookingService notRunning
+    [FromServices] INotRunningBookingService notRunning,
+    [FromServices] IOptionsMonitor<AppOption> app
   )
   {
     var x = await notRunningValidator
       .ValidateAsyncResult(query, "Invalid NotRunningBookingQueryReq")
       .ThenAwait(q => notRunning.List(q.Limit ?? 50, q.Skip ?? 0))
-      .Then(p => p.ToRes(), Errors.MapAll);
+      .Then(p => p.ToRes(NotRunningRefundWorker.On(app.CurrentValue.NotRunning)), Errors.MapAll);
     return this.ReturnResult(x);
   }
 

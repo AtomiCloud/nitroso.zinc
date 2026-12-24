@@ -1,4 +1,5 @@
 using CSharp_Result;
+using Domain.Schedule;
 using Domain.Timings;
 
 namespace Domain.Booking;
@@ -105,6 +106,9 @@ public interface IBookingService
   Task<Result<BookingPrincipal>> Terminate(string? userId, Guid id, DateTime referenceTime);
 
   Task<Result<BookingPrincipal>> Refund(Guid id);
+
+  // the same money back for a train KTMB does not run; the caller tells the queue and the customer
+  Task<Result<NotRunningRefund>> RefundNotRunning(Guid id, Func<BookingPrincipal, Task<Result<MissingTrain>>> stillDue);
 
   Task<Result<Unit?>> Delete(string? userId, Guid id);
 

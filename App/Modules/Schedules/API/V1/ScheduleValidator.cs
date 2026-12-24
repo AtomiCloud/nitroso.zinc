@@ -29,6 +29,26 @@ public class ScheduleBulkUpdateReqValidator : AbstractValidator<ScheduleBulkUpda
   }
 }
 
+public class TrainReadingReqValidator : AbstractValidator<TrainReadingReq>
+{
+  public TrainReadingReqValidator()
+  {
+    this.RuleFor(x => x.Date).NotNull().DateValid();
+    this.RuleFor(x => x.Direction).NotNull().TrainDirectionValid();
+    this.RuleFor(x => x.Times).NotNull();
+    this.RuleForEach(x => x.Times).NotNull().TimeValid();
+  }
+}
+
+public class TrainReadingsReqValidator : AbstractValidator<TrainReadingsReq>
+{
+  public TrainReadingsReqValidator()
+  {
+    this.RuleFor(x => x.Readings).NotNull();
+    this.RuleForEach(x => x.Readings).NotNull().SetValidator(new TrainReadingReqValidator());
+  }
+}
+
 public class ScheduleRecordReqValidator : AbstractValidator<ScheduleRecordReq>
 {
   public ScheduleRecordReqValidator()

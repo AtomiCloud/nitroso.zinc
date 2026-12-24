@@ -9,6 +9,7 @@ public static class BookingEmailPolicy
   public static bool AlwaysSent(BookingEmailNotificationType type) =>
     type == BookingEmailNotificationType.Completed;
 
-  public static bool ShouldSend(UserRecord user, BookingEmailNotificationType type) =>
-    !string.IsNullOrWhiteSpace(user.Email) && (user.EmailNotifications || AlwaysSent(type));
+  // evenIfOptedOut: a setting made this one email go to everybody
+  public static bool ShouldSend(UserRecord user, BookingEmailNotificationType type, bool evenIfOptedOut = false) =>
+    !string.IsNullOrWhiteSpace(user.Email) && (user.EmailNotifications || evenIfOptedOut || AlwaysSent(type));
 }

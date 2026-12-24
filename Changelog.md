@@ -1,3 +1,10 @@
+## [1.119.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.118.1...v1.119.0) (2026-12-24)
+
+
+### ✨ Features ✨
+
+* **logging:** export listed values only ([#175](https://github.com/AtomiCloud/nitroso.zinc/issues/175)) ([ac9e8e3](https://github.com/AtomiCloud/nitroso.zinc/commit/ac9e8e33501ea536e1e85842402dc763a17270fe))
+
 ## [1.118.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.118.0...v1.118.1) (2026-12-24)
 
 

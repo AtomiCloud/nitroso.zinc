@@ -227,11 +227,11 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
     try
     {
       logger.LogInformation(
-        "Updating Withdrawal '{Id}' under User '{UserId}' with Status {@Status} (record: {HasRecord}, completer: '{CompleterId}'), "
+        "Updating Withdrawal '{Id}' under User '{UserId}' with Status {Status} (record: {HasRecord}, completer: '{CompleterId}'), "
           + "payout {GatewayStatus} transfer '{ConfirmationNumber}', attempt {Attempt}, reconcile attempts {ReconcileAttempts}",
         id,
         userId ?? "null",
-        status?.ToJson() ?? "null",
+        status?.Status,
         record is not null,
         complete?.CompleterId,
         payout?.GatewayStatus,
@@ -266,10 +266,10 @@ public class WithdrawalRepository(MainDbContext db, ILogger<WithdrawalRepository
     {
       logger.LogError(
         e,
-        "Failed updating Withdrawal '{Id}' from User '{UserId}' with Status {@Status}",
+        "Failed updating Withdrawal '{Id}' from User '{UserId}' with Status {Status}",
         id,
         userId,
-        status?.ToJson() ?? "null"
+        status?.Status
       );
       return e;
     }

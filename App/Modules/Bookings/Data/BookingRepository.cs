@@ -478,10 +478,10 @@ public class BookingRepository(
     try
     {
       logger.LogInformation(
-        "Updating Booking '{Id}' under User '{UserId}' with Status {@Status} (record: {HasRecord}, completion: {HasComplete})",
+        "Updating Booking '{Id}' under User '{UserId}' with Status {Status} (record: {HasRecord}, completion: {HasComplete})",
         id,
         userId,
-        status?.ToJson() ?? "null",
+        status?.Status,
         record is not null,
         complete is not null
       );
@@ -507,10 +507,10 @@ public class BookingRepository(
     {
       logger.LogError(
         e,
-        "Failed to update Booking '{Id}' under User '{UserId}' with Status {@Status} due to conflict with existing record",
+        "Failed to update Booking '{Id}' under User '{UserId}' with Status {Status} due to conflict with existing record",
         id,
         userId,
-        status?.ToJson() ?? "null"
+        status?.Status
       );
       return new EntityConflict(
         $"Failed to create Booking '{id}' under User '{userId}' due to conflicting with existing record",
@@ -521,10 +521,10 @@ public class BookingRepository(
     {
       logger.LogError(
         e,
-        "Failed to update Booking '{Id}' under User '{UserId}' with Status {@Status}",
+        "Failed to update Booking '{Id}' under User '{UserId}' with Status {Status}",
         id,
         userId,
-        status?.ToJson() ?? "null"
+        status?.Status
       );
       return e;
     }

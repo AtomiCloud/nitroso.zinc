@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Mail;
 using App.StartUp;
+using App.StartUp.Database;
 using Domain.Booking;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.Routing.Patterns;
@@ -223,6 +224,25 @@ public class ExportPolicyTests
       .Should().Be($"Other|5||{ExportPolicy.NoText}||[Id, {Id}]|");
     Line("App.Request", x => x.Log(LogLevel.Error, new EventId(Number, "field-event"), "Failed search for Booking"))
       .Should().Be("App.Request|0||Failed search for Booking|||");
+  }
+
+  [Theory]
+  [InlineData("booking update", "Updating Booking")]
+  [InlineData("booking update", "Failed to update Booking")]
+  [InlineData("withdrawal update", "Updating Withdrawal")]
+  [InlineData("withdrawal update", "Failed updating Withdrawal")]
+  public async Task An_update_is_sent_with_its_id_and_its_status(string call, string line)
+  {
+    var sink = new Sink();
+    using (var factory = LoggerFactory.Create(x => x.AddOpenTelemetry(o => o.AddProcessor(new LogExportProcessor()).AddProcessor(new SimpleLogRecordExportProcessor(sink)))))
+    {
+      await using var db = new MainDbContext(new RecordLogLinesTests.Closed(), factory);
+      // nothing listens on the port
+      try { await RecordLogLinesTests.Call(call, db, factory); }
+      catch (Exception e) when (e is not ArgumentOutOfRangeException) { }
+    }
+
+    sink.Records.Should().ContainSingle(x => x.Contains($"|{line} ")).Which.Should().Contain($"[Id, {Id}]").And.Contain("[Status, Completed]");
   }
 
   // ---- errors

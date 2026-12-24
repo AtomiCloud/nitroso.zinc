@@ -1,3 +1,10 @@
+## [1.117.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.116.0...v1.117.0) (2026-12-24)
+
+
+### 🧪 Tests 🧪
+
+* use made-up fixture values ([#169](https://github.com/AtomiCloud/nitroso.zinc/issues/169)) ([12fda9c](https://github.com/AtomiCloud/nitroso.zinc/commit/12fda9c55de0d1cc826d58ea1f603734f50f8fb3))
+
 ## [1.116.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.115.1...v1.116.0) (2026-12-24)
 
 

@@ -5,10 +5,17 @@ using App.StartUp;
 
 namespace App.Modules.Payments.Airwallex;
 
-// What a line or an exception says about a refused gateway call: the error code, the path of the field it is about and
-// the request id. The response is free text, so a code or a path that is not known here is "other".
-public static class GatewayError
+// What a line or an exception says about a refused gateway call: the error code and the path of the field it is about.
+// The response is free text, so a code or a path that is not known here is "other". The request id of the gateway is in
+// the console and in the exception, for a support ticket; it is not exported.
+public sealed class GatewayError : SafeText
 {
+  private readonly string? requestId;
+
+  private GatewayError(string code, string field, string? requestId) : base($"code {code}, field {field}") => this.requestId = requestId;
+
+  public override string ToString() => $"{this.Text}, request id {this.requestId ?? "none"}";
+
   private static readonly HashSet<string> Codes = new(StringComparer.Ordinal)
   {
     "validation_failed", "validation_error", "field_required", "invalid_argument", "bad_request",
@@ -19,23 +26,24 @@ public static class GatewayError
     "amount_below_limit", "amount_above_limit", "refund_amount_exceeded",
   };
 
-  // the names of the fields this client sends
+  // the paths of the fields this client sends
   private static readonly HashSet<string> Fields = new(
-    new[]
-      {
-        typeof(AirwallexCreateIntentReq), typeof(AirwallexCreateRefundReq), typeof(AirwallexCreateTransferReq),
-        typeof(AirwallexTransferBeneficiary), typeof(AirwallexTransferBankDetails),
-      }
-      .SelectMany(x => x.GetProperties())
-      .Select(x => x.GetCustomAttribute<JsonPropertyNameAttribute>()?.Name)
-      .OfType<string>(),
+    new[] { typeof(AirwallexCreateIntentReq), typeof(AirwallexCreateRefundReq), typeof(AirwallexCreateTransferReq) }.SelectMany(x => Paths(x, "")),
     StringComparer.Ordinal
   );
 
-  public static Known Describe(HttpResponseMessage response, string? body)
+  private static IEnumerable<string> Paths(Type type, string parent) =>
+    type.GetProperties()
+      .Select(x => (x.PropertyType, Name: x.GetCustomAttribute<JsonPropertyNameAttribute>()?.Name))
+      .Where(x => x.Name != null)
+      .SelectMany(x => x.PropertyType.Namespace == type.Namespace
+        ? Paths(x.PropertyType, $"{parent}{x.Name}.").Prepend(parent + x.Name)
+        : [parent + x.Name]);
+
+  public static GatewayError Describe(HttpResponseMessage response, string? body)
   {
     var (code, field) = Read(body);
-    return new($"code {code}, field {field}, request id {AirWallexClient.RequestIdOf(response) ?? "none"}");
+    return new(code, field, AirWallexClient.RequestIdOf(response));
   }
 
   private static (string Code, string Field) Read(string? body)
@@ -44,8 +52,8 @@ public static class GatewayError
     {
       using var json = JsonDocument.Parse(body ?? string.Empty);
       return (
-        Text(json.RootElement, "code", Codes.Contains),
-        Text(json.RootElement, "source", x => x.Split('.').All(Fields.Contains))
+        Listed(json.RootElement, "code", Codes),
+        Listed(json.RootElement, "source", Fields)
       );
     }
     catch (Exception e) when (e is JsonException or InvalidOperationException)
@@ -54,8 +62,8 @@ public static class GatewayError
     }
   }
 
-  private static string Text(JsonElement json, string name, Func<string, bool> known) =>
+  private static string Listed(JsonElement json, string name, HashSet<string> known) =>
     !json.TryGetProperty(name, out var value) || value.ValueKind != JsonValueKind.String ? "none"
-    : value.GetString() is { } text && known(text) ? text
+    : value.GetString() is { } text && known.Contains(text) ? text
     : "other";
 }

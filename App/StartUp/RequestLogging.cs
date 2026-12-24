@@ -14,9 +14,6 @@ public static class RequestLogging
   // the whole framework: below Warning its lines hold addresses, headers, bound values and bodies
   public const string Quiet = "Microsoft.AspNetCore";
 
-  private static readonly string[] Methods =
-    [HttpMethods.Get, HttpMethods.Post, HttpMethods.Put, HttpMethods.Patch, HttpMethods.Delete, HttpMethods.Head, HttpMethods.Options];
-
   public static ILoggingBuilder AddRequestLogPolicy(this ILoggingBuilder builder)
   {
     // runs after the rules of the settings files and the environment are read (also on a reload)
@@ -66,10 +63,13 @@ public static class RequestLogging
       {
         // the exception handler clears the endpoint and keeps it in its feature
         var endpoint = context.Features.Get<IExceptionHandlerFeature>()?.Endpoint ?? context.GetEndpoint();
+        var route = RouteName.Of(endpoint);
+        // the span of the request is named after it
+        Activity.Current?.SetCustomProperty(nameof(RouteName), route);
         context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger(Category).LogInformation(
           "{Method} {Route} {Status} {Ms}ms",
-          new Known(Methods.FirstOrDefault(x => HttpMethods.Equals(x, context.Request.Method)) ?? "OTHER"),
-          new Known((endpoint as RouteEndpoint)?.RoutePattern.RawText ?? "(no route)"),
+          MethodName.Of(context.Request.Method),
+          route,
           context.Response.StatusCode,
           (long)Stopwatch.GetElapsedTime(start).TotalMilliseconds
         );

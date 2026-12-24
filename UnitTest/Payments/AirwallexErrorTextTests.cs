@@ -101,10 +101,14 @@ public class AirwallexErrorTextTests
   [InlineData("""{"code":"field_note","source":"field.note"}""", "code other, field other")]
   [InlineData("""{"code":"80000000","source":"beneficiary.field"}""", "code other, field other")]
   [InlineData("""{"code":"validation_failed","source":"transfer_amount"}""", "code validation_failed, field transfer_amount")]
+  [InlineData("""{"code":"validation_failed","source":"amount.reason.remarks"}""", "code validation_failed, field other")]
   public void A_code_or_a_path_that_is_not_known_is_left_out(string body, string expected)
   {
     using var response = new HttpResponseMessage(HttpStatusCode.BadRequest);
-    response.Headers.Add("x-request-id", "field-request-1");
-    GatewayError.Describe(response, body).Text.Should().Be($"{expected}, request id none");
+    response.Headers.Add("x-request-id", "8123456781234567");
+    var error = GatewayError.Describe(response, body);
+    // the request id is for the console and the exception, not for the export
+    error.Text.Should().Be(expected);
+    error.ToString().Should().Be($"{expected}, request id 8123456781234567");
   }
 }

@@ -17,7 +17,8 @@ public class PartnerPnlCalculatorTests
     decimal withdrawalFeeIncome = 0m,
     int boostCount = 0,
     decimal boostAmount = 0m,
-    int distinctPassengers = 0
+    int distinctPassengers = 0,
+    int giftedBoostCount = 0
   ) =>
     new()
     {
@@ -31,6 +32,7 @@ public class PartnerPnlCalculatorTests
       BoostCount = boostCount,
       BoostAmount = boostAmount,
       DistinctPassengers = distinctPassengers,
+      GiftedBoostCount = giftedBoostCount,
     };
 
   [Fact]
@@ -112,6 +114,22 @@ public class PartnerPnlCalculatorTests
     rows.Should().ContainSingle();
     rows[0].BoostCount.Should().Be(1);
     rows[0].BoostAmount.Should().Be(0m);
+  }
+
+  [Fact]
+  public void Gifted_boosts_add_up_within_the_month_and_stay_in_the_boost_count()
+  {
+    var rows = PartnerPnlCalculator.Analyze(
+      [
+        Day(new DateOnly(2026, 8, 1), bookings: 2, boostCount: 2, giftedBoostCount: 1),
+        Day(new DateOnly(2026, 8, 2), bookings: 1, boostCount: 1, giftedBoostCount: 1),
+        Day(new DateOnly(2026, 9, 1), bookings: 1, boostCount: 1),
+      ],
+      null,
+      null
+    );
+
+    rows.Select(r => (r.BoostCount, r.GiftedBoostCount)).Should().Equal((3, 2), (1, 0));
   }
 
   [Fact]

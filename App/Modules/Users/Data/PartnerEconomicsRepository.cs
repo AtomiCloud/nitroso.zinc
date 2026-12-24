@@ -47,6 +47,8 @@ public class PartnerEconomicsRepository(
 
     public decimal BoostAmount { get; set; }
 
+    public int GiftedBoostCount { get; set; }
+
     public int DistinctPassengers { get; set; }
   }
 
@@ -144,6 +146,16 @@ public class PartnerEconomicsRepository(
                 ELSE 0
               END
             ) AS "BoostAmount",
+            -- Given by an admin for nothing: the partner collected no money for
+            -- it. An admin boosting their OWN booking is not a gift to a partner.
+            CAST(
+              COUNT(*) FILTER (
+                WHERE b."Priority"
+                  AND COALESCE(b."PriorityFee", 0) = 0
+                  AND b."PrioritizedBy" IS NOT NULL
+                  AND b."PrioritizedBy" <> b."UserId"
+              ) AS int
+            ) AS "GiftedBoostCount",
             -- One account carrying many passenger passports is a reseller
             -- signal; NULL and empty legacy values do not count.
             CAST(
@@ -191,6 +203,7 @@ public class PartnerEconomicsRepository(
             CAST(0 AS numeric) AS "WithdrawalFeeIncome",
             CAST(0 AS int) AS "BoostCount",
             CAST(0 AS numeric) AS "BoostAmount",
+            CAST(0 AS int) AS "GiftedBoostCount",
             CAST(0 AS int) AS "DistinctPassengers"
           FROM "Payments" p
           JOIN wallet w ON w."Id" = p."WalletId"
@@ -211,6 +224,7 @@ public class PartnerEconomicsRepository(
             SUM(COALESCE(x."Fee", 0)) AS "WithdrawalFeeIncome",
             CAST(0 AS int) AS "BoostCount",
             CAST(0 AS numeric) AS "BoostAmount",
+            CAST(0 AS int) AS "GiftedBoostCount",
             CAST(0 AS int) AS "DistinctPassengers"
           FROM "Withdrawals" x
           JOIN wallet w ON w."Id" = x."WalletId"
@@ -235,6 +249,7 @@ public class PartnerEconomicsRepository(
           WithdrawalFeeIncome = d.WithdrawalFeeIncome,
           BoostCount = d.BoostCount,
           BoostAmount = d.BoostAmount,
+          GiftedBoostCount = d.GiftedBoostCount,
           DistinctPassengers = d.DistinctPassengers,
         }),
         query.After,

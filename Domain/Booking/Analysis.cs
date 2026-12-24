@@ -962,4 +962,7 @@ public interface IBookingAnalysisRepository
   Task<Result<PnlTerminalRow[]>> PnlTerminal(PnlTerminalQuery query);
 
   Task<Result<BookingBoostPage>> Boosts(BookingBoostQuery query);
+
+  // the one booking's ledger row; null when it does not exist or is not boosted
+  Task<Result<BookingBoost?>> Boost(Guid bookingId);
 }

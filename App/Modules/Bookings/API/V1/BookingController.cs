@@ -254,6 +254,20 @@ public class BookingController(
     return this.ReturnResult(x);
   }
 
+  // one booking's boost-ledger row, for the admin's booking page. Not part of
+  // the booking itself: customers read that and must not see who gave a boost.
+  // Fee is null for a plain admin, as in analysis/boosts
+  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpGet("{id:guid}/boost")]
+  public async Task<ActionResult<BookingBoostRes>> Boost(Guid id)
+  {
+    var owner = this.HasRoleIgnoreCase(AuthRoles.Owner);
+    var x = await analysisRepo.Boost(id).Then(b => b?.ToRes(owner), Errors.MapNone);
+    return this.ReturnNullableResult(
+      x,
+      new EntityNotFound("Booking is not boosted", typeof(BookingBoost), id.ToString())
+    );
+  }
+
   // the KTMB ticket cost in effect right now per direction + queued future
   // changes (analysis costing source; 0 = never configured)
   [Authorize(Policy = AuthPolicies.AdminOrTin), HttpGet("ktmb-cost/current")]
@@ -1017,6 +1031,35 @@ public class BookingController(
     var p = await this.GuardOrAnyAsync(userId, AuthRoles.Field, AuthRoles.Admin)
       .ThenAwait(_ => service.Prioritize(userId, id, this.Sub()))
       .Then(b => b?.ToRes(), Errors.MapNone);
+
+    return this.ReturnNullableResult(
+      p,
+      new EntityNotFound(
+        "Cannot find booking to be prioritized",
+        typeof(BookingPrincipal),
+        id.ToString()
+      )
+    );
+  }
+
+  // how many slots are left for a gift (POST below) in this booking's timeslot
+  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpGet("{id:guid}/prioritize/free")]
+  public async Task<ActionResult<PriorityEligibilityRes>> FreeBoostEligibility(Guid id)
+  {
+    var x = await service.FreeBoostEligibility(id).Then(e => e?.ToRes(), Errors.MapNone);
+    return this.ReturnNullableResult(
+      x,
+      new EntityNotFound("Booking not found", typeof(Booking), id.ToString())
+    );
+  }
+
+  // an admin gives the boost away: the customer pays nothing. Admins only, so
+  // there is no userId to scope by. Refused when not Pending, already priority
+  // or the timeslot is full, in the words of the paid route
+  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpPost("{id:guid}/prioritize/free")]
+  public async Task<ActionResult<BookingPrincipalRes>> PrioritizeFree(Guid id)
+  {
+    var p = await service.PrioritizeFree(id, this.Sub()!).Then(b => b?.ToRes(), Errors.MapNone);
 
     return this.ReturnNullableResult(
       p,

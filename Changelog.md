@@ -1,3 +1,15 @@
+## [1.116.0](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.115.1...v1.116.0) (2026-12-24)
+
+
+### ✨ Features ✨
+
+* **invoices:** terminated tickets, card fee and rate from records, December 2026 on ([#164](https://github.com/AtomiCloud/nitroso.zinc/issues/164)) ([79b9920](https://github.com/AtomiCloud/nitroso.zinc/commit/79b9920b5d1e84b0f360a1fb8b9f22fddbb645f9))
+
+
+### 🐛 Bug Fixes 🐛
+
+* **booking:** keep bookings with an unclear KTMB payment off sale ([#165](https://github.com/AtomiCloud/nitroso.zinc/issues/165)) ([6b08f9e](https://github.com/AtomiCloud/nitroso.zinc/commit/6b08f9ec57e417688786c10ca690c04a323a454f))
+
 ## [1.115.1](https://github.com/AtomiCloud/nitroso.zinc/compare/v1.115.0...v1.115.1) (2026-12-23)
 
 

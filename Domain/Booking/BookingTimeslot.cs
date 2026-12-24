@@ -18,21 +18,30 @@ namespace Domain.Booking;
 // A missing timetable (fresh environment) fails open.
 public static class BookingTimeslot
 {
-  public static bool Runs(BookingRecord record, TimingRecord? timing, ScheduleRecord? schedule)
+  public static bool Runs(BookingRecord record, TimingRecord? timing, ScheduleRecord? schedule) =>
+    Runs(record.Direction, record.Time, timing, schedule);
+
+  // the same rule for a slot on its own, for callers that hold no passenger
+  public static bool Runs(
+    TrainDirection direction,
+    TimeOnly time,
+    TimingRecord? timing,
+    ScheduleRecord? schedule
+  )
   {
-    if (timing != null && !timing.Timings.Contains(record.Time))
+    if (timing != null && !timing.Timings.Contains(time))
       return false;
 
     if (schedule == null)
       return true;
 
     var excluded =
-      record.Direction == TrainDirection.JToW ? schedule.JToWExcluded : schedule.WToJExcluded;
+      direction == TrainDirection.JToW ? schedule.JToWExcluded : schedule.WToJExcluded;
 
     if (Unreleased(timing, excluded))
       return true;
 
-    return !excluded.Contains(record.Time);
+    return !excluded.Contains(time);
   }
 
   // Every timetable time excluded = KTMB has not released this date/direction.

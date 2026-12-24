@@ -264,6 +264,21 @@ public static class BookingMapper
   public static BookingBoostPageRes ToRes(this BookingBoostPage p, bool owner) =>
     new(p.Total, p.Items.Select(b => b.ToRes(owner)));
 
+  // waiting bookings whose train does not run
+  public static NotRunningBookingRes ToRes(this WaitingBooking b) =>
+    new(
+      b.Id,
+      b.UserId,
+      b.Date.ToStandardDateFormat(),
+      b.Time.ToStandardTimeFormat(),
+      b.Direction.ToRes(),
+      b.Status.ToRes(),
+      b.CreatedAt
+    );
+
+  public static NotRunningBookingPageRes ToRes(this NotRunningPage p) =>
+    new(p.Total, p.Items.Select(b => b.ToRes()));
+
   // KTMB ticket cost
   public static KtmbCostChangeRes ToRes(this KtmbCostChange c) =>
     new(c.Id, c.Direction.ToRes(), c.Cost, c.EffectiveAt, c.CreatedAt);

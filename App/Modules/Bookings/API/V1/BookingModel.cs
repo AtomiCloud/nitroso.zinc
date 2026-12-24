@@ -410,6 +410,23 @@ public record BookingBoostRes(
 
 public record BookingBoostPageRes(int Total, IEnumerable<BookingBoostRes> Items);
 
+// waiting bookings whose train does not run (Limit default 50 max 200, Skip
+// offset)
+public record NotRunningBookingQueryReq(int? Limit, int? Skip);
+
+// no passenger fields: the list is about trains, the booking page has the rest
+public record NotRunningBookingRes(
+  Guid Id,
+  string UserId,
+  string Date,
+  string Time,
+  string Direction,
+  string Status,
+  DateTime CreatedAt
+);
+
+public record NotRunningBookingPageRes(int Total, IEnumerable<NotRunningBookingRes> Items);
+
 // KTMB ticket cost: the current per-direction cost + queued future changes
 public record KtmbCostChangeRes(
   Guid Id,

@@ -105,7 +105,7 @@ public class BookingRepeatTests
     public Task<Result<T>> Start<T>(Func<Task<Result<T>>> func) => func();
   }
 
-  private static T Only<T>(string method, Func<object?[], object> answer)
+  internal static T Only<T>(string method, Func<object?[], object> answer)
     where T : class
   {
     var proxy = DispatchProxy.Create<T, OnlyProxy>();

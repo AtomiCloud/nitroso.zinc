@@ -90,14 +90,6 @@ public class BookingService(
           walletRepo
             .GetByUserId(userId)
             .NullToError(userId)
-            // The user/wallet lookup can cross the exact cutoff. Re-read the
-            // clock inside the transaction immediately before BookStart so a
-            // newly expired request cannot reserve any money.
-            .Then(w =>
-              BookingPurchaseTiming
-                .Validate(record, this.Clock.GetUtcNow())
-                .Then(_ => w, Errors.MapNone)
-            )
             // Refuse the same purchase twice, before any money is reserved. Two at
             // once cannot both pass: each must write the buyer's one wallet row, and
             // under this isolation level the later writer fails.
@@ -113,6 +105,14 @@ public class BookingService(
                   }
                 )
                 .Then(b => BookingRepeat.Validate(record, b))
+                .Then(_ => w, Errors.MapNone)
+            )
+            // The lookups above can cross the exact cutoff. Re-read the
+            // clock inside the transaction immediately before BookStart so a
+            // newly expired request cannot reserve any money.
+            .Then(w =>
+              BookingPurchaseTiming
+                .Validate(record, this.Clock.GetUtcNow())
                 .Then(_ => w, Errors.MapNone)
             )
             .ThenAwait(x =>

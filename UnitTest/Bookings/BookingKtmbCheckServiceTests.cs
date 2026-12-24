@@ -142,6 +142,19 @@ public class BookingKtmbCheckServiceTests
   }
 
   [Fact]
+  public async Task Fresh_never_reuses_a_check_that_started_before_a_refund()
+  {
+    var booking = BookingFixture();
+    var (service, checks, queue) = Make(booking);
+    var running = checks.Seed(booking.Principal.Id, KtmbCheckStatus.Pending, Now.UtcDateTime.AddSeconds(-5));
+
+    var r = await service.Request(booking.Principal.Id, "admin-sub", fresh: true);
+
+    r.SuccessOrDefault()!.Id.Should().NotBe(running.Id);
+    queue.Sent.Should().ContainSingle().Which.Attach.Should().BeFalse();
+  }
+
+  [Fact]
   public async Task A_refund_refused_for_want_of_an_answer_starts_an_attaching_check()
   {
     var booking = BookingFixture();
@@ -330,6 +343,13 @@ public class BookingKtmbCheckServiceTests
       AskedAfter = after;
       return Task.FromResult((Result<IEnumerable<BookingTicketAfterRefund>>)Array.Empty<BookingTicketAfterRefund>());
     }
+
+    public Task<Result<IEnumerable<Guid>>> RefundsToRecheck(
+      DateTime after,
+      DateTime askedSince,
+      TimeSpan lag,
+      int limit
+    ) => Task.FromResult((Result<IEnumerable<Guid>>)Rows.Select(r => r.BookingId).Distinct().ToArray());
 
     public Task<Result<BookingKtmbCheck?>> Get(Guid checkId) =>
       Task.FromResult((Result<BookingKtmbCheck?>)Rows.FirstOrDefault(x => x.Id == checkId));

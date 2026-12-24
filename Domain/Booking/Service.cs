@@ -312,7 +312,9 @@ public class BookingService(
   //
   // A booking parked because its KTMB payment had no clear answer is different:
   // the recoverer asks for this only once KTMB clearly has no ticket, and there
-  // was no duplicate passport. It always goes back on sale and uses up no budget.
+  // was no duplicate passport. It always goes back on sale and uses up no budget,
+  // but never right after the payment started: KTMB may not list the ticket yet
+  // (a tin from before that rule asks at once).
   public Task<Result<BookingPrincipal?>> RecoverRevert(Guid id, RecoveryPolicy policy)
   {
     return transaction
@@ -337,8 +339,17 @@ public class BookingService(
                 return Task.FromResult((Result<int>)r);
               }
 
-              if (b.Principal.Status.PaymentStartedAt != null)
-                return Task.FromResult((Result<int>)0);
+              if (b.Principal.Status.PaymentStartedAt is { } paid)
+              {
+                if (this.Clock.GetUtcNow().UtcDateTime - Utc(paid) >= MinPaymentSettle)
+                  return Task.FromResult((Result<int>)0);
+                var r = new InvalidBookingOperationException(
+                  "The KTMB payment of this booking started too recently to put it back on sale",
+                  b.Principal.Status.Status,
+                  BookingOperations.RecoverRevert
+                );
+                return Task.FromResult((Result<int>)r);
+              }
 
               var reason = policy.Exhausted(b.Principal, this.Clock.GetUtcNow(), countRetries: true);
               if (reason != null)
@@ -951,6 +962,10 @@ public class BookingService(
       });
   }
 
+  // the least time between the start of a payment and "KTMB has no ticket, sell
+  // it again". A little under tin's own 10 minutes, so clock drift cannot refuse it
+  public static readonly TimeSpan MinPaymentSettle = TimeSpan.FromMinutes(9);
+
   // how long KTMB's "no ticket" answer may be used for
   public static readonly TimeSpan KtmbAnswerFresh = TimeSpan.FromMinutes(10);
 
@@ -977,7 +992,10 @@ public class BookingService(
     if (
       last is { Status: KtmbCheckStatus.NotFound, CheckedAt: { } at }
       && now - Utc(at) <= KtmbAnswerFresh
-      && (b.Principal.Status.LastBuyingAt is not { } bought || Utc(at) - Utc(bought) >= KtmbListLag)
+      && (
+        (b.Principal.Status.PaymentStartedAt ?? b.Principal.Status.LastBuyingAt) is not { } paid
+        || Utc(at) - Utc(paid) >= KtmbListLag
+      )
     )
       return new Unit();
     return new KtmbCheckRequiredException(b.Principal.Id, last?.Status);

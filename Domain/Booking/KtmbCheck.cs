@@ -123,8 +123,15 @@ public interface IBookingKtmbCheckRepository
   );
 
   // refunded bookings departing after `after` (Singapore wall clock) whose last
-  // Found / NotFound answer is a ticket no booking claims, soonest train first
+  // Found / NotFound answer is a ticket no booking claims, soonest train first.
+  // Leaves out a ticket that a Completed booking uses by now, and a passenger who
+  // has another booking for that train in progress: it may be about to use it
   Task<Result<IEnumerable<BookingTicketAfterRefund>>> TicketsAfterRefund(DateTime after);
+
+  // refunded bookings departing after `after` that may have a paid ticket (a
+  // payment was started, or an admin refunded without KTMB's answer), without a
+  // clear answer since `lag` after the payment and not asked since `askedSince`
+  Task<Result<IEnumerable<Guid>>> RefundsToRecheck(DateTime after, DateTime askedSince, TimeSpan lag, int limit);
 }
 
 public interface IBookingKtmbCheckQueue
@@ -136,8 +143,14 @@ public interface IBookingKtmbCheckService
 {
   // queue a check (or return the one already in flight); null if the booking
   // does not exist
-  // attach = complete the booking with a ticket that turns up
-  Task<Result<BookingKtmbCheck?>> Request(Guid bookingId, string? requestedBy, bool attach = false);
+  // attach = complete the booking with a ticket that turns up; fresh = never
+  // reuse a check that is still running (it may have looked before a refund)
+  Task<Result<BookingKtmbCheck?>> Request(
+    Guid bookingId,
+    string? requestedBy,
+    bool attach = false,
+    bool fresh = false
+  );
 
   // the refund of a booking (cancel, mark duplicate): if it is refused for want
   // of KTMB's answer, starts the check that gets it. The refusal is returned, so
@@ -147,6 +160,10 @@ public interface IBookingKtmbCheckService
     string? requestedBy,
     Func<Task<Result<BookingPrincipal?>>> refund
   );
+
+  // asks KTMB again about refunds that may have left a paid ticket behind, until
+  // there is a clear answer (tin calls this regularly). Returns the bookings asked about
+  Task<Result<IEnumerable<Guid>>> RecheckRefunds(string? requestedBy);
 
   // refunded bookings, train not gone yet, that KTMB still holds a ticket for
   Task<Result<IEnumerable<BookingTicketAfterRefund>>> TicketsAfterRefund();
@@ -194,15 +211,42 @@ public class BookingKtmbCheckService(
     return result;
   }
 
+  private DateTime SingaporeNow =>
+    this.Clock.GetUtcNow().UtcDateTime + BookingPurchaseTiming.SingaporeUtcOffset;
+
   public Task<Result<IEnumerable<BookingTicketAfterRefund>>> TicketsAfterRefund() =>
-    checks.TicketsAfterRefund(
-      this.Clock.GetUtcNow().UtcDateTime + BookingPurchaseTiming.SingaporeUtcOffset
+    checks.TicketsAfterRefund(this.SingaporeNow);
+
+  public static readonly TimeSpan RecheckEvery = TimeSpan.FromHours(1);
+
+  // few at a time: each one is a scan of our KTMB account
+  public const int RecheckBatch = 10;
+
+  public async Task<Result<IEnumerable<Guid>>> RecheckRefunds(string? requestedBy)
+  {
+    var dueR = await checks.RefundsToRecheck(
+      this.SingaporeNow,
+      this.Clock.GetUtcNow().UtcDateTime - RecheckEvery,
+      BookingService.KtmbListLag,
+      RecheckBatch
     );
+    if (dueR.IsFailure())
+      return dueR;
+    var due = dueR.SuccessOrDefault().ToArray();
+    foreach (var id in due)
+    {
+      var r = await this.Request(id, requestedBy, fresh: true);
+      if (r.IsFailure())
+        return r.FailureOrDefault()!;
+    }
+    return due;
+  }
 
   public async Task<Result<BookingKtmbCheck?>> Request(
     Guid bookingId,
     string? requestedBy,
-    bool attach = false
+    bool attach = false,
+    bool fresh = false
   )
   {
     var bookingR = await bookings.Get(null, bookingId);
@@ -217,7 +261,8 @@ public class BookingKtmbCheckService(
       return latestR.FailureOrDefault();
     var latest = latestR.SuccessOrDefault();
     if (
-      latest is { Status: KtmbCheckStatus.Pending }
+      !fresh
+      && latest is { Status: KtmbCheckStatus.Pending }
       && now - DateTime.SpecifyKind(latest.RequestedAt, DateTimeKind.Utc) < InFlightReuse
     )
       return latest;
@@ -281,7 +326,7 @@ public class BookingKtmbCheckService(
       return await Store();
 
     logger.LogError(
-      "Booking {BookingId} was refunded ({Status}) but KTMB holds ticket {KtmbTicketNo} (booking {KtmbBookingNo}) for it: give it back at KTMB",
+      "Booking {BookingId} was refunded ({Status}) but KTMB holds ticket {KtmbTicketNo} (booking {KtmbBookingNo}) for it: give it back at KTMB unless the passenger booked again",
       existing.BookingId,
       booking.Principal.Status.Status,
       result.KtmbTicketNo,

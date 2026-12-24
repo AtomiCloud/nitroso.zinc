@@ -381,8 +381,9 @@ public class BookingController(
 
   // Admin "does OUR KTMB account hold a ticket for this booking?" — queues a
   // read-only scan for tin's recoverer (or returns the check already in
-  // flight). Never changes the booking: no status, money or ticket write.
-  [Authorize(Policy = AuthPolicies.OnlyAdmin)]
+  // flight). Never changes the booking: no status, money or ticket write. tin
+  // asks too, when it holds a paid ticket's numbers for a refunded booking
+  [Authorize(Policy = AuthPolicies.AdminOrTin)]
   [HttpPost("{id:guid}/ktmb-check")]
   public async Task<ActionResult<BookingKtmbCheckRes>> RequestKtmbCheck(Guid id)
   {
@@ -412,6 +413,16 @@ public class BookingController(
   public async Task<ActionResult<IEnumerable<BookingTicketAfterRefundRes>>> TicketsAfterRefund()
   {
     var x = await ktmbCheckService.TicketsAfterRefund().Then(x => x.Select(t => t.ToRes()), Errors.MapNone);
+    return this.ReturnResult(x);
+  }
+
+  // tin calls this regularly: asks KTMB again about refunds that may have left a
+  // paid ticket behind and have no clear answer yet. Answers the bookings asked about
+  [Authorize(Policy = AuthPolicies.AdminOrTin)]
+  [HttpPost("ktmb-check/recheck-refunds")]
+  public async Task<ActionResult<IEnumerable<Guid>>> RecheckRefunds()
+  {
+    var x = await ktmbCheckService.RecheckRefunds(this.Sub());
     return this.ReturnResult(x);
   }
 
@@ -864,7 +875,7 @@ public class BookingController(
     var p = await cancelOverrideReqValidator
       .ValidateAsyncResult(req, "Invalid CancelOverrideReq")
       .ThenAwait(r => service.CancelOverride(id, r.Reason.Trim()))
-      .DoAwait(DoType.Ignore, _ => ktmbCheckService.Request(id, this.Sub()))
+      .DoAwait(DoType.Ignore, _ => ktmbCheckService.Request(id, this.Sub(), fresh: true))
       .Then(b => b?.ToRes(), Errors.MapNone);
 
     return this.ReturnNullableResult(

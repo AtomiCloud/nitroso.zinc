@@ -138,6 +138,26 @@ public class BookingServiceRecoverRevertTests
   }
 
   [Fact]
+  public async Task RecoverRevert_right_after_a_payment_started_is_refused()
+  {
+    // KTMB may not list the ticket yet; an older tin would ask at once
+    var booking = BookingWith(BookStatus.Recovering, bookingNumber: null);
+    booking = booking with
+    {
+      Principal = booking.Principal with
+      {
+        Status = booking.Principal.Status with { PaymentStartedAt = Now.UtcDateTime.AddMinutes(-8) },
+      },
+    };
+    var repo = new FakeBookingRepository(booking);
+
+    var result = await MakeService(repo).RecoverRevert(booking.Principal.Id, Policy(10));
+
+    result.FailureOrDefault().Should().BeOfType<InvalidBookingOperationException>();
+    repo.UpdateCalls.Should().Be(0);
+  }
+
+  [Fact]
   public async Task RecoverRevert_from_recovering_increments_counter_and_reverts_to_pending()
   {
     var booking = BookingWith(BookStatus.Recovering, bookingNumber: null, retries: 0);

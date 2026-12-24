@@ -50,6 +50,7 @@ public partial class BookingAuditLiveTests
     await using (var db = pg.Context()) await Ok(Svc(db, null).PaymentStarted(p.Booking));
     await using (var db = pg.Context()) await Ok(Svc(db, null).ManualIntervention(p.Booking));
     await BoughtAgo(p.Booking, TimeSpan.FromMinutes(30));
+    await PaidAgo(p.Booking, TimeSpan.FromMinutes(28));
     return p;
   }
 
@@ -58,6 +59,13 @@ public partial class BookingAuditLiveTests
     await using var db = pg.Context();
     await db.Bookings.Where(b => b.Id == booking)
       .ExecuteUpdateAsync(s => s.SetProperty(b => b.LastBuyingAt, DateTime.UtcNow - ago));
+  }
+
+  private async Task PaidAgo(Guid booking, TimeSpan ago)
+  {
+    await using var db = pg.Context();
+    await db.Bookings.Where(b => b.Id == booking)
+      .ExecuteUpdateAsync(s => s.SetProperty(b => b.PaymentStartedAt, DateTime.UtcNow - ago));
   }
 
   private async Task Answer(Guid booking, KtmbCheckStatus status, TimeSpan ago, string? ticket = null)
@@ -91,6 +99,9 @@ public partial class BookingAuditLiveTests
 
     // the recoverer found no ticket: back on sale although the budget is spent, stamp gone
     await using (var db = pg.Context()) await Ok(Svc(db, null).Recovering(booking));
+    await using (var db = pg.Context())
+      (await Svc(db, null).RecoverRevert(booking, Budget)).FailureOrDefault().Should().BeOfType<InvalidBookingOperationException>("the payment just started");
+    await PaidAgo(booking, TimeSpan.FromMinutes(11));
     await using (var db = pg.Context()) await Ok(Svc(db, null).RecoverRevert(booking, Spent));
     await using (var db = pg.Context())
     {
@@ -125,8 +136,10 @@ public partial class BookingAuditLiveTests
         await Answer(booking, KtmbCheckStatus.Error, TimeSpan.FromMinutes(1));
         break;
       case "too-early":
-        // KTMB's list may not show a payment from 9 minutes ago yet
-        await BoughtAgo(booking, TimeSpan.FromMinutes(9));
+        // KTMB's list may not show a payment from 9 minutes ago yet, even if the
+        // attempt itself began earlier
+        await BoughtAgo(booking, TimeSpan.FromMinutes(11));
+        await PaidAgo(booking, TimeSpan.FromMinutes(9));
         await Answer(booking, KtmbCheckStatus.NotFound, TimeSpan.Zero);
         break;
       default: await Answer(booking, Enum.Parse<KtmbCheckStatus>(answer), TimeSpan.FromMinutes(1), "KT1"); break;
@@ -197,6 +210,93 @@ public partial class BookingAuditLiveTests
     (await Notice()).Should().NotBeNull();
     await Check(new BookingKtmbCheckResult { Status = KtmbCheckStatus.NotFound });
     (await Notice()).Should().BeNull();
+  }
+
+  // a second booking of the same passenger on the same train, by the same user
+  private async Task<Guid> BookedAgain(string user, Guid first)
+  {
+    await using var db = pg.Context();
+    var b = await db.Bookings.AsNoTracking().SingleAsync(x => x.Id == first);
+    var record = Record();
+    var made = await Svc(db, null).Create(user, Cost, record with
+    {
+      Passenger = record.Passenger with { PassportNumber = b.Passenger.PassportNumber.ToLowerInvariant() + " " },
+    });
+    made.IsSuccess().Should().BeTrue(made.FailureOrDefault()?.ToString());
+    return made.SuccessOrDefault().Id;
+  }
+
+  [LocalPostgresFact]
+  public async Task A_ticket_the_passenger_uses_again_is_never_listed_to_give_back()
+  {
+    var (_, user, refunded) = await UnderReview();
+    await using (var db = pg.Context()) await Ok(Svc(db, null).CancelOverride(refunded, Reason));
+    await Answer(refunded, KtmbCheckStatus.Found, TimeSpan.Zero, "K9");
+    async Task<bool> Listed()
+    {
+      await using var db = pg.Context();
+      return (await CheckSvc(db, new NoQueue()).TicketsAfterRefund()).SuccessOrDefault().Any(t => t.BookingId == refunded);
+    }
+    (await Listed()).Should().BeTrue();
+
+    // the new booking may be completed with that very ticket
+    var again = await BookedAgain(user, refunded);
+    (await Listed()).Should().BeFalse("a booking for the same passenger and train is in progress");
+    await using (var db = pg.Context()) await Ok(Svc(db, null).Complete(again, "K9", "K9", new MemoryStream([1])));
+    (await Listed()).Should().BeFalse("the ticket is in use");
+
+    // bought another ticket instead: the first one is still ours to give back
+    await using (var db = pg.Context())
+      await db.Bookings.Where(b => b.Id == again).ExecuteUpdateAsync(s => s.SetProperty(b => b.BookingNo, "K10"));
+    (await Listed()).Should().BeTrue();
+  }
+
+  [LocalPostgresFact]
+  public async Task A_refund_without_a_clear_answer_is_checked_again_every_hour_until_there_is_one()
+  {
+    // no payment stamp: known only through the override's audit row
+    var (_, _, booking) = await UnderReview();
+    await using (var db = pg.Context())
+      await db.Bookings.Where(b => b.Id == booking).ExecuteUpdateAsync(s => s.SetProperty(b => b.PaymentStartedAt, (DateTime?)null));
+    async Task<bool> Asked()
+    {
+      await using var db = pg.Context();
+      var queue = new NoQueue();
+      var asked = (await CheckSvc(db, queue).RecheckRefunds("tin-1")).SuccessOrDefault().Contains(booking);
+      queue.Sent.Any(s => s.BookingId == booking).Should().Be(asked);
+      return asked;
+    }
+    (await Asked()).Should().BeFalse("not refunded yet");
+    await using (var db = pg.Context()) await Ok(Svc(db, Log(db, Admin())).CancelOverride(booking, Reason));
+
+    (await Asked()).Should().BeTrue();
+    (await Asked()).Should().BeFalse("asked just now");
+    async Task Age()
+    {
+      await using var db = pg.Context();
+      await db.BookingKtmbChecks.Where(c => c.BookingId == booking)
+        .ExecuteUpdateAsync(s => s.SetProperty(c => c.RequestedAt, c => c.RequestedAt.AddMinutes(-61)));
+    }
+    await Age();
+    (await Asked()).Should().BeTrue("KTMB never answered");
+    await Answer(booking, KtmbCheckStatus.Error, TimeSpan.Zero);
+    await Age();
+    (await Asked()).Should().BeTrue("a failed check is no answer");
+    await Answer(booking, KtmbCheckStatus.NotFound, TimeSpan.Zero);
+    await Age();
+    (await Asked()).Should().BeFalse("KTMB clearly has no ticket");
+  }
+
+  [LocalPostgresFact]
+  public async Task A_no_from_before_KTMB_could_list_the_ticket_is_no_clear_answer()
+  {
+    var (_, _, booking) = await UnderReview();
+    await using (var db = pg.Context()) await Ok(Svc(db, null).CancelOverride(booking, Reason));
+    await PaidAgo(booking, TimeSpan.FromMinutes(70));
+    await Answer(booking, KtmbCheckStatus.NotFound, TimeSpan.FromMinutes(65));
+
+    await using var db1 = pg.Context();
+    (await CheckSvc(db1, new NoQueue()).RecheckRefunds(null)).SuccessOrDefault().Should().Contain(booking);
   }
 
   [LocalPostgresFact]

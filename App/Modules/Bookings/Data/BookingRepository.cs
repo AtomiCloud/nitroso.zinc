@@ -76,12 +76,30 @@ public class BookingRepository(
     return query;
   }
 
+  private static readonly TimeSpan UnsettledPaymentAlert = TimeSpan.FromMinutes(30);
+
   public async Task<Result<IEnumerable<BookingPrincipal>>> Search(BookingSearch search)
   {
     try
     {
       logger.LogInformation("Searching for Booking with '{@Search}'", search.ToJson());
       var query = ApplyFilters(db.Bookings.AsQueryable(), search);
+
+      // the reverter's own question leaves out started payments: those are the
+      // recoverer's. If it does not come for them (down, or rolled back to a
+      // version without this), nobody does, so say it here
+      if (search.BuyingBefore != null)
+      {
+        var late = DateTime.UtcNow - UnsettledPaymentAlert;
+        var unsettled = await db.Bookings.CountAsync(x =>
+          x.Status == (byte)BookStatus.Buying && x.PaymentStartedAt < late
+        );
+        if (unsettled > 0)
+          logger.LogError(
+            "{Count} bookings are still Buying over 30 minutes after their KTMB payment started: is tin's recoverer running?",
+            unsettled
+          );
+      }
 
       // Id tiebreaker everywhere: Skip/Take pagination needs a stable total
       // order, and none of the sort keys are unique

@@ -4,6 +4,7 @@ using App.StartUp.Database;
 using App.StartUp.Options;
 using App.StartUp.Registry;
 using CSharp_Result;
+using Domain.Audit;
 using Domain.Booking;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
@@ -129,11 +130,70 @@ public class BookingKtmbCheckRepository(
     }
   }
 
+  private static readonly byte[] Refunded =
+  [
+    (byte)BookStatus.Cancelled, (byte)BookStatus.Refunded, (byte)BookStatus.Duplicate,
+  ];
+
+  public async Task<Result<IEnumerable<Guid>>> RefundsToRecheck(
+    DateTime after,
+    DateTime askedSince,
+    TimeSpan lag,
+    int limit
+  )
+  {
+    try
+    {
+      var refunded = Refunded;
+      var date = DateOnly.FromDateTime(after);
+      var time = TimeOnly.FromDateTime(after);
+      return await db
+        .Bookings.AsNoTracking()
+        .Where(b =>
+          refunded.Contains(b.Status)
+          && (b.Date > date || (b.Date == date && b.Time > time))
+          && (
+            b.PaymentStartedAt != null
+            || db.AdminAuditEvents.Any(a =>
+              a.SubjectId == b.Id && a.Type == AdminAuditTypes.BookingCancelOverride
+            )
+          )
+          && !db.BookingKtmbChecks.Any(c =>
+            c.BookingId == b.Id
+            && (
+              c.RequestedAt > askedSince
+              || c.Status == (byte)KtmbCheckStatus.Found
+              || (
+                c.Status == (byte)KtmbCheckStatus.NotFound
+                && ((b.PaymentStartedAt ?? b.LastBuyingAt) == null || c.CheckedAt >= (b.PaymentStartedAt ?? b.LastBuyingAt) + lag)
+              )
+            )
+          )
+        )
+        .OrderBy(b => b.Date)
+        .ThenBy(b => b.Time)
+        .ThenBy(b => b.Id)
+        .Select(b => b.Id)
+        .Take(limit)
+        .ToArrayAsync();
+    }
+    catch (Exception e)
+    {
+      logger.LogError(e, "Failed to list refunds to check at KTMB again");
+      return e;
+    }
+  }
+
   public async Task<Result<IEnumerable<BookingTicketAfterRefund>>> TicketsAfterRefund(DateTime after)
   {
     try
     {
-      byte[] refunded = [(byte)BookStatus.Cancelled, (byte)BookStatus.Refunded, (byte)BookStatus.Duplicate];
+      byte[] inProgress =
+      [
+        (byte)BookStatus.Pending, (byte)BookStatus.Buying, (byte)BookStatus.Recovering,
+        (byte)BookStatus.RequireManualIntervention,
+      ];
+      var refunded = Refunded;
       var date = DateOnly.FromDateTime(after);
       var time = TimeOnly.FromDateTime(after);
       var rows = await db
@@ -143,6 +203,18 @@ public class BookingKtmbCheckRepository(
           && c.ClaimedByBookingId == null
           && refunded.Contains(c.Booking.Status)
           && (c.Booking.Date > date || (c.Booking.Date == date && c.Booking.Time > time))
+          // the passenger booked again: the ticket is in use now, or about to be
+          && !db.Bookings.Any(b =>
+            b.Status == (byte)BookStatus.Completed && b.BookingNo == c.KtmbBookingNo
+          )
+          && !db.Bookings.Any(b =>
+            b.Id != c.BookingId
+            && inProgress.Contains(b.Status)
+            && b.Date == c.Booking.Date
+            && b.Time == c.Booking.Time
+            && b.Direction == c.Booking.Direction
+            && b.Passenger.PassportNumber.Trim().ToUpper() == c.Booking.Passenger.PassportNumber.Trim().ToUpper()
+          )
           // a later failed or unanswered check does not take the notice away
           && !db.BookingKtmbChecks.Any(n =>
             n.BookingId == c.BookingId

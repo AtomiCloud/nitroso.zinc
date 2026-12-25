@@ -119,6 +119,7 @@ public static class DomainServices
       .AutoTrace<INotRunningEmailRepository>();
 
     s.AddScoped<NotRunningEmailSender>();
+    s.AddScoped<NotRunningReportSender>();
     s.AddHostedService<NotRunningRefundWorker>();
 
     // Sales/revenue analysis (admin Analysis page)

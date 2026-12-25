@@ -34,6 +34,10 @@ public enum NotRunningState
   // KTMB does not list the train, but our own schedule still has it
   ScheduleDisagrees,
 
+  // KTMB does not list this departure on enough other days either: perhaps
+  // our timetable is wrong, so it must not be called cancelled
+  NotRegular,
+
   // no reading, or none lately
   NoRecentReading,
 
@@ -57,9 +61,66 @@ public record NotRunningBooking
 
   public required MissingTrain? Evidence { get; init; }
 
+  // KTMB does not list it on another such weekday either. For staff only: the
+  // customer is refunded and told the same either way
+  public required bool Weekly { get; init; }
+
   // the earliest time it can be refunded; only while Counting or Due
   public DateTime? RefundFrom =>
     this.State is NotRunningState.Counting or NotRunningState.Due ? this.Evidence?.Since + MissingTrains.MinAge : null;
+}
+
+// How a departure that is missing on one date looks on KTMB's other lists
+public enum TrainPattern
+{
+  // KTMB lists it on too few other days; perhaps our own timetable is wrong
+  Unknown,
+
+  // KTMB runs it, but not on another such weekday either
+  Weekly,
+
+  OneOff,
+}
+
+public static class TrainPatterns
+{
+  public const int MinDates = 3;
+  public const int Days = 8 * 7;
+  public static readonly TimeSpan MaxAge = TimeSpan.FromHours(24);
+
+  // Only what KTMB itself listed for other days to come counts, never our own
+  // schedule: a time that is wrong there is on none of KTMB's lists.
+  public static TrainPattern Of(
+    DateOnly date,
+    TimeOnly time,
+    TrainDirection direction,
+    TimingRecord? timing,
+    IEnumerable<TrainList> lists,
+    DateTimeOffset now
+  )
+  {
+    var today = DateOnly.FromDateTime(now.UtcDateTime.AddHours(8)); // Singapore
+    var others = lists
+      .Where(l =>
+        l.Direction == direction
+        && l.Date != date
+        && l.Date > today
+        && Math.Abs(l.Date.DayNumber - date.DayNumber) <= Days
+        && now.UtcDateTime - l.ReadAt <= MaxAge
+      )
+      .ToArray();
+    if (others.Count(l => l.Times.Contains(time)) < MinDates)
+      return TrainPattern.Unknown;
+    // one is enough: around holidays such a train does run on that weekday. A bad
+    // list (above it can only hold a refund back) must not say so.
+    return others.Any(l =>
+      l.Date.DayOfWeek == date.DayOfWeek
+      && !l.Times.Contains(time)
+      && MissingTrains.Believable(timing, l.Times)
+    )
+      ? TrainPattern.Weekly
+      : TrainPattern.OneOff;
+  }
 }
 
 public static class NotRunningRule
@@ -73,6 +134,7 @@ public static class NotRunningRule
     TimingRecord? timing,
     ScheduleRecord? schedule,
     MissingTrain? evidence,
+    TrainPattern pattern,
     DateTimeOffset now
   )
   {
@@ -86,6 +148,8 @@ public static class NotRunningRule
       return NotRunningState.Departed;
     if (runs)
       return NotRunningState.ScheduleDisagrees;
+    if (pattern == TrainPattern.Unknown)
+      return NotRunningState.NotRegular;
     if (evidence == null || !evidence.Fresh(now.UtcDateTime))
       return NotRunningState.NoRecentReading;
     if (evidence.Suspicious)
@@ -119,6 +183,14 @@ public interface INotRunningBookingService
   Task<Result<NotRunningRefund>> Refund(Guid id);
 }
 
+public record ProvenMissing
+{
+  public required MissingTrain Train { get; init; }
+
+  // one of BookingEndReasons
+  public required string EndReason { get; init; }
+}
+
 public record NotRunningRefund
 {
   public required BookingPrincipal Booking { get; init; }
@@ -143,6 +215,35 @@ public record NotRunningEmail
   public required int Attempts { get; init; }
 }
 
+// One train bookings were cancelled for, as staff are told: sums, no people
+public record CancelledTrain
+{
+  public required DateOnly Date { get; init; }
+
+  public required TimeOnly Time { get; init; }
+
+  public required TrainDirection Direction { get; init; }
+
+  public required int Bookings { get; init; }
+
+  public required decimal Refunded { get; init; }
+
+  // bookings whose customer certainly got the mail
+  public required int Told { get; init; }
+
+  // KTMB does not run it on another such weekday either
+  public required bool Weekly { get; init; }
+}
+
+public record NotRunningReport
+{
+  // the refunds it covers; each is reported once
+  public required Guid[] Bookings { get; init; }
+
+  // soonest departure first
+  public required CancelledTrain[] Trains { get; init; }
+}
+
 public interface INotRunningEmailRepository
 {
   Task<Result<Unit>> Add(Guid bookingId, decimal refunded, decimal? boostFee, DateTime now);
@@ -160,6 +261,14 @@ public interface INotRunningEmailRepository
 
   // closes the mails that will never be sent any more; gives back each booking once
   Task<Result<Guid[]>> GiveUp(DateTime now);
+
+  // the refunds admins and owners have not been told about
+  Task<Result<NotRunningReport>> Unreported();
+
+  // all of them or none; false = somebody else has some
+  Task<Result<bool>> ClaimReport(Guid[] bookings, DateTime now);
+
+  Task<Result<Unit>> ReleaseReport(Guid[] bookings);
 }
 
 // Waiting bookings whose train does not run, by the same rule a new purchase
@@ -207,7 +316,7 @@ public class NotRunningBookingService(
       )
       .DoAwait(DoType.Ignore, _ => cdc.Add("refund"));
 
-  private Task<Result<MissingTrain>> StillDue(BookingPrincipal b)
+  private Task<Result<ProvenMissing>> StillDue(BookingPrincipal b)
   {
     var r = b.Record;
     return timingRepo
@@ -219,28 +328,48 @@ public class NotRunningBookingService(
             missingRepo
               .Of(r.Date, r.Direction)
               .ThenAwait(known =>
-              {
-                var evidence = known.SingleOrDefault(k => k.Time == r.Time);
-                var state = NotRunningRule.Of(
-                  b.Status.Status,
-                  r.Date,
-                  r.Time,
-                  r.Direction,
-                  timing?.Principal.Record,
-                  schedule?.Principal.Record,
-                  evidence,
-                  this.clock.GetUtcNow()
-                );
-                return Task.FromResult<Result<MissingTrain>>(
-                  state == NotRunningState.Due
-                    ? evidence!
-                    : new InvalidBookingOperationException(
-                      $"The train is not proven missing any more ({state?.ToString() ?? "it runs"})",
+                missingRepo
+                  .Lists()
+                  .ThenAwait(lists =>
+                  {
+                    var now = this.clock.GetUtcNow();
+                    var evidence = known.SingleOrDefault(k => k.Time == r.Time);
+                    var pattern = TrainPatterns.Of(
+                      r.Date,
+                      r.Time,
+                      r.Direction,
+                      timing?.Principal.Record,
+                      lists,
+                      now
+                    );
+                    var state = NotRunningRule.Of(
                       b.Status.Status,
-                      BookingOperations.Refund
-                    )
-                );
-              })
+                      r.Date,
+                      r.Time,
+                      r.Direction,
+                      timing?.Principal.Record,
+                      schedule?.Principal.Record,
+                      evidence,
+                      pattern,
+                      now
+                    );
+                    return Task.FromResult<Result<ProvenMissing>>(
+                      state == NotRunningState.Due
+                        ? new ProvenMissing
+                        {
+                          Train = evidence!,
+                          EndReason = pattern == TrainPattern.Weekly
+                            ? BookingEndReasons.NotRunningWeekly
+                            : BookingEndReasons.NotRunning,
+                        }
+                        : new InvalidBookingOperationException(
+                          $"The train is not proven missing any more ({state?.ToString() ?? "it runs"})",
+                          b.Status.Status,
+                          BookingOperations.Refund
+                        )
+                    );
+                  })
+              )
           )
       );
   }
@@ -262,17 +391,22 @@ public class NotRunningBookingService(
                     .ThenAwait(schedules =>
                       missingRepo
                         .List()
-                        .Then(
-                          missing =>
-                            Judge(
-                              waiting,
-                              jToW?.Principal.Record,
-                              wToJ?.Principal.Record,
-                              schedules,
-                              missing,
-                              this.clock.GetUtcNow()
-                            ),
-                          Errors.MapNone
+                        .ThenAwait(missing =>
+                          missingRepo
+                            .Lists()
+                            .Then(
+                              lists =>
+                                Judge(
+                                  waiting,
+                                  jToW?.Principal.Record,
+                                  wToJ?.Principal.Record,
+                                  schedules,
+                                  missing,
+                                  lists,
+                                  this.clock.GetUtcNow()
+                                ),
+                              Errors.MapNone
+                            )
                         )
                     )
                 )
@@ -284,30 +418,43 @@ public class NotRunningBookingService(
     TimingRecord? jToW,
     TimingRecord? wToJ,
     IEnumerable<SchedulePrincipal> schedules,
-    IEnumerable<MissingTrain> missing,
+    MissingTrain[] missing,
+    TrainList[] lists,
     DateTimeOffset now
   )
   {
+    var patterns = new Dictionary<(DateOnly, TrainDirection, TimeOnly), TrainPattern>();
     var byDate = schedules.ToDictionary(s => s.Date, s => s.Record);
     var evidence = missing.ToDictionary(m => (m.Date, m.Direction, m.Time));
     return waiting
       .Select(b =>
       {
-        var e = evidence.GetValueOrDefault((b.Date, b.Direction, b.Time));
+        var train = (b.Date, b.Direction, b.Time);
+        var timing = b.Direction == TrainDirection.JToW ? jToW : wToJ;
+        var e = evidence.GetValueOrDefault(train);
+        if (!patterns.TryGetValue(train, out var pattern))
+          patterns[train] = pattern = TrainPatterns.Of(b.Date, b.Time, b.Direction, timing, lists, now);
         var state = NotRunningRule.Of(
           b.Status,
           b.Date,
           b.Time,
           b.Direction,
-          b.Direction == TrainDirection.JToW ? jToW : wToJ,
+          timing,
           byDate.GetValueOrDefault(b.Date),
           e,
+          pattern,
           now
         );
-        return (Booking: b, Evidence: e, State: state);
+        return (Booking: b, Evidence: e, State: state, Weekly: pattern == TrainPattern.Weekly);
       })
       .Where(x => x.State != null)
-      .Select(x => new NotRunningBooking { Booking = x.Booking, Evidence = x.Evidence, State = x.State!.Value })
+      .Select(x => new NotRunningBooking
+      {
+        Booking = x.Booking,
+        Evidence = x.Evidence,
+        State = x.State!.Value,
+        Weekly = x.Weekly,
+      })
       // soonest departure first; Id makes the paging order total
       .OrderBy(b => b.Booking.Date)
       .ThenBy(b => b.Booking.Time)

@@ -219,6 +219,10 @@ public static class BookingEndReasons
 {
   // KTMB's timetable does not list the train
   public const string NotRunning = "not_running";
+
+  // the same for the customer; staff see that KTMB does not run it on another
+  // such weekday either
+  public const string NotRunningWeekly = "not_running_weekly";
 }
 
 public record BookingRecord

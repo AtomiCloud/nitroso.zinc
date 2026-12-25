@@ -50,30 +50,35 @@ public class NotRunningRefundWorker(
   public async Task<int> RunOnce(CancellationToken ct)
   {
     var o = Settings(app.CurrentValue.NotRunning);
-    var refunded = 0;
+    var (refunded, more) = (0, false);
     if (On(o))
-      refunded = await this.RefundDue(o, ct);
+      (refunded, more) = await this.RefundDue(o, ct);
     else
       logger.LogDebug("Train-not-running refund skipped: App:NotRunning is off");
     // also with refunds switched off: whoever was refunded before is still told
     await this.SendOwed(o.MaxPerRun, ct);
+    // the rest of a big cancellation follows in the next run: tell staff once, about all of it
+    if (!more)
+      await this.Report();
     return refunded;
   }
 
-  private async Task<int> RefundDue(NotRunningOption o, CancellationToken ct)
+  // more = the limit of one run left some for the next, and refunds are getting through: a run in which every one
+  // failed must not hold back the mail to staff about those made before
+  private async Task<(int Refunded, bool More)> RefundDue(NotRunningOption o, CancellationToken ct)
   {
     var due = await this.InScope(s => s.GetRequiredService<INotRunningBookingService>().Due());
     if (due.IsFailure())
     {
       logger.LogError(due.FailureOrDefault(), "Train-not-running refund: could not list the bookings that are due");
-      return 0;
+      return (0, false);
     }
     var ids = due.Get();
     if (ids.Length > o.MaxDue)
     {
       logger.LogError("Train-not-running refund: {Due} bookings are due at once, more than {Max}; nobody was refunded, please check by hand",
         ids.Length, o.MaxDue);
-      return 0;
+      return (0, false);
     }
 
     var refunded = 0;
@@ -93,13 +98,19 @@ public class NotRunningRefundWorker(
     }
     if (ids.Length > 0)
       logger.LogInformation("Train-not-running refund: {Due} due, {Done} refunded", ids.Length, refunded);
-    return refunded;
+    return (refunded, refunded > 0 && ids.Length > o.MaxPerRun);
   }
 
   private async Task SendOwed(int limit, CancellationToken ct)
   {
     await using var scope = this.scopes.CreateAsyncScope();
     await scope.ServiceProvider.GetRequiredService<NotRunningEmailSender>().SendOwed(limit, ct);
+  }
+
+  private async Task Report()
+  {
+    await using var scope = this.scopes.CreateAsyncScope();
+    await scope.ServiceProvider.GetRequiredService<NotRunningReportSender>().Send();
   }
 
   private async Task<Result<T>> InScope<T>(Func<IServiceProvider, Task<Result<T>>> f)

@@ -427,6 +427,9 @@ namespace App.Migrations
                     b.Property<DateTime>("RefundedAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<DateTime?>("ReportedAt")
+                        .HasColumnType("timestamp with time zone");
+
                     b.HasKey("BookingId");
 
                     b.ToTable("NotRunningEmails");
@@ -1289,6 +1292,26 @@ namespace App.Migrations
                     b.HasKey("Date");
 
                     b.ToTable("Schedules");
+                });
+
+            modelBuilder.Entity("App.Modules.Schedules.Data.TrainListData", b =>
+                {
+                    b.Property<DateOnly>("Date")
+                        .HasColumnType("date");
+
+                    b.Property<int>("Direction")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTime>("ReadAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<TimeOnly[]>("Times")
+                        .IsRequired()
+                        .HasColumnType("time without time zone[]");
+
+                    b.HasKey("Date", "Direction");
+
+                    b.ToTable("TrainLists");
                 });
 
             modelBuilder.Entity("App.Modules.Timings.Data.TimingData", b =>

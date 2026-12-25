@@ -111,6 +111,12 @@ public static class AdminAuditTypes
   // (7) the owner choosing which wallets the cash float leaves out
   public const string CashFloatExclude = "cash_float.exclude";
   public const string CashFloatInclude = "cash_float.include";
+
+  // (8) the pause buttons: an admin or owner pausing / resuming new top-ups or new customer bookings
+  public const string ServiceDepositsPaused = "service.deposits_paused";
+  public const string ServiceDepositsResumed = "service.deposits_resumed";
+  public const string ServiceBookingsPaused = "service.bookings_paused";
+  public const string ServiceBookingsResumed = "service.bookings_resumed";
 }
 
 public static class AdminAuditDirections

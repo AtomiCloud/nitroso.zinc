@@ -78,6 +78,9 @@ public class RolePolicyMatrixTests
     "POST api/v1/Booking/ktmb-cost",
     "POST api/v1/Withdrawal/{id:guid}/reject",
     "GET api/v1/admin/withdrawals/{id:guid}/card-refund-preview",
+    // the pause buttons (the status read, GET api/v1/Service/switches, is anonymous)
+    "GET api/v1/Service/switches/history",
+    "PUT api/v1/Service/switches/{key}",
   ];
 
   private static IEnumerable<(string Route, string? Policy)> Routes()
@@ -126,12 +129,13 @@ public class RolePolicyMatrixTests
 
   public static readonly TheoryData<string> Personas = new()
   {
-    "customer", "tin", "admin-jwt", "owner-jwt", "owner-jwt-casing", "zinc-admin", "zinc-owner",
+    "anonymous", "customer", "tin", "admin-jwt", "owner-jwt", "owner-jwt-casing", "zinc-admin", "zinc-owner",
     "zinc-owner-revoked", "zinc-owner-db-down", "forged-issuer-owner",
   };
 
   private static (ClaimsPrincipal Principal, FakeRoleGrantCache Cache) Persona(string name) => name switch
   {
+    "anonymous" => (new ClaimsPrincipal(new ClaimsIdentity()), new()),
     "customer" => (RoleTestKit.Jwt("c1"), new()),
     "tin" => (RoleTestKit.Jwt("tin-client", "tin"), new()),
     "admin-jwt" => (RoleTestKit.Jwt("a1", "admin"), new()),

@@ -162,6 +162,11 @@ public static class DomainServices
     s.AddScoped<App.Modules.Admin.Data.IAdminAuditActor, App.Modules.Admin.Data.HttpAdminAuditActor>();
     s.AddScoped<Domain.Audit.IAdminAuditLog, App.Modules.Admin.Data.AdminAuditLog>();
 
+    // the pause buttons: guards read the store fresh; only the public status GET uses the 5 s cache
+    s.AddScoped<Domain.ServiceSwitch.IServiceSwitchStore, App.Modules.ServiceSwitches.Data.ServiceSwitchStore>();
+    s.AddSingleton<App.Modules.ServiceSwitches.Data.IServiceStatusSource, App.Modules.ServiceSwitches.Data.ScopedServiceStatusSource>();
+    s.AddSingleton<Domain.ServiceSwitch.IServiceStatusReader, App.Modules.ServiceSwitches.Data.ServiceStatusCache>();
+
     // Withdrawal
     s.AddScoped<WithdrawalPayoutDeliveryRepository>();
     s.AddScoped<IWithdrawalPayoutDeliveryRepository>(sp => sp.GetRequiredService<WithdrawalPayoutDeliveryRepository>());

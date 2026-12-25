@@ -1221,6 +1221,33 @@ namespace App.Migrations
                     b.ToTable("Schedules");
                 });
 
+            modelBuilder.Entity("App.Modules.ServiceSwitches.Data.ServiceSwitchData", b =>
+                {
+                    b.Property<string>("Key")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<DateTime>("ChangedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("ChangedBy")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<bool>("Enabled")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("Reason")
+                        .IsRequired()
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
+
+                    b.HasKey("Key");
+
+                    b.ToTable("ServiceSwitches");
+                });
+
             modelBuilder.Entity("App.Modules.Timings.Data.TimingData", b =>
                 {
                     b.Property<int>("Direction")

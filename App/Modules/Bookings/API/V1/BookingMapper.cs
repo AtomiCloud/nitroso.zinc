@@ -281,12 +281,13 @@ public static class BookingMapper
       n.Evidence?.Since,
       n.Evidence?.Reads ?? 0,
       n.Evidence?.LastReadAt,
-      n.RefundFrom
+      n.RefundFrom,
+      n.Weekly
     );
   }
 
-  public static NotRunningBookingPageRes ToRes(this NotRunningPage p, bool autoRefund) =>
-    new(p.Total, p.Items.Select(b => b.ToRes()), autoRefund);
+  public static NotRunningBookingPageRes ToRes(this NotRunningPage p, bool autoRefund, bool adminMailNobody = false) =>
+    new(p.Total, p.Items.Select(b => b.ToRes()), autoRefund, adminMailNobody);
 
   // KTMB ticket cost
   public static KtmbCostChangeRes ToRes(this KtmbCostChange c) =>

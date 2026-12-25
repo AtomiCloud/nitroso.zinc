@@ -125,6 +125,8 @@ public class MainDbContext(
   // timetable trains KTMB's list does not show, with since when and how often read
   public DbSet<MissingTrainData> MissingTrains { get; set; }
 
+  public DbSet<TrainListData> TrainLists { get; set; }
+
   // the one mail each automatic refund of a train that does not run owes
   public DbSet<NotRunningEmailData> NotRunningEmails { get; set; }
 

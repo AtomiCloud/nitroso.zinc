@@ -100,6 +100,23 @@ public class RoleGrantRepository(MainDbContext db, IAdminAuditLog audit, ILogger
     }
   }
 
+  public async Task<Result<string[]>> StaffEmails(CancellationToken ct = default)
+  {
+    try
+    {
+      return await db.Users.AsNoTracking()
+        .Where(u => u.WipedAt == null && u.Email != null
+          && db.Set<UserRoleGrantData>().Any(g => g.UserId == u.Id && g.RevokedAt == null))
+        .Select(u => u.Email!)
+        .ToArrayAsync(ct);
+    }
+    catch (Exception e)
+    {
+      logger.LogError(e, "Failed to list staff email addresses");
+      return e;
+    }
+  }
+
   public Task<Result<RoleGrant>> Grant(string userId, string role, string actorId, bool actorIsJwtOwner,
     string? reason) =>
     this.Locked(actorId, actorIsJwtOwner, async () =>

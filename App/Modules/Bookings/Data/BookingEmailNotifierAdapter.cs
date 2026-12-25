@@ -145,7 +145,7 @@ public class BookingEmailNotifierAdapter(
         BookingEmailNotificationType.Terminated => "BunnyBooker - Terminated",
         BookingEmailNotificationType.Duplicate => "BunnyBooker - Duplicate Booking Refunded",
         BookingEmailNotificationType.RequireManualIntervention => "BunnyBooker - Booking Under Review",
-        BookingEmailNotificationType.NotRunning => "BunnyBooker - Train not running, booking refunded",
+        BookingEmailNotificationType.NotRunning => "BunnyBooker - KTMB cancelled your train, booking refunded",
         _ => throw new ArgumentOutOfRangeException(nameof(request.Type), request.Type, null)
       };
       return (subject, x);

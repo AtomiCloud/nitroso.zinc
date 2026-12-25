@@ -14,6 +14,18 @@ public record TrainReading
   public required IEnumerable<TimeOnly> Times { get; init; }
 }
 
+// KTMB's newest list for a date and direction, exactly as it was read
+public record TrainList
+{
+  public required DateOnly Date { get; init; }
+
+  public required TrainDirection Direction { get; init; }
+
+  public required TimeOnly[] Times { get; init; }
+
+  public required DateTime ReadAt { get; init; }
+}
+
 // A timetable train KTMB does not list, and how well that is established
 public record MissingTrain
 {
@@ -59,6 +71,14 @@ public static class MissingTrains
 
   // evidence older than this proves nothing about today
   public static readonly TimeSpan MaxAge = TimeSpan.FromHours(12);
+
+  // Whether a list can say that a train does not run: not when it is empty, not
+  // our timetable at all, or misses too many trains.
+  public static bool Believable(TimingRecord? timetable, IReadOnlyCollection<TimeOnly> listed)
+  {
+    var trains = timetable?.Timings.ToArray() ?? [];
+    return trains.Any(listed.Contains) && trains.Count(t => !listed.Contains(t)) <= MaxMissing;
+  }
 
   // What is known about one date and direction after a reading. A train the
   // reading shows is never missing any more, however bad the rest of it is.
@@ -124,6 +144,12 @@ public interface IMissingTrainRepository
   // everything known about one date and direction, replaced
   Task<Result<Unit>> Replace(DateOnly date, TrainDirection direction, MissingTrain[] trains);
 
+  // the newest list read for each date and direction
+  Task<Result<TrainList[]>> Lists();
+
+  Task<Result<Unit>> StoreList(TrainList list);
+
+  // missing trains and lists
   Task<Result<Unit>> DeleteBefore(DateOnly date);
 }
 
@@ -166,6 +192,17 @@ public class TrainReadingService(
                   MissingTrains.After(known, reading, t?.Principal.Record, now)
                 )
               )
+          )
+          .ThenAwait(_ =>
+            repo.StoreList(
+              new TrainList
+              {
+                Date = reading.Date,
+                Direction = reading.Direction,
+                Times = reading.Times.Distinct().Order().ToArray(),
+                ReadAt = now,
+              }
+            )
           );
         if (r.IsFailure())
           return r;

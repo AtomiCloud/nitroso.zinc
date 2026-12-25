@@ -50,10 +50,18 @@ public class NotRunningBookingTests
   // the list never refunds or mails, so those parts are left out
   private static NotRunningBookingService Service(
     IWaitingBookingRepository waiting, ITimingRepository timings, IScheduleRepository schedules, params MissingTrain[] missing
+  ) => Service(waiting, timings, schedules, 3, missing);
+
+  // KTMB lists every train on so many other days
+  private static NotRunningBookingService Service(
+    IWaitingBookingRepository waiting, ITimingRepository timings, IScheduleRepository schedules, int others, params MissingTrain[] missing
   )
   {
     var evidence = new MemoryMissingTrains();
     evidence.Rows.AddRange(missing);
+    foreach (var direction in Enum.GetValues<TrainDirection>())
+      foreach (var i in new[] { 1, 2, 7 }.Take(others))
+        evidence.Kept.Add(new TrainList { Date = Released.AddDays(i), Direction = direction, Times = [T1900, T2015, T2130], ReadAt = Now.UtcDateTime });
     return new NotRunningBookingService(waiting, timings, schedules, evidence, null!, null!, null!, null!, new FixedClock(Now));
   }
 
@@ -151,7 +159,8 @@ public class NotRunningBookingTests
     var service = Service(new Waiting([due, disagrees]), new Timings(true), new ScheduleRows(Schedules), Missing(T2015, 5), Missing(T1900, 5));
 
     var page = (await service.List(50, 0)).SuccessOrDefault()!.ToRes(autoRefund: true);
-    page.AutoRefund.Should().BeTrue();
+    (page.AutoRefund, page.AdminMailNobody).Should().Be((true, false));
+    new NotRunningPage { Total = 0, Items = [] }.ToRes(false, adminMailNobody: true).AdminMailNobody.Should().BeTrue();
     page.Items.Select(i => (i.Id, i.State, i.MissingSince, i.Reads, i.RefundFrom)).Should().Equal(
       (disagrees.Id, "ScheduleDisagrees", since, 5, null),
       (due.Id, "Due", since, 5, since.AddHours(24)));
@@ -159,6 +168,11 @@ public class NotRunningBookingTests
 
     var none = (await List([due])).ToRes(autoRefund: false).Items.Single();
     (none.State, none.MissingSince, none.Reads, none.RefundFrom).Should().Be(("NoRecentReading", null, 0, null));
+
+    // the same proof, but KTMB lists the time on too few other days, whatever our own schedule says
+    var alone = Service(new Waiting([due]), new Timings(true), new ScheduleRows(Schedules), 2, Missing(T2015, 5));
+    (await alone.List(50, 0)).SuccessOrDefault()!.ToRes(autoRefund: true).Items.Single().State.Should().Be("NotRegular");
+    (await alone.Due()).SuccessOrDefault().Should().BeEmpty();
   }
 
   [Fact]
@@ -180,11 +194,11 @@ public class NotRunningBookingTests
   {
     typeof(NotRunningBookingRes).GetProperties().Select(p => p.Name).Should()
       .BeEquivalentTo("Id", "UserId", "Date", "Time", "Direction", "Status", "CreatedAt",
-        "State", "MissingSince", "Reads", "LastReadAt", "RefundFrom");
+        "State", "MissingSince", "Reads", "LastReadAt", "RefundFrom", "Weekly");
 
     var res = new NotRunningBooking
     {
-      Booking = At(Released, T2015) with { Status = BookStatus.Recovering }, State = NotRunningState.BeingBought, Evidence = null,
+      Booking = At(Released, T2015) with { Status = BookStatus.Recovering }, State = NotRunningState.BeingBought, Weekly = false, Evidence = null,
     }.ToRes();
     (res.Date, res.Time, res.Direction, res.Status).Should().Be(("13-12-2026", "20:15:00", "JToW", "Recovering"));
   }

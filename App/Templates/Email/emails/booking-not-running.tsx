@@ -33,8 +33,8 @@ export const BookingNotRunningEmail = ({
   refunded = '{{ refunded }}',
   boostNote = '{{ boostNote }}',
 }: BookingNotRunningEmailProps) => {
-  const subject = 'Train not running, booking refunded';
-  const previewText = `Hi ${userName}, KTMB does not list your train. Your money is back in your wallet.`;
+  const subject = 'KTMB cancelled your train, booking refunded';
+  const previewText = `KTMB has cancelled your train. Your money is back in your BunnyBooker wallet.`;
 
   return (
     <EmailLayout
@@ -57,12 +57,12 @@ export const BookingNotRunningEmail = ({
           lineHeight: '1.2',
         }}
       >
-        Your booking was cancelled, {userName}
+        KTMB cancelled your train, {userName}.
       </Heading>
 
       <Text style={emailStyles.message}>
-        KTMB&apos;s timetable does not list this train for your date, so we cannot buy this ticket. We have cancelled
-        your booking.
+        KTMB has cancelled this train on your date, so nobody can buy a ticket for it. This was KTMB&apos;s decision, not
+        ours.
       </Text>
 
       <BookingDetails
@@ -75,17 +75,15 @@ export const BookingNotRunningEmail = ({
       />
 
       <Text style={emailStyles.message}>
-        <strong>Your money is back</strong>
+        <strong>Your money is back.</strong>
         <br />
         {refunded} is back in your BunnyBooker wallet. You do not need to do anything. {boostNote}
-        <br />
-        You can use it for another booking or withdraw it.
       </Text>
 
       <Text style={emailStyles.message}>
         <strong>Need another time?</strong>
         <br />
-        <a href={`${baseUrl}/schedules`}>See the trains that run</a>
+        See the trains that run: <a href={`${baseUrl}/schedules`}>bunnybooker.com/schedules</a>
       </Text>
     </EmailLayout>
   );

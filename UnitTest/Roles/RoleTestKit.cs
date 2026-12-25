@@ -76,6 +76,8 @@ public sealed class FakeRoleGrantRepository : IRoleGrantRepository
   }
 
   public Task<Result<RoleGrant[]>> List(bool includeRevoked, CancellationToken ct = default) => throw new NotSupportedException();
+  public Task<Result<string[]>> StaffEmails(CancellationToken ct = default) => throw new NotSupportedException();
+
   public Task<Result<RoleMember[]>> Members(CancellationToken ct = default) => throw new NotSupportedException();
   public Task<Result<RoleGrant>> Grant(string userId, string role, string actorId, bool actorIsJwtOwner, string? reason) =>
     throw new NotSupportedException();

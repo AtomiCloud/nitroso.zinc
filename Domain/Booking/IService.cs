@@ -108,7 +108,7 @@ public interface IBookingService
   Task<Result<BookingPrincipal>> Refund(Guid id);
 
   // the same money back for a train KTMB does not run; the caller tells the queue and the customer
-  Task<Result<NotRunningRefund>> RefundNotRunning(Guid id, Func<BookingPrincipal, Task<Result<MissingTrain>>> stillDue);
+  Task<Result<NotRunningRefund>> RefundNotRunning(Guid id, Func<BookingPrincipal, Task<Result<ProvenMissing>>> stillDue);
 
   Task<Result<Unit?>> Delete(string? userId, Guid id);
 

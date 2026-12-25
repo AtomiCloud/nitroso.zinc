@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using App.Modules.Bookings;
 using App.Modules.Withdrawals.Data;
 using App.StartUp.Options;
 using App.StartUp.Smtp;
@@ -25,6 +26,9 @@ public class NativeSmtpClientTests
     private readonly TcpListener listener = new(IPAddress.Loopback, 0);
     private readonly CancellationTokenSource stop = new();
     public int Port => ((IPEndPoint)this.listener.LocalEndpoint).Port;
+
+    // messages taken; addresses with "gone" in them are refused
+    public int Queued { get; private set; }
 
     public FakeSmtp(AfterData after)
     {
@@ -65,13 +69,14 @@ public class NativeSmtpClientTests
               case AfterData.Close: return;
               case AfterData.Reset: c.Client.LingerState = new LingerOption(true, 0); return;
               case AfterData.Refuse451: await Say("451 4.3.0 try again later"); return;
-              default: await Say("250 queued"); inData = false; acc.Clear(); continue;
+              default: this.Queued++; await Say("250 queued"); inData = false; acc.Clear(); continue;
             }
           }
           foreach (var line in acc.ToString().Split("\r\n", StringSplitOptions.RemoveEmptyEntries))
           {
             var u = line.ToUpperInvariant();
             if (u.StartsWith("EHLO") || u.StartsWith("HELO")) await Say("250 fake");
+            else if (u.StartsWith("RCPT") && u.Contains("GONE")) await Say("550 5.1.1 no such mailbox");
             else if (u.StartsWith("MAIL") || u.StartsWith("RCPT")) await Say("250 ok");
             else if (u.StartsWith("DATA")) { await Say("354 go"); inData = true; }
             else if (u.StartsWith("QUIT")) { await Say("221 bye"); return; }
@@ -132,6 +137,21 @@ public class NativeSmtpClientTests
     var (failure, _) = await Send(AfterData.Reset, 5000);
     failure.Should().NotBeNull();
     SmtpSendFailure.Classify(failure!).Should().Be(EmailAttemptResult.Uncertain);
+  }
+
+  // the report to several people is tried again only when the server took nothing for anybody
+  [Theory]
+  [InlineData("gone@example.test", true)]
+  [InlineData("gone1@example.test,gone2@example.test", true)]
+  [InlineData("gone1@example.test,here@example.test", false)]
+  [InlineData("gone1@example.test,here@example.test,gone2@example.test", false)]
+  public async Task A_mail_reached_nobody_only_when_every_address_was_refused(string to, bool nobody)
+  {
+    await using var server = new FakeSmtp(AfterData.Accept);
+    var send = () => Client(server, 5000).SendAsync(Message with { To = to });
+    var failure = (await send.Should().ThrowAsync<Exception>()).Which;
+    server.Queued.Should().Be(nobody ? 0 : 1);
+    NotRunningReportSender.ReachedNobody(failure, to.Split(',').Length).Should().Be(nobody);
   }
 
   [Fact]

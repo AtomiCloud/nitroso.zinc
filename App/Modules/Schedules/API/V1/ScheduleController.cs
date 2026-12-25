@@ -48,12 +48,15 @@ public class ScheduleController(
   }
 
   [HttpGet("{Date}")]
-  public async Task<ActionResult<SchedulePrincipalRes>> Get([FromRoute] ScheduleDateReq req)
+  public async Task<ActionResult<SchedulePrincipalRes>> Get(
+    [FromRoute] ScheduleDateReq req,
+    [FromServices] WeekdaySalesGuard weekdaySales
+  )
   {
     var result = await scheduleDateReqValidator
       .ValidateAsyncResult(req, "Invalid ScheduleGetReq")
       .ThenAwait(x => service.Get(x.Date.ToDate()))
-      .Then(x => x.Principal.ToRes(), Errors.MapAll);
+      .ThenAwait(async x => (Result<SchedulePrincipalRes>)await weekdaySales.Mark(x.Principal));
     return this.ReturnResult(result);
   }
 

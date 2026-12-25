@@ -26,5 +26,8 @@ public record SchedulePrincipalRes(
   string Date,
   bool Confirmed,
   string[] JToWExcluded,
-  string[] WToJExcluded
+  string[] WToJExcluded,
+  // only for one date KTMB has not opened yet: times it does not run on that weekday, so they are not sold
+  string[]? JToWNotSold = null,
+  string[]? WToJNotSold = null
 );

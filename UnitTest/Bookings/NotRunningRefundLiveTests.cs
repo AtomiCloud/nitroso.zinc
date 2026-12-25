@@ -675,10 +675,11 @@ public class NotRunningRefundLiveTests(WalletPiecesLivePostgres pg) : IClassFixt
   [LocalPostgresFact]
   public async Task A_refused_report_is_tried_again_and_one_that_may_have_arrived_never()
   {
-    async Task<World> Refunded(Exception reportFails)
+    async Task<World> Refunded(Exception reportFails, bool two = false)
     {
       var w = await this.NewWorld();
       await this.Staff("staff@example.test");
+      if (two) await this.Staff("gone@example.test");
       await this.Buy(w);
       await Proven(w);
       // the customer's mail goes out, the report does not
@@ -693,8 +694,11 @@ public class NotRunningRefundLiveTests(WalletPiecesLivePostgres pg) : IClassFixt
 
     Reports(await Refunded(new SmtpException(SmtpStatusCode.MailboxBusy))).Should().ContainSingle();
     Reports(await Refunded(new TimeoutException())).Should().BeEmpty();
-    // one address was refused, the others may have it
-    Reports(await Refunded(new SmtpFailedRecipientException(SmtpStatusCode.MailboxUnavailable, "gone@example.test"))).Should().BeEmpty();
+    // one address was refused: another may have it, but the only one certainly has not
+    var refused = new SmtpFailedRecipientException(SmtpStatusCode.MailboxUnavailable, "gone@example.test");
+    Reports(await Refunded(refused, two: true)).Should().BeEmpty();
+    Reports(await Refunded(refused)).Should().ContainSingle();
+    Reports(await Refunded(new SmtpFailedRecipientsException("all refused", [refused, refused]), two: true)).Should().ContainSingle();
   }
 
   [LocalPostgresFact]
@@ -753,6 +757,35 @@ public class NotRunningRefundLiveTests(WalletPiecesLivePostgres pg) : IClassFixt
     Reports(w).Should().BeEmpty();
     (await w.Run()).Should().Be(0);
     Reports(w).Should().ContainSingle();
+  }
+
+  [LocalPostgresFact]
+  public async Task Bookings_that_keep_failing_do_not_hold_back_those_after_them()
+  {
+    var w = await this.NewWorld();
+    await this.Staff("staff@example.test");
+    var walletOf = new Dictionary<Guid, Guid>();
+    for (var i = 0; i < 6; i++)
+    {
+      var (wallet, booking) = await this.Buy(w);
+      walletOf[booking] = wallet;
+    }
+    await Proven(w);
+    var due = (await w.Do<INotRunningBookingService, Guid[]>(s => s.Due())).SuccessOrDefault()!;
+    due.Should().HaveCount(6);
+    var broken = due[..3].Select(id => walletOf[id]).ToArray();
+    await using (var db = pg.Context())
+      await db.Wallets.Where(x => broken.Contains(x.Id)).ExecuteUpdateAsync(s => s.SetProperty(x => x.BookingReserve, 0m));
+    w.Settings.MaxPerRun = 2;
+
+    (await w.Run()).Should().Be(2, "never more than the limit");
+    foreach (var id in due[3..5]) (await this.Books(walletOf[id], id)).Item3.Should().Be(BookStatus.Refunded);
+    Reports(w).Should().BeEmpty("one is still to come");
+    (await w.Run()).Should().Be(1);
+    (await this.Books(walletOf[due[5]], due[5])).Item3.Should().Be(BookStatus.Refunded);
+    Reports(w).Should().ContainSingle().Which.Subject.Should().Contain("3 bookings refunded");
+    (await w.Run()).Should().Be(0);
+    foreach (var id in due[..3]) (await this.Books(walletOf[id], id)).Item3.Should().Be(BookStatus.Pending);
   }
 
   [LocalPostgresFact]

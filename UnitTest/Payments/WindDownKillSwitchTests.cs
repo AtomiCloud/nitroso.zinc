@@ -11,6 +11,7 @@ using App.StartUp.Services.Auth;
 using CSharp_Result;
 using Domain;
 using Domain.Payment;
+using Domain.ServiceSwitch;
 using Domain.User;
 using Domain.Wallet;
 using Microsoft.AspNetCore.Http;
@@ -18,6 +19,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using UnitTest.ServiceSwitches;
 
 namespace UnitTest.Payments;
 
@@ -43,6 +45,9 @@ public class WindDownKillSwitchTests
 
   private static IOptionsSnapshot<PaymentOption> Pay(bool depositsEnabled) =>
     new Snap<PaymentOption>(new PaymentOption { DepositsEnabled = depositsEnabled });
+
+  // the database side: nothing paused
+  private static FakeSwitchStore Open() => new();
 
   private static IOptionsSnapshot<BookingOption> Book(bool enabled) =>
     new Snap<BookingOption>(new BookingOption { NewBookingsEnabled = enabled });
@@ -136,7 +141,7 @@ public class WindDownKillSwitchTests
   public async Task With_deposits_off_a_top_up_is_refused_with_deposits_disabled_and_no_gateway_intent()
   {
     var rig = new PayRig();
-    var r = await rig.Controller.CreatePayment(Wallet, "user-A", new CreatePaymentReq(10m, "SGD"), Pay(false));
+    var r = await rig.Controller.CreatePayment(Wallet, "user-A", new CreatePaymentReq(10m, "SGD"), Pay(false), Open());
     var problem = Problem(rig.Controller, r);
     problem.Id.Should().Be("deposits_disabled");
     problem.Code.Should().Be("deposits_disabled");
@@ -151,7 +156,7 @@ public class WindDownKillSwitchTests
   {
     var rig = new PayRig(sub, role);
     // even a request that would otherwise be 403 (someone else's wallet) or invalid is told "closed"
-    var r = await rig.Controller.CreatePayment(Wallet, "user-B", new CreatePaymentReq(0.01m, "USD"), Pay(false));
+    var r = await rig.Controller.CreatePayment(Wallet, "user-B", new CreatePaymentReq(0.01m, "USD"), Pay(false), Open());
     Problem(rig.Controller, r).Code.Should().Be("deposits_disabled");
     rig.Created.Should().BeEmpty();
   }
@@ -160,7 +165,7 @@ public class WindDownKillSwitchTests
   public async Task With_deposits_on_a_top_up_still_works_exactly_as_before()
   {
     var rig = new PayRig();
-    var r = await rig.Controller.CreatePayment(Wallet, "user-A", new CreatePaymentReq(10m, "SGD"), Pay(true));
+    var r = await rig.Controller.CreatePayment(Wallet, "user-A", new CreatePaymentReq(10m, "SGD"), Pay(true), Open());
     Status(r).Should().Be(200);
     rig.Created.Should().Equal(Wallet);
   }
@@ -168,10 +173,10 @@ public class WindDownKillSwitchTests
   [Theory]
   [InlineData(true)]
   [InlineData(false)]
-  public void GET_limits_tells_the_client_whether_deposits_are_enabled(bool enabled)
+  public async Task GET_limits_tells_the_client_whether_deposits_are_enabled(bool enabled)
   {
     var rig = new PayRig();
-    var res = rig.Controller.Limits(Pay(enabled)).Result.Should().BeOfType<OkObjectResult>().Subject
+    var res = (await rig.Controller.Limits(Pay(enabled), Open())).Result.Should().BeOfType<OkObjectResult>().Subject
       .Value.Should().BeOfType<PaymentLimitsRes>().Subject;
     res.DepositsEnabled.Should().Be(enabled);
     res.MinDepositAmount.Should().Be(5m);
@@ -206,7 +211,7 @@ public class WindDownKillSwitchTests
     var rig = new PayRig(pay: pay, web: web);
 
     // deposits are OFF for new top-ups ...
-    var refused = await rig.Controller.CreatePayment(Wallet, "user-A", new CreatePaymentReq(10m, "SGD"), Pay(false));
+    var refused = await rig.Controller.CreatePayment(Wallet, "user-A", new CreatePaymentReq(10m, "SGD"), Pay(false), Open());
     Problem(rig.Controller, refused).Code.Should().Be("deposits_disabled");
 
     // ... but the gateway's payment_intent.succeeded for the intent made BEFORE the switch credits the wallet
@@ -246,12 +251,32 @@ public class WindDownKillSwitchTests
     {
       if ((await CodeOf(file)).Contains("DepositsEnabled")) readers.Add(Path.GetFileName(file));
     }
-    readers.Should().BeEquivalentTo(["PaymentController.cs", "PaymentModel.cs", "PaymentOption.cs"]);
+    // ServiceController answers the public status; ServiceGate is the one place config and the database switch meet.
+    // The two guards and the two client reads go through ServiceGate (see the holders check below).
+    readers.Should().BeEquivalentTo(
+      ["PaymentModel.cs", "PaymentOption.cs", "ServiceController.cs", "ServiceGate.cs", "ServiceSwitch.cs"]);
 
     var createUsers = new List<string>();
     foreach (var file in Directory.EnumerateFiles(Path.Combine(root!, "App"), "*.cs", SearchOption.AllDirectories))
       if ((await CodeOf(file)).Contains("NewBookingsEnabled")) createUsers.Add(Path.GetFileName(file));
-    createUsers.Should().BeEquivalentTo(["BookingController.cs", "BookingModel.cs", "BookingOption.cs"]);
+    createUsers.Should().BeEquivalentTo(
+      ["BookingModel.cs", "BookingOption.cs", "ServiceController.cs", "ServiceGate.cs"]);
+
+    // the database side: only the two guards, the two client reads, the admin endpoints and the switch plumbing
+    // itself may hold a store or the status reader. A webhook, sync, reconcile, withdrawal, cancel, refund, tin or
+    // other admin route that took one could strand money that already moved.
+    var holders = new List<string>();
+    foreach (var file in Directory.EnumerateFiles(Path.Combine(root!, "App"), "*.cs", SearchOption.AllDirectories)
+               .Concat(Directory.EnumerateFiles(Path.Combine(root!, "Domain"), "*.cs", SearchOption.AllDirectories)))
+    {
+      var code = await CodeOf(file);
+      if (code.Contains("IServiceSwitchStore") || code.Contains("IServiceStatusReader") || code.Contains("ServiceGate"))
+        holders.Add(Path.GetFileName(file));
+    }
+    holders.Should().BeEquivalentTo([
+      "PaymentController.cs", "BookingController.cs", "ServiceController.cs", "ServiceGate.cs", "ServiceSwitch.cs",
+      "ServiceSwitchStore.cs", "ServiceStatusCache.cs", "DomainServices.cs",
+    ]);
   }
 
   // ------------------------------------------------------------------ bookings: the one customer create route
@@ -275,7 +300,7 @@ public class WindDownKillSwitchTests
   public async Task With_new_bookings_off_a_customer_purchase_is_refused_with_bookings_disabled()
   {
     var c = Bookings("user-A", "customer");
-    var r = await c.Purchase("user-A", Invalid(), Book(false));
+    var r = await c.Purchase("user-A", Invalid(), Book(false), Open());
     var problem = Problem(c, r);
     problem.Code.Should().Be("bookings_disabled");
     problem.Detail.Should().Contain("New bookings are closed");
@@ -285,7 +310,7 @@ public class WindDownKillSwitchTests
   public async Task With_new_bookings_off_an_admin_buying_for_themselves_is_closed_too()
   {
     var c = Bookings("admin-1", "admin");
-    var r = await c.Purchase("admin-1", Invalid(), Book(false));
+    var r = await c.Purchase("admin-1", Invalid(), Book(false), Open());
     Problem(c, r).Code.Should().Be("bookings_disabled");
   }
 
@@ -293,7 +318,7 @@ public class WindDownKillSwitchTests
   public async Task With_new_bookings_off_an_admin_assisted_purchase_for_another_user_is_not_a_customer_route()
   {
     var c = Bookings("admin-1", "admin");
-    var r = await c.Purchase("user-B", Invalid(), Book(false));
+    var r = await c.Purchase("user-B", Invalid(), Book(false), Open());
     Status(r).Should().Be(400, "the gate passed and the real validator rejected the malformed date");
     c.HttpContext.Items[ProblemKey].Should().NotBeOfType<ServiceClosed>();
   }
@@ -302,7 +327,7 @@ public class WindDownKillSwitchTests
   public async Task With_new_bookings_on_a_customer_purchase_reaches_the_normal_checks()
   {
     var c = Bookings("user-A", "customer");
-    var r = await c.Purchase("user-A", Invalid(), Book(true));
+    var r = await c.Purchase("user-A", Invalid(), Book(true), Open());
     Status(r).Should().Be(400);
     c.HttpContext.Items[ProblemKey].Should().NotBeOfType<ServiceClosed>();
   }
@@ -310,9 +335,9 @@ public class WindDownKillSwitchTests
   [Theory]
   [InlineData(true)]
   [InlineData(false)]
-  public void GET_booking_availability_tells_the_client_whether_new_bookings_are_enabled(bool enabled)
+  public async Task GET_booking_availability_tells_the_client_whether_new_bookings_are_enabled(bool enabled)
   {
-    var res = Bookings("user-A", "customer").Availability(Book(enabled)).Result
+    var res = (await Bookings("user-A", "customer").Availability(Book(enabled), Open())).Result
       .Should().BeOfType<OkObjectResult>().Subject.Value.Should().BeOfType<BookingAvailabilityRes>().Subject;
     res.NewBookingsEnabled.Should().Be(enabled);
     var json = JsonSerializer.Serialize(res, new JsonSerializerOptions(JsonSerializerDefaults.Web));
@@ -328,11 +353,142 @@ public class WindDownKillSwitchTests
       .Where(m => m.GetParameters().Any(p => p.ParameterType == typeof(IOptionsSnapshot<BookingOption>)))
       .Select(m => m.Name).OrderBy(x => x).ToArray();
     asking.Should().Equal("Availability", "Purchase");
+    var switchAsking = typeof(BookingController).GetMethods()
+      .Where(m => m.GetParameters().Any(p => p.ParameterType == typeof(IServiceSwitchStore)))
+      .Select(m => m.Name).OrderBy(x => x).ToArray();
+    switchAsking.Should().Equal("Availability", "Purchase");
 
     var payAsking = typeof(PaymentController).GetMethods()
       .Where(m => m.GetParameters().Any(p => p.ParameterType == typeof(IOptionsSnapshot<PaymentOption>)))
       .Select(m => m.Name).OrderBy(x => x).ToArray();
     payAsking.Should().Equal("CreatePayment", "Limits");
+    typeof(PaymentController).GetMethods()
+      .Where(m => m.GetParameters().Any(p => p.ParameterType == typeof(IServiceSwitchStore)))
+      .Select(m => m.Name).OrderBy(x => x).Should().Equal("CreatePayment", "Limits");
+  }
+
+  // ------------------------------------------------------------------ the pause buttons (database switch)
+
+  [Fact]
+  public async Task A_deposit_pause_refuses_the_very_next_top_up_and_a_resume_reopens_it_with_no_cache_between()
+  {
+    var rig = new PayRig();
+    var db = new FakeSwitchStore();
+
+    (await rig.Controller.CreatePayment(Wallet, "user-A", new CreatePaymentReq(10m, "SGD"), Pay(true), db)).Should().NotBeNull();
+    rig.Created.Should().HaveCount(1);
+
+    await db.Flip(ServiceSwitchKeys.Deposits, false, "paused for a check", "admin-1");
+    var refused = await rig.Controller.CreatePayment(Wallet, "user-A", new CreatePaymentReq(10m, "SGD"), Pay(true), db);
+    Problem(rig.Controller, refused).Code.Should().Be("deposits_disabled");
+    rig.Created.Should().HaveCount(1, "no gateway intent after the pause");
+
+    await db.Flip(ServiceSwitchKeys.Deposits, true, "all clear", "admin-1");
+    rig.Controller.HttpContext.Items.Remove(ProblemKey);
+    var reopened = await rig.Controller.CreatePayment(Wallet, "user-A", new CreatePaymentReq(10m, "SGD"), Pay(true), db);
+    Status(reopened).Should().Be(200);
+    rig.Created.Should().HaveCount(2);
+    db.Reads.Should().Be(3, "every call read the switch itself: nothing was cached");
+  }
+
+  [Fact]
+  public async Task The_deposit_guard_reads_the_deposits_switch_and_nothing_else()
+  {
+    var rig = new PayRig();
+    var db = FakeSwitchStore.Paused(ServiceSwitchKeys.NewBookings);
+    var r = await rig.Controller.CreatePayment(Wallet, "user-A", new CreatePaymentReq(10m, "SGD"), Pay(true), db);
+    Status(r).Should().Be(200, "pausing bookings must not close top-ups");
+    db.Asked.Should().Equal(ServiceSwitchKeys.Deposits);
+  }
+
+  [Fact]
+  public async Task Config_off_is_a_hard_floor_for_top_ups_whatever_the_database_says()
+  {
+    var rig = new PayRig();
+    var db = new FakeSwitchStore(); // the database says OPEN
+    var r = await rig.Controller.CreatePayment(Wallet, "user-A", new CreatePaymentReq(10m, "SGD"), Pay(false), db);
+    Problem(rig.Controller, r).Code.Should().Be("deposits_disabled");
+    db.Reads.Should().Be(0, "config off decides alone: the database is not even asked");
+  }
+
+  [Fact]
+  public async Task A_failing_database_read_leaves_top_ups_open()
+  {
+    var rig = new PayRig();
+    var db = new FakeSwitchStore { Failing = true };
+    db.Closed.Add(ServiceSwitchKeys.Deposits);
+    Status(await rig.Controller.CreatePayment(Wallet, "user-A", new CreatePaymentReq(10m, "SGD"), Pay(true), db)).Should().Be(200);
+  }
+
+  [Fact]
+  public async Task A_bookings_pause_refuses_the_very_next_customer_purchase_and_a_resume_reopens_it()
+  {
+    var c = Bookings("user-A", "customer");
+    var db = new FakeSwitchStore();
+    Status(await c.Purchase("user-A", Invalid(), Book(true), db)).Should().Be(400, "open: the normal checks answer");
+
+    await db.Flip(ServiceSwitchKeys.NewBookings, false, "paused for a check", "admin-1");
+    Problem(c, await c.Purchase("user-A", Invalid(), Book(true), db)).Code.Should().Be("bookings_disabled");
+
+    await db.Flip(ServiceSwitchKeys.NewBookings, true, "all clear", "admin-1");
+    c.HttpContext.Items.Remove(ProblemKey);
+    Status(await c.Purchase("user-A", Invalid(), Book(true), db)).Should().Be(400);
+    db.Reads.Should().Be(3, "every call read the switch itself: nothing was cached");
+    db.Asked.Should().OnlyContain(k => k == ServiceSwitchKeys.NewBookings);
+  }
+
+  [Fact]
+  public async Task A_bookings_pause_keeps_an_admin_buying_for_another_user_open_and_closes_a_self_purchase()
+  {
+    var c = Bookings("admin-1", "admin");
+    var db = FakeSwitchStore.Paused(ServiceSwitchKeys.NewBookings);
+    Status(await c.Purchase("user-B", Invalid(), Book(true), db)).Should().Be(400, "staff-assisted purchase is not a customer route");
+    db.Reads.Should().Be(0);
+    Problem(c, await c.Purchase("admin-1", Invalid(), Book(true), db)).Code.Should().Be("bookings_disabled");
+  }
+
+  [Fact]
+  public async Task A_deposits_pause_does_not_close_bookings()
+  {
+    var c = Bookings("user-A", "customer");
+    var db = FakeSwitchStore.Paused(ServiceSwitchKeys.Deposits);
+    Status(await c.Purchase("user-A", Invalid(), Book(true), db)).Should().Be(400);
+  }
+
+  [Fact]
+  public async Task Config_off_is_a_hard_floor_for_bookings_whatever_the_database_says()
+  {
+    var c = Bookings("user-A", "customer");
+    var db = new FakeSwitchStore();
+    Problem(c, await c.Purchase("user-A", Invalid(), Book(false), db)).Code.Should().Be("bookings_disabled");
+    db.Reads.Should().Be(0);
+  }
+
+  [Fact]
+  public async Task A_failing_database_read_leaves_purchases_open()
+  {
+    var c = Bookings("user-A", "customer");
+    var db = new FakeSwitchStore { Failing = true };
+    db.Closed.Add(ServiceSwitchKeys.NewBookings);
+    Status(await c.Purchase("user-A", Invalid(), Book(true), db)).Should().Be(400);
+  }
+
+  [Theory]
+  [InlineData(false, false, false)]
+  [InlineData(true, false, false)]
+  [InlineData(false, true, false)]
+  [InlineData(true, true, true)]
+  public async Task The_limits_and_availability_reads_tell_the_effective_value(bool config, bool dbOpen, bool expected)
+  {
+    var db = new FakeSwitchStore();
+    if (!dbOpen) db.Closed.Add(ServiceSwitchKeys.Deposits).Should().BeTrue();
+    if (!dbOpen) db.Closed.Add(ServiceSwitchKeys.NewBookings);
+    var limits = (await new PayRig().Controller.Limits(Pay(config), db)).Result.Should().BeOfType<OkObjectResult>().Subject
+      .Value.Should().BeOfType<PaymentLimitsRes>().Subject;
+    limits.DepositsEnabled.Should().Be(expected);
+    var avail = (await Bookings("user-A", "customer").Availability(Book(config), db)).Result.Should().BeOfType<OkObjectResult>().Subject
+      .Value.Should().BeOfType<BookingAvailabilityRes>().Subject;
+    avail.NewBookingsEnabled.Should().Be(expected);
   }
 
   // ------------------------------------------------------------------ fakes

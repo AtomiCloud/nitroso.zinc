@@ -131,6 +131,7 @@ public class MainDbContext(
 
   // wallets the owner leaves out of the cash float page
   public DbSet<App.Modules.CashFloat.Data.CashFloatExclusionData> CashFloatExclusions { get; set; }
+  public DbSet<App.Modules.ServiceSwitches.Data.ServiceSwitchData> ServiceSwitches { get; set; }
 
   private static readonly string[] J2WTiming =
   [

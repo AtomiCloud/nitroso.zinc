@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Mime;
 using App.Error.V1;
 using App.Modules.Common;
+using App.Modules.ServiceSwitches;
 using App.Modules.Timings.API.V1;
 using App.StartUp.Options;
 using App.StartUp.Registry;
@@ -14,6 +15,7 @@ using Domain;
 using Domain.Booking;
 using Domain.Cost;
 using Domain.Schedule;
+using Domain.ServiceSwitch;
 using Domain.Timings;
 using Domain.User;
 using Microsoft.AspNetCore.Authorization;
@@ -747,9 +749,10 @@ public class BookingController(
   // Wind-down kill switch (Booking:NewBookingsEnabled), read by the booking UI so it can show a
   // notice instead of the purchase flow. Any signed-in caller; nothing secret.
   [Authorize, EnableRateLimiting(RateLimitPolicies.Read), HttpGet("availability")]
-  public ActionResult<BookingAvailabilityRes> Availability(
-    [FromServices] IOptionsSnapshot<BookingOption> bookingOptions
-  ) => this.Ok(new BookingAvailabilityRes(bookingOptions.Value.NewBookingsEnabled));
+  public async Task<ActionResult<BookingAvailabilityRes>> Availability(
+    [FromServices] IOptionsSnapshot<BookingOption> bookingOptions,
+    [FromServices] IServiceSwitchStore switches
+  ) => this.Ok(new BookingAvailabilityRes(await switches.NewBookingsOpen(bookingOptions.Value)));
 
   // a customer buying for themselves is blocked by the kill switch; an admin buying for ANOTHER
   // user (staff-assisted purchase) is not a customer route
@@ -761,14 +764,16 @@ public class BookingController(
   public async Task<ActionResult<BookingPrincipalRes>> Purchase(
     string userId,
     [FromBody] CreateBookingReq req,
-    [FromServices] IOptionsSnapshot<BookingOption> bookingOptions
+    [FromServices] IOptionsSnapshot<BookingOption> bookingOptions,
+    [FromServices] IServiceSwitchStore switches
   )
   {
-    // Wind-down kill switch: no NEW booking by a customer (self purchase). Staff buying on a
-    // customer's behalf (an admin acting for another user) is not a customer route and stays
+    // Kill switch: no NEW booking by a customer (self purchase). Config off is a hard floor; otherwise
+    // the pause button, read FRESH from the database (no cache), so a pause holds at once. Staff buying
+    // on a customer's behalf (an admin acting for another user) is not a customer route and stays
     // open. Cancel, terminate, refund, prioritize and tin buying pending bookings never come
     // through here.
-    if (!bookingOptions.Value.NewBookingsEnabled && !this.IsStaffPurchaseForOther(userId))
+    if (!this.IsStaffPurchaseForOther(userId) && !await switches.NewBookingsOpen(bookingOptions.Value))
       return this.Error<BookingPrincipalRes>(HttpStatusCode.Conflict, ServiceClosed.Bookings());
 
     var p = await this.GuardOrAllAsync(userId, AuthRoles.Field, AuthRoles.Admin)

@@ -3,6 +3,7 @@ using System.Net.Mime;
 using App.Error.V1;
 using App.Modules.Common;
 using App.Modules.Payments.Airwallex;
+using App.Modules.ServiceSwitches;
 using App.StartUp.Options;
 using App.StartUp.Registry;
 using App.StartUp.Services;
@@ -12,6 +13,7 @@ using Asp.Versioning;
 using CSharp_Result;
 using Domain;
 using Domain.Payment;
+using Domain.ServiceSwitch;
 using Domain.Wallet;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -128,13 +130,16 @@ public class PaymentController(
   // The hard and advertised method limits (default 5.00, staging lowers PayNow),
   // read by the Top up sheet so its instant check and chips agree with CreatePayment's validator.
   [Authorize, EnableRateLimiting(RateLimitPolicies.Read), HttpGet("limits")]
-  public ActionResult<PaymentLimitsRes> Limits([FromServices] IOptionsSnapshot<PaymentOption> options) =>
+  public async Task<ActionResult<PaymentLimitsRes>> Limits(
+    [FromServices] IOptionsSnapshot<PaymentOption> options,
+    [FromServices] IServiceSwitchStore switches
+  ) =>
     this.Ok(new PaymentLimitsRes(
       createPaymentReqValidator.MinDeposit,
       "SGD",
       createPaymentReqValidator.MinDepositCard,
       createPaymentReqValidator.MinDepositPayNow,
-      options.Value.DepositsEnabled
+      await switches.DepositsOpen(options.Value)
     ));
 
   // A payment intent credits the wallet it is created on, so it is bound to the JWT subject:
@@ -146,13 +151,15 @@ public class PaymentController(
     Guid walletId,
     string userId,
     [FromBody] CreatePaymentReq req,
-    [FromServices] IOptionsSnapshot<PaymentOption> options
+    [FromServices] IOptionsSnapshot<PaymentOption> options,
+    [FromServices] IServiceSwitchStore switches
   )
   {
-    // Wind-down kill switch: no NEW top-up of any kind (card, Google Pay, Apple Pay, PayNow all
-    // start here). Checked first so a closed switch answers the same to everyone. Webhooks,
+    // Kill switch: no NEW top-up of any kind (card, Google Pay, Apple Pay, PayNow all start here).
+    // Config off is a hard floor; otherwise the pause button, read FRESH from the database (no cache), so
+    // a pause holds at once. Checked first so a closed switch answers the same to everyone. Webhooks,
     // sync and auto-credit for earlier intents never come through this route.
-    if (!options.Value.DepositsEnabled)
+    if (!await switches.DepositsOpen(options.Value))
       return this.Error<CreatePaymentRes>(HttpStatusCode.Conflict, ServiceClosed.Deposits());
 
     var p = await this.GuardAsync(userId)

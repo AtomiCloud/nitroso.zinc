@@ -27,8 +27,11 @@ public class WeekdaySalesTests
   private static readonly TimeOnly[] Trains = MissingTrainTests.Trains;
   private static readonly TimeOnly Gone = Trains[3];
   private static readonly TimingRecord Timetable = new() { Timings = Trains };
-  private static readonly DateOnly Last = new(2027, 2, 26); // in this test the last date KTMB has opened, a Friday
-  private static readonly DateOnly Monday = new(2027, 3, 15);
+  // a Monday some two months from now, because a purchase is checked against the real clock
+  private static readonly DateOnly Monday = NextMonday(DateOnly.FromDateTime(DateTime.UtcNow).AddDays(60));
+  private static readonly DateOnly Last = Monday.AddDays(-17); // in this test the last date KTMB has opened, a Friday
+
+  private static DateOnly NextMonday(DateOnly d) => d.DayOfWeek == DayOfWeek.Monday ? d : NextMonday(d.AddDays(1));
 
   private static SchedulePrincipal Row(DateOnly date, TimeOnly[]? jToW = null, TimeOnly[]? wToJ = null, bool confirmed = true) =>
     new() { Date = date, Record = new ScheduleRecord { Confirmed = confirmed, JToWExcluded = jToW ?? [], WToJExcluded = wToJ ?? [] } };
@@ -93,7 +96,7 @@ public class WeekdaySalesTests
   [Fact]
   public void The_newest_list_counts_before_what_was_stored_unless_it_is_a_bad_answer()
   {
-    var mondays = Enumerable.Range(0, 8).Select(n => new DateOnly(2027, 2, 22).AddDays(-7 * n)).ToArray();
+    var mondays = Enumerable.Range(0, 8).Select(n => Monday.AddDays(-21 - 7 * n)).ToArray();
     // KTMB put the train back on five of them
     NotSold(Opened(_ => [Gone]), lists: mondays[..5].Select(d => List(d)).ToArray()).Should().BeEmpty();
     NotSold(Opened(_ => [Gone]), lists: mondays[..4].Select(d => List(d)).ToArray()).Should().Equal(Gone);

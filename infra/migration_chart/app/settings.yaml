@@ -81,7 +81,7 @@ App:
     MaxPerRun: 20
     MaxDue: 60
   # On dates KTMB has not opened yet, do not sell a train KTMB left out on at least 4 of the last 8 opened dates with the
-  # same weekday. OFF in every landscape.
+  # same weekday (a date with more than 4 trains missing is a bad answer and is passed over). OFF in every landscape.
   WeekdaySales:
     Stop: false
   # The one user (id) emailed when KTMB refuses payment for an empty KTM wallet. Empty = nobody; set per landscape.

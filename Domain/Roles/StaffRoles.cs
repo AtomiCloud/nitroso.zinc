@@ -116,6 +116,10 @@ public interface IRoleGrantRepository
 
   Task<Result<RoleMember[]>> Members(CancellationToken ct = default);
 
+  // where to write to everybody who is an admin or owner by an active grant. A role seen on a sign-in does
+  // not count: nothing tells zinc when it is taken away again
+  Task<Result<string[]>> StaffEmails(CancellationToken ct = default);
+
   // Grant and Revoke serialize on one database lock (so concurrent revokes can never remove the last
   // owner), RE-CHECK under that lock that the actor is still an owner (their own validated JWT carries
   // owner — actorIsJwtOwner — or they hold an active zinc owner grant; the request-time policy reads a

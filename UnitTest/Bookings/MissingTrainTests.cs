@@ -117,9 +117,9 @@ public class MissingTrainTests
   private static readonly ScheduleRecord Unreleased = Excluded with { JToWExcluded = Trains };
 
   private static NotRunningState? State(BookStatus status = BookStatus.Pending, ScheduleRecord? schedule = null, MissingTrain? evidence = null,
-    double at = 25, bool noEvidence = false, bool noRow = false) =>
+    double at = 25, bool noEvidence = false, bool noRow = false, TrainPattern pattern = TrainPattern.OneOff) =>
     NotRunningRule.Of(status, Day, Gone, TrainDirection.JToW, Timetable, noRow ? null : schedule ?? Excluded,
-      noEvidence ? null : evidence ?? Good, T0.AddHours(at));
+      noEvidence ? null : evidence ?? Good, pattern, T0.AddHours(at));
 
   [Fact]
   public void Only_a_pending_booking_with_good_evidence_on_a_train_our_schedule_also_leaves_out_is_due()
@@ -135,7 +135,88 @@ public class MissingTrainTests
     State(at: 40).Should().Be(NotRunningState.NoRecentReading);
     State(evidence: Good with { Suspicious = true }).Should().Be(NotRunningState.TooManyMissing);
     State(evidence: Good with { Reads = 2 }).Should().Be(NotRunningState.Counting);
+    State(pattern: Unknown).Should().Be(NotRunningState.NotRegular);
+    State(pattern: Weekly).Should().Be(NotRunningState.Due);
+    State(pattern: Weekly, evidence: Good with { Reads = 2 }).Should().Be(NotRunningState.Counting);
     State(schedule: Runs, noEvidence: true).Should().BeNull();
+  }
+
+  // ---- "KTMB cancelled it" is only true for a train KTMB otherwise runs
+
+  // KTMB's list for the day so many days from Day, read a while ago
+  private static TrainList On(int days, params TimeOnly[] gone) =>
+    new() { Date = Day.AddDays(days), Direction = TrainDirection.JToW, Times = Trains.Except(gone).ToArray(), ReadAt = T0.AddHours(-1) };
+
+  private static TrainPattern Pattern(TimeOnly time, params TrainList[] lists) =>
+    TrainPatterns.Of(Day, time, TrainDirection.JToW, Timetable, lists, new DateTimeOffset(T0));
+
+  private const TrainPattern OneOff = TrainPattern.OneOff, Weekly = TrainPattern.Weekly, Unknown = TrainPattern.Unknown;
+
+  [Fact]
+  public void A_train_is_missing_when_KTMB_lists_it_on_three_other_days()
+  {
+    Pattern(Gone, On(-2), On(1), On(7)).Should().Be(OneOff);
+    Pattern(Gone, On(1), On(2), On(56), On(7)).Should().Be(OneOff);
+    Pattern(Gone, On(1), On(7)).Should().Be(Unknown, "only two");
+    Pattern(Gone, On(1), On(7), On(3, Gone)).Should().Be(Unknown, "the third list does not have it");
+    Pattern(Gone, On(1), On(2), On(3)).Should().Be(OneOff, "no other such weekday was read, so nothing says weekly");
+  }
+
+  [Fact]
+  public void A_train_that_does_not_run_on_that_weekday_is_told_apart()
+  {
+    // three weeks: missing on Day's weekday every time, listed on the six others
+    var lists = Enumerable.Range(1, 21).Select(n => n % 7 == 0 ? On(n, Gone) : On(n)).ToArray();
+    Pattern(Gone, [On(0, Gone), .. lists]).Should().Be(Weekly);
+    // missing on another weekday says nothing about this one
+    Pattern(Gone, On(1), On(2), On(7), On(3, Gone)).Should().Be(OneOff);
+    // a list for that weekday that nobody believes says nothing either; four missing is still believed
+    Pattern(Gone, On(1), On(2), On(3), On(7) with { Times = [] }).Should().Be(OneOff);
+    Pattern(Gone, On(1), On(2), On(3), On(7) with { Times = [new TimeOnly(5, 55)] }).Should().Be(OneOff);
+    Pattern(Gone, On(1), On(2), On(3), On(7, Trains[3..8])).Should().Be(OneOff);
+    Pattern(Gone, On(1), On(2), On(3), On(7, Trains[3..7])).Should().Be(Weekly);
+    // also when the whole timetable is no longer than what one bad day may miss
+    TrainPatterns.Of(Day, Gone, TrainDirection.JToW, new TimingRecord { Timings = Trains[..4] },
+      [On(1), On(2), On(3), On(7) with { Times = [] }], new DateTimeOffset(T0)).Should().Be(OneOff);
+    // around a holiday it does run on that weekday: still weekly
+    Pattern(Gone, [.. lists, On(28), On(35)]).Should().Be(Weekly);
+    // nothing is known of the pattern on too few days
+    Pattern(Gone, On(1), On(2), On(7, Gone)).Should().Be(Unknown);
+  }
+
+  [Fact]
+  public void A_time_KTMB_never_listed_is_never_called_cancelled()
+  {
+    var lists = Enumerable.Range(1, 40).Select(n => On(n)).ToArray();
+    Pattern(new TimeOnly(5, 55), lists).Should().Be(Unknown);
+    Pattern(Gone, Enumerable.Range(1, 40).Select(n => On(n, Gone)).ToArray()).Should().Be(Unknown);
+    Pattern(Gone).Should().Be(Unknown, "nothing was read");
+  }
+
+  [Fact]
+  public void Only_lists_that_say_something_about_this_train_count()
+  {
+    TrainList one = On(1), two = On(2), week = On(7);
+    Pattern(Gone, one, two, week).Should().Be(OneOff);
+    Pattern(Gone, one, week, On(0)).Should().Be(Unknown, "the day itself");
+    Pattern(Gone, one, week, On(57)).Should().Be(Unknown, "too far away");
+    Pattern(Gone, one, week, two with { Direction = TrainDirection.WToJ }).Should().Be(Unknown, "the other direction");
+    Pattern(Gone, one, week, two with { ReadAt = T0.AddHours(-24) }).Should().Be(OneOff);
+    Pattern(Gone, one, week, two with { ReadAt = T0.AddHours(-24).AddSeconds(-1) }).Should().Be(Unknown, "read too long ago");
+    Pattern(Gone, one, week, two with { Times = [] }).Should().Be(Unknown, "an empty answer");
+    // and neither may the same things make a cancelled train look weekly
+    Pattern(Gone, one, two, week, On(14, Gone) with { Direction = TrainDirection.WToJ }, On(63, Gone), On(0, Gone),
+      On(21, Gone) with { ReadAt = T0.AddHours(-25) }).Should().Be(OneOff);
+  }
+
+  [Fact]
+  public void A_day_that_has_begun_in_Singapore_does_not_count()
+  {
+    // 15:59 UTC on the 18th is still the 18th in Singapore, a minute later it is the 19th
+    var before = new DateTimeOffset(2027, 1, 18, 15, 59, 0, TimeSpan.Zero);
+    TrainList[] lists = [.. new[] { On(-1), On(1), On(7) }.Select(l => l with { ReadAt = before.UtcDateTime })];
+    TrainPatterns.Of(Day, Gone, TrainDirection.JToW, Timetable, lists, before).Should().Be(OneOff);
+    TrainPatterns.Of(Day, Gone, TrainDirection.JToW, Timetable, lists, before.AddMinutes(1)).Should().Be(Unknown);
   }
 
   [Fact]
@@ -143,7 +224,7 @@ public class MissingTrainTests
   {
     var departure = BookingPurchaseTiming.DepartureUtc(Day, Gone);
     NotRunningState? At(DateTime now) => NotRunningRule.Of(BookStatus.Pending, Day, Gone, TrainDirection.JToW, Timetable, Excluded,
-      Good with { Since = now.AddDays(-2), LastReadAt = now.AddHours(-1) }, now);
+      Good with { Since = now.AddDays(-2), LastReadAt = now.AddHours(-1) }, OneOff, now);
     At(departure.AddMinutes(-1)).Should().Be(NotRunningState.Due);
     At(departure).Should().Be(NotRunningState.Departed);
   }
@@ -159,6 +240,7 @@ public class MissingTrainTests
     var reading = Without(Gone);
     (await service.Record([reading with { Date = Day.AddDays(-1) }, reading])).IsSuccess().Should().BeTrue();
     repo.Rows.Should().ContainSingle().Which.Date.Should().Be(Day);
+    repo.Kept.Should().ContainSingle().Which.Date.Should().Be(Day);
 
     clock.Now = clock.Now.AddMinutes(1); // the 20th: today's trains leave the list one by one
     (await service.Record([reading with { Times = Trains[5..] }])).IsSuccess().Should().BeTrue();
@@ -166,6 +248,22 @@ public class MissingTrainTests
     clock.Now = clock.Now.AddDays(1);
     (await service.Record([])).IsSuccess().Should().BeTrue();
     repo.Rows.Should().BeEmpty();
+    repo.Kept.Should().BeEmpty();
+  }
+
+  [Fact]
+  public async Task The_newest_list_is_kept_as_KTMB_gave_it_even_when_it_proves_nothing_missing()
+  {
+    var repo = new MemoryMissingTrains();
+    var service = new TrainReadingService(repo, new FixedTimings(), new Straight(), new FixedClock(T0));
+    var extra = new TimeOnly(5, 55); // not in our timetable
+    await service.Record([Without() with { Times = [Trains[1], extra, Trains[0], Trains[0]] }]);
+    repo.Rows.Should().BeEmpty("too many are missing to be believed");
+    var kept = repo.Kept.Should().ContainSingle().Which;
+    (kept.Date, kept.Direction, kept.ReadAt).Should().Be((Day, TrainDirection.JToW, T0));
+    kept.Times.Should().BeEquivalentTo([Trains[0], Trains[1], extra]).And.BeInAscendingOrder();
+    await service.Record([Without() with { Times = [] }]);
+    repo.Kept.Should().ContainSingle().Which.Times.Should().BeEmpty();
   }
 
   [Fact]
@@ -204,6 +302,16 @@ internal sealed class FixedTimings : ITimingRepository
 internal sealed class MemoryMissingTrains : IMissingTrainRepository
 {
   public List<MissingTrain> Rows { get; } = [];
+  public List<TrainList> Kept { get; } = [];
+
+  public Task<Result<TrainList[]>> Lists() => Task.FromResult<Result<TrainList[]>>(this.Kept.ToArray());
+
+  public Task<Result<Unit>> StoreList(TrainList list)
+  {
+    this.Kept.RemoveAll(l => l.Date == list.Date && l.Direction == list.Direction);
+    this.Kept.Add(list);
+    return Task.FromResult<Result<Unit>>(new Unit());
+  }
 
   public Task<Result<MissingTrain[]>> List() => Task.FromResult<Result<MissingTrain[]>>(this.Rows.ToArray());
 
@@ -220,6 +328,7 @@ internal sealed class MemoryMissingTrains : IMissingTrainRepository
   public Task<Result<Unit>> DeleteBefore(DateOnly date)
   {
     this.Rows.RemoveAll(r => r.Date < date);
+    this.Kept.RemoveAll(l => l.Date < date);
     return Task.FromResult<Result<Unit>>(new Unit());
   }
 }

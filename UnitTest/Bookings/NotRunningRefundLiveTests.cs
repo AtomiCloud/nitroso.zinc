@@ -2,7 +2,9 @@ using System.Net.Mail;
 using System.Text.Json;
 using App.Modules.Admin.Data;
 using App.Modules.Bookings;
+using App.Modules.Bookings.API.V1;
 using App.Modules.Bookings.Data;
+using App.Modules.Roles.Data;
 using App.Modules.Schedules.Data;
 using App.Modules.Timings.Data;
 using App.StartUp.Database;
@@ -14,6 +16,7 @@ using Domain;
 using Domain.Audit;
 using Domain.Booking;
 using Domain.Passenger;
+using Domain.Roles;
 using Domain.Schedule;
 using Domain.Timings;
 using Domain.Wallet.Lots;
@@ -38,6 +41,8 @@ public class NotRunningRefundLiveTests(WalletPiecesLivePostgres pg) : IClassFixt
   private const decimal Boost = 5m;
   private static readonly TimeOnly Gone = MissingTrainTests.Trains[3];
   private static readonly DateOnly Day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(20);
+  // KTMB lists every train there, unless a test says otherwise
+  private static readonly DateOnly[] Others = [Day.AddDays(-1), Day.AddDays(1), Day.AddDays(2), Day.AddDays(7)];
   private readonly LegLiveKit kit = new(pg);
 
   private sealed class World
@@ -48,6 +53,7 @@ public class NotRunningRefundLiveTests(WalletPiecesLivePostgres pg) : IClassFixt
     public required Mail Mail { get; init; }
     public required Queue Queue { get; init; }
     public required Lines Lines { get; init; }
+    public required Lines ReportLines { get; init; }
 
     public int GivenUp(Guid booking) => this.Lines.All.Count(x => x.Contains(booking.ToString()) && x.Contains("given up"));
 
@@ -63,14 +69,19 @@ public class NotRunningRefundLiveTests(WalletPiecesLivePostgres pg) : IClassFixt
       return await f(scope.ServiceProvider.GetRequiredService<S>());
     }
 
-    // KTMB's list without `gone`, read `hours` after the start of the test
+    // what KTMB does not list on the other days
+    public Func<DateOnly, TimeOnly[]> GoneElsewhere { get; set; } = _ => [];
+
+    private static TrainReading List(DateOnly date, TimeOnly[] gone) =>
+      new() { Date = date, Direction = TrainDirection.JToW, Times = MissingTrainTests.Trains.Except(gone).ToArray() };
+
+    // KTMB's list without `gone`, read `hours` after the start of the test, and those of the other days
     public async Task Read(double hours, params TimeOnly[] gone)
     {
       var now = this.Clock.Now;
       this.Clock.Now = Start.AddHours(hours);
-      (await this.Do<ITrainReadingService, Unit>(s => s.Record([
-        new TrainReading { Date = Day, Direction = TrainDirection.JToW, Times = MissingTrainTests.Trains.Except(gone).ToArray() },
-      ]))).IsSuccess().Should().BeTrue();
+      (await this.Do<ITrainReadingService, Unit>(s => s.Record(
+        [List(Day, gone), .. Others.Select(d => List(d, this.GoneElsewhere(d)))]))).IsSuccess().Should().BeTrue();
       this.Clock.Now = this.Clock.Now > now ? this.Clock.Now : now;
     }
   }
@@ -82,9 +93,12 @@ public class NotRunningRefundLiveTests(WalletPiecesLivePostgres pg) : IClassFixt
     await using (var db = pg.Context())
     {
       await db.MissingTrains.ExecuteDeleteAsync();
+      await db.TrainLists.ExecuteDeleteAsync();
       await db.NotRunningEmails.ExecuteDeleteAsync();
       await db.Schedules.ExecuteDeleteAsync();
       await db.Bookings.ExecuteUpdateAsync(s => s.SetProperty(b => b.Status, (byte)BookStatus.Cancelled));
+      await db.UserRoleGrants.ExecuteDeleteAsync();
+      await db.RoleSightings.ExecuteDeleteAsync();
       db.Schedules.Add(new ScheduleData { Date = Day, Confirmed = true, JToWExcluded = [Gone], WToJExcluded = [] });
       await db.SaveChangesAsync();
     }
@@ -96,9 +110,10 @@ public class NotRunningRefundLiveTests(WalletPiecesLivePostgres pg) : IClassFixt
     var mail = new Mail();
     var queue = new Queue();
     var s = new ServiceCollection();
-    var lines = new Lines();
+    var (lines, reportLines) = (new Lines(), new Lines());
     s.AddLogging();
     s.AddSingleton<ILogger<NotRunningEmailSender>>(lines);
+    s.AddSingleton<ILogger<NotRunningReportSender>>(reportLines);
     s.AddSingleton<TimeProvider>(clock);
     s.AddSingleton<IOptionsMonitor<AppOption>>(app);
     s.AddSingleton<IOptionsMonitor<DomainOptions>>(new AutoReconcileKit.Monitor<DomainOptions>(new DomainOptions { BaseUrl = "https://example.test" }));
@@ -119,6 +134,8 @@ public class NotRunningRefundLiveTests(WalletPiecesLivePostgres pg) : IClassFixt
     s.AddScoped<INotRunningBookingService, NotRunningBookingService>();
     s.AddScoped<IBookingEmailNotifier, BookingEmailNotifierAdapter>();
     s.AddScoped<NotRunningEmailSender>();
+    s.AddScoped<IRoleGrantRepository, RoleGrantRepository>();
+    s.AddScoped<NotRunningReportSender>();
     s.AddScoped<IBookingService>(p =>
     {
       var db = p.GetRequiredService<MainDbContext>();
@@ -128,7 +145,7 @@ public class NotRunningRefundLiveTests(WalletPiecesLivePostgres pg) : IClassFixt
         new PriorityAccessRepository(db, NullLogger<PriorityAccessRepository>.Instance),
         null!, NullLogger<BookingService>.Instance, audit: p.GetRequiredService<IAdminAuditLog>());
     });
-    return new World { Services = s.BuildServiceProvider(), App = app, Clock = clock, Mail = mail, Queue = queue, Lines = lines };
+    return new World { Services = s.BuildServiceProvider(), App = app, Clock = clock, Mail = mail, Queue = queue, Lines = lines, ReportLines = reportLines };
   }
 
   private async Task<(Guid Wallet, Guid Booking)> Buy(World w, TimeOnly? time = null, bool boost = false, Guid? wallet = null, bool emails = true)
@@ -227,7 +244,7 @@ public class NotRunningRefundLiveTests(WalletPiecesLivePostgres pg) : IClassFixt
     DateTimeOffset.Parse(details["missingSince"]!).Should().Be(Start);
 
     var mail = w.Mail.Sent.Should().ContainSingle().Subject;
-    (mail.To, mail.Subject).Should().Be(("someone@example.test", "BunnyBooker - Train not running, booking refunded"));
+    (mail.To, mail.Subject).Should().Be(("someone@example.test", "BunnyBooker - KTMB cancelled your train, booking refunded"));
     w.Mail.Template.Should().Be("booking-not-running");
     w.Mail.Variables.Should().Contain("\"refunded\":\"SGD 25.00\"").And.Contain("This includes your boost fee of SGD 5.00.");
     (await this.MailOutcome(booking)).Should().Be("sent");
@@ -293,9 +310,9 @@ public class NotRunningRefundLiveTests(WalletPiecesLivePostgres pg) : IClassFixt
     await Refused();
     // our own schedule was corrected
     w.Clock.Now = Start.AddHours(52);
-    await using (var db = pg.Context()) await db.Schedules.ExecuteUpdateAsync(s => s.SetProperty(x => x.JToWExcluded, Array.Empty<TimeOnly>()));
+    await using (var db = pg.Context()) await db.Schedules.Where(x => x.Date == Day).ExecuteUpdateAsync(s => s.SetProperty(x => x.JToWExcluded, Array.Empty<TimeOnly>()));
     await Refused();
-    await using (var db = pg.Context()) await db.Schedules.ExecuteUpdateAsync(s => s.SetProperty(x => x.JToWExcluded, new[] { Gone }));
+    await using (var db = pg.Context()) await db.Schedules.Where(x => x.Date == Day).ExecuteUpdateAsync(s => s.SetProperty(x => x.JToWExcluded, new[] { Gone }));
     (await Refund()).IsSuccess().Should().BeTrue();
     (await this.Books(wallet, booking)).Should().Be(Back);
   }
@@ -483,6 +500,282 @@ public class NotRunningRefundLiveTests(WalletPiecesLivePostgres pg) : IClassFixt
     claims.Count(c => c.SuccessOrDefault()).Should().Be(1);
   }
 
+  // our own schedule still says it runs there: a time put into our timetable after those days were opened
+  [LocalPostgresFact]
+  public async Task A_time_KTMB_does_not_list_on_other_days_is_shown_but_never_refunded()
+  {
+    await this.NotCalledCancelled(1);
+    // so many missing that the reading proves nothing about any train: it does not prove that this one runs either
+    await this.NotCalledCancelled(6);
+  }
+
+  private async Task NotCalledCancelled(int missingThere)
+  {
+    var w = await this.NewWorld();
+    w.GoneElsewhere = _ => MissingTrainTests.Trains[3..(3 + missingThere)];
+    w.GoneElsewhere(Day).Should().Contain(Gone);
+    var (wallet, booking) = await this.Buy(w);
+    await Proven(w);
+    (await w.Run()).Should().Be(0);
+    (await w.Do<INotRunningBookingService, NotRunningRefund>(s => s.Refund(booking))).IsFailure().Should().BeTrue();
+    (await this.Books(wallet, booking)).Should().Be(Untouched);
+    (await w.Do<INotRunningBookingService, NotRunningPage>(s => s.List(50, 0))).SuccessOrDefault()!.Items.Single().State.Should().Be(NotRunningState.NotRegular);
+  }
+
+  // both the list for staff and the stored reason
+  [LocalPostgresFact]
+  public async Task A_bad_list_for_that_weekday_does_not_make_the_train_look_weekly()
+  {
+    foreach (var times in new TimeOnly[][] { [], [MissingTrainTests.Trains[0]] })
+    {
+      var w = await this.NewWorld();
+      var (wallet, booking) = await this.Buy(w);
+      await Proven(w);
+      (await w.Do<ITrainReadingService, Unit>(s => s.Record(
+        [new TrainReading { Date = Day.AddDays(7), Direction = TrainDirection.JToW, Times = times }]))).IsSuccess().Should().BeTrue();
+      var row = (await w.Do<INotRunningBookingService, NotRunningPage>(s => s.List(50, 0))).SuccessOrDefault()!.Items.Single();
+      (row.State, row.Weekly).Should().Be((NotRunningState.Due, false));
+      (await w.Run()).Should().Be(1);
+      (await this.Books(wallet, booking)).Should().Be(Back);
+    }
+  }
+
+  [LocalPostgresFact]
+  public async Task A_list_that_stops_showing_the_train_stops_counting_at_once()
+  {
+    var w = await this.NewWorld();
+    var old = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(-3);
+    await using (var db = pg.Context())
+    {
+      db.TrainLists.Add(new TrainListData { Date = old, Direction = 0, Times = [Gone], ReadAt = DateTime.UtcNow });
+      await db.SaveChangesAsync();
+    }
+    var (wallet, booking) = await this.Buy(w);
+    await Proven(w);
+    (await w.Do<ITrainReadingService, Unit>(s => s.Record(Others[..2].Select(d =>
+      new TrainReading { Date = d, Direction = TrainDirection.JToW, Times = MissingTrainTests.Trains.Except([Gone]).ToArray() }).ToArray()))).IsSuccess().Should().BeTrue();
+    await using (var db = pg.Context()) (await db.TrainLists.Select(l => l.Date).ToArrayAsync()).Should().BeEquivalentTo([Day, .. Others]);
+    (await w.Run()).Should().Be(0);
+    (await this.Books(wallet, booking)).Should().Be(Untouched);
+  }
+
+  // the customer hears the same words either way
+  [LocalPostgresFact]
+  public async Task A_train_that_never_runs_on_that_weekday_is_refunded_and_told_like_any_other_and_staff_see_why()
+  {
+    async Task<(World W, Guid Wallet, Guid Booking)> Bought(bool weekly)
+    {
+      var w = await this.NewWorld();
+      w.GoneElsewhere = d => weekly && d.DayOfWeek == Day.DayOfWeek ? [Gone] : [];
+      await this.Staff("staff@example.test");
+      var (wallet, booking) = await this.Buy(w);
+      await Proven(w);
+      var listed = (await w.Do<INotRunningBookingService, NotRunningPage>(s => s.List(50, 0))).SuccessOrDefault()!.ToRes(true).Items.Single();
+      (listed.State, listed.Weekly).Should().Be(("Due", weekly));
+      (await w.Run()).Should().Be(1);
+      return (w, wallet, booking);
+    }
+
+    var once = await Bought(false);
+    (await this.Books(once.Wallet, once.Booking)).Should().Be(Back);
+    var weekly = await Bought(true);
+    (await this.Books(weekly.Wallet, weekly.Booking)).Should().Be(Back with { Item4 = "not_running_weekly" });
+
+    weekly.W.Mail.Templates.Should().Equal("booking-not-running", "trains-cancelled-admin").And.Equal(once.W.Mail.Templates);
+    weekly.W.Mail.Sent.Select(m => m.Subject).Should().Equal(
+      "BunnyBooker - KTMB cancelled your train, booking refunded", "BunnyBooker - KTMB cancelled 1 train, 1 booking refunded")
+      .And.Equal(once.W.Mail.Sent.Select(m => m.Subject));
+    const string why = "KTMB does not run this time on this weekday";
+    JsonDocument.Parse(weekly.W.Mail.Variables).RootElement.GetProperty("rows").GetString().Should().Contain($"{why} ({Day.DayOfWeek})");
+    JsonDocument.Parse(once.W.Mail.Variables).RootElement.GetProperty("rows").GetString().Should().NotContain(why);
+  }
+
+  // ---- the mail to admins and owners
+
+  private async Task Staff(string? email, bool granted = true, bool revoked = false, double? seenDaysAgo = null, bool wiped = false)
+  {
+    var (_, user) = await this.kit.NewWallet();
+    await using var db = pg.Context();
+    await db.Users.Where(u => u.Id == user).ExecuteUpdateAsync(s => s.SetProperty(u => u.Email, email)
+      .SetProperty(u => u.EmailNotifications, false).SetProperty(u => u.WipedAt, wiped ? DateTime.UtcNow : (DateTime?)null));
+    if (granted)
+      foreach (var role in StaffRoles.All)
+        db.UserRoleGrants.Add(new UserRoleGrantData
+        {
+          Id = Guid.NewGuid(), UserId = user, Role = role, GrantedBy = "test", GrantedAt = DateTime.UtcNow,
+          RevokedAt = revoked ? DateTime.UtcNow : null, RevokedBy = revoked ? "test" : null,
+        });
+    if (seenDaysAgo is { } d)
+      db.RoleSightings.Add(new RoleSightingData { Id = Guid.NewGuid(), UserId = user, Role = StaffRoles.Admin, LastSeenAt = DateTime.UtcNow.AddDays(-d) });
+    await db.SaveChangesAsync();
+  }
+
+  private static SmtpEmailMessage[] Reports(World w) => w.Mail.Sent.Where(m => m.To != "someone@example.test").ToArray();
+
+  [LocalPostgresFact]
+  public async Task Every_admin_and_owner_gets_one_mail_with_all_trains_and_no_names()
+  {
+    var w = await this.NewWorld();
+    var other = MissingTrainTests.Trains[5];
+    await using (var db = pg.Context())
+      await db.Schedules.Where(x => x.Date == Day).ExecuteUpdateAsync(s => s.SetProperty(x => x.JToWExcluded, new[] { Gone, other }));
+    await this.Staff("granted@example.test");
+    await this.Staff("GRANTED@example.test");
+    // the role was taken away, or only a sign-in once showed it: nothing says it still holds
+    await this.Staff("revoked@example.test", revoked: true, seenDaysAgo: 0);
+    await this.Staff("seen@example.test", granted: false, seenDaysAgo: 0);
+    await this.Staff("wiped@example.test", wiped: true);
+    await this.Staff(null);
+    // valid on its own, but it would break the list
+    await this.Staff("\"two,three\"@example.test");
+    await this.Buy(w, boost: true);
+    await this.Buy(w, emails: false);
+    await this.Buy(w, other);
+    foreach (var h in new[] { 0, 12, 24 }) await w.Read(h, Gone, other);
+
+    (await w.Run()).Should().Be(3);
+    var mail = Reports(w).Should().ContainSingle().Which;
+    mail.To.ToLowerInvariant().Should().Be("granted@example.test");
+    mail.Subject.Should().Be("BunnyBooker - KTMB cancelled 2 trains, 3 bookings refunded");
+    w.Mail.Template.Should().Be("trains-cancelled-admin");
+    var v = JsonDocument.Parse(w.Mail.Variables).RootElement;
+    v.GetProperty("trains").GetString().Should().Be("2 trains");
+    v.GetProperty("summary").GetString().Should().Be("3 bookings were cancelled. SGD 65.00 went back to the customers' wallets.");
+    v.GetProperty("told").GetString().Should().StartWith("The customer was told by e-mail for 2 bookings, and not for 1 (");
+    var rows = v.GetProperty("rows").GetString()!.Split("<tr>", StringSplitOptions.RemoveEmptyEntries);
+    rows.Should().HaveCount(2);
+    rows[0].Should().Contain($">{Gone:HH:mm}<").And.Contain(">2<").And.Contain(">SGD 45.00<");
+    rows[1].Should().Contain($">{other:HH:mm}<").And.Contain(">1<").And.Contain(">SGD 20.00<");
+    w.Mail.Variables.Should().NotContain("Test Passenger").And.NotContain("someone@example.test");
+
+    await w.Run();
+    Reports(w).Should().ContainSingle();
+  }
+
+  [LocalPostgresFact]
+  public async Task A_cancellation_that_takes_several_runs_is_reported_once_at_the_end()
+  {
+    var w = await this.NewWorld();
+    await this.Staff("staff@example.test");
+    for (var i = 0; i < 3; i++) await this.Buy(w);
+    await Proven(w);
+    w.Settings.MaxPerRun = 2;
+    (await w.Run()).Should().Be(2);
+    Reports(w).Should().BeEmpty();
+    (await w.Run()).Should().Be(1);
+    Reports(w).Should().ContainSingle().Which.Subject.Should().Be("BunnyBooker - KTMB cancelled 1 train, 3 bookings refunded");
+    JsonDocument.Parse(w.Mail.Variables).RootElement.GetProperty("told").GetString().Should().Be("The customers were told by e-mail.");
+
+    // one that comes later is told on its own
+    await this.Buy(w);
+    (await w.Run()).Should().Be(1);
+    Reports(w).Select(m => m.Subject).Should().HaveCount(2).And.EndWith("BunnyBooker - KTMB cancelled 1 train, 1 booking refunded");
+  }
+
+  [LocalPostgresFact]
+  public async Task A_refused_report_is_tried_again_and_one_that_may_have_arrived_never()
+  {
+    async Task<World> Refunded(Exception reportFails)
+    {
+      var w = await this.NewWorld();
+      await this.Staff("staff@example.test");
+      await this.Buy(w);
+      await Proven(w);
+      // the customer's mail goes out, the report does not
+      w.Mail.OnSent = () => (w.Mail.Fails, w.Mail.OnSent) = (reportFails, null);
+      (await w.Run()).Should().Be(1);
+      Reports(w).Should().BeEmpty();
+      w.Mail.Fails = null;
+      await w.Run();
+      await w.Run();
+      return w;
+    }
+
+    Reports(await Refunded(new SmtpException(SmtpStatusCode.MailboxBusy))).Should().ContainSingle();
+    Reports(await Refunded(new TimeoutException())).Should().BeEmpty();
+    // one address was refused, the others may have it
+    Reports(await Refunded(new SmtpFailedRecipientException(SmtpStatusCode.MailboxUnavailable, "gone@example.test"))).Should().BeEmpty();
+  }
+
+  [LocalPostgresFact]
+  public async Task A_report_waits_for_the_mail_switch_and_for_somebody_to_tell()
+  {
+    var w = await this.NewWorld();
+    async Task<bool> Nobody()
+    {
+      await using var scope = w.Services.CreateAsyncScope();
+      return await scope.ServiceProvider.GetRequiredService<NotRunningReportSender>().NobodyToTell();
+    }
+
+    // admins sign in, but nobody has a grant
+    await this.Staff("seen@example.test", granted: false, seenDaysAgo: 0);
+    await this.Buy(w);
+    await Proven(w);
+    (await Nobody()).Should().BeFalse("nothing is owed yet");
+    (await w.Run()).Should().Be(1);
+    Reports(w).Should().BeEmpty();
+    w.ReportLines.All.Should().ContainSingle().Which.Should().Contain("so nobody was told");
+    (await Nobody()).Should().BeTrue();
+    w.Settings.Email = false;
+    (await Nobody()).Should().BeFalse("the mail is switched off");
+    w.Settings.Email = true;
+    // not taken as sent: every run tries again, and says so again
+    await w.Run();
+    w.ReportLines.All.Should().HaveCount(2);
+
+    await this.Staff("staff@example.test");
+    (await Nobody()).Should().BeFalse();
+    (w.Settings.AutoCancel, w.Settings.Email) = (false, false);
+    await w.Run();
+    Reports(w).Should().BeEmpty();
+    w.Settings.Email = true;
+    await w.Run();
+    Reports(w).Should().ContainSingle();
+    (await Nobody()).Should().BeFalse("it was sent");
+  }
+
+  [LocalPostgresFact]
+  public async Task Refunds_that_keep_failing_do_not_hold_the_report_of_earlier_ones_back()
+  {
+    var w = await this.NewWorld();
+    await this.Staff("staff@example.test");
+    await this.Buy(w);
+    await Proven(w);
+    // the report of the first refund is refused, so it is still owed
+    w.Mail.OnSent = () => (w.Mail.Fails, w.Mail.OnSent) = (new SmtpException(SmtpStatusCode.MailboxBusy), null);
+    (await w.Run()).Should().Be(1);
+    w.Mail.Fails = null;
+    var broken = new List<Guid>();
+    for (var i = 0; i < 3; i++) broken.Add((await this.Buy(w)).Wallet);
+    await using (var db = pg.Context())
+      await db.Wallets.Where(x => broken.Contains(x.Id)).ExecuteUpdateAsync(s => s.SetProperty(x => x.BookingReserve, 0m));
+    w.Settings.MaxPerRun = 2;
+    Reports(w).Should().BeEmpty();
+    (await w.Run()).Should().Be(0);
+    Reports(w).Should().ContainSingle();
+  }
+
+  [LocalPostgresFact]
+  public async Task Senders_at_once_give_one_report()
+  {
+    var w = await this.NewWorld();
+    await this.Staff("staff@example.test");
+    for (var i = 0; i < 3; i++) await this.Buy(w);
+    await Proven(w);
+    (await w.Run()).Should().Be(3);
+    for (var round = 1; round <= 5; round++)
+    {
+      Reports(w).Should().HaveCount(round);
+      await using (var db = pg.Context()) await db.NotRunningEmails.ExecuteUpdateAsync(s => s.SetProperty(x => x.ReportedAt, (DateTime?)null));
+      await Task.WhenAll(Enumerable.Range(0, 6).Select(_ => Task.Run(async () =>
+      {
+        await using var scope = w.Services.CreateAsyncScope();
+        await scope.ServiceProvider.GetRequiredService<NotRunningReportSender>().Send();
+      })));
+    }
+    Reports(w).Should().HaveCount(6);
+  }
+
   internal sealed class Queue : IBookingCdcRepository
   {
     public List<string> Actions { get; } = [];
@@ -493,7 +786,7 @@ public class NotRunningRefundLiveTests(WalletPiecesLivePostgres pg) : IClassFixt
     }
   }
 
-  internal sealed class Lines : ILogger<NotRunningEmailSender>
+  internal sealed class Lines : ILogger<NotRunningEmailSender>, ILogger<NotRunningReportSender>
   {
     public List<string> All { get; } = [];
     public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
@@ -507,7 +800,8 @@ public class NotRunningRefundLiveTests(WalletPiecesLivePostgres pg) : IClassFixt
     public Exception? Fails { get; set; }
     public int Tries { get; set; }
     public Action? OnSent { get; set; }
-    public string Template { get; private set; } = "";
+    public string Template => this.Templates.LastOrDefault() ?? "";
+    public List<string> Templates { get; } = [];
     public string Variables { get; private set; } = "";
     public List<SmtpEmailMessage> Sent { get; } = [];
     public string Mailbox => "transactional";
@@ -515,7 +809,8 @@ public class NotRunningRefundLiveTests(WalletPiecesLivePostgres pg) : IClassFixt
 
     public Task<Result<string>> RenderEmail(string id, object variables)
     {
-      (this.Template, this.Variables) = (id, JsonSerializer.Serialize(variables));
+      this.Templates.Add(id);
+      this.Variables = JsonSerializer.Serialize(variables);
       return Task.FromResult<Result<string>>("<p>ok</p>");
     }
 
@@ -525,7 +820,7 @@ public class NotRunningRefundLiveTests(WalletPiecesLivePostgres pg) : IClassFixt
       // the real client throws; a returned failure must count just the same
       if (this.Fails != null && this.Tries % 2 == 0) throw this.Fails;
       if (this.Fails != null) return Task.FromResult<Result<Unit>>(this.Fails);
-      this.Sent.Add(email);
+      lock (this.Sent) this.Sent.Add(email);
       this.OnSent?.Invoke();
       return Task.FromResult<Result<Unit>>(new Unit());
     }

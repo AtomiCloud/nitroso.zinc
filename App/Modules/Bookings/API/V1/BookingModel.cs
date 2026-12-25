@@ -157,7 +157,7 @@ public record BookingPrincipalRes(
   // when the booking was first parked in Recovering (its first
   // duplicate-passport rejection) — the recovery window's start; null if never
   DateTime? FirstRecoveringAt,
-  // why it ended, when Status does not say it: "not_running" = KTMB does not
+  // why it ended, when Status does not say it: "not_running" / "not_running_weekly" = KTMB does not
   // list the train; null otherwise
   string? EndReason
 );
@@ -433,11 +433,14 @@ public record NotRunningBookingRes(
   int Reads,
   DateTime? LastReadAt,
   // the earliest automatic refund (UTC); null = none is coming as things stand
-  DateTime? RefundFrom
+  DateTime? RefundFrom,
+  // KTMB does not run this time on another such weekday either: a timetable, not a single cancelled train
+  bool Weekly
 );
 
 // AutoRefund = the automatic refund is switched on (it needs the mail switch too)
-public record NotRunningBookingPageRes(int Total, IEnumerable<NotRunningBookingRes> Items, bool AutoRefund);
+// AdminMailNobody = bookings were refunded, and no admin or owner has a grant and an address to be told at
+public record NotRunningBookingPageRes(int Total, IEnumerable<NotRunningBookingRes> Items, bool AutoRefund, bool AdminMailNobody);
 
 // KTMB ticket cost: the current per-direction cost + queued future changes
 public record KtmbCostChangeRes(

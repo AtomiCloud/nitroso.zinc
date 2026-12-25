@@ -46,11 +46,26 @@ namespace App.Migrations
                     BoostFee = table.Column<decimal>(type: "numeric(16,8)", precision: 16, scale: 8, nullable: true),
                     ClaimedAt = table.Column<DateTime>(type: "timestamp with time zone", nullable: true),
                     Attempts = table.Column<int>(type: "integer", nullable: false),
-                    Outcome = table.Column<string>(type: "character varying(16)", maxLength: 16, nullable: true)
+                    Outcome = table.Column<string>(type: "character varying(16)", maxLength: 16, nullable: true),
+                    ReportedAt = table.Column<DateTime>(type: "timestamp with time zone", nullable: true)
                 },
                 constraints: table =>
                 {
                     table.PrimaryKey("PK_NotRunningEmails", x => x.BookingId);
+                });
+
+            migrationBuilder.CreateTable(
+                name: "TrainLists",
+                columns: table => new
+                {
+                    Date = table.Column<DateOnly>(type: "date", nullable: false),
+                    Direction = table.Column<int>(type: "integer", nullable: false),
+                    Times = table.Column<TimeOnly[]>(type: "time without time zone[]", nullable: false),
+                    ReadAt = table.Column<DateTime>(type: "timestamp with time zone", nullable: false)
+                },
+                constraints: table =>
+                {
+                    table.PrimaryKey("PK_TrainLists", x => new { x.Date, x.Direction });
                 });
         }
 
@@ -62,6 +77,9 @@ namespace App.Migrations
 
             migrationBuilder.DropTable(
                 name: "NotRunningEmails");
+
+            migrationBuilder.DropTable(
+                name: "TrainLists");
 
             migrationBuilder.DropColumn(
                 name: "EndReason",

@@ -28,6 +28,18 @@ public class MissingTrainData
   public bool Suspicious { get; set; }
 }
 
+[PrimaryKey(nameof(Date), nameof(Direction))]
+public class TrainListData
+{
+  public DateOnly Date { get; set; }
+
+  public int Direction { get; set; }
+
+  public TimeOnly[] Times { get; set; } = null!;
+
+  public DateTime ReadAt { get; set; }
+}
+
 public class MissingTrainRepository(MainDbContext db, ILogger<MissingTrainRepository> logger)
   : IMissingTrainRepository
 {
@@ -71,11 +83,53 @@ public class MissingTrainRepository(MainDbContext db, ILogger<MissingTrainReposi
     }
   }
 
+  public async Task<Result<TrainList[]>> Lists()
+  {
+    try
+    {
+      var rows = await db.TrainLists.AsNoTracking().ToArrayAsync();
+      return rows
+        .Select(x => new TrainList
+        {
+          Date = x.Date,
+          Direction = x.Direction.ToTrainDirection(),
+          Times = x.Times,
+          ReadAt = x.ReadAt,
+        })
+        .ToArray();
+    }
+    catch (Exception e)
+    {
+      logger.LogError(e, "Failed to read KTMB's train lists");
+      return e;
+    }
+  }
+
+  public async Task<Result<Unit>> StoreList(TrainList list)
+  {
+    try
+    {
+      var d = list.Direction.ToData();
+      await db.TrainLists.Where(x => x.Date == list.Date && x.Direction == d).ExecuteDeleteAsync();
+      var row = new TrainListData { Date = list.Date, Direction = d, Times = list.Times, ReadAt = list.ReadAt };
+      db.TrainLists.Add(row);
+      await db.SaveChangesAsync();
+      db.Entry(row).State = EntityState.Detached;
+      return new Unit();
+    }
+    catch (Exception e)
+    {
+      logger.LogError(e, "Failed to store KTMB's train list on {Date} {Direction}", list.Date, list.Direction);
+      return e;
+    }
+  }
+
   public async Task<Result<Unit>> DeleteBefore(DateOnly date)
   {
     try
     {
       await db.MissingTrains.Where(x => x.Date < date).ExecuteDeleteAsync();
+      await db.TrainLists.Where(x => x.Date < date).ExecuteDeleteAsync();
       return new Unit();
     }
     catch (Exception e)

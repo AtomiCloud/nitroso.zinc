@@ -1241,7 +1241,7 @@ public class BookingService(
   // the transaction and refuses with a failure. Neither the queue nor the
   // customer is told here: the caller does both once its own transaction (which
   // this one joins) has committed.
-  public Task<Result<NotRunningRefund>> RefundNotRunning(Guid id, Func<BookingPrincipal, Task<Result<MissingTrain>>> stillDue)
+  public Task<Result<NotRunningRefund>> RefundNotRunning(Guid id, Func<BookingPrincipal, Task<Result<ProvenMissing>>> stillDue)
   {
     return transaction.Start(
       () =>
@@ -1260,22 +1260,22 @@ public class BookingService(
             return stillDue(b.Principal)
               .ThenAwait(m =>
                 this.SettleBooking(b, transactionGenerator.RefundNotRunning(b.Transaction.Record, b.Principal.Record), collect: false)
-                  .ThenAwait(ledger => audit.RecordOrSkip(NotRunningAudit(b, m, ledger.Id)))
-              )
-              .ThenAwait(_ => this.RefundPriorityFeeIfAny(b))
-              .ThenAwait(_ =>
-                repo.Update(
-                  null,
-                  id,
-                  new BookingStatus
-                  {
-                    Status = BookStatus.Refunded,
-                    CompletedAt = DateTime.UtcNow,
-                    EndReason = BookingEndReasons.NotRunning,
-                  },
-                  null,
-                  null
-                )
+                  .ThenAwait(ledger => audit.RecordOrSkip(NotRunningAudit(b, m.Train, ledger.Id)))
+                  .ThenAwait(_ => this.RefundPriorityFeeIfAny(b))
+                  .ThenAwait(_ =>
+                    repo.Update(
+                      null,
+                      id,
+                      new BookingStatus
+                      {
+                        Status = BookStatus.Refunded,
+                        CompletedAt = DateTime.UtcNow,
+                        EndReason = m.EndReason,
+                      },
+                      null,
+                      null
+                    )
+                  )
               )
               .NullToError(id.ToString())
               .Then(

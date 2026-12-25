@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using App.Modules.Timings.Data;
 using App.StartUp.Database;
 using CSharp_Result;
 using Domain.Booking;
@@ -29,6 +30,9 @@ public class NotRunningEmailData
   // sent / uncertain / not_wanted (no address, or booking emails turned off) / no_booking / gave_up; null = still owed
   [MaxLength(16)]
   public string? Outcome { get; set; }
+
+  // taken just before admins and owners are told about this refund; null = not told yet
+  public DateTime? ReportedAt { get; set; }
 }
 
 public class NotRunningEmailRepository(MainDbContext db, ILogger<NotRunningEmailRepository> logger)
@@ -95,6 +99,49 @@ public class NotRunningEmailRepository(MainDbContext db, ILogger<NotRunningEmail
         if (await over.Where(x => x.BookingId == id).ExecuteUpdateAsync(s => s.SetProperty(x => x.Outcome, "gave_up")) == 1)
           closed.Add(id);
       return closed.ToArray();
+    });
+
+  public Task<Result<NotRunningReport>> Unreported() =>
+    this.Do(async () =>
+    {
+      var rows = await (
+        from m in db.NotRunningEmails.AsNoTracking()
+        join b in db.Bookings.AsNoTracking() on m.BookingId equals b.Id
+        where m.ReportedAt == null
+        select new { m.BookingId, m.Refunded, m.Outcome, b.Date, b.Time, b.Direction, b.EndReason }
+      ).ToArrayAsync();
+      return new NotRunningReport
+      {
+        Bookings = rows.Select(x => x.BookingId).ToArray(),
+        Trains = rows.GroupBy(x => (x.Date, x.Time, x.Direction))
+          .OrderBy(g => g.Key.Date).ThenBy(g => g.Key.Time).ThenBy(g => g.Key.Direction)
+          .Select(g => new CancelledTrain
+          {
+            Date = g.Key.Date, Time = g.Key.Time, Direction = g.Key.Direction.ToTrainDirection(),
+            Bookings = g.Count(), Refunded = g.Sum(x => x.Refunded), Told = g.Count(x => x.Outcome == "sent"),
+            Weekly = g.Any(x => x.EndReason == BookingEndReasons.NotRunningWeekly),
+          })
+          .ToArray(),
+      };
+    });
+
+  public Task<Result<bool>> ClaimReport(Guid[] bookings, DateTime now) =>
+    this.Do(async () =>
+    {
+      await using var tx = await db.Database.BeginTransactionAsync();
+      var taken = await db.NotRunningEmails.Where(x => bookings.Contains(x.BookingId) && x.ReportedAt == null)
+        .ExecuteUpdateAsync(s => s.SetProperty(x => x.ReportedAt, now));
+      if (taken != bookings.Length) return false; // rolled back
+      await tx.CommitAsync();
+      return true;
+    });
+
+  public Task<Result<Unit>> ReleaseReport(Guid[] bookings) =>
+    this.Do(async () =>
+    {
+      await db.NotRunningEmails.Where(x => bookings.Contains(x.BookingId))
+        .ExecuteUpdateAsync(s => s.SetProperty(x => x.ReportedAt, (DateTime?)null));
+      return new Unit();
     });
 
   private async Task<Result<T>> Do<T>(Func<Task<T>> f)

@@ -81,10 +81,12 @@ public class NotRunningRefundWorker(
       return (0, false);
     }
 
-    var refunded = 0;
-    foreach (var id in ids.Take(o.MaxPerRun))
+    // the limit counts refunds, not tries: a booking that keeps failing must not hold back those after it
+    var (refunded, failed) = (0, 0);
+    foreach (var id in ids)
     {
       ct.ThrowIfCancellationRequested();
+      if (refunded == o.MaxPerRun) break;
       // the switch also stops a run that is under way
       if (!On(app.CurrentValue.NotRunning)) break;
       var r = await this.InScope(s => s.GetRequiredService<INotRunningBookingService>().Refund(id));
@@ -94,11 +96,14 @@ public class NotRunningRefundWorker(
         logger.LogInformation("Refunded booking '{Id}': KTMB does not list its train", id);
       }
       else
+      {
+        failed++;
         logger.LogWarning(r.FailureOrDefault(), "Did not refund booking '{Id}' for a train that does not run", id);
+      }
     }
     if (ids.Length > 0)
-      logger.LogInformation("Train-not-running refund: {Due} due, {Done} refunded", ids.Length, refunded);
-    return (refunded, refunded > 0 && ids.Length > o.MaxPerRun);
+      logger.LogInformation("Train-not-running refund: {Due} due, {Done} refunded, {Failed} failed", ids.Length, refunded, failed);
+    return (refunded, refunded == o.MaxPerRun && refunded + failed < ids.Length);
   }
 
   private async Task SendOwed(int limit, CancellationToken ct)

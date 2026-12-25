@@ -122,6 +122,9 @@
         "NotRunning": {
           "$ref": "#/definitions/NotRunningOption"
         },
+        "WeekdaySales": {
+          "$ref": "#/definitions/WeekdaySalesOption"
+        },
         "KtmbWalletAlert": {
           "$ref": "#/definitions/KtmbWalletAlertOption"
         },
@@ -247,6 +250,16 @@
           "format": "int32",
           "maximum": 500.0,
           "minimum": 1.0
+        }
+      }
+    },
+    "WeekdaySalesOption": {
+      "title": "WeekdaySalesOption",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "Stop": {
+          "type": "boolean"
         }
       }
     },

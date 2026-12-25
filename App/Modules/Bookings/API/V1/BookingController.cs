@@ -1,5 +1,6 @@
 using System.Net.Mime;
 using App.Error.V1;
+using App.Modules.Schedules;
 using App.Modules.Common;
 using App.Modules.Timings.API.V1;
 using App.StartUp.Options;
@@ -764,7 +765,8 @@ public class BookingController(
   [Authorize, HttpPost("{userId}/purchase")]
   public async Task<ActionResult<BookingPrincipalRes>> Purchase(
     string userId,
-    [FromBody] CreateBookingReq req
+    [FromBody] CreateBookingReq req,
+    [FromServices] WeekdaySalesGuard weekdaySales
   )
   {
     var p = await this.GuardOrAllAsync(userId, AuthRoles.Field, AuthRoles.Admin)
@@ -792,6 +794,7 @@ public class BookingController(
               )
           )
       )
+      .ThenAwait(r => weekdaySales.Validate(r))
       // PRICING roles = the TARGET user's roles ∪ their admin-granted
       // ExtraRoles — the SAME union the Cost summary endpoints compute for
       // that user, so the price previewed is the price charged (an

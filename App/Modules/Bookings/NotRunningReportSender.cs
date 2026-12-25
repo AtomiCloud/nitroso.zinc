@@ -67,7 +67,7 @@ public class NotRunningReportSender(
 
     // by TYPE only: messages can echo an address
     var failure = sent.FailureOrDefault()!;
-    if (ReachedNobody(failure))
+    if (ReachedNobody(failure, to.Length))
     {
       await repo.ReleaseReport(report.Bookings);
       logger.LogError("Train-not-running report was refused ({Failure}); the next run tries again", failure.GetType().Name);
@@ -93,11 +93,14 @@ public class NotRunningReportSender(
       : staff.Get().Select(e => e.Trim()).Where(Plain).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
   }
 
-  // one refused address among several: the others may well have it
-  private static bool ReachedNobody(Exception failure)
+  // one refused address among several: the others may well have it. All refused: nothing was sent
+  public static bool ReachedNobody(Exception failure, int recipients)
   {
     for (var e = failure; e != null; e = e.InnerException)
-      if (e is SmtpFailedRecipientException) return false;
+    {
+      if (e is SmtpFailedRecipientsException several) return several.InnerExceptions.Length >= recipients;
+      if (e is SmtpFailedRecipientException && recipients > 1) return false;
+    }
     return SmtpSendFailure.Classify(failure) == EmailAttemptResult.DefinitelyFailed;
   }
 

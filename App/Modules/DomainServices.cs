@@ -1,3 +1,4 @@
+using App.Modules.Schedules;
 using App.Modules.Bookings;
 using App.Modules.Bookings.API.V1;
 using App.Modules.Bookings.Data;
@@ -102,6 +103,10 @@ public static class DomainServices
 
     s.AddScoped<IBookingKtmbCheckQueue, BookingKtmbCheckQueue>()
       .AutoTrace<IBookingKtmbCheckQueue>();
+
+    // trains KTMB does not run on that weekday are not sold
+    s.AddScoped<IWeekdaySalesService, WeekdaySalesService>().AutoTrace<IWeekdaySalesService>();
+    s.AddScoped<WeekdaySalesGuard>();
 
     // waiting bookings whose train does not run (admin list)
     s.AddScoped<INotRunningBookingService, NotRunningBookingService>()

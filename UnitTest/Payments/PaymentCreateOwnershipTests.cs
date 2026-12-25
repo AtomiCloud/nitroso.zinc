@@ -23,6 +23,9 @@ public class PaymentCreateOwnershipTests
   private static readonly Guid WalletA = Guid.Parse("00000000-0000-0000-0000-00000000000a");
   private static readonly Guid WalletB = Guid.Parse("00000000-0000-0000-0000-00000000000b");
 
+  private static readonly Microsoft.Extensions.Options.IOptionsSnapshot<App.StartUp.Options.PaymentOption> Open =
+    new PauseSwitchTests.Snap<App.StartUp.Options.PaymentOption>(new App.StartUp.Options.PaymentOption());
+
   private sealed class Rig
   {
     public List<Guid> Created { get; } = [];
@@ -53,7 +56,7 @@ public class PaymentCreateOwnershipTests
   public async Task A_customer_cannot_create_an_intent_on_another_customers_wallet()
   {
     var rig = new Rig("user-A");
-    var r = await rig.Controller.CreatePayment(WalletB, "user-B", new CreatePaymentReq(10m, "SGD"));
+    var r = await rig.Controller.CreatePayment(WalletB, "user-B", new CreatePaymentReq(10m, "SGD"), Open, new UnitTest.ServiceSwitches.FakeSwitchStore());
     rig.Status(r).Should().Be(403);
     rig.Created.Should().BeEmpty("no gateway intent may be created for someone else's wallet");
   }
@@ -62,7 +65,7 @@ public class PaymentCreateOwnershipTests
   public async Task Naming_oneself_but_using_the_other_wallet_creates_nothing()
   {
     var rig = new Rig("user-A");
-    var r = await rig.Controller.CreatePayment(WalletB, "user-A", new CreatePaymentReq(10m, "SGD"));
+    var r = await rig.Controller.CreatePayment(WalletB, "user-A", new CreatePaymentReq(10m, "SGD"), Open, new UnitTest.ServiceSwitches.FakeSwitchStore());
     rig.Status(r).Should().NotBe(200);
     rig.Created.Should().BeEmpty();
   }
@@ -71,7 +74,7 @@ public class PaymentCreateOwnershipTests
   public async Task Omitting_the_user_id_does_not_skip_the_owner_check()
   {
     var rig = new Rig("user-A");
-    var r = await rig.Controller.CreatePayment(WalletB, null!, new CreatePaymentReq(10m, "SGD"));
+    var r = await rig.Controller.CreatePayment(WalletB, null!, new CreatePaymentReq(10m, "SGD"), Open, new UnitTest.ServiceSwitches.FakeSwitchStore());
     rig.Status(r).Should().Be(403);
     rig.Created.Should().BeEmpty();
   }
@@ -80,7 +83,7 @@ public class PaymentCreateOwnershipTests
   public async Task An_admin_has_no_implicit_delegation_to_open_an_intent_for_a_customer()
   {
     var rig = new Rig("admin-1", "admin");
-    var r = await rig.Controller.CreatePayment(WalletB, "user-B", new CreatePaymentReq(10m, "SGD"));
+    var r = await rig.Controller.CreatePayment(WalletB, "user-B", new CreatePaymentReq(10m, "SGD"), Open, new UnitTest.ServiceSwitches.FakeSwitchStore());
     rig.Status(r).Should().Be(403);
     rig.Created.Should().BeEmpty();
   }
@@ -89,7 +92,7 @@ public class PaymentCreateOwnershipTests
   public async Task A_customer_can_create_an_intent_on_their_own_wallet()
   {
     var rig = new Rig("user-A");
-    var r = await rig.Controller.CreatePayment(WalletA, "user-A", new CreatePaymentReq(10m, "SGD"));
+    var r = await rig.Controller.CreatePayment(WalletA, "user-A", new CreatePaymentReq(10m, "SGD"), Open, new UnitTest.ServiceSwitches.FakeSwitchStore());
     rig.Status(r).Should().Be(200);
     rig.Created.Should().Equal(WalletA);
   }

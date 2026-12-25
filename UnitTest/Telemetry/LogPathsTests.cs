@@ -1,3 +1,4 @@
+using App.Modules.Bookings;
 using System.Reflection;
 using System.Text;
 using App.Modules.Bookings.API.V1;
@@ -245,6 +246,7 @@ public class LogPathsTests
       new LateSettlementWatchWorker(scopes, options, lines.For<LateSettlementWatchWorker>()),
       new RefundArnBackfillWorker(scopes, options, lines.For<RefundArnBackfillWorker>()),
       new WithdrawalEmailRetryWorker(scopes, options, app, lines.For<WithdrawalEmailRetryWorker>()),
+      new NotRunningRefundWorker(scopes, options, app, lines.For<NotRunningRefundWorker>()),
     ];
     // every job there is
     jobs.Select(x => x.GetType()).Should().BeEquivalentTo(typeof(SingleRunnerJob).Assembly.GetTypes().Where(x => !x.IsAbstract && x.IsSubclassOf(typeof(SingleRunnerJob))));
@@ -255,7 +257,7 @@ public class LogPathsTests
     foreach (var job in jobs) await job.StopAsync(default);
 
     lines.All.Where(x => x.Body!.StartsWith(crash)).Select(x => x["Job"]).Should().BeEquivalentTo(
-      ReconcileWorker.LockKey, GatewayFeeSyncWorker.LockKey, LateSettlementWatchWorker.LockKey, RefundArnBackfillWorker.LockKey, WithdrawalEmailRetryWorker.LockKey);
+      ReconcileWorker.LockKey, GatewayFeeSyncWorker.LockKey, LateSettlementWatchWorker.LockKey, RefundArnBackfillWorker.LockKey, WithdrawalEmailRetryWorker.LockKey, NotRunningRefundWorker.LockKey);
   }
 
   private sealed class Store(Guid id, string kind, bool works = true) : IAutoReconcileStore

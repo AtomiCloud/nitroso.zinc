@@ -12,6 +12,9 @@ public interface ITransactionGenerator
 
   public TransactionRecord RefundBooking(TransactionRecord create, BookingRecord booking);
 
+  // the same refund, for a train KTMB does not run
+  public TransactionRecord RefundNotRunning(TransactionRecord create, BookingRecord booking);
+
   public TransactionRecord CancelBooking(TransactionRecord create, BookingRecord booking);
 
   public TransactionRecord DuplicateBooking(TransactionRecord create, BookingRecord booking);
@@ -113,6 +116,16 @@ public class TransactionGenerator : ITransactionGenerator
       To = Accounts.Usable.DisplayName,
     };
   }
+
+  public TransactionRecord RefundNotRunning(TransactionRecord create, BookingRecord booking) =>
+    this.RefundBooking(create, booking) with
+    {
+      Name = "Ticket Booking Refunded (Train Not Running)",
+      Description =
+        $"KTMB's timetable does not list the train in the direction '{booking.Direction.ToHuman()}' on {booking.Date.ToHuman()} "
+        + $"at {booking.Time.ToHuman()}. "
+        + $"SGD {create.Amount:0.00} that was placed in reserve has been fully refunded to your wallet.",
+    };
 
   public TransactionRecord CancelBooking(TransactionRecord create, BookingRecord booking)
   {

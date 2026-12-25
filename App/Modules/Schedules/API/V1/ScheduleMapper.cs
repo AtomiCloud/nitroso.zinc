@@ -1,3 +1,4 @@
+using App.Modules.Timings.API.V1;
 using App.Utility;
 using Domain.Schedule;
 
@@ -17,6 +18,14 @@ public static class ScheduleMapper
     );
 
   // REQ
+  public static IEnumerable<TrainReading> ToDomain(this TrainReadingsReq req) =>
+    req.Readings.Select(r => new TrainReading
+    {
+      Date = r.Date.ToDate(),
+      Direction = r.Direction.DirectionToDomain(),
+      Times = r.Times.Select(t => t.ToTime()).ToArray(),
+    });
+
   public static IEnumerable<SchedulePrincipal> ToDomain(this ScheduleBulkUpdateReq bulk) =>
     bulk.Schedules.Select(s => s.ToDomain());
 

@@ -48,12 +48,15 @@ public class ScheduleController(
   }
 
   [HttpGet("{Date}")]
-  public async Task<ActionResult<SchedulePrincipalRes>> Get([FromRoute] ScheduleDateReq req)
+  public async Task<ActionResult<SchedulePrincipalRes>> Get(
+    [FromRoute] ScheduleDateReq req,
+    [FromServices] WeekdaySalesGuard weekdaySales
+  )
   {
     var result = await scheduleDateReqValidator
       .ValidateAsyncResult(req, "Invalid ScheduleGetReq")
       .ThenAwait(x => service.Get(x.Date.ToDate()))
-      .Then(x => x.Principal.ToRes(), Errors.MapAll);
+      .ThenAwait(async x => (Result<SchedulePrincipalRes>)await weekdaySales.Mark(x.Principal));
     return this.ReturnResult(result);
   }
 
@@ -79,6 +82,20 @@ public class ScheduleController(
     var result = await schedulePrincipalReqValidator
       .ValidateAsyncResult(schedules, "ScheduleBulkUpdateReqValidator")
       .ThenAwait(x => service.BulkUpdate(x.ToDomain()));
+    return this.ReturnUnitResult(result);
+  }
+
+  // what KTMB lists for dates it has opened; the evidence for a train that does not run
+  [Authorize(Policy = AuthPolicies.AdminOrTin), HttpPut("readings")]
+  public async Task<ActionResult> Readings(
+    [FromBody] TrainReadingsReq readings,
+    [FromServices] TrainReadingsReqValidator readingsValidator,
+    [FromServices] ITrainReadingService readingService
+  )
+  {
+    var result = await readingsValidator
+      .ValidateAsyncResult(readings, "Invalid TrainReadingsReq")
+      .ThenAwait(x => readingService.Record(x.ToDomain()));
     return this.ReturnUnitResult(result);
   }
 

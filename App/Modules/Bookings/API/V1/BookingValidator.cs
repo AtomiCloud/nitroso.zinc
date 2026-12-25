@@ -153,6 +153,18 @@ public class BookingBoostQueryReqValidator : AbstractValidator<BookingBoostQuery
   }
 }
 
+public class NotRunningBookingQueryReqValidator : AbstractValidator<NotRunningBookingQueryReq>
+{
+  public NotRunningBookingQueryReqValidator()
+  {
+    this.RuleFor(x => x.Limit)
+      .GreaterThanOrEqualTo(0)
+      .LessThanOrEqualTo(200)
+      .WithMessage("Limit has to be between 0 and 200");
+    this.RuleFor(x => x.Skip).Skip();
+  }
+}
+
 public class SetKtmbCostReqValidator : AbstractValidator<SetKtmbCostReq>
 {
   public SetKtmbCostReqValidator()

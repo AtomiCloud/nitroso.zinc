@@ -18,6 +18,12 @@ public class AppOption
   // the durable retry of the withdrawal money emails (WithdrawalEmailRetryWorker); on unless switched off
   public EmailRetryOption EmailRetry { get; set; } = new();
 
+  // the automatic refund of bookings whose train KTMB does not run (NotRunningRefundWorker); OFF unless switched on
+  public NotRunningOption NotRunning { get; set; } = new();
+
+  // not selling trains KTMB does not run on that weekday, on dates it has not opened yet
+  public WeekdaySalesOption WeekdaySales { get; set; } = new();
+
   // who gets the "KTMB wallet is empty" email: ONE account, by user id (no address in git; the address is read from the
   // user at send time). Empty = nobody is emailed and an ERROR is logged.
   public KtmbWalletAlertOption KtmbWalletAlert { get; set; } = new();
@@ -55,6 +61,36 @@ public class AppOption
 public class PayByHandOption
 {
   public bool Enabled { get; set; } = false;
+}
+
+// App:NotRunning: the NotRunningRefundWorker. BOTH AutoCancel and Email must be on for a refund. To stop refunds turn off
+// AutoCancel ONLY: with Email still on, mails owed for earlier refunds go out (3 days at most). EmailOptedOut (default
+// FALSE) also mails users who turned booking emails off; while false they are refunded and see it on their booking only.
+// One pod runs a pass every IntervalSeconds (fleet-wide) and refunds at most MaxPerRun bookings; when more than
+// MaxDue are due at once it refunds nobody (that looks like a fault; a person should look). Out-of-range values are clamped.
+public class NotRunningOption
+{
+  public bool AutoCancel { get; set; } = false;
+
+  public bool Email { get; set; } = false;
+
+  public bool EmailOptedOut { get; set; } = false;
+
+  [Range(600, 86400)]
+  public int IntervalSeconds { get; set; } = 3600;
+
+  [Range(1, 100)]
+  public int MaxPerRun { get; set; } = 20;
+
+  [Range(1, 1000)]
+  public int MaxDue { get; set; } = 60;
+}
+
+// App:WeekdaySales: Stop = a date KTMB has not opened is not sold at the times KTMB left out on at least half of the
+// last 8 opened dates with the same weekday (WeekdaySales). Opened dates always follow KTMB's own list.
+public class WeekdaySalesOption
+{
+  public bool Stop { get; set; } = false;
 }
 
 // App:EmailRetry: the WithdrawalEmailRetryWorker. One pod runs a pass every IntervalSeconds (fleet-wide) and sends at

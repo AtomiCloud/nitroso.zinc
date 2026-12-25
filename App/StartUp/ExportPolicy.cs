@@ -5,6 +5,7 @@ using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
+using App.Modules.Bookings;
 using App.Modules.Payments;
 using App.Modules.Payments.Airwallex;
 using App.Modules.Withdrawals;
@@ -169,7 +170,7 @@ public static class ExportPolicy
     (OneOf(SmtpProviders.Transactional), "Mailbox"),
     (Any(Member<FundingLossKind>, Member<WithdrawalEmailKind>, OneOf(AutoReconcileKinds.Payment, AutoReconcileKinds.Withdrawal)), "Kind"),
     (OneOf(ReconcileWorker.LockKey, GatewayFeeSyncWorker.LockKey, LateSettlementWatchWorker.LockKey, RefundArnBackfillWorker.LockKey,
-      WithdrawalEmailRetryWorker.LockKey), "Job"),
+      WithdrawalEmailRetryWorker.LockKey, NotRunningRefundWorker.LockKey), "Job"),
     (OneOf(WatchGroups), "Group"),
     (OneOf(LookedAtBy), "Hint"),
     (OneOf(StoppedBy), "Why"),

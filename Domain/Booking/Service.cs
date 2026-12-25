@@ -2,6 +2,7 @@ using System.Globalization;
 using CSharp_Result;
 using Domain.Audit;
 using Domain.Exceptions;
+using Domain.Schedule;
 using Domain.Timings;
 using Domain.Transaction;
 using Domain.User;
@@ -1405,6 +1406,78 @@ public class BookingService(
       .DoAwait(DoType.Ignore, notificationService.NotifyBookingRefunded)
       .Then(x => x.Principal, Errors.MapNone);
   }
+
+  // The refund above for a train KTMB does not run. `stillDue` is asked inside
+  // the transaction and refuses with a failure. Neither the queue nor the
+  // customer is told here: the caller does both once its own transaction (which
+  // this one joins) has committed.
+  public Task<Result<NotRunningRefund>> RefundNotRunning(Guid id, Func<BookingPrincipal, Task<Result<ProvenMissing>>> stillDue)
+  {
+    return transaction.Start(
+      () =>
+        repo.Get(null, id)
+          .NullToError(id.ToString())
+          .ThenAwait(b =>
+          {
+            if (b.Principal.Status.Status != BookStatus.Pending || HasTicket(b.Principal))
+              return Task.FromResult<Result<NotRunningRefund>>(
+                new InvalidBookingOperationException(
+                  "Refunding a train that does not run requires an uncaptured booking in 'Pending' Status",
+                  b.Principal.Status.Status,
+                  BookingOperations.Refund
+                )
+              );
+            return stillDue(b.Principal)
+              .ThenAwait(m =>
+                this.SettleBooking(b, transactionGenerator.RefundNotRunning(b.Transaction.Record, b.Principal.Record), collect: false)
+                  .ThenAwait(ledger => audit.RecordOrSkip(NotRunningAudit(b, m.Train, ledger.Id)))
+                  .ThenAwait(_ => this.RefundPriorityFeeIfAny(b))
+                  .ThenAwait(_ =>
+                    repo.Update(
+                      null,
+                      id,
+                      new BookingStatus
+                      {
+                        Status = BookStatus.Refunded,
+                        CompletedAt = DateTime.UtcNow,
+                        EndReason = m.EndReason,
+                      },
+                      null,
+                      null
+                    )
+                  )
+              )
+              .NullToError(id.ToString())
+              .Then(
+                p =>
+                {
+                  var boost = p.Priority && p.PriorityFee is > 0 ? p.PriorityFee : null;
+                  return new NotRunningRefund
+                  {
+                    Booking = p,
+                    Refunded = b.Transaction.Record.Amount + (boost ?? 0),
+                    BoostFee = boost,
+                  };
+                },
+                Errors.MapNone
+              );
+          })
+    );
+  }
+
+  // not StaffOnly: this runs as the system, and must leave its note
+  private static AdminAuditEntry NotRunningAudit(Booking b, MissingTrain m, Guid ledgerId) =>
+    BookingAudit(b, AdminAuditTypes.BookingNotRunningRefund, "refunded", AdminAuditDirections.Credit, ledgerId: ledgerId,
+      extra: new Dictionary<string, string?>
+      {
+        ["missingSince"] = m.Since.ToString("O", CultureInfo.InvariantCulture),
+        ["lastReadAt"] = m.LastReadAt.ToString("O", CultureInfo.InvariantCulture),
+        ["reads"] = m.Reads.ToString(CultureInfo.InvariantCulture),
+      }) with
+    {
+      StaffOnly = false,
+      Reason = "KTMB's timetable does not list this train",
+    };
 
   public Task<Result<Unit?>> Delete(string? userId, Guid id)
   {

@@ -1,3 +1,4 @@
+using App.Modules.Schedules;
 using App.Modules.Bookings;
 using App.Modules.Bookings.API.V1;
 using App.Modules.Bookings.Data;
@@ -102,6 +103,29 @@ public static class DomainServices
 
     s.AddScoped<IBookingKtmbCheckQueue, BookingKtmbCheckQueue>()
       .AutoTrace<IBookingKtmbCheckQueue>();
+
+    // trains KTMB does not run on that weekday are not sold
+    s.AddScoped<IWeekdaySalesService, WeekdaySalesService>().AutoTrace<IWeekdaySalesService>();
+    s.AddScoped<WeekdaySalesGuard>();
+
+    // waiting bookings whose train does not run (admin list)
+    s.AddScoped<INotRunningBookingService, NotRunningBookingService>()
+      .AutoTrace<INotRunningBookingService>();
+
+    s.AddScoped<IWaitingBookingRepository, WaitingBookingRepository>()
+      .AutoTrace<IWaitingBookingRepository>();
+
+    s.AddScoped<ITrainReadingService, TrainReadingService>().AutoTrace<ITrainReadingService>();
+
+    s.AddScoped<IMissingTrainRepository, MissingTrainRepository>()
+      .AutoTrace<IMissingTrainRepository>();
+
+    s.AddScoped<INotRunningEmailRepository, NotRunningEmailRepository>()
+      .AutoTrace<INotRunningEmailRepository>();
+
+    s.AddScoped<NotRunningEmailSender>();
+    s.AddScoped<NotRunningReportSender>();
+    s.AddHostedService<NotRunningRefundWorker>();
 
     // Sales/revenue analysis (admin Analysis page)
     s.AddScoped<IBookingAnalysisRepository, BookingAnalysisRepository>()

@@ -1,5 +1,6 @@
 using System.Net.Mime;
 using App.Error.V1;
+using App.Modules.Schedules;
 using App.Modules.Common;
 using App.Modules.Timings.API.V1;
 using App.StartUp.Options;
@@ -106,6 +107,25 @@ public class BookingController(
       x,
       new EntityNotFound("Booking not found", typeof(Booking), id.ToString())
     );
+  }
+
+  // waiting bookings (Pending / Buying / Recovering) whose train does not run
+  // on that date, soonest departure first. Read-only, and no passenger fields.
+  [Authorize(Policy = AuthPolicies.OnlyAdmin), HttpGet("not-running")]
+  public async Task<ActionResult<NotRunningBookingPageRes>> NotRunning(
+    [FromQuery] NotRunningBookingQueryReq query,
+    [FromServices] NotRunningBookingQueryReqValidator notRunningValidator,
+    [FromServices] INotRunningBookingService notRunning,
+    [FromServices] NotRunningReportSender reports,
+    [FromServices] IOptionsMonitor<AppOption> app
+  )
+  {
+    var nobody = await reports.NobodyToTell();
+    var x = await notRunningValidator
+      .ValidateAsyncResult(query, "Invalid NotRunningBookingQueryReq")
+      .ThenAwait(q => notRunning.List(q.Limit ?? 50, q.Skip ?? 0))
+      .Then(p => p.ToRes(NotRunningRefundWorker.On(app.CurrentValue.NotRunning), nobody), Errors.MapAll);
+    return this.ReturnResult(x);
   }
 
   // booking outcomes grouped by travel day-of-week, departure time, direction
@@ -784,7 +804,8 @@ public class BookingController(
   [Authorize, HttpPost("{userId}/purchase")]
   public async Task<ActionResult<BookingPrincipalRes>> Purchase(
     string userId,
-    [FromBody] CreateBookingReq req
+    [FromBody] CreateBookingReq req,
+    [FromServices] WeekdaySalesGuard weekdaySales
   )
   {
     var p = await this.GuardOrAllAsync(userId, AuthRoles.Field, AuthRoles.Admin)
@@ -812,6 +833,7 @@ public class BookingController(
               )
           )
       )
+      .ThenAwait(r => weekdaySales.Validate(r))
       // PRICING roles = the TARGET user's roles ∪ their admin-granted
       // ExtraRoles — the SAME union the Cost summary endpoints compute for
       // that user, so the price previewed is the price charged (an

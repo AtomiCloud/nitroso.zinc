@@ -1,3 +1,4 @@
+using System.Globalization;
 using App.StartUp.Email;
 using App.StartUp.Options;
 using App.StartUp.Registry;
@@ -21,6 +22,8 @@ public class BookingEmailNotifierAdapter(
   // (GMT+8); rendering the raw UTC value shows the wrong DAY near midnight
   private static string ToSgtDate(DateTime? utc) =>
     utc?.AddHours(8).ToString("ddd, MMM dd yyyy") ?? "Not Applicable";
+
+  private static string Sgd(decimal amount) => "SGD " + amount.ToString("0.00", CultureInfo.InvariantCulture);
 
   public async Task<Result<(string, string)>> Rendering(BookingEmailNotificationRequest request)
   {
@@ -111,6 +114,22 @@ public class BookingEmailNotifierAdapter(
         bookingDate = request.Booking.Record.Date.ToString("ddd, MMM dd yyyy"),
         bookingTime = request.Booking.Record.Time.ToString("HH:mm"),
       }),
+      BookingEmailNotificationType.NotRunning when request.Refund is { } refund => emailRenderer.RenderEmail("booking-not-running", new
+      {
+        baseUrl = o.BaseUrl,
+        whatsappUrl = o.WhatsAppUrl,
+        telegramUrl = o.TelegramUrl,
+        supportEmail = o.SupportEmail,
+        userName = request.User.Record.Username.CapitalizeUsername(),
+        userEmail = request.User.Record.Email,
+        bookingId = request.Booking.Id,
+        direction = request.Booking.Record.Direction == TrainDirection.JToW ? "Johor Bahru → Singapore" : "Singapore → Johor Bahru",
+        bookingDate = request.Booking.Record.Date.ToString("ddd, MMM dd yyyy"),
+        bookingTime = request.Booking.Record.Time.ToString("HH:mm"),
+        refundDate = ToSgtDate(request.Booking.Status.CompletedAt),
+        refunded = Sgd(refund.Refunded),
+        boostNote = refund.BoostFee is { } boost ? $"This includes your boost fee of {Sgd(boost)}." : "",
+      }),
       _ => throw new ArgumentOutOfRangeException(nameof(request.Type), request.Type, null)
     };
 
@@ -126,6 +145,7 @@ public class BookingEmailNotifierAdapter(
         BookingEmailNotificationType.Terminated => "BunnyBooker - Terminated",
         BookingEmailNotificationType.Duplicate => "BunnyBooker - Duplicate Booking Refunded",
         BookingEmailNotificationType.RequireManualIntervention => "BunnyBooker - Booking Under Review",
+        BookingEmailNotificationType.NotRunning => "BunnyBooker - KTMB cancelled your train, booking refunded",
         _ => throw new ArgumentOutOfRangeException(nameof(request.Type), request.Type, null)
       };
       return (subject, x);
@@ -142,7 +162,7 @@ public class BookingEmailNotifierAdapter(
       return new Unit();
     }
 
-    if (!BookingEmailPolicy.ShouldSend(request.User.Record, request.Type))
+    if (!BookingEmailPolicy.ShouldSend(request.User.Record, request.Type, request.EvenIfOptedOut))
     {
       logger.LogInformation("Skipping {NotificationType} email - user {UserId} turned booking emails off",
         request.Type, request.User.Id);
@@ -168,8 +188,8 @@ public class BookingEmailNotifierAdapter(
           logger.LogInformation("Sending {NotificationType} email notification to user {UserId}",
             request.Type, request.User.Id);
           return await smtpClient.SendAsync(smtpMessage);
-        }, Errors.MapNone)
-        .Then(x => new Unit(), Errors.MapNone);
+          // no error mapper: with one, a RETURNED failure would be wrapped as a success
+        });
      
     }
     catch (Exception ex)

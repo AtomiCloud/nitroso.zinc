@@ -73,6 +73,8 @@ public static class AdminAuditTypes
 
   // (4) booking money actions an admin or tin performs (the owner's own self-service is not recorded)
   public const string BookingRefund = "booking.refund";
+  // the automatic refund of a train KTMB does not run (recorded for the system too)
+  public const string BookingNotRunningRefund = "booking.not_running_refund";
   public const string BookingComplete = "booking.complete";
   public const string BookingCompleteNoCollect = "booking.complete_no_collect";
   public const string BookingRevert = "booking.revert";

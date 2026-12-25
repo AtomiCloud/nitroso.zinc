@@ -147,6 +147,10 @@ namespace App.Migrations
                     b.Property<int>("Direction")
                         .HasColumnType("integer");
 
+                    b.Property<string>("EndReason")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
                     b.Property<DateTime?>("FirstRecoveringAt")
                         .HasColumnType("timestamp with time zone")
                         .HasComment("When the booking first entered Recovering (first duplicate-passport rejection); start of the Recovery:MaxWindowMinutes retry window");
@@ -391,6 +395,41 @@ namespace App.Migrations
                     b.HasIndex("EffectiveAt");
 
                     b.ToTable("KtmbFxRates");
+                });
+
+            modelBuilder.Entity("App.Modules.Bookings.Data.NotRunningEmailData", b =>
+                {
+                    b.Property<Guid>("BookingId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("Attempts")
+                        .HasColumnType("integer");
+
+                    b.Property<decimal?>("BoostFee")
+                        .HasPrecision(16, 8)
+                        .HasColumnType("numeric(16,8)");
+
+                    b.Property<DateTime?>("ClaimedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Outcome")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<decimal>("Refunded")
+                        .HasPrecision(16, 8)
+                        .HasColumnType("numeric(16,8)");
+
+                    b.Property<DateTime>("RefundedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("ReportedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("BookingId");
+
+                    b.ToTable("NotRunningEmails");
                 });
 
             modelBuilder.Entity("App.Modules.Bookings.Data.PriorityAccessData", b =>
@@ -1200,6 +1239,37 @@ namespace App.Migrations
                         });
                 });
 
+            modelBuilder.Entity("App.Modules.Schedules.Data.MissingTrainData", b =>
+                {
+                    b.Property<DateOnly>("Date")
+                        .HasColumnType("date");
+
+                    b.Property<int>("Direction")
+                        .HasColumnType("integer");
+
+                    b.Property<TimeOnly>("Time")
+                        .HasColumnType("time without time zone");
+
+                    b.Property<DateTime>("LastCountedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime>("LastReadAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int>("Reads")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTime>("Since")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<bool>("Suspicious")
+                        .HasColumnType("boolean");
+
+                    b.HasKey("Date", "Direction", "Time");
+
+                    b.ToTable("MissingTrains");
+                });
+
             modelBuilder.Entity("App.Modules.Schedules.Data.ScheduleData", b =>
                 {
                     b.Property<DateOnly>("Date")
@@ -1219,6 +1289,26 @@ namespace App.Migrations
                     b.HasKey("Date");
 
                     b.ToTable("Schedules");
+                });
+
+            modelBuilder.Entity("App.Modules.Schedules.Data.TrainListData", b =>
+                {
+                    b.Property<DateOnly>("Date")
+                        .HasColumnType("date");
+
+                    b.Property<int>("Direction")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTime>("ReadAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<TimeOnly[]>("Times")
+                        .IsRequired()
+                        .HasColumnType("time without time zone[]");
+
+                    b.HasKey("Date", "Direction");
+
+                    b.ToTable("TrainLists");
                 });
 
             modelBuilder.Entity("App.Modules.Timings.Data.TimingData", b =>

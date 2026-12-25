@@ -160,7 +160,10 @@ public record BookingPrincipalRes(
   DateTime? FirstRecoveringAt,
   // when tin was about to pay KTMB for the current purchase attempt; null when
   // no payment was started (cleared when the booking is back on sale)
-  DateTime? PaymentStartedAt
+  DateTime? PaymentStartedAt,
+  // why it ended, when Status does not say it: "not_running" / "not_running_weekly" = KTMB does not
+  // list the train; null otherwise
+  string? EndReason
 );
 
 public record BookingRes(BookingPrincipalRes Principal, UserPrincipalRes User);
@@ -424,6 +427,35 @@ public record BookingBoostRes(
 );
 
 public record BookingBoostPageRes(int Total, IEnumerable<BookingBoostRes> Items);
+
+// waiting bookings whose train does not run (Limit default 50 max 200, Skip
+// offset)
+public record NotRunningBookingQueryReq(int? Limit, int? Skip);
+
+// no passenger fields: the list is about trains, the booking page has the rest
+public record NotRunningBookingRes(
+  Guid Id,
+  string UserId,
+  string Date,
+  string Time,
+  string Direction,
+  string Status,
+  DateTime CreatedAt,
+  // NotRunningState by name: only "Due" is refunded automatically
+  string State,
+  // when KTMB's list was first read without the train, how often and when last; null = never
+  DateTime? MissingSince,
+  int Reads,
+  DateTime? LastReadAt,
+  // the earliest automatic refund (UTC); null = none is coming as things stand
+  DateTime? RefundFrom,
+  // KTMB does not run this time on another such weekday either: a timetable, not a single cancelled train
+  bool Weekly
+);
+
+// AutoRefund = the automatic refund is switched on (it needs the mail switch too)
+// AdminMailNobody = bookings were refunded, and no admin or owner has a grant and an address to be told at
+public record NotRunningBookingPageRes(int Total, IEnumerable<NotRunningBookingRes> Items, bool AutoRefund, bool AdminMailNobody);
 
 // KTMB ticket cost: the current per-direction cost + queued future changes
 public record KtmbCostChangeRes(

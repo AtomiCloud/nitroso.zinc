@@ -119,6 +119,12 @@
         "EmailRetry": {
           "$ref": "#/definitions/EmailRetryOption"
         },
+        "NotRunning": {
+          "$ref": "#/definitions/NotRunningOption"
+        },
+        "WeekdaySales": {
+          "$ref": "#/definitions/WeekdaySalesOption"
+        },
         "KtmbWalletAlert": {
           "$ref": "#/definitions/KtmbWalletAlertOption"
         },
@@ -243,6 +249,50 @@
           "type": "integer",
           "format": "int32",
           "maximum": 500.0,
+          "minimum": 1.0
+        }
+      }
+    },
+    "WeekdaySalesOption": {
+      "title": "WeekdaySalesOption",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "Stop": {
+          "type": "boolean"
+        }
+      }
+    },
+    "NotRunningOption": {
+      "title": "NotRunningOption",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "AutoCancel": {
+          "type": "boolean"
+        },
+        "Email": {
+          "type": "boolean"
+        },
+        "EmailOptedOut": {
+          "type": "boolean"
+        },
+        "IntervalSeconds": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 86400.0,
+          "minimum": 600.0
+        },
+        "MaxPerRun": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 100.0,
+          "minimum": 1.0
+        },
+        "MaxDue": {
+          "type": "integer",
+          "format": "int32",
+          "maximum": 1000.0,
           "minimum": 1.0
         }
       }
